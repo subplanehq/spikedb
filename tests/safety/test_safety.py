@@ -1,0 +1,244 @@
+"""Loses power, kills the process, fills the disk and damages files under the Python and Node packages.
+
+The storage package has such tests of its own on a simulated disk. These run what people install, on
+real files. Linux only: `disk.c` is preloaded.
+"""
+
+import errno
+import json
+import multiprocessing
+import os
+import random
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+from collections import Counter
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
+from pathlib import Path
+
+import pytest
+
+HERE = Path(__file__).parent
+sys.path.insert(0, str(HERE))
+
+from check import allowed, answers, check, check_all_reads  # noqa: E402
+from disk import Disk, copy_live, read_trace  # noqa: E402
+
+pytestmark = pytest.mark.skipif(sys.platform != "linux", reason="needs LD_PRELOAD")
+
+PYTHON = [sys.executable, str(HERE / "session.py")]
+NODE = ["node", str(HERE / "session.mjs")]
+PACKAGES = pytest.mark.parametrize("package", [PYTHON, NODE], ids=["python", "node"])
+
+# No two states have the same number of rows, so that a count tells which one it is. The first segment
+# is large enough to get a graph.
+STEPS = [
+    ["create", 0, 1100],
+    ["add", 1100, 1103],
+    ["optimize"],
+    ["delete", 5, 9],
+    ["add", 1103, 1120],
+    ["index", {"metric": "cosine", "encoding": "i8"}],
+    ["reopen"],
+    ["add", 1120, 1125],
+    ["delete", 0, 700],
+    ["optimize"],
+    ["add", 1125, 1300],
+]
+
+# Making and removing tables. No graph, so this is quick.
+TABLES = [["create", 0, 30], ["add", 30, 35], ["optimize"], ["reopen"], ["drop"], ["create", 100, 150], ["add", 200, 203]]
+SESSIONS = pytest.mark.parametrize("steps", [STEPS, TABLES], ids=["writes", "tables"])
+
+
+@pytest.fixture(scope="session")
+def preload(tmp_path_factory) -> Path:
+    built = tmp_path_factory.mktemp("disk") / "disk.so"
+    flags = ["-std=gnu11", "-O2", "-Wall", "-Wextra", "-Werror", "-fPIC", "-shared"]
+    subprocess.run(["cc", *flags, str(HERE / "disk.c"), "-o", str(built), "-ldl", "-lpthread"], check=True)
+    return built
+
+
+@pytest.fixture
+def scratch():
+    """A directory in memory where there is one: these tests flush thousands of times."""
+    with tempfile.TemporaryDirectory(dir="/dev/shm" if os.path.isdir("/dev/shm") else None) as at:
+        yield Path(at)
+
+
+def run(package: list[str], preload: Path, root: Path, steps: list = STEPS, **settings) -> int:
+    root.mkdir()
+    env = os.environ | {"LD_PRELOAD": str(preload), "DISK_ROOT": str(root)}
+    env |= {f"DISK_{k.upper()}": str(v) for k, v in settings.items()}
+    done = subprocess.run([*package, str(root), json.dumps(steps)], env=env, capture_output=True, text=True)
+    assert done.returncode in (0, -9), done.stderr
+    return done.returncode
+
+
+def notes_of(root: Path) -> str:
+    return (root / "notes").read_text() if (root / "notes").exists() else ""
+
+
+def _check(root: Path, notes: str, steps: list, name: str) -> list[str]:
+    states, bad = allowed(steps, notes)
+    bad = bad or check(root, states)
+    shutil.rmtree(root)
+    return [f"{name}: {b}" for b in bad]
+
+
+def _lose_power(trace: Path, steps: list, cuts: list[int], scratch: Path, seeds: int, flushes: bool = True) -> list[str]:
+    changes = [c for c in read_trace(trace) if flushes or c.op != "S"]
+    disk, notes, bad = Disk(), "", []
+    for at, change in enumerate(changes, 1):
+        if change.op == "N":
+            notes += change.data.decode()
+            continue
+        disk.change(change)
+        for seed in range(seeds if at in cuts else 0):
+            root = scratch / f"{at}-{seed}"
+            root.mkdir()
+            disk.lose_power(root, random.Random(at * 1000 + seed))
+            bad += _check(root, notes, steps, f"power lost after change {at} ({change.op} {change.path}), seed {seed}")
+    return bad
+
+
+def spread(task, parts: list[tuple]) -> list[str]:
+    """Runs `task` in other processes, so that a crash of the library is a failed test."""
+    with ProcessPoolExecutor(os.cpu_count(), mp_context=multiprocessing.get_context("spawn")) as pool:
+        return [b for found in [pool.submit(task, *p) for p in parts] for b in found.result()]
+
+
+@PACKAGES
+@SESSIONS
+def test_a_power_loss_after_any_change_loses_nothing_that_was_promised(package, steps, preload, scratch):
+    trace = scratch / "trace"
+    run(package, preload, scratch / "whole", steps, trace=trace)
+    changes = len(read_trace(trace))
+    seeds = 6 if package is PYTHON else 2
+    assert spread(_lose_power, [(trace, steps, list(range(k, changes + 1, 8)), scratch, seeds) for k in range(8)]) == []
+
+
+def test_power_losses_are_harsh_enough_to_notice_missing_flushes(preload, scratch):
+    trace = scratch / "trace"
+    run(PYTHON, preload, scratch / "whole", TABLES, trace=trace)
+    assert _lose_power(trace, TABLES, list(range(10, 60)), scratch, 1, flushes=False)
+
+
+def every(package) -> int:
+    """How many changes to go on by. Python takes longer to start, and below the package both are the same."""
+    return 4 if package is PYTHON else 1
+
+
+def sweep(package, preload: Path, scratch: Path, steps: list, settings) -> tuple[list[str], Counter]:
+    """Runs a session for each change, or each few, with `settings(change)`, and checks what each leaves."""
+    trace = scratch / "trace"
+    run(package, preload, scratch / "whole", steps, trace=trace)
+    changes = sum(c.op != "N" for c in read_trace(trace))
+
+    def one(at: int):
+        root = scratch / str(at)
+        run(package, preload, root, steps, **settings(at))
+        return root, notes_of(root), steps, f"change {at}"
+
+    with ThreadPoolExecutor(os.cpu_count()) as pool:
+        parts = list(pool.map(one, range(1, changes + 1, every(package))))
+    words = Counter(line.split()[0] for _, notes, *_ in parts for line in notes.splitlines())
+    return spread(_check, parts), words
+
+
+@PACKAGES
+@SESSIONS
+def test_killing_the_process_in_any_change_loses_nothing_that_was_promised(package, steps, preload, scratch):
+    bad, _ = sweep(package, preload, scratch, steps, lambda at: {"kill_at": at})
+    assert bad == []
+
+
+@PACKAGES
+@SESSIONS
+def test_a_disk_error_in_any_change_is_reported_and_loses_nothing(package, steps, preload, scratch):
+    bad, words = sweep(package, preload, scratch, [*steps, ["heal"]], lambda at: {"fail_at": at})
+    assert bad == [] and words["failed"] > 10
+
+
+@PACKAGES
+def test_a_disk_that_fills_up_is_reported_and_loses_nothing(package, preload, scratch):
+    steps = [*STEPS, ["heal"], ["add", 2000, 2400], ["optimize"]]
+    full = {"errno": errno.ENOSPC, "fail_for": 10**9}
+    bad, words = sweep(package, preload, scratch, steps, lambda at: {"fail_at": at, **full})
+    assert bad == [] and words["failed"] > 10
+
+
+# Section kinds of docs/format.md that hold rows. The others are indexes, which a rebuild makes anew.
+ROWS = {2: "vectors", 3: "vector side data", 8: "column data", 9: "column validity"}
+
+
+def sections(segment: bytes) -> list[tuple[int, int, int]]:
+    """(kind, offset, length) of each section."""
+    count = struct.unpack_from("<I", segment, 12)[0]
+    found = [struct.unpack_from("<IIQQ", segment, 64 + 40 * i) for i in range(count)]
+    return [(kind, offset, size) for kind, _, offset, size in found if size]
+
+
+def _damage(whole: Path, root: Path, name: str, content: bytes) -> str:
+    """What opening and rebuilding a table makes of `content` in place of one of its files."""
+    from arterydb import connect
+    from arterydb.exceptions import ArteryError, CorruptError, StorageError, VersionError
+
+    shutil.copytree(whole, root)
+    (root / "t.artery" / name).write_bytes(content)
+    told = "nothing"
+    try:
+        table = connect(root).open_table("t")
+        told = "opened"
+        try:
+            check_all_reads(table)
+        except ArteryError:
+            pass  # An index may turn out to be unreadable.
+        table.create_index(metric="cosine")
+        told = "wrong rows" if answers(table, frozenset(range(1200)) - {3}) else "right"
+        table.close()
+    except (CorruptError, StorageError, VersionError):  # Storage: CURRENT may name a manifest that is not there.
+        told = "refused to open" if told == "nothing" else "refused to rebuild"
+    shutil.rmtree(root)
+    return told
+
+
+def _damage_all(whole: Path, scratch: Path, trials: list[tuple[str, bytes, set[str], str]]) -> list[str]:
+    bad = []
+    for at, (name, content, fine, what) in enumerate(trials):
+        told = _damage(whole, scratch / f"{os.getpid()}-{at}", name, content)
+        if told not in fine:
+            bad.append(f"{what}: {told}")
+    return bad
+
+
+def test_damage_to_any_file_is_reported_before_it_spreads(preload, scratch):
+    whole = scratch / "whole"
+    # Ends in one large write, the hardest to tell from an unfinished one.
+    run(PYTHON, preload, whole, [["create", 0, 1100], ["optimize"], ["delete", 3, 4], ["add", 1100, 1200]])
+    files = {p.name: p.read_bytes() for p in (whole / "t.artery").iterdir()}
+    rng = random.Random(1)
+
+    def flipped(raw: bytes, first: int, size: int) -> bytes:
+        out = bytearray(raw)
+        out[first + rng.randrange(size)] ^= 1 << rng.randrange(8)
+        return bytes(out)
+
+    trials = []
+    for name, raw in files.items():
+        if name == "LOCK" or name.endswith(".end"):
+            continue
+        for _ in range(20):
+            cut = rng.randrange(len(raw) - 24 if name.startswith("wal") else len(raw))
+            trials.append((name, raw[:cut], {"refused to open"}, f"{name} cut to {cut} bytes"))
+        if name.startswith("seg"):
+            for kind, offset, size in sections(raw):
+                # What damage there does to searches before a rebuild is not promised.
+                fine = {"refused to open", "refused to rebuild"} | (set() if kind in ROWS else {"right"})
+                trials += [(name, flipped(raw, offset, size), fine, f"section {kind} of {name}") for _ in range(5)]
+        else:
+            size = len(raw) - 24 if name.startswith("wal") else len(raw)
+            trials += [(name, flipped(raw, 0, size), {"refused to open"}, name) for _ in range(40)]
+    assert spread(_damage_all, [(whole, scratch, trials[k::8]) for k in range(8)]) == []
