@@ -1,0 +1,371 @@
+/// The functions on text. Positions and lengths count characters, from 1.
+namespace artery.filter
+
+/// Where character `n` of `text` starts, or the end if there are no more than `n`.
+priv fn char_at(text: [u8], n: u64) -> u64 {
+    let i: u64 = 0
+    let left = n
+    while left > 0 && i < text.len() {
+        i = next_char(text, i)
+        left -= 1
+    }
+    i
+}
+
+priv fn count_chars(text: [u8]) -> u64 {
+    let n: u64 = 0
+    for b in text { if b & 0xc0 != 0x80 { n += 1 } }
+    n
+}
+
+/// The character at `i`. Bytes that are not UTF-8, as in a damaged file, count as they are.
+priv fn char_code(text: [u8], i: u64) -> u32 {
+    let end = next_char(text, i)
+    if end == i + 1 { return text[i].to_u32() }
+    let code = text[i].to_u32() & (0xffu32 >> (end - i + 1).to_u32())
+    for j in i + 1..end { code = (code << 6) | (text[j].to_u32() & 0x3f) }
+    code
+}
+
+priv fn push_char(mut out: Vec<u8>, code: u32) {
+    if code < 0x80 {
+        out.push(code.to_u8())
+        return
+    }
+    let tail = if code < 0x800 { 1u32 } else if code < 0x10000 { 2 } else { 3 }
+    out.push((((0xff00u32 >> (tail + 1)) & 0xff) | (code >> (6 * tail))).to_u8())
+    while tail > 0 {
+        tail -= 1
+        out.push((0x80 | ((code >> (6 * tail)) & 0x3f)).to_u8())
+    }
+}
+
+/// `text` with every character replaced by `change`'s, ASCII letters by flipping them to `lower` or not.
+@inline priv fn change_case(text: [u8], lower: bool, mut out: Vec<u8>, change: |std.text.Char| -> u32) {
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text[i]
+        if b < 0x80 {
+            let from: u8 = if lower { 'A' } else { 'a' }
+            out.push(if b >= from && b <= from + 25 { b ^ 0x20 } else { b })
+            i += 1
+            continue
+        }
+        let code = char_code(text, i)
+        push_char(mut out, if std.text.Char.check(code) is .Some(c) { change(c) } else { 0xfffd })
+        i = next_char(text, i)
+    }
+}
+
+/// Unicode's simple mappings, and the special ones that languages use: a sigma at the end of a word, and the
+/// Turkish dotted capital I.
+priv fn push_lower(text: [u8], mut out: Vec<u8>) {
+    let i: u64 = 0
+    while i < text.len() {
+        // Up to the next capital sigma or dotted I.
+        let end = i
+        while end < text.len() && !(text[end] == 0xce && end + 1 < text.len() && text[end + 1] == 0xa3) && !(text[end] == 0xc4 && end + 1 < text.len() && text[end + 1] == 0xb0) { end += 1 }
+        change_case(text[i..end], true, mut out) { c => std.text.lower_char(c) }
+        if end == text.len() { return }
+        i = end + 2
+        if text[end] == 0xc4 {
+            push_char(mut out, 'i')
+            push_char(mut out, 0x307)
+        } else {
+            let start = end
+            while start > 0 && text[start - 1] & 0xc0 == 0x80 { start -= 1 }
+            let after = i < text.len() && is_letter(char_code(text, i))
+            let before = start > 0 && is_letter(char_code(text, start - 1))
+            push_char(mut out, if before && !after { 0x3c2 } else { 0x3c3 })
+        }
+    }
+}
+
+/// Unicode's simple mappings, and `ß` as `SS`.
+priv fn push_upper(text: [u8], mut out: Vec<u8>) {
+    let i: u64 = 0
+    while i < text.len() {
+        let end = i
+        while end < text.len() && !(text[end] == 0xc3 && end + 1 < text.len() && text[end + 1] == 0x9f) { end += 1 }
+        change_case(text[i..end], false, mut out) { c => std.text.upper_char(c) }
+        if end < text.len() { append(mut out, std.bytes.of_str("SS")) }
+        i = end + 2
+    }
+}
+
+priv fn is_letter(code: u32) -> bool {
+    if std.text.Char.check(code) is .Some(c) { std.text.is_alphanumeric(c) } else { false }
+}
+
+priv fn folded(text: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    change_case(text, true, mut out) { c => std.text.fold_char(c) }
+    out
+}
+
+/// Characters `from..to` of `text`, which count from 0.
+priv fn push_chars(mut out: Vec<u8>, text: [u8], from: u64, to: u64) {
+    let start = char_at(text, from)
+    let end = if to == std.u64.MAX { text.len() } else { start + char_at(text[start..text.len()], to - std.num.min(from, to)) }
+    append(mut out, text[start..end])
+}
+
+/// A count of characters that may be negative, as a number from 0.
+priv fn at_least_0(n: i64) -> u64 { std.num.max(n, 0).to_u64() }
+
+/// Whether `f` is asked about its two texts: they start, end or hold the second.
+priv fn finds(f: Func, text: [u8], part: [u8]) -> bool {
+    match f {
+        .StartsWith => std.bytes.starts_with(text, part)
+        .EndsWith => std.bytes.ends_with(text, part)
+        _ => part.len() == 0 || artery.core.find(text, 0, text.len(), part) < text.len()
+    }
+}
+
+/// Runs a function on text, adding a text without ending it. False, having added nothing, if it is null.
+priv fn text_row(f: Func, args: [Block], i: u64, mut out: Block, mut patterns: Patterns) -> bool fails { artery.core.Error } {
+    // `concat` alone is given nulls. It passes over them.
+    if f is .Concat | .ConcatWs {
+        let first = if f is .Concat { 0u64 } else { 1 }
+        if first == 1 && !args[0].has(i) { return false }
+        let any = false
+        for arg in args[first..args.len()] {
+            if !arg.has(i) { continue }
+            if any && first == 1 { append(mut out.bytes, args[0].text(i)) }
+            append(mut out.bytes, arg.text(i))
+            any = true
+        }
+        return true
+    }
+    if f is .Matches {
+        // For a condition: whether there is a match, which null is not.
+        let known = true
+        for arg in args { known = known && arg.has(i) }
+        out.ints.push(if known && patterns.matches(args[0].text(i), args[1].text(i), flags(args, 2, i))? { 1 } else { 0 })
+        return true
+    }
+    if f is .Chr {
+        let n = args[0].int(i)
+        if n < 0 || n > 0x10ffff || std.text.Char.check(n.to_u32()) is .None { fail failed("chr takes the number of a character") }
+        push_char(mut out.bytes, n.to_u32())
+        return true
+    }
+    if f is .ToHex {
+        let n = args[0].int(i).to_u64()
+        let digits = std.num.max((67 - n.leading_zeros()) / 4, 1)
+        for d in 0..digits { out.bytes.push(std.enc.hex_digit_lower((n >> ((digits - 1 - d) * 4)) & 15)) }
+        return true
+    }
+    let text = args[0].text(i)
+    match f {
+        .Join => {
+            append(mut out.bytes, text)
+            append(mut out.bytes, args[1].text(i))
+        }
+        .Like { fold } => {
+            let pattern = args[1].text(i)
+            let hit = if fold { like(folded(text), patterns.like(folded(pattern))) } else { like(text, patterns.like(pattern)) }
+            out.ints.push(if hit { 1 } else { 0 })
+        }
+        .Lower => push_lower(text, mut out.bytes)
+        .Upper => push_upper(text, mut out.bytes)
+        .InitCap => {
+            let inside = false
+            let at: u64 = 0
+            while at < text.len() {
+                let end = next_char(text, at)
+                if inside { push_lower(text[at..end], mut out.bytes) } else { change_case(text[at..end], false, mut out.bytes) { c => std.text.upper_char(c) } }
+                inside = is_letter(char_code(text, at))
+                at = end
+            }
+        }
+        .Length => out.ints.push(count_chars(text).to_i64())
+        .OctetLength => out.ints.push(text.len().to_i64())
+        .BitLength => out.ints.push(text.len().to_i64() * 8)
+        .Ascii => out.ints.push(if text.len() == 0 { 0 } else { char_code(text, 0).to_i64() })
+        .Trim | .TrimStart | .TrimEnd => {
+            let space: Vec<u8> = [' ']
+            let drop = if args.len() > 1 { args[1].text(i) } else { space.view_of() }
+            let (from, to) = (0u64, text.len())
+            while from < to && !(f is .TrimEnd) && holds_char(drop, text[from..next_char(text, from)]) { from = next_char(text, from) }
+            while from < to && !(f is .TrimStart) {
+                let last = to - 1
+                while last > from && text[last] & 0xc0 == 0x80 { last -= 1 }
+                if !holds_char(drop, text[last..to]) { break }
+                to = last
+            }
+            append(mut out.bytes, text[from..to])
+        }
+        .Substr => {
+            let from = args[1].int(i)
+            let to: u64 = std.u64.MAX
+            if args.len() > 2 {
+                let n = args[2].int(i)
+                if n < 0 { fail failed("substr takes a length of 0 or more") }
+                // Characters before the first count too. Neither number is so large that this overflows.
+                to = at_least_0(std.num.max(from, -(1i64 << 62)) - 1 + std.num.min(n, 1i64 << 40))
+                if from > 1i64 << 40 { to = 0 }
+            }
+            push_chars(mut out.bytes, text, std.num.min(at_least_0(std.num.max(from, 1) - 1), to), to)
+        }
+        .Left | .Right => {
+            let (n, chars) = (args[1].int(i), count_chars(text))
+            let part = if n >= 0 { std.num.min(n.to_u64(), chars) } else { chars - std.num.min(size(n), chars) }
+            if f is .Left { push_chars(mut out.bytes, text, 0, part) } else { push_chars(mut out.bytes, text, chars - part, std.u64.MAX) }
+        }
+        .PadStart | .PadEnd => {
+            let (n, chars) = (at_least_0(args[1].int(i)), count_chars(text))
+            if n > MOST_TEXT { fail too_long() }
+            let space: Vec<u8> = [' ']
+            let fill = if args.len() > 2 { args[2].text(i) } else { space.view_of() }
+            if f is .PadEnd { push_chars(mut out.bytes, text, 0, n) }
+            if fill.len() > 0 && n > chars {
+                let round = count_chars(fill)
+                for _ in 0..(n - chars) / round { append(mut out.bytes, fill) }
+                push_chars(mut out.bytes, fill, 0, (n - chars) % round)
+            }
+            if f is .PadStart { push_chars(mut out.bytes, text, 0, n) }
+        }
+        .Repeat => {
+            let n = at_least_0(args[1].int(i))
+            if text.len() > 0 && n > MOST_TEXT / text.len() { fail too_long() }
+            for _ in 0..(if text.len() == 0 { 0 } else { n }) { append(mut out.bytes, text) }
+        }
+        .Reverse => {
+            let end = text.len()
+            while end > 0 {
+                let at = end - 1
+                while at > 0 && text[at] & 0xc0 == 0x80 { at -= 1 }
+                append(mut out.bytes, text[at..end])
+                end = at
+            }
+        }
+        .Replace => {
+            let (from, to) = (args[1].text(i), args[2].text(i))
+            let at: u64 = 0
+            while from.len() > 0 {
+                let found = artery.core.find(text, at, text.len(), from)
+                if found >= text.len() { break }
+                append(mut out.bytes, text[at..found])
+                append(mut out.bytes, to)
+                if out.bytes.len() > MOST_TEXT { fail too_long() }
+                at = found + from.len()
+            }
+            append(mut out.bytes, text[at..text.len()])
+        }
+        .Translate => {
+            let (from, to) = (args[1].text(i), args[2].text(i))
+            let at: u64 = 0
+            while at < text.len() {
+                let end = next_char(text, at)
+                match place_of(from, text[at..end]) {
+                    .Some(n) => push_chars(mut out.bytes, to, n, n + 1)
+                    .None => append(mut out.bytes, text[at..end])
+                }
+                at = end
+            }
+        }
+        .StartsWith | .EndsWith | .Contains => out.ints.push(if finds(f, text, args[1].text(i)) { 1 } else { 0 })
+        .Find => {
+            let part = args[1].text(i)
+            let at = if part.len() == 0 { 0 } else { artery.core.find(text, 0, text.len(), part) }
+            out.ints.push(if at == text.len() && part.len() > 0 { 0 } else { count_chars(text[0..at]).to_i64() + 1 })
+        }
+        .FindInSet => {
+            let (place, at) = (0i64, 1i64)
+            for part in pieces(args[1].text(i), std.bytes.of_str(",")) {
+                if place == 0 && args[1].text(i)[part.0..part.1] == text { place = at }
+                at += 1
+            }
+            out.ints.push(place)
+        }
+        .SplitPart => {
+            let parts = pieces(text, args[1].text(i))
+            let n = args[2].int(i)
+            if n == 0 { fail failed("split_part counts from 1") }
+            if size(n) <= parts.len() {
+                let part = parts[if n > 0 { size(n) - 1 } else { parts.len() - size(n) }]
+                append(mut out.bytes, text[part.0..part.1])
+            }
+        }
+        .SubstrIndex => {
+            let parts = pieces(text, args[1].text(i))
+            let n = args[2].int(i)
+            if n != 0 && args[1].text(i).len() > 0 {
+                let few = std.num.min(size(n), parts.len())
+                append(mut out.bytes, if n > 0 { text[0..parts[few - 1].1] } else { text[parts[parts.len() - few].0..text.len()] })
+            }
+        }
+        .Levenshtein => out.ints.push(levenshtein(text, args[1].text(i)).to_i64())
+        .RegexpLike => out.ints.push(if patterns.matches(text, args[1].text(i), flags(args, 2, i))? { 1 } else { 0 })
+        .RegexpReplace => patterns.replace(text, args[1].text(i), args[2].text(i), flags(args, 3, i), mut out.bytes)?
+        .RegexpCount | .RegexpInstr => {
+            let start = if args.len() > 2 { args[2].int(i) } else { 1 }
+            let nth = if f is .RegexpInstr && args.len() > 3 { args[3].int(i) } else { 1 }
+            if start < 1 || nth < 1 { fail failed("regexp_count and regexp_instr count from 1") }
+            let more = flags(args, if f is .RegexpInstr { 4 } else { 3 }, i)
+            let skipped = char_at(text, start.to_u64() - 1)
+            let found = patterns.find_all(text[skipped..text.len()], args[1].text(i), more)?
+            out.ints.push(if f is .RegexpCount { found.len().to_i64() } else if size(nth) > found.len() { 0 } else { count_chars(text[0..skipped + found[size(nth) - 1]]).to_i64() + 1 })
+        }
+        _ => {
+            assert false
+            return false
+        }
+    }
+    true
+}
+
+/// The flags of a regular expression function, if it is given any.
+priv fn flags(args: [Block], at: u64, i: u64) -> Vec<u8> { if args.len() > at && args[at].has(i) { args[at].text(i).to_vec() } else { [] } }
+
+priv fn holds_char(set: [u8], c: [u8]) -> bool { place_of(set, c) is .Some(_) }
+
+/// Which character of `set` is `c`.
+priv fn place_of(set: [u8], c: [u8]) -> Option<u64> {
+    let (at, n) = (0u64, 0u64)
+    while at < set.len() {
+        let end = next_char(set, at)
+        if set[at..end] == c { return .Some(n) }
+        at = end
+        n += 1
+    }
+    .None
+}
+
+/// Where the parts of `text` between each `mark` start and end.
+priv fn pieces(text: [u8], mark: [u8]) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let at: u64 = 0
+    while mark.len() > 0 {
+        let found = artery.core.find(text, at, text.len(), mark)
+        if found >= text.len() { break }
+        out.push((at, found))
+        at = found + mark.len()
+    }
+    out.push((at, text.len()))
+    out
+}
+
+/// How many characters to add, drop or change to get from one text to the other.
+priv fn levenshtein(a: [u8], b: [u8]) -> u64 {
+    let row = [n for n in 0..count_chars(b) + 1]
+    let (i, line) = (0u64, 0u64)
+    while i < a.len() {
+        let end = next_char(a, i)
+        let (j, n) = (0u64, 0u64)
+        let corner = line
+        line += 1
+        row[0] = line
+        while j < b.len() {
+            let to = next_char(b, j)
+            let changed = corner + (if a[i..end] == b[j..to] { 0 } else { 1 })
+            corner = row[n + 1]
+            row[n + 1] = std.num.min(changed, std.num.min(corner, row[n]) + 1)
+            n += 1
+            j = to
+        }
+        i = end
+    }
+    row[row.len() - 1]
+}

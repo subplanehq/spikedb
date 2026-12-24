@@ -1,0 +1,100 @@
+/// Patterns, kept from row to row because preparing one takes much longer than matching it.
+namespace artery.filter
+
+/// Not in WebAssembly, where the parser refuses the functions that need `matchers`.
+struct Patterns {
+    /// The last `LIKE` pattern, and it prepared.
+    like_text: Vec<u8> = []
+    like_pattern: Pattern = Pattern { steps: [], parts: [[]] }
+    texts: Vec<Vec<u8>> = []
+    matchers: Vec<regex.Matcher> = []
+}
+
+/// Past this many different regular expressions, as when each row brings its own, all are forgotten.
+priv const MOST_KEPT: u64 = 64
+
+fn Patterns.like(mut p: Patterns, pattern: [u8]) -> view Pattern {
+    if p.like_text.view_of() != pattern {
+        p.like_text = pattern.to_vec()
+        p.like_pattern = like_pattern(pattern)
+    }
+    p.like_pattern
+}
+
+/// Where the regular expression is in `matchers`.
+fn Patterns.prepare(mut p: Patterns, pattern: [u8], flags: [u8]) -> u64 fails { artery.core.Error } {
+    let text: Vec<u8> = []
+    if flags.len() > 0 {
+        text.push_str("(?")
+        append(mut text, flags)
+        text.push(')')
+    }
+    append(mut text, pattern)
+    for i in 0..p.texts.len() { if p.texts[i] == text { return i } }
+    if std.os.target() is .Wasm { fail .Unsupported { what: "regular expressions" } }
+    if p.texts.len() == MOST_KEPT {
+        p.texts.clear()
+        p.matchers.clear()
+    }
+    let made = try regex.Matcher.compile(std.text.from_utf8_lossy(text), regex.CompileOptions { budget: .Runtime })
+    match move made {
+        .Ok(m) => p.matchers.push(move m)
+        .Err(e) => fail failed("the regular expression ${quote(text)} is not valid: ${e.why}")
+    }
+    p.texts.push(move text)
+    p.texts.len() - 1
+}
+
+fn Patterns.matches(mut p: Patterns, text: [u8], pattern: [u8], flags: [u8]) -> bool fails { artery.core.Error } {
+    if std.bytes.find_byte_opt(flags, 'g') is .Some(_) { fail failed("only regexp_replace takes the flag 'g'") }
+    let i = p.prepare(pattern, flags)?
+    if std.os.target() is .Wasm { return false }
+    regex.is_match_bytes(p.matchers[i], text)
+}
+
+/// Where every match in `text` starts, none overlapping the one before.
+fn Patterns.find_all(mut p: Patterns, text: [u8], pattern: [u8], flags: [u8]) -> Vec<u64> fails { artery.core.Error } {
+    let i = p.prepare(pattern, flags)?
+    if std.os.target() is .Wasm { return [] }
+    let out: Vec<u64> = []
+    for found in p.matchers[i].captures_all(std.text.from_utf8_lossy(text)) { if found.get(0) is .Some(span) { out.push(span.lo) } }
+    out
+}
+
+/// Replaces the first match, or with the flag `g` every one. In `to`, `$1`, `${1}` and `\1` stand for the
+/// first group, `${name}` for the one of that name and `$$` for a dollar.
+fn Patterns.replace(mut p: Patterns, text: [u8], pattern: [u8], to: [u8], flags: [u8], mut out: Vec<u8>) fails { artery.core.Error } {
+    let i = p.prepare(pattern, [b for b in flags if b != 'g'])?
+    if std.os.target() is .Wasm { return }
+    let whole = std.text.from_utf8_lossy(text)
+    let hay: [u8] = whole
+    let template = ""
+    let digits = false
+    for c in std.text.chars(std.text.from_utf8_lossy(to)) {
+        // `\1` becomes `${1}`; a backslash before anything else is itself.
+        let digit = c >= '0' && c <= '9'
+        if digits && !digit { template.push("}") }
+        if digit && template.ends_with("\\") {
+            template = template[0..template.len() - 1].clone()
+            template.push("$${")
+            digits = true
+        } else { digits = digits && digit }
+        std.text.push_scalar(mut template, c)
+    }
+    if digits { template.push("}") }
+    let made = std.bytes.Bytes.new()
+    let at: u64 = 0
+    let found: Vec<regex.Captures> = []
+    if std.bytes.find_byte_opt(flags, 'g') is .Some(_) { found = p.matchers[i].captures_all(whole) } else {
+        if p.matchers[i].captures_at(whole, 0) is .Some(one) { found.push(one) }
+    }
+    for captures in found {
+        let .Some(span) = captures.get(0) else { continue }
+        made.push_bytes(hay[at..span.lo])
+        regex.expand_template_into(template, hay, captures, mut made)
+        if made.len() > MOST_TEXT { fail too_long() }
+        at = span.hi
+    }
+    made.push_bytes(hay[at..hay.len()])
+    append(mut out, made)
+}

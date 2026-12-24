@@ -4,7 +4,7 @@ priv fn str_column(texts: [str]) -> artery.core.ColumnData {
     let ends: Vec<u32> = []
     let bytes: Vec<u8> = []
     for t in texts {
-        bytes.append_copy(std.bytes.of_str(t))
+        bytes.push_str(t)
         ends.push(bytes.len().to_u32())
     }
     .Str { ends, bytes }
@@ -55,10 +55,10 @@ priv fn rows(batch: artery.core.Batch, text: str) -> Vec<u32> fails { artery.cor
     let scanned = docs(artery.filter.eval(e, batch)?)
     let sections = build_all(batch)?
     let indexes = open_all(sections, batch)?
-    assert docs(artery.filter.eval_indexed(e, batch, indexes)?) == scanned
+    assert docs(artery.filter.eval_indexed(e, batch, indexes, .None)?) == scanned
     // With one index, scans and lookups mix.
     for i in 0..indexes.len() {
-        assert docs(artery.filter.eval_indexed(e, batch, indexes.view_of()[i..i + 1])?) == scanned
+        assert docs(artery.filter.eval_indexed(e, batch, indexes.view_of()[i..i + 1], .None)?) == scanned
     }
     scanned
 }
@@ -87,7 +87,8 @@ test "expressions keep the rows SQL says they keep" {
     let cases: Vec<Case> = [
         Case { text: "tag = 'systems'", want: [0] }
         Case { text: "'systems' == tag", want: [0] }
-        Case { text: "tag = \"systems\"", want: [0] }
+        Case { text: "\"tag\" = 'systems'", want: [0] }
+        Case { text: "\"Odd name\" = `id`", want: [0] }
         Case { text: "TAG = 'systems'", want: [0] }
         Case { text: "tag != 'systems'", want: [1, 2, 3, 4, 5, 6] }
         Case { text: "NOT tag = 'systems'", want: [1, 2, 3, 4, 5, 6] }
@@ -150,6 +151,33 @@ test "expressions keep the rows SQL says they keep" {
         Case { text: "true", want: [0, 1, 2, 3, 4, 5, 6, 7] }
         Case { text: "false or id = 1", want: [0] }
         Case { text: "id=1\n\tOR(id=2)", want: [0, 1] }
+        Case { text: "id = null", want: [] }
+        Case { text: "id in (1, null)", want: [0] }
+        Case { text: "id not in (1, null)", want: [] }
+        Case { text: "id = `Odd name`", want: [0] }
+        Case { text: "id > score", want: [0, 1, 4, 5] }
+        Case { text: "score = score", want: [0, 1, 2, 3, 4, 5, 6] }
+        Case { text: "id in (`Odd name`, 5)", want: [0, 4] }
+        Case { text: "id between `Odd name` and 3", want: [0, 1, 2] }
+        Case { text: "id % 2 = 0 and live is not null", want: [1, 3, 6] }
+        Case { text: "id + 1 < id", want: [5] }
+        Case { text: "tag ilike 'SYS%'", want: [0, 6] }
+        Case { text: "tag not ilike 'sys%'", want: [1, 2, 3, 4, 5] }
+        Case { text: "tag is distinct from 'systems'", want: [1, 2, 3, 4, 5, 6, 7] }
+        Case { text: "tag is not distinct from null", want: [7] }
+        Case { text: "id is distinct from `Odd name`", want: [1, 2, 3, 4, 5, 6, 7] }
+        Case { text: "regexp_match(tag, '^s.*s$')", want: [0] }
+        Case { text: "not regexp_match(tag, '^s.*s$')", want: [1, 2, 3, 4, 5, 6, 7] }
+        Case { text: "regexp_like(tag, '^s.*s$', 'i')", want: [0, 6] }
+        Case { text: "tag ~ 'st' or tag ~* 'SY'", want: [0, 1, 6] }
+        Case { text: "tag !~ 's'", want: [3, 4, 5] }
+        Case { text: "lower(tag) = 'systems' and tag != 'systems'", want: [6] }
+        Case { text: "coalesce(tag, 'none') = 'none'", want: [7] }
+        Case { text: "live = (id > 2)", want: [1, 2, 4] }
+        Case { text: "id > 1 + 2", want: [3, 4, 5] }
+        Case { text: "id = cast('2' as bigint) -- two", want: [1] }
+        // The division is only worked out for rows that the first part keeps.
+        Case { text: "id != 0 and 10 / id = 10", want: [0] }
     ]
     for c in cases {
         let got = rows(b, c.text)?
@@ -157,14 +185,126 @@ test "expressions keep the rows SQL says they keep" {
     }
 }
 
+/// What `text` gives for the first row, as text.
+priv fn shown(b: artery.core.Batch, text: str) -> str fails { artery.core.Error } {
+    let v = artery.filter.parse_value(text, b.schema)?
+    let c = v.cast(.Str)?.eval(b, [0])?
+    if c.valid is .Some(_) { return "NULL" }
+    match c.data {
+        .Str { bytes, .. } => std.text.from_utf8_lossy(bytes)
+        _ => "not text"
+    }
+}
+
+test "values come out as LanceDB gives them" {
+    let b = sample()
+    let cases: Vec<(str, str)> = [
+        ("id", "1"), ("tag", "systems"), ("\"text\"", "text"), ("score", "0.5"), ("live", "true"), ("null", "NULL")
+        ("id + 1 * 2", "3"), ("(id + 1) * 2", "4"), ("-id", "-1"), ("7 / 2", "3"), ("-7 / 2", "-3"), ("-7 % 3", "-1"), ("id / 2.0", "0.5")
+        ("9223372036854775807 + id", "-9223372036854775808"), ("1 << 3", "8"), ("id + null", "NULL"), ("score / 0.0", "inf")
+        ("tag || '-' || id", "systems-1"), ("tag || null", "NULL"), ("concat(tag, null, 1)", "systems1"), ("concat_ws('-', tag, null, 'b')", "systems-b")
+        ("upper('Straße é')", "STRASSE É"), ("lower('ΑΣ')", "ας"), ("initcap('hello wOrld')", "Hello World"), ("length('é1')", "2")
+        ("octet_length('é1')", "3"), ("trim('  a ')", "a"), ("ltrim('xxa', 'x')", "a"), ("substr(tag, 2, 3)", "yst"), ("substr(tag, 0, 3)", "sy")
+        ("left(tag, -2)", "syste"), ("right(tag, 2)", "ms"), ("lpad('7', 3, '0')", "007"), ("rpad('ab', 1)", "a"), ("replace('aXbX', 'X', '--')", "a--b--")
+        ("reverse('aé')", "éa"), ("repeat('ab', 2)", "abab"), ("strpos('hello', 'l')", "3"), ("split_part('a,b,c', ',', -1)", "c")
+        ("starts_with(tag, 'sys')", "true"), ("contains(tag, 'x')", "false"), ("levenshtein('kitten', 'sitting')", "3"), ("to_hex(-1)", "ffffffffffffffff")
+        ("ascii('é')", "233"), ("chr(8364)", "€"), ("translate('12345', '143', 'ax')", "a2x5")
+        ("regexp_replace('a1b22', '[0-9]+', '#')", "a#b22"), ("regexp_replace('a1b22', '([0-9]+)', '<\\1>', 'g')", "a<1>b<22>")
+        ("regexp_replace('John Smith', '(?P<f>\\w+) (\\w+)', '$$2 $${f}')", "Smith John"), ("regexp_count('abab', 'a')", "2")
+        ("coalesce(null, id, 5)", "1"), ("nullif(id, 1)", "NULL"), ("nvl2(null, 1, 2)", "2"), ("greatest(1, null, 3)", "3"), ("least(2, 1.5)", "1.5")
+        ("abs(-3)", "3"), ("ceil(1.2)", "2.0"), ("round(2.5)", "3.0"), ("round(-1.257, 2)", "-1.26"), ("round(1255, -1)", "1260"), ("trunc(-1.9)", "-1.0")
+        ("power(2, 10)", "1024.0"), ("sqrt(2)", "1.4142135623730951"), ("factorial(5)", "120"), ("gcd(12, 18)", "6"), ("lcm(4, 6)", "12")
+        ("cast(2.9 as int)", "2"), ("cast(' 7 ' as bigint)", "7"), ("'1e3'::double", "1000.0"), ("cast('yes' as boolean)", "true"), ("cast(live as int)", "1")
+        ("cast(1e16 as string)", "1e16"), ("cast(0.1 as float)", "0.10000000149011612"), ("try_cast('x' as int)", "NULL")
+        ("id = 1 and score < 1", "true"), ("id is distinct from null", "true"), ("score is null", "false")
+    ]
+    for c in cases {
+        match (try shown(b, c.0)) {
+            .Ok(got) => if got != c.1 { std.test.fail_msg("${c.0}: got $got, want ${c.1}") }
+            .Err(e) => std.test.fail_msg("${c.0}: $e")
+        }
+    }
+    let failing = ["id / 0", "id % 0", "abs(-9223372036854775807 - id)", "cast('x' || id as int)", "cast(1e30 * id as int)", "factorial(id + 20)"
+        "repeat(tag, 9223372036854775807)", "chr(id - 2)", "cast(id * 1000 as tinyint)"]
+    for text in failing {
+        let v = artery.filter.parse_value(text, b.schema)?
+        assert (try v.eval(b, [0])) is .Err(.Invalid { .. })
+    }
+}
+
+test "a value knows its type, and gives columns for any rows" {
+    let b = sample()
+    let v = artery.filter.parse_value("id * 2", b.schema)?
+    assert v.kind() == .Some(.I64) && v.nullable()
+    assert !artery.filter.parse_value("coalesce(id, 0)", b.schema)?.nullable()
+    assert artery.filter.parse_value("null", b.schema)?.kind() is .None
+    assert artery.filter.parse_value("lower(tag)", b.schema)?.kind() == .Some(.Str)
+    let c = v.eval(b, [3u32, 0, 0])?
+    assert c.data is .I64(xs) && xs == [8i64, 2, 2].to_vec()
+    assert v.eval(b, [])?.data is .I64(none) && none.is_empty()
+    // One constant stands for every row asked for.
+    assert artery.filter.parse_value("'a'", b.schema)?.eval(b, [1u32, 2])?.data is .Str { ends, .. } && ends == [1u32, 2].to_vec()
+    assert artery.filter.parse_value("5", b.schema)?.cast(.F64)?.eval(b, [1u32])?.data is .F64(ys) && ys == [5.0f64].to_vec()
+    let nested = artery.core.Schema { fields: [field("target.price", .I64), field("price", .F64)] }
+    assert artery.filter.parse_value("target.price", nested)?.kind() == .Some(.I64)
+}
+
+/// The digits of a number without its exponent and the zeros at either end.
+priv fn digits(s: str) -> str {
+    let out = ""
+    let zeros: u64 = 0
+    for c in std.bytes.of_str(s) {
+        if c == 'e' || c == 'E' { break }
+        if c == '0' { zeros += 1 } else if c > '0' && c <= '9' {
+            if !out.is_empty() { for _ in 0..zeros { out.push("0") } }
+            zeros = 0
+            out.push("${c - '0'}")
+        }
+    }
+    out
+}
+
+test "floats are written with the fewest digits that read back" (seed: u64) {
+    let rng = std.tape.fresh(seed)
+    let schema = artery.core.Schema { fields: [field("x", .F64)] }
+    let v = artery.filter.parse_value("cast(cast(x as string) as double)", schema)?
+    let xs = [5e-324f64, 2.2250738585072014e-308, 1.7976931348623157e308, 9007199254740993.0, 1e22, 1e23, 0.3, 4.35, 1e-5, 123456789012345680.0]
+        .to_vec()
+    for _ in 0..500u64 {
+        let x = std.f64.from_bits(rng.draw<u64>())
+        if !x.is_nan() { xs.push(x) }
+    }
+    let n = xs.len().to_u32()
+    let b = artery.core.Batch { schema: move schema, rows: n, columns: [artery.core.Column { data: .F64(xs.clone()) }] }
+    let every: Vec<u32> = [d for d in 0..n]
+    assert v.eval(b, every)?.data is .F64(back) && [x.to_bits() for x in back] == [x.to_bits() for x in xs]
+    let texts = artery.filter.parse_value("cast(x as string)", b.schema)?.eval(b, every)?
+    if texts.data is .Str { ends, bytes } {
+        for i in 1..ends.len() {
+            let ours = std.text.from_utf8_lossy(bytes.view_of()[ends[i - 1].to_u64()..ends[i].to_u64()])
+            assert digits(ours) == digits("${xs[i]}")
+        }
+    }
+}
+
+test "deleted rows cannot make a filter fail" {
+    let b = sample()
+    let e = artery.filter.parse("10 / id > 1", b.schema)?
+    assert (try artery.filter.eval(e, b)) is .Err(.Invalid { .. })
+    let live = artery.core.DocBits.all(8)
+    live.remove(7)
+    assert docs(artery.filter.eval_indexed(e, b, [], .Some(live))?) == [0u32, 1, 2, 3, 4].to_vec()
+}
+
 test "a bad expression says where it goes wrong" {
     let s = schema()
     let cases: Vec<(str, u64)> = [
-        ("", 0), ("id", 2), ("id =", 4), ("id = 1 id", 7), ("nope = 1", 0), ("id = 'x'", 5), ("tag = 1", 6)
-        ("tag = 'open", 6), ("id = 1x", 5), ("id = 1.2.3", 5), ("id ~ 1", 3), ("(id = 1", 7), ("id in ()", 7), ("id in (1", 8)
-        ("id = null", 5), ("id in (1, null)", 10), ("id between 1 or 2", 13), ("id not 5", 7), ("tag like 5", 9)
+        ("", 0), ("id", 0), ("id =", 4), ("id = 1 id", 7), ("nope = 1", 0), ("id = 'x'", 5), ("tag = 1", 6)
+        ("tag = 'open", 6), ("id = 1x", 5), ("id = 1.2.3", 5), ("id ~ 1", 0), ("(id = 1", 7), ("id in ()", 7), ("id in (1", 8)
+        ("id between 1 or 2", 13), ("id not 5", 7), ("tag like 5", 9)
         ("id like 'x'", 0), ("id is true", 0), ("vector = 1", 9), ("and = 1", 0), ("5", 0), ("id = -", 6), ("id = tag", 5)
-        ("id = 1 and", 10), ("live = 1", 7), ("id ! 1", 3), ("id = 1;", 6)
+        ("id = 1 and", 10), ("live = 1", 7), ("id ! 1", 3), ("id = 1;", 6), ("tag = \"systems\"", 6), ("id + tag = 1", 5), ("nope(id) = 1", 0), ("lower(id) = '1'", 6)
+        ("1 / 0 = 1", 2), ("case when live then true end", 0), ("cast(id as blob) = 1", 11), ("tag ~ '('", 6)
     ]
     for c in cases {
         match (try artery.filter.parse(c.0, s)) {
@@ -198,15 +338,17 @@ test "no text makes the parser trap" (seed: u64) {
     let rng = std.tape.fresh(seed)
     let s = schema()
     let words = ["id", "tag", "live", "score", "vector", "=", "<", ">=", "!", "(", ")", ",", "and", "or", "not", "in", "is", "null"
-        "like", "between", "true", "'a%'", "\"", "'", "`", "1", "-", "2.5", "1e999", "é", ".", "\\", "\0", " "]
+        "like", "between", "true", "+", "*", "/", "%", "||", "::", "<<", "~", "cast(", "as", "bigint", "text", "distinct", "from"
+        "substr(", "coalesce(", "lpad(", "round(", "power(", "regexp_replace(", "split_part(", "chr(", "9223372036854775807", "'a%'", "\"", "'", "`", "1", "-", "2.5", "1e999", "é", ".", "\\", "\0", " "]
     for _ in 0..3_000u64 {
         let text = ""
         for _ in 0..rng.pick(12) {
             text.push(words[rng.pick(words.len())])
             if rng.pick(4) != 0 { text.push(" ") }
         }
+        if (try artery.filter.parse_value(text, s)) is .Ok(v) { let _ = try v.eval(sample(), [7u32, 0, 0, 3]) }
         match (try artery.filter.parse(text, s)) {
-            .Ok(e) => { let _ = artery.filter.eval(e, sample())? }
+            .Ok(e) => { let _ = try artery.filter.eval(e, sample()) }
             .Err(.Parse { at, .. }) => assert at <= text.len()
             .Err(_) => assert false
         }
@@ -259,6 +401,13 @@ priv fn truth(e: artery.filter.Expr, b: artery.core.Batch, doc: u32) -> Option<b
         }
         .IsNull { field } => .Some(b.is_null(field, doc))
         .Like { field, pattern } => if b.is_null(field, doc) { .None } else { .Some(like(b.bytes_at(field, doc), pattern)) }
+        .Test(value) => match (try value.view().eval(b, [doc])) {
+            .Ok(c) => match c.data {
+                .Bool(xs) => if c.valid is .Some(_) { .None } else { .Some(xs[0]) }
+                _ => .None
+            }
+            .Err(_) => .None
+        }
         .Not(inner) => match truth(inner.view(), b, doc) { .Some(t) => .Some(!t), .None => .None }
         .And(parts) => {
             let all: Option<bool> = .Some(true)
@@ -344,9 +493,9 @@ priv fn random_expr(mut rng: std.Tape, depth: u32, spread: u64) -> artery.filter
 priv fn agree(e: artery.filter.Expr, b: artery.core.Batch, indexes: [artery.filter.Index]) fails { artery.core.Error } {
     let want = [d for d in 0..b.rows if truth(e, b, d) == .Some(true)]
     assert docs(artery.filter.eval(e, b)?) == want
-    assert docs(artery.filter.eval_indexed(e, b, indexes)?) == want
+    assert docs(artery.filter.eval_indexed(e, b, indexes, .None)?) == want
     let some = indexes[1..3]
-    assert docs(artery.filter.eval_indexed(e, b, some)?) == want
+    assert docs(artery.filter.eval_indexed(e, b, some, .None)?) == want
 }
 
 test "scans and indexes agree with SQL's logic row by row" (seed: u64) {
@@ -382,7 +531,7 @@ test "bitmaps of every container shape read back" {
     for v in 0..4i64 {
         for op in [artery.filter.Compare.Eq, .Ne, .Le, .Gt] {
             let e: artery.filter.Expr = .Compare { op, field: 0, value: .I64(v) }
-            let (scanned, indexed) = (artery.filter.eval(e, b)?, artery.filter.eval_indexed(e, b, indexes)?)
+            let (scanned, indexed) = (artery.filter.eval(e, b)?, artery.filter.eval_indexed(e, b, indexes, .None)?)
             assert scanned.words() == indexed.words()
             assert indexed.count() > 0 || v == 3
         }
@@ -404,8 +553,8 @@ test "ranges over many containers and cuts agree with scans" (seed: u64) {
         let other: artery.filter.Expr = .Compare { op: .Lt, field, value: random_literal(mut rng, field, 1_000_000) }
         let e: artery.filter.Expr = if i % 2 == 0 { .And([bound, other]) } else { .Not(Box.new(bound)) }
         let scanned = artery.filter.eval(e, b)?
-        assert artery.filter.eval_indexed(e, b, indexes)?.words() == scanned.words()
-        assert artery.filter.eval_indexed(e, b, without)?.words() == scanned.words()
+        assert artery.filter.eval_indexed(e, b, indexes, .None)?.words() == scanned.words()
+        assert artery.filter.eval_indexed(e, b, without, .None)?.words() == scanned.words()
     }
 }
 
@@ -434,7 +583,7 @@ test "texts that share long beginnings or end in zero bytes are told apart" {
 priv fn agree_one(e: artery.filter.Expr, b: artery.core.Batch, indexes: [artery.filter.Index]) fails { artery.core.Error } {
     let want = [d for d in 0..b.rows if truth(e, b, d) == .Some(true)]
     assert docs(artery.filter.eval(e, b)?) == want
-    assert docs(artery.filter.eval_indexed(e, b, indexes)?) == want
+    assert docs(artery.filter.eval_indexed(e, b, indexes, .None)?) == want
 }
 
 test "special floats sort the same in a scan of whole blocks" {
@@ -454,7 +603,7 @@ test "special floats sort the same in a scan of whole blocks" {
             let e: artery.filter.Expr = .Compare { op, field: 0, value: .F64(kinds[k]) }
             let want = [d for d in 0..200u32 if passes(op, std.num.min(d.to_u64() % 9, 7).cmp(k))]
             assert docs(artery.filter.eval(e, b)?) == want
-            assert docs(artery.filter.eval_indexed(e, b, indexes)?) == want
+            assert docs(artery.filter.eval_indexed(e, b, indexes, .None)?) == want
         }
     }
 }
@@ -475,7 +624,7 @@ test "a damaged index is refused or misread, never a trap" (seed: u64) {
             }
             let opened = try artery.filter.Index.open(bad, s.0, b.rows)
             if opened is .Ok(index) {
-                for e in exprs { let _ = try artery.filter.eval_indexed(e, b, [index]) }
+                for e in exprs { let _ = try artery.filter.eval_indexed(e, b, [index], .None) }
             }
         }
     }

@@ -1,0 +1,262 @@
+/// The functions on numbers, and numbers written as text.
+namespace artery.filter
+
+/// Runs `f` if it is a function on numbers: false if it is not.
+priv fn number_row(f: Func, of: Kind, args: [Block], i: u64, mut out: Block) -> bool fails { artery.core.Error } {
+    if of is .I64 {
+        let n = args[0].int(i)
+        match f {
+            .Round => out.ints.push(round_whole(n, if args.len() > 1 { args[1].int(i) } else { 0 })?)
+            .Factorial => {
+                if n < 0 || n > 20 { fail failed("factorial takes a number from 0 to 20") }
+                let product: i64 = 1
+                for k in 2..=n { product *= k }
+                out.ints.push(product)
+            }
+            .Gcd | .Lcm => {
+                let (a, b) = (size(n), size(args[1].int(i)))
+                let (x, y) = (a, b)
+                while y != 0 {
+                    let rest = x % y
+                    x = y
+                    y = rest
+                }
+                if f is .Lcm {
+                    if x != 0 && a / x != 0 && b > std.i64.MAX.to_u64() / (a / x) { fail failed("a whole number out of range") }
+                    x = if x == 0 { 0 } else { a / x * b }
+                }
+                if x > std.i64.MAX.to_u64() { fail failed("a whole number out of range") }
+                out.ints.push(x.to_i64())
+            }
+            _ => return false
+        }
+        return true
+    }
+    if f is .Pi {
+        out.floats.push(std.f64.PI)
+        return true
+    }
+    if !(of is .F64) { return false }
+    let x = args[0].float(i)
+    if f is .IsNan | .IsZero {
+        out.ints.push(if f is .IsNan && x.is_nan() || f is .IsZero && x == 0.0 { 1 } else { 0 })
+        return true
+    }
+    out.floats.push(match f {
+        .Ceil => x.ceil()
+        .Floor => x.floor()
+        .Round | .Trunc => {
+            let places = if args.len() > 1 { std.num.clamp(args[1].int(i), -400, 400) } else { 0 }
+            let scale = if places == 0 { 1.0 } else { std.f64.pow(10.0, places.to_f64()) }
+            let scaled = x * scale
+            (if f is .Trunc { scaled.trunc() } else if scaled.abs() < 4503599627370496.0 { std.f64.copysign((scaled.abs() + 0.49999999999999994).floor(), x) } else { scaled }) / scale
+        }
+        .Sqrt => {
+            if x < 0.0 { fail failed("the square root of a negative number") }
+            x.sqrt()
+        }
+        .Power => {
+            let y = args[1].float(i)
+            if x == 0.0 && y < 0.0 { fail failed("zero to a negative power") }
+            std.f64.pow(x, y)
+        }
+        .Exp => x.exp()
+        .Ln => x.ln()
+        .Log => if args.len() == 1 { x.log10() } else { args[1].float(i).ln() / x.ln() }
+        .Log2 => x.log2()
+        .Log10 => x.log10()
+        .Signum => if x == 0.0 { 0.0 } else { x.signum() }
+        .Nanvl => if x.is_nan() { args[1].float(i) } else { x }
+        .Sin => x.sin()
+        .Cos => x.cos()
+        .Tan => x.tan()
+        .Cot => 1.0 / x.tan()
+        .Asin => x.asin()
+        .Acos => x.acos()
+        .Atan => x.atan()
+        .Atan2 => std.f64.atan2(x, args[1].float(i))
+        .Sinh => x.sinh()
+        .Cosh => x.cosh()
+        .Tanh => x.tanh()
+        .Asinh => {
+            let a = x.abs()
+            let r = 1.0 / a
+            if a == 0.0 { x } else { std.f64.copysign(std.f64.log1p(a + a / (std.f64.hypot(1.0, r) + r)), x) }
+        }
+        .Acosh => if x < 1.0 { std.f64.NAN } else { (x + (x - 1.0).sqrt() * (x + 1.0).sqrt()).ln() }
+        .Atanh => 0.5 * std.f64.log1p(2.0 * x / (1.0 - x))
+        .Degrees => x * (180.0 / std.f64.PI)
+        .Radians => x * (std.f64.PI / 180.0)
+        .Cbrt => x.cbrt()
+        _ => return false
+    })
+    true
+}
+
+priv fn size(n: i64) -> u64 { if n < 0 { ~n.to_u64() + 1 } else { n.to_u64() } }
+
+/// Rounded to a multiple of a power of ten, halves away from zero. Only negative `places` change anything.
+priv fn round_whole(n: i64, places: i64) -> i64 fails { artery.core.Error } {
+    if places >= 0 { return n }
+    if places < -18 { return 0 }
+    let unit: u64 = 1
+    for _ in places..0 { unit *= 10 }
+    let rounded = (size(n) + unit / 2) / unit * unit
+    if rounded > std.i64.MAX.to_u64() { fail failed("a whole number out of range") }
+    if n < 0 { -rounded.to_i64() } else { rounded.to_i64() }
+}
+
+/// Writes the fewest digits that read back as `x`, as LanceDB does: `2.5`, `100.0`, `1e16`, `1.5e-7`. The
+/// standard library's way would add 16 KB to the WebAssembly module.
+priv fn push_float(mut out: Vec<u8>, x: f64) {
+    if x.is_nan() {
+        out.push_str("NaN")
+        return
+    }
+    if x.to_bits() >> 63 == 1 { out.push('-') }
+    if x.abs() > std.f64.MAX {
+        out.push_str("inf")
+        return
+    }
+    if x == 0.0 {
+        out.push_str("0.0")
+        return
+    }
+    let digits: Vec<u8> = []
+    // The value is 0.DIGITS times 10 to the power `point`.
+    let point = shortest(x.abs(), mut digits)
+    let n = digits.len().to_i64()
+    if point > 16 || point < -4 {
+        out.push(digits[0])
+        if n > 1 {
+            out.push('.')
+            append(mut out, digits.view_of()[1..digits.len()])
+        }
+        out.push_str("e${point - 1}")
+        return
+    }
+    if point <= 0 { append(mut out, std.bytes.of_str("0.")) }
+    for _ in point..0 { out.push('0') }
+    for i in 0..n {
+        if i == point && point > 0 { out.push('.') }
+        out.push(digits[i.to_u64()])
+    }
+    for _ in n..point { out.push('0') }
+    if n <= point { append(mut out, std.bytes.of_str(".0")) }
+}
+
+/// Steele and White's algorithm, with whole numbers of any length: the digits are cut off as soon as what is
+/// left is less than half the way to the next number.
+priv fn shortest(x: f64, mut digits: Vec<u8>) -> i64 {
+    let bits = x.to_bits()
+    let raw = bits >> 52
+    let part = bits & 0xf_ffff_ffff_ffff
+    let whole = if raw == 0 { part } else { part | (1u64 << 52) }
+    let power = std.num.max(raw, 1).to_i64() - 1075
+    let even = whole % 2 == 0
+    // The number below a power of two is only half as far away as the one above.
+    let uneven: u64 = if part == 0 && raw > 1 { 1 } else { 0 }
+    // x = left / scale, and the numbers half way to its neighbors are `down` / scale below and `up` above.
+    let left = Big.of(whole)
+    let scale = Big.of(1)
+    let down = Big.of(1)
+    left.shift(1 + uneven + std.num.max(power, 0).to_u64())
+    scale.shift(1 + uneven + std.num.max(-power, 0).to_u64())
+    down.shift(std.num.max(power, 0).to_u64())
+    let up = Big { words: down.words.clone() }
+    up.shift(uneven)
+    // At or one below the place of the first digit.
+    let top = power + 63 - whole.leading_zeros().to_i64()
+    let point = (top * 30103).div_floor(100000)
+    if point >= 0 { scale.times_ten(point) } else {
+        left.times_ten(-point)
+        down.times_ten(-point)
+        up.times_ten(-point)
+    }
+    loop {
+        let reach = left.plus(up).cmp(scale)
+        if !(reach is .Greater || reach is .Equal && even) { break }
+        scale.times_ten(1)
+        point += 1
+    }
+    loop {
+        left.times_ten(1)
+        down.times_ten(1)
+        up.times_ten(1)
+        let digit: u8 = '0'
+        while !(left.cmp(scale) is .Less) {
+            left.minus(scale)
+            digit += 1
+        }
+        let (low, high) = (left.cmp(down), left.plus(up).cmp(scale))
+        let stop_low = low is .Less || low is .Equal && even
+        let stop_high = high is .Greater || high is .Equal && even
+        if stop_low || stop_high {
+            let above = !stop_low || stop_high && !(left.plus(left).cmp(scale) is .Less)
+            digits.push(if above { digit + 1 } else { digit })
+            return point
+        }
+        digits.push(digit)
+    }
+}
+
+/// A whole number of any length, lowest word first, without zero words at the top.
+priv struct Big { words: Vec<u32> }
+
+fn Big.of(n: u64) -> Big {
+    let b = Big { words: [n.to_u32(), (n >> 32).to_u32()] }
+    b.trim()
+    b
+}
+
+fn Big.trim(mut b: Big) {
+    while b.words.len() > 0 && b.words[b.words.len() - 1] == 0 { b.words.truncate(b.words.len() - 1) }
+}
+
+fn Big.times(mut b: Big, by: u32) {
+    let carry: u64 = 0
+    for word in mut b.words {
+        carry += word.to_u64() * by.to_u64()
+        word = carry.to_u32()
+        carry >>= 32
+    }
+    if carry > 0 { b.words.push(carry.to_u32()) }
+}
+
+fn Big.times_ten(mut b: Big, power: i64) { for _ in 0..power { b.times(10) } }
+
+fn Big.shift(mut b: Big, by: u64) { for i in 0..(by + 30) / 31 { b.times(1u32 << std.num.min(by - i * 31, 31).to_u32()) } }
+
+fn Big.plus(a: Big, b: Big) -> Big {
+    let out = Big { words: [] }
+    let carry: u64 = 0
+    for i in 0..std.num.max(a.words.len(), b.words.len()) + 1 {
+        carry += (if i < a.words.len() { a.words[i].to_u64() } else { 0 }) + (if i < b.words.len() { b.words[i].to_u64() } else { 0 })
+        out.words.push(carry.to_u32())
+        carry >>= 32
+    }
+    out.trim()
+    out
+}
+
+/// `b` must not be greater.
+fn Big.minus(mut a: Big, b: Big) {
+    let borrow: u64 = 0
+    for i in 0..a.words.len() {
+        let take = borrow + (if i < b.words.len() { b.words[i].to_u64() } else { 0 })
+        let have = a.words[i].to_u64()
+        borrow = if have < take { 1 } else { 0 }
+        a.words[i] = (have + (borrow << 32) - take).to_u32()
+    }
+    a.trim()
+}
+
+fn Big.cmp(a: Big, b: Big) -> std.Ordering {
+    if a.words.len() != b.words.len() { return a.words.len().cmp(b.words.len()) }
+    let i = a.words.len()
+    while i > 0 {
+        i -= 1
+        if a.words[i] != b.words[i] { return a.words[i].cmp(b.words[i]) }
+    }
+    .Equal
+}

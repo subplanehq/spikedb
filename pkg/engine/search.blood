@@ -16,9 +16,7 @@ priv fn allowed_rows(t: Table, filter: Option<str>) -> Vec<Option<artery.core.Do
     for i in 0..segments.len() {
         match expr {
             .Some(e) => {
-                let bits = filter_segment(segments[i], t.schema, e)?
-                if t.live[i] is .Some(live) { bits.intersect(live) }
-                out.push(.Some(move bits))
+                out.push(.Some(filter_segment(segments[i], t.schema, e, t.live[i])?))
             }
             .None => out.push(t.live[i].clone())
         }
@@ -26,16 +24,15 @@ priv fn allowed_rows(t: Table, filter: Option<str>) -> Vec<Option<artery.core.Do
     let live: Option<artery.core.DocBits> = if t.logged.gone.is_empty() { .None } else { .Some(t.logged.live()) }
     match expr {
         .Some(e) => {
-            let bits = if SINGLE { artery.filter.eval(e, in_memory(t.logged.rows))? } else { artery.filter.eval(e, t.logged.rows)? }
-            if live is .Some(l) { bits.intersect(l) }
-            out.push(.Some(move bits))
+            let none: Vec<artery.filter.Index> = []
+            out.push(.Some(if SINGLE { artery.filter.eval_indexed(e, in_memory(t.logged.rows), none, live)? } else { artery.filter.eval_indexed(e, t.logged.rows, none, live)? }))
         }
         .None => out.push(move live)
     }
     out
 }
 
-priv fn filter_segment(m: artery.storage.Mapped, schema: artery.core.Schema, expr: artery.filter.Expr) -> artery.core.DocBits fails { artery.core.Error } {
+priv fn filter_segment(m: artery.storage.Mapped, schema: artery.core.Schema, expr: artery.filter.Expr, live: Option<artery.core.DocBits>) -> artery.core.DocBits fails { artery.core.Error } {
     let indexes: Vec<artery.filter.Index> = []
     for f in 0..schema.fields.len().to_u32() {
         if m.head.find(.ColumnIndex, f) is .Some(_) {
@@ -43,7 +40,7 @@ priv fn filter_segment(m: artery.storage.Mapped, schema: artery.core.Schema, exp
         }
     }
     let columns = m.columns()?
-    if SINGLE { artery.filter.eval_indexed(expr, AnyColumns.Stored { columns }, indexes)? } else { artery.filter.eval_indexed(expr, columns, indexes)? }
+    if SINGLE { artery.filter.eval_indexed(expr, AnyColumns.Stored { columns }, indexes, live)? } else { artery.filter.eval_indexed(expr, columns, indexes, live)? }
 }
 
 /// The id of source `i`, as [[allowed_rows]] orders them.
