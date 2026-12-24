@@ -1,0 +1,544 @@
+/// Search. Documents are scored in windows of 4096. For each window every term gives the best score
+/// its blocks there allow, read from their entries while the blocks stay packed. When all of them
+/// together cannot beat the `k`th best document so far, the window is skipped. Otherwise the terms
+/// with the lowest bounds, which cannot do it on their own, are set aside: only documents of the
+/// other terms are candidates, scored a block at a time with SIMD, and the terms set aside are looked
+/// up only for candidates they could still lift into the top `k`.
+///
+/// This is Block-Max WAND's pruning, from the same block bounds, without its document by document
+/// pivoting, which costs more than the scoring it saves when lists are dense.
+namespace artery.text
+
+/// Words of 64 documents in a window.
+priv const WORDS: u64 = 64
+/// Work to look one candidate up in one list, in postings read, allowing for the candidates that
+/// fall short before that. Measured.
+priv const LOOKUP_COST: u64 = 4
+/// Fills a block's unused places. Real documents are below `Index.docs`, so below this.
+priv const END: u32 = 0xffff_ffff
+priv const NO_BLOCK: u64 = 0xffff_ffff_ffff_ffff
+
+/// Turns a count and a length norm into a score.
+///
+/// Every score is a whole number of `unit`s, a power of two chosen so that a document's total stays
+/// below 2^24 of them. Such sums are exact in an `f32`, so a document scores the same whatever order
+/// its terms are added in, and comparing a bound with a score needs no margin for rounding.
+priv struct Scale {
+    /// `k1 * (1 - b + b * length / average length)` for each norm.
+    norm: [f32; 256]
+    /// Adding this and taking it away again rounds to a whole number of units.
+    round: f32
+}
+
+/// `idf * (k1 + 1) * tf / (tf + norm)`, where `weight` is the first two. Written so that every step
+/// rises with `tf` and falls with `norm` even after rounding: bounds depend on it.
+@inline
+priv fn score_of(weight: f32, tf: f32, norm: f32, round: f32) -> f32 { (weight / (1.0 + norm / tf) + round) - round }
+
+/// One query term's list, and how far the search has come in it.
+priv struct Cursor {
+    /// The term's postings, and the padding after them.
+    list: [u8]
+    df: u64
+    /// Whether the list is too short to have entries. It is then a single block.
+    short: bool
+    blocks: u64
+    /// Where the first block starts in `list`.
+    data: u64
+    /// Documents in the index: every one listed is below this.
+    limit: u32
+    weight: f32
+
+    /// The first block that reaches into the window, its last document and its bound.
+    near: u64 = 0
+    near_last: u32 = 0
+    near_most: f32 = 0.0
+    /// The most this term adds to any document in the window, and how many blocks reach into it.
+    most: f32 = 0.0
+    spans: u64 = 0
+    /// The block `reach` stopped at, its last document and its bound, and the place `find` got to.
+    probe: u64 = 0
+    probe_last: u32 = 0
+    probe_most: f32 = 0.0
+    at: u64 = 0
+
+    /// The unpacked block: its documents, then `END` in the rest.
+    block: u64 = NO_BLOCK
+    docs: [u32; 128] = [END; 128]
+    tfs: [u32; 128] = [0; 128]
+    scores: [f32; 128] = [0.0; 128]
+    /// Counts and scores are filled in only when needed.
+    counted: bool = false
+    scored: bool = false
+}
+
+priv fn Cursor.open(index: Index, found: Found, weight: f32, scale: Scale) -> Cursor fails { artery.core.Error } {
+    let usable = index.postings.len().saturating_sub(POSTINGS_PAD)
+    if found.at > usable || found.len > usable - found.at || found.docs > index.docs {
+        fail .Corrupt { what: "postings out of place", at: found.at }
+    }
+    // Keeps the padding in view, so a bit stream at the end can be read a word at a time.
+    let list = index.postings[found.at..found.at + found.len + POSTINGS_PAD]
+    let df = found.docs.to_u64()
+    let short = df < BLOCK
+    let blocks = (df + BLOCK - 1) / BLOCK
+    let data = if short { 0 } else { LIST_HEADER + blocks * BLOCK_ENTRY }
+    if found.len < data { fail .Corrupt { what: "postings cut short", at: found.at } }
+    let c = Cursor { list, df, short, blocks, data, limit: index.docs, weight }
+    if short {
+        c.unpack(0)?
+        c.score(index.norms, scale)?
+        c.near_last = c.docs[df - 1]
+        for i in 0..df { c.near_most = std.num.max(c.near_most, c.scores[i]) }
+    } else {
+        c.near_last = c.last_in(0)
+        c.near_most = c.bound_in(0, scale)
+    }
+    c
+}
+
+/// The last document in `block`.
+@inline
+priv fn Cursor.last_in(c: Cursor, block: u64) -> u32 {
+    if c.short { c.near_last } else { std.bytes.load_u32_le(c.list, LIST_HEADER + block * BLOCK_ENTRY) }
+}
+
+/// The best score anything in `block` can have.
+@inline
+priv fn Cursor.bound_in(c: Cursor, block: u64, scale: Scale) -> f32 {
+    if c.short { return c.near_most }
+    let at = LIST_HEADER + block * BLOCK_ENTRY + 8
+    let most = 0.0f32
+    for i in 0..3u64 {
+        let tf = c.list[at + 2 * i]
+        // The count may be higher than a byte holds, and no score is above the one with no norm.
+        let norm = if tf == 255 { 0.0f32 } else { scale.norm[c.list[at + 2 * i + 1].to_u64()] }
+        most = std.num.max(most, score_of(c.weight, std.num.max(tf, 1).to_f32(), norm, scale.round))
+    }
+    most
+}
+
+/// Moves on to the window `from..=to`: sets `near`, `most` and `spans`.
+priv fn Cursor.look(mut c: Cursor, from: u32, to: u32, scale: Scale) {
+    c.most = 0.0
+    c.spans = 0
+    if c.near == c.blocks { return }
+    if c.near_last < from {
+        c.near += 1
+        while c.near < c.blocks && !c.short && c.last_in(c.near) < from { c.near += 1 }
+        if c.near == c.blocks { return }
+        c.near_most = c.bound_in(c.near, scale)
+        c.near_last = c.last_in(c.near)
+    }
+    let most = c.near_most
+    let block = c.near
+    let last = c.near_last
+    while last < to && block + 1 < c.blocks {
+        block += 1
+        last = c.last_in(block)
+        most = std.num.max(most, c.bound_in(block, scale))
+    }
+    c.most = most
+    c.spans = block + 1 - c.near
+    if c.probe <= c.near {
+        c.probe = c.near
+        c.probe_last = c.near_last
+        c.probe_most = c.near_most
+    }
+}
+
+/// Unpacks the documents of `block` and checks them, so that everything after may trust them.
+priv fn Cursor.unpack(mut c: Cursor, block: u64) fails { artery.core.Error } {
+    if c.block == block { return }
+    // Not a block to trust until it is checked.
+    c.block = NO_BLOCK
+    let span = c.span(block)?
+    let next = if block == 0 { 0 } else { c.last_in(block - 1).wrapping_add(1) }
+    if span.n == BLOCK {
+        unpack_block(c.list[span.docs_at..c.list.len()], span.doc_bits, mut c.docs)
+    } else {
+        unpack_stream(c.list[span.docs_at..c.list.len()], span.n, span.doc_bits, mut c.docs)
+    }
+    let end = add_up(mut c.docs, span.n, next)
+    for i in span.n..BLOCK { c.docs[i] = END }
+    if end >= c.limit.to_u64() || (!c.short && end != c.last_in(block).to_u64()) {
+        fail .Corrupt { what: "postings name a document that does not exist", at: 0 }
+    }
+    c.block = block
+    c.counted = false
+    c.scored = false
+    c.at = 0
+}
+
+/// Unpacks the counts of the current block.
+@overflow(wrap)
+priv fn Cursor.count(mut c: Cursor) fails { artery.core.Error } {
+    if c.counted { return }
+    let span = c.span(c.block)?
+    if span.n == BLOCK {
+        unpack_block(c.list[span.tfs_at..c.list.len()], span.tf_bits, mut c.tfs)
+    } else {
+        unpack_stream(c.list[span.tfs_at..c.list.len()], span.n, span.tf_bits, mut c.tfs)
+        for i in span.n..BLOCK { c.tfs[i] = 0 }
+    }
+    c.counted = true
+}
+
+/// Scores every document of the current block.
+priv fn Cursor.score(mut c: Cursor, norms: [u8], scale: Scale) fails { artery.core.Error } {
+    if c.scored { return }
+    c.count()?
+    let lengths: [f32; 128] = [0.0; 128]
+    let n = std.num.min(c.df - c.block * BLOCK, BLOCK)
+    for i in 0..n { lengths[i] = scale.norm[norms[NORMS_HEADER + c.docs[i].to_u64()].to_u64()] }
+    let weight = std.simd.f32x8.splat(c.weight)
+    let one = std.simd.f32x8.splat(1.0)
+    let round = std.simd.f32x8.splat(scale.round)
+    for i in 0..16u64 {
+        let tf = std.simd.f32x8.add(std.simd.u32x8.to_f32(std.simd.u32x8.load_slice(c.tfs, i * 8)), one)
+        let below = std.simd.f32x8.add(one, std.simd.f32x8.div(std.simd.f32x8.load_slice(lengths, i * 8), tf))
+        let s = std.simd.f32x8.sub(std.simd.f32x8.add(std.simd.f32x8.div(weight, below), round), round)
+        std.simd.f32x8.store_slice(s, mut c.scores, i * 8)
+    }
+    c.scored = true
+}
+
+/// The most this term can give `doc`, from the bound of the one block that may hold it. Within a
+/// window, `doc` must not go down from one call to the next.
+@inline
+priv fn Cursor.reach(mut c: Cursor, doc: u32, scale: Scale) -> f32 {
+    if c.spans == 0 { return 0.0 }
+    if c.probe_last < doc {
+        c.probe += 1
+        while c.probe < c.blocks && c.last_in(c.probe) < doc { c.probe += 1 }
+        if c.probe >= c.blocks {
+            c.probe_last = END
+            c.probe_most = 0.0
+        } else {
+            c.probe_last = c.last_in(c.probe)
+            c.probe_most = c.bound_in(c.probe, scale)
+        }
+    }
+    c.probe_most
+}
+
+/// The score this term gives the `doc` last passed to `reach`, or nothing if it is not in the list.
+priv fn Cursor.find(mut c: Cursor, doc: u32, norm: f32, scale: Scale) -> Option<f32> fails { artery.core.Error } {
+    if c.spans == 0 || c.probe >= c.blocks { return .None }
+    c.unpack(c.probe)?
+    let i = first_from(c.docs, c.at, doc)
+    c.at = std.num.min(i, BLOCK - 1)
+    if i == BLOCK || c.docs[i] != doc { return .None }
+    c.count()?
+    .Some(score_of(c.weight, c.tfs[i].to_f32() + 1.0, norm, scale.round))
+}
+
+/// Where a block's numbers are in `list`.
+@derive(Copy)
+priv struct Span { n: u64, doc_bits: u32, tf_bits: u32, docs_at: u64, tfs_at: u64 }
+
+priv fn Cursor.span(c: Cursor, block: u64) -> Span fails { artery.core.Error } {
+    let end = c.list.len() - POSTINGS_PAD
+    let widths_at = if c.short { 0 } else { LIST_HEADER + block * BLOCK_ENTRY + 14 }
+    if widths_at + 2 > end { fail .Corrupt { what: "postings cut short", at: 0 } }
+    let doc_bits = c.list[widths_at].to_u32()
+    let tf_bits = c.list[widths_at + 1].to_u32()
+    if doc_bits > 32 || tf_bits > 32 { fail .Corrupt { what: "postings of $doc_bits and $tf_bits bits", at: 0 } }
+    let n = std.num.min(c.df - block * BLOCK, BLOCK)
+    let docs_at = if c.short { 2 } else { c.data + std.bytes.load_u32_le(c.list, LIST_HEADER + block * BLOCK_ENTRY + 4).to_u64() * 16 }
+    let tfs_at = docs_at + if n == BLOCK { block_bytes(doc_bits) } else { stream_bytes(n, doc_bits) }
+    let stop = tfs_at + if n == BLOCK { block_bytes(tf_bits) } else { stream_bytes(n, tf_bits) }
+    if stop > end { fail .Corrupt { what: "postings cut short", at: 0 } }
+    Span { n, doc_bits, tf_bits, docs_at, tfs_at }
+}
+
+/// Turns gaps into documents, starting from `next`, and returns the last. When that fits in a `u32`
+/// they all do, in ascending order; damaged gaps can add up to more.
+@overflow(wrap)
+priv fn add_up(mut docs: [u32; 128], n: u64, next: u32) -> u64 {
+    let doc = next.to_u64()
+    for i in 0..n {
+        doc += docs[i].to_u64()
+        docs[i] = doc.to_u32()
+        doc += 1
+    }
+    doc - 1
+}
+
+/// How many of the ascending `docs` are below `doc`, when the first `at` are known to be.
+@inline @overflow(wrap)
+priv fn first_from(docs: [u32; 128], at: u64, doc: u32) -> u64 {
+    let want = std.simd.u32x8.splat(doc)
+    let i = at & 120
+    while i < BLOCK {
+        let below = std.simd.boolx8.bitmask(std.simd.u32x8.load_slice(docs, i) < want).popcount().to_u64()
+        i += below
+        if below < 8 { break }
+    }
+    i
+}
+
+/// Up to `k` documents in `docs` matching any of `terms`, best first.
+pub fn Index.search<D: artery.core.DocSet>(index: Index, terms: [str], stats: Stats, bm25: Bm25, docs: D, k: u32) -> Vec<artery.core.Match> fails { artery.core.Error } {
+    if stats.found.len() != terms.len() {
+        fail .Invalid { what: "statistics for ${stats.found.len()} terms, expected ${terms.len()}" }
+    }
+    if !(bm25.k1 >= 0.0 && bm25.k1 <= 1000.0) { fail .Invalid { what: "k1 must be between 0 and 1000" } }
+    if !(bm25.b >= 0.0 && bm25.b <= 1.0) { fail .Invalid { what: "b must be between 0 and 1" } }
+    if k == 0 || docs.count() == 0 { return [] }
+
+    // A repeated term counts again: its weight goes up, and only its first place keeps a weight.
+    // Terms this segment lacks take part too, since `unit` must be the same in every segment.
+    let weights: Vec<f32> = Vec.filled(terms.len(), 0.0)
+    let places: Map<str, u64> = Map.new()
+    let sum = 0.0f32
+    for i in 0..terms.len() {
+        let have = stats.found[i]
+        if have > stats.docs { fail .Invalid { what: "a term in more documents than there are" } }
+        if have == 0 {
+            if index.find(terms[i])?.is_some() { fail .Invalid { what: "statistics do not cover this segment" } }
+            continue
+        }
+        let idf = std.f64.ln(1.0 + (stats.docs.to_f64() - have.to_f64() + 0.5) / (have.to_f64() + 0.5))
+        let weight = (idf * (bm25.k1.to_f64() + 1.0)).to_f32()
+        let first = match places.index_of_str_opt(terms[i]) {
+            .Some(at) => places.values_view()[at]
+            .None => {
+                places.insert(terms[i].clone(), i)
+                i
+            }
+        }
+        weights[first] += weight
+        sum += weight
+    }
+    if sum == 0.0 { return [] }
+    // The least power of two that keeps the sum of weights, and so every total, under 2^23 units.
+    // Rounding can add half a unit a term, for which there is room up to 2^24.
+    let unit = 1.0f32
+    while unit * 8_388_608.0 <= sum { unit *= 2.0 }
+    while unit * 4_194_304.0 > sum && unit > 0.000_000_000_001 { unit /= 2.0 }
+    let scale = Scale { norm: [0.0; 256], round: unit * 8_388_608.0 }
+    let average = if stats.docs == 0 { 1.0f64 } else { std.num.max(stats.tokens.to_f64() / stats.docs.to_f64(), 1.0) }
+    for norm in 0..256u64 {
+        let ratio = norm_len(norm.to_u8()).to_f64() / average
+        scale.norm[norm] = (bm25.k1.to_f64() * (1.0 - bm25.b.to_f64() + bm25.b.to_f64() * ratio)).to_f32()
+    }
+
+    let cursors: Vec<Cursor> = []
+    for i in 0..terms.len() {
+        if weights[i] == 0.0 { continue }
+        let .Some(found) = index.find(terms[i])? else { continue }
+        if stats.found[i] < found.docs.to_u64() { fail .Invalid { what: "statistics do not cover this segment" } }
+        cursors.push(Cursor.open(index, found, weights[i], scale)?)
+    }
+    if cursors.is_empty() { return [] }
+    let search = Search { cursors, order: [], left: [], top: artery.core.TopK.new<artery.core.Match>(k.to_u64()), floor: -1.0 }
+    search.run(index, scale, docs)?
+    let Search { top, .. } = move search
+    top.finish()
+}
+
+priv struct Search {
+    cursors: Vec<Cursor>
+    /// The cursors by `most` in this window, lowest first.
+    order: Vec<u64>
+    /// `left[i]` is the most the first `i` of `order` can add together.
+    left: Vec<f32>
+    top: artery.core.TopK<artery.core.Match>
+    /// The score to beat. Documents come in ascending order and ties go to the lower one, so equal is
+    /// not enough.
+    floor: f32
+}
+
+priv fn Search.run<D: artery.core.DocSet>(mut s: Search, index: Index, scale: Scale, docs: D) fails { artery.core.Error } {
+    let sums: [f32; 4096] = [0.0; 4096]
+    // Which documents of the window have a sum.
+    let hits: [u64; 64] = [0; 64]
+    let n = s.cursors.len()
+    let windows = (index.docs.to_u64() + 4095) / 4096
+    // How many documents a window may return, if they are spread evenly.
+    let allowed = docs.count().to_u64() * 4096 / index.docs.to_u64() + 1
+    for w in 0..windows {
+        let from = (w * 4096).to_u32()
+        let to = std.num.min(w * 4096 + 4095, index.docs.to_u64() - 1).to_u32()
+        let spans: u64 = 0
+        for c in mut s.cursors {
+            c.look(from, to, scale)
+            spans += c.spans
+        }
+        if spans == 0 { continue }
+        s.arrange()
+        if s.left[n] <= s.floor { continue }
+
+        if allowed * n <= 2 * spans {
+            // So few that looking each up is less work than reading the lists.
+            for i in 0..WORDS {
+                let word = docs.word(from / 64 + i.to_u32())
+                while word != 0 {
+                    let doc = from + i.to_u32() * 64 + word.trailing_zeros().to_u32()
+                    if doc <= to { s.settle(doc, 0.0, false, n, index, scale)? }
+                    word &= word - 1
+                }
+            }
+            continue
+        }
+
+        let aside = s.split()
+        if aside + 1 == n {
+            s.alone(from, to, index, scale, docs)?
+            continue
+        }
+        for i in aside..n { s.add(s.order[i], from, to, mut sums, mut hits, index.norms, scale)? }
+        for i in 0..WORDS {
+            let word = hits[i]
+            if word == 0 { continue }
+            hits[i] = 0
+            let need = s.floor - s.left[aside]
+            if word.popcount() > 8 {
+                let above: u64 = 0
+                for j in 0..8u64 {
+                    let some = std.simd.f32x8.load_slice(sums, i * 64 + j * 8) > std.simd.f32x8.splat(need)
+                    above |= std.simd.boolx8.bitmask(some).to_u64() << (j * 8)
+                }
+                word &= above
+                if word != 0 { word &= docs.word(from / 64 + i.to_u32()) }
+                while word != 0 {
+                    let at = i * 64 + word.trailing_zeros()
+                    s.settle(from + at.to_u32(), sums[at], true, aside, index, scale)?
+                    word &= word - 1
+                }
+                for j in 0..8u64 { std.simd.f32x8.store_slice(std.simd.f32x8.splat(0.0), mut sums, i * 64 + j * 8) }
+            } else {
+                while word != 0 {
+                    let at = i * 64 + word.trailing_zeros()
+                    let sum = sums[at]
+                    sums[at] = 0.0
+                    let doc = from + at.to_u32()
+                    if sum > need && docs.contains(doc) { s.settle(doc, sum, true, aside, index, scale)? }
+                    word &= word - 1
+                }
+            }
+        }
+    }
+}
+
+/// How many of `order` to set aside. Together they must be unable to beat the floor. Looking a
+/// document up costs several times what adding a posting does, so it has to save enough postings.
+priv fn Search.split(s: Search) -> u64 {
+    let n = s.cursors.len()
+    let read: u64 = 0
+    for c in s.cursors { if c.spans > 0 { read += c.df } }
+    let best: u64 = 0
+    let least = read
+    for i in 0..n {
+        if s.left[i + 1] > s.floor { break }
+        if s.cursors[s.order[i]].spans > 0 { read -= s.cursors[s.order[i]].df }
+        let cost = read * (1 + LOOKUP_COST * (i + 1))
+        if cost < least {
+            least = cost
+            best = i + 1
+        }
+    }
+    best
+}
+
+/// Handles a window where only the last term of `order` can beat the floor with the others' help:
+/// its documents are the only candidates, so there is nothing to add up.
+priv fn Search.alone<D: artery.core.DocSet>(mut s: Search, from: u32, to: u32, index: Index, scale: Scale, docs: D) fails { artery.core.Error } {
+    let rest = s.cursors.len() - 1
+    let which = s.order[rest]
+    let first = s.cursors[which].near
+    for block in first..first + s.cursors[which].spans {
+        let bound = if block == first { s.cursors[which].near_most } else { s.cursors[which].bound_in(block, scale) }
+        if bound + s.left[rest] <= s.floor { continue }
+        s.cursors[which].unpack(block)?
+        s.cursors[which].score(index.norms, scale)?
+        let i = if s.cursors[which].docs[0] >= from { 0 } else { first_from(s.cursors[which].docs, 0, from) }
+        while i < BLOCK {
+            // The next eight, less those that fall short.
+            let some = std.simd.f32x8.load_slice(s.cursors[which].scores, i / 8 * 8) > std.simd.f32x8.splat(s.floor - s.left[rest])
+            let word = (std.simd.boolx8.bitmask(some) >> (i % 8).to_u32()) << (i % 8).to_u32()
+            i = i / 8 * 8
+            while word != 0 {
+                let at = i + word.trailing_zeros().to_u64()
+                let doc = s.cursors[which].docs[at]
+                if doc > to { break }
+                if docs.contains(doc) { s.settle(doc, s.cursors[which].scores[at], true, rest, index, scale)? }
+                word &= word - 1
+            }
+            i += 8
+            if i < BLOCK && s.cursors[which].docs[i] > to { break }
+        }
+    }
+}
+
+/// Sorts the cursors by what they can add in this window.
+priv fn Search.arrange(mut s: Search) {
+    let n = s.cursors.len()
+    while s.order.len() < n {
+        s.order.push(s.order.len())
+        s.left.push(0.0)
+    }
+    if s.left.len() == n { s.left.push(0.0) }
+    // Nearly in order already from the window before.
+    for i in 1..n {
+        let c = s.order[i]
+        let j = i
+        while j > 0 && s.cursors[s.order[j - 1]].most > s.cursors[c].most {
+            s.order[j] = s.order[j - 1]
+            j -= 1
+        }
+        s.order[j] = c
+    }
+    for i in 0..n { s.left[i + 1] = s.left[i] + s.cursors[s.order[i]].most }
+}
+
+/// Adds one term's scores to the window's sums, passing over blocks that cannot matter.
+priv fn Search.add(mut s: Search, which: u64, from: u32, to: u32, mut sums: [f32; 4096], mut hits: [u64; 64], norms: [u8], scale: Scale) fails { artery.core.Error } {
+    let all = s.left[s.cursors.len()]
+    let others = all - s.cursors[which].most
+    let first = s.cursors[which].near
+    for block in first..first + s.cursors[which].spans {
+        // A document in here with every other term at its best would still fall short, so it does no
+        // harm that its sum misses this term.
+        let bound = if block == first { s.cursors[which].near_most } else { s.cursors[which].bound_in(block, scale) }
+        if bound + others <= s.floor { continue }
+        s.cursors[which].unpack(block)?
+        s.cursors[which].score(norms, scale)?
+        scatter(s.cursors[which], from, to, mut sums, mut hits)
+    }
+}
+
+@overflow(wrap)
+priv fn scatter(c: Cursor, from: u32, to: u32, mut sums: [f32; 4096], mut hits: [u64; 64]) {
+    let i = if c.docs[0] >= from { 0 } else { first_from(c.docs, 0, from) }
+    while i < BLOCK && c.docs[i] <= to {
+        let at = (c.docs[i] - from).to_u64() & 4095
+        sums[at] += c.scores[i]
+        hits[at / 64] |= 1u64 << (at % 64)
+        i += 1
+    }
+}
+
+/// Looks `doc` up in the first `rest` of `order`, highest bound first, for as long as it can still
+/// beat the floor, and keeps it if it does. `sum` is its score from the other terms, and `hit` whether
+/// any of them has it.
+priv fn Search.settle(mut s: Search, doc: u32, sum: f32, hit: bool, rest: u64, index: Index, scale: Scale) fails { artery.core.Error } {
+    let norm = scale.norm[index.norms[NORMS_HEADER + doc.to_u64()].to_u64()]
+    let score = sum
+    let any = hit
+    let i = rest
+    while i > 0 {
+        if score + s.left[i] <= s.floor { return }
+        i -= 1
+        if score + s.left[i] + s.cursors[s.order[i]].reach(doc, scale) <= s.floor { return }
+        if s.cursors[s.order[i]].find(doc, norm, scale)? is .Some(more) {
+            score += more
+            any = true
+        }
+    }
+    if !any || score <= s.floor { return }
+    if s.top.push(artery.core.Match { doc, score }) && s.top.is_full() {
+        if s.top.worst() is .Some(worst) { s.floor = worst.score }
+    }
+}
