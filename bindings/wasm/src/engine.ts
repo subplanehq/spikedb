@@ -19,6 +19,7 @@ interface Exports {
   artery_disconnect(db: Handle): Num;
   artery_table_names(db: Handle, result: Num): Num;
   artery_create_table(db: Handle, name: Num, nameLength: Num, arrow: Num, arrowLength: Num, table: Num): Num;
+  artery_replace_table(db: Handle, name: Num, nameLength: Num, arrow: Num, arrowLength: Num, table: Num): Num;
   artery_open_table(db: Handle, name: Num, nameLength: Num, table: Num): Num;
   artery_drop_table(db: Handle, name: Num, nameLength: Num): Num;
   artery_table_close(table: Handle): Num;
@@ -143,6 +144,9 @@ export class Engine implements Driver {
   }
   createTable(db: bigint, name: string, arrow: Uint8Array): Promise<bigint> {
     return this.call([name, arrow], (at, n, out) => this.wasm.artery_create_table(db, at[0]!, n[0]!, at[1]!, n[1]!, out));
+  }
+  replaceTable(db: bigint, name: string, arrow: Uint8Array): Promise<bigint> {
+    return this.call([name, arrow], (at, n, out) => this.wasm.artery_replace_table(db, at[0]!, n[0]!, at[1]!, n[1]!, out));
   }
   openTable(db: bigint, name: string): Promise<bigint> {
     return this.call([name], ([p], [n], out) => this.wasm.artery_open_table(db, p!, n!, out));
