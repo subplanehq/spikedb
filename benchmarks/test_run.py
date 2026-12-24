@@ -1,4 +1,4 @@
-"""The benchmark itself still runs, small enough for CI. Its numbers mean nothing at this size."""
+"""The benchmark itself still runs, small enough for tools/check.sh. Its numbers mean nothing at this size."""
 
 import json
 import subprocess
