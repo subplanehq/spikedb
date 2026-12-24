@@ -92,7 +92,7 @@ test "every encoding scores near the exact distance, on one scale" (seed: u64) {
     }
 }
 
-test "dist_many and dist_between give exactly what dist gives" (seed: u64) {
+test "dist_many, dist_from and dist_between give exactly what dist gives" (seed: u64) {
     let rng = std.tape.fresh(seed)
     let dim: u32 = 70
     let values = noise(mut rng, 70 * 50)
@@ -108,6 +108,9 @@ test "dist_many and dist_between give exactly what dist gives" (seed: u64) {
             // The query is row 1 itself. `F16` rounds the row but not the query.
             if !(encoding is .F16) {
                 for d in 0..50u32 { assert v.dist_between(1, d) == s.dist(d) }
+                let from: Vec<f32> = Vec.filled(docs.len(), 0.0)
+                v.dist_from(1, docs, mut from)
+                for i in 0..docs.len() { assert from[i] == v.dist_between(1, docs[i]) }
             }
             for d in 0..50u32 { assert v.dist_between(d, 1) == v.dist_between(1, d) }
         }

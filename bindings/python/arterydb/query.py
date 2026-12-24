@@ -1,0 +1,186 @@
+"""The chained search builder: `table.search(v).where("tag = 'a'").limit(10).to_list()`."""
+
+import json
+from array import array
+from typing import TYPE_CHECKING, Any
+
+import pyarrow as pa
+
+from . import _arrow
+from .rerankers import LinearCombinationReranker, RRFReranker
+
+if TYPE_CHECKING:
+    from .table import Table
+
+_DEFAULT_LIMIT = 10
+_MAX_LIMIT = 2**32 - 1
+METRICS = ("l2", "cosine", "dot")
+_QUERY_TYPES = ("auto", "vector", "fts", "hybrid")
+_ROW_ID = "_rowid"
+_COMPUTED = (_ROW_ID, "_distance", "_score", "_relevance_score")
+
+
+class QueryBuilder:
+    """Each method returns the builder; `to_arrow`, `to_list`, `to_pandas` and `to_polars` run it."""
+
+    def __init__(
+        self,
+        table: "Table",
+        query: Any,
+        vector_column: str | None,
+        query_type: str,
+        fts_columns: str | list[str] | None,
+    ):
+        if query_type not in _QUERY_TYPES:
+            raise ValueError(f"query_type must be one of {', '.join(_QUERY_TYPES)}, not {query_type!r}")
+        if isinstance(fts_columns, list):
+            if len(fts_columns) != 1:
+                raise NotImplementedError("fts_columns takes one column")
+            fts_columns = fts_columns[0]
+        self._table = table
+        self._type = query_type
+        self._options: dict[str, Any] = {}
+        self._vector: array | None = None
+        self._limit: int | None = _DEFAULT_LIMIT
+        self._offset = 0
+        self._filters: list[str] = []
+        self._select: list[str] | None = None
+        self._row_id = False
+        if vector_column is not None:
+            self._options["vector_column"] = vector_column
+        if fts_columns is not None:
+            self._options["text_column"] = fts_columns
+        if query is None:
+            if query_type == "auto":
+                self._limit = None
+        elif isinstance(query, str):
+            if query_type == "vector":
+                raise ValueError("a vector search needs a vector, not a string: ArteryDB runs no embedding functions")
+            self._options["text"] = query
+        elif query_type == "fts":
+            raise TypeError(f"'fts' query must be a string: {type(query)}")
+        else:
+            self._vector = _arrow.query_vector(query)
+
+    def vector(self, vector: Any) -> "QueryBuilder":
+        """The vector half of a hybrid search."""
+        self._require_hybrid("vector")
+        self._vector = _arrow.query_vector(vector)
+        return self
+
+    def text(self, text: str) -> "QueryBuilder":
+        """The text half of a hybrid search."""
+        self._require_hybrid("text")
+        self._options["text"] = text
+        return self
+
+    def _require_hybrid(self, method: str) -> None:
+        if self._type != "hybrid":
+            raise ValueError(f'{method}() needs search(query_type="hybrid")')
+
+    def where(self, where: str, prefilter: bool = True) -> "QueryBuilder":
+        """Keeps rows matching a SQL condition, before ranking. Repeated calls must all match."""
+        if not prefilter:
+            raise NotImplementedError("ArteryDB always filters before ranking; leave prefilter at True")
+        self._filters.append(where)
+        return self
+
+    def limit(self, limit: int | None) -> "QueryBuilder":
+        """How many rows to return: 10 by default for a search, all of them without a query."""
+        if limit is None or limit <= 0:
+            if self._vector is not None:
+                raise ValueError("Limit is required for ANN/KNN queries")
+            limit = None
+        self._limit = limit
+        return self
+
+    def offset(self, offset: int) -> "QueryBuilder":
+        self._offset = max(offset or 0, 0)
+        return self
+
+    def select(self, columns: list[str]) -> "QueryBuilder":
+        """The columns to return. Scores always come along."""
+        if not isinstance(columns, list):
+            raise ValueError("columns must be a list of column names")
+        self._row_id = self._row_id or _ROW_ID in columns
+        self._select = [name for name in columns if name not in _COMPUTED]
+        return self
+
+    def with_row_id(self, with_row_id: bool = True) -> "QueryBuilder":
+        self._row_id = with_row_id
+        return self
+
+    def metric(self, metric: str) -> "QueryBuilder":
+        if metric.lower() not in METRICS:
+            raise ValueError(f"metric must be one of {', '.join(METRICS)}, not {metric!r}")
+        self._options["metric"] = metric.lower()
+        return self
+
+    distance_type = metric
+
+    def ef(self, ef: int) -> "QueryBuilder":
+        """How many candidates graph search keeps. Higher finds more true neighbors, more slowly."""
+        if ef <= 0:
+            raise ValueError("ef must be positive")
+        self._options["ef"] = ef
+        return self
+
+    def nprobes(self, nprobes: int) -> "QueryBuilder":
+        """Does nothing: it tunes LanceDB's IVF index, which ArteryDB does not have. See `ef`."""
+        return self
+
+    def refine_factor(self, refine_factor: int) -> "QueryBuilder":
+        """Does nothing: it tunes LanceDB's PQ index, which ArteryDB does not have. See `ef`."""
+        return self
+
+    def rerank(self, reranker: RRFReranker | LinearCombinationReranker = RRFReranker()) -> "QueryBuilder":
+        """How a hybrid search merges its rankings."""
+        self._require_hybrid("rerank")
+        if not isinstance(reranker, (RRFReranker, LinearCombinationReranker)):
+            raise NotImplementedError("rerank takes a reranker from arterydb.rerankers")
+        self._options["fusion"] = reranker._fusion()
+        return self
+
+    def _query(self) -> dict[str, Any]:
+        if self._type == "hybrid":
+            if self._vector is None:
+                raise ValueError(
+                    "a hybrid search needs a vector: ArteryDB runs no embedding functions, so use "
+                    'search(query_type="hybrid").vector(v).text("words")'
+                )
+            if "text" not in self._options:
+                raise ValueError('a hybrid search needs text: add .text("words")')
+        elif self._type != "auto" and not (self._vector is not None or "text" in self._options):
+            raise ValueError(f"a {self._type!r} search needs a query")
+        query = dict(self._options)
+        if self._filters:
+            query["filter"] = " AND ".join(f"({f})" for f in self._filters) if len(self._filters) > 1 else self._filters[0]
+        limit = self._table.count_rows(query.get("filter")) if self._limit is None else self._limit + self._offset
+        query["limit"] = min(max(limit, 1), _MAX_LIMIT)
+        if self._select is not None:
+            query["select"] = self._select
+        return query
+
+    def to_arrow(self) -> pa.Table:
+        rows = self._table._search(json.dumps(self._query()).encode(), self._vector)
+        # LanceDB's order: the table's columns, the score, and the row id if it was asked for.
+        names = [name for name in rows.column_names if name != _ROW_ID]
+        if self._row_id:
+            names.append(_ROW_ID)
+        rows = rows.select(names)
+        return rows.slice(self._offset, self._limit) if self._offset else rows
+
+    def to_list(self) -> list[dict[str, Any]]:
+        return self.to_arrow().to_pylist()
+
+    def to_pandas(self) -> Any:
+        return self.to_arrow().to_pandas()
+
+    def to_polars(self) -> Any:
+        import polars
+
+        return polars.from_arrow(self.to_arrow())
+
+    def to_pydantic(self, model: type) -> list:
+        """Rows as instances of a pydantic model, one per row."""
+        return [model(**{k: v for k, v in row.items() if k in model.model_fields}) for row in self.to_list()]
