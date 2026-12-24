@@ -282,11 +282,8 @@ priv fn logged_rows(t: Table, schema: artery.core.Schema, from: [Source]) -> Vec
         let batch = into_batch(move rows)
         for i in 0..from.len() {
             batch.columns[i] = match from[i] {
-                .Value(v) => if SINGLE { v.eval(in_memory(t.logged.rows), some)? } else { v.eval(t.logged.rows, some)? }
-                .Nulls => null_column(schema.fields[i].kind, batch.rows)
                 .Column(f) | .Encoded(f) => logged_column(t, f, some)?
-                .Fitted(f) => fit_type(logged_column(t, f, some)?, schema.fields[i])?
-                .Rescaled { field, from: old, to } => rescale(logged_column(t, field, some)?, schema.fields[i].name, old, to)?
+                other => logged_as(t, other, schema.fields[i], some)?
             }
         }
         batch.validate()?
@@ -295,6 +292,18 @@ priv fn logged_rows(t: Table, schema: artery.core.Schema, from: [Source]) -> Vec
         at += some.len()
     }
     ops
+}
+
+/// Column `field` for the logged rows `docs`, where it is not a column that is there. Only a change of the
+/// columns asks for that.
+@inline(never) priv fn logged_as(t: Table, from: Source, field: artery.core.Field, docs: [u32]) -> artery.core.Column fails { artery.core.Error } {
+    match from {
+        .Value(v) => if SINGLE { v.eval(in_memory(t.logged.rows), docs)? } else { v.eval(t.logged.rows, docs)? }
+        .Nulls => null_column(field.kind, docs.len().to_u32())
+        .Column(f) | .Encoded(f) => logged_column(t, f, docs)?
+        .Fitted(f) => fit_type(logged_column(t, f, docs)?, field)?
+        .Rescaled { field: f, from: old, to } => rescale(logged_column(t, f, docs)?, field.name, old, to)?
+    }
 }
 
 /// Column `f` of the logged rows `docs`, with its vectors.

@@ -87,6 +87,46 @@ test("searches in the page, in memory", { skip }, async () => {
   await page.close();
 });
 
+test("fetches the engine's second file when a call needs it, and says so if it cannot", { skip }, async () => {
+  const page = await visit();
+  await page.route("**/arterydb-extras.wasm", (route) => route.abort());
+  const run = () => page.evaluate(async () => {
+    const arterydb = await import("/dist/index.js" as string);
+    const db = await arterydb.connect("db");
+    const table = await db.createTable("docs", [{ id: 1, vector: [1, 0] }], { mode: "overwrite" }).catch((error: Error) => error);
+    if (table instanceof Error) return table.message;
+    await table.optimize();
+    return table.countRows();
+  });
+  assert.match(String(await run()), /arterydb-extras\.wasm, which could not be loaded/);
+  await page.unroute("**/arterydb-extras.wasm");
+  assert.equal(await run(), 1);
+  await page.close();
+});
+
+test("once both files are loaded, a page works offline", { skip }, async () => {
+  const page = await visit();
+  const fetched = () => page.evaluate(() => performance.getEntriesByType("resource").map((entry) => entry.name.split("/").pop()));
+  await page.evaluate(async () => {
+    const db = await (await import("/dist/index.js" as string)).connect("db");
+    await (await db.createTable("docs", [{ id: 1, vector: [1, 0] }])).search([1, 0]).toArray();
+  });
+  assert.ok(!(await fetched()).includes("arterydb-extras.wasm"));
+  await page.evaluate(async () => (await import("/dist/index.js" as string)).preload());
+  assert.ok((await fetched()).includes("arterydb-extras.wasm"));
+  await context.setOffline(true);
+  try {
+    assert.equal(await page.evaluate(async () => {
+      const table = await (await (await import("/dist/index.js" as string)).connect("db")).openTable("docs");
+      await table.optimize();
+      return table.countRows();
+    }), 1);
+  } finally {
+    await context.setOffline(false);
+  }
+  await page.close();
+});
+
 test("a worker's database survives closing the page, and only one worker has it", { skip }, async () => {
   const page = await visit();
   const made = await ask(page, `

@@ -73,6 +73,7 @@ priv fn first_rows(name: str, move rows: artery.core.Batch) -> (artery.core.Sche
     check_texts(rows, artery.text.MAX_TEXT)?
     let schema = rows.schema.clone()
     check_room(new_rows(schema.clone()), rows)?
+    artery.core.need_extras_for(schema)?
     let ops: Vec<artery.storage.Op> = if rows.rows == 0 { [] } else { [.Insert(move rows)] }
     (move schema, move ops)
 }
@@ -162,7 +163,7 @@ priv fn close_quiet(move t: Table) needs { std.sys.Fs } {
 /// `known` is everything in the log, inserts only, if the caller has it already.
 priv fn Table.load(move store: artery.storage.Table, known: [artery.storage.Op], data_dir: str) -> Table needs { std.sys.Fs } fails { artery.core.Error } {
     let schema = store.schema().to_owned()
-    let logged = match (try new_logged(schema)) {
+    let logged = match (try { artery.core.need_extras_for(schema)?; new_logged(schema)? }) {
         .Ok(l) => l
         .Err(e) => {
             close_store(move store)
@@ -606,7 +607,7 @@ priv enum Rebuild {
 /// from segments that are gone, so after this many times nobody may write meanwhile.
 priv const OPEN_BUILDS: u32 = 2
 
-priv fn rebuild(mut t: Table, why: Rebuild) needs { std.sys.Fs, std.tasks.Tasks } fails { artery.core.Error } {
+@inline(never) priv fn rebuild(mut t: Table, why: Rebuild) needs { std.sys.Fs, std.tasks.Tasks } fails { artery.core.Error } {
     for tried in 0..=OPEN_BUILDS {
         let alone = SINGLE || tried == OPEN_BUILDS
         if alone { let _ = begin_write(mut t)? } else { t.refresh()? }
@@ -696,7 +697,7 @@ priv struct Rewrite {
 /// Builds one segment to `schema` and `filter_fields` from each group of segments, given by their
 /// positions. The last group also takes every logged row. None is built for a group without rows. If
 /// there is a string column to `split_again`, copies the segments in no group with a new index for that.
-priv fn plan_rewrite(t: Table, move groups: Vec<Vec<u64>>, schema: artery.core.Schema, filter_fields: [Option<u32>], split_again: Option<u32>) -> Rewrite needs { std.tasks.Tasks } fails { artery.core.Error } {
+@inline(never) priv fn plan_rewrite(t: Table, move groups: Vec<Vec<u64>>, schema: artery.core.Schema, filter_fields: [Option<u32>], split_again: Option<u32>) -> Rewrite needs { std.tasks.Tasks } fails { artery.core.Error } {
     let files: Vec<std.bytes.Bytes> = []
     let moving: Vec<Moving> = []
     let merge: Vec<u64> = []
