@@ -71,6 +71,8 @@ def load() -> ctypes.CDLL:
     lib.artery_result_data.argtypes = [_U64, ctypes.POINTER(_SIZE)]
     lib.blood_last_trap_code.restype = ctypes.c_int32
     lib.blood_last_trap_code.argtypes = []
+    lib.blood_last_trap_msg.restype = ctypes.c_char_p
+    lib.blood_last_trap_msg.argtypes = []
     return lib
 
 
@@ -86,12 +88,20 @@ def _last_error(lib: ctypes.CDLL) -> str:
     return buffer.raw[:size].decode("utf-8", "replace")
 
 
+def _check_trap(lib: ctypes.CDLL, name: str) -> None:
+    """A trap inside the library, such as running out of memory, returns zero as success does."""
+    if code := lib.blood_last_trap_code():
+        why = (lib.blood_last_trap_msg() or b"").decode("utf-8", "replace")
+        raise ArteryError(f"{name} stopped on an internal error ({code}): {why}")
+
+
 def call(name: str, *args) -> None:
     """Calls a status function and raises what it reports."""
     lib = library()
     code = getattr(lib, name)(*args)
     if code != 0:
         raise BY_CODE.get(code, ArteryError)(_last_error(lib) or f"{name} failed with code {code}")
+    _check_trap(lib, name)
 
 
 def call_out(name: str, *args) -> int:
@@ -99,14 +109,6 @@ def call_out(name: str, *args) -> int:
     out = _U64(0)
     call(name, *args, ctypes.byref(out))
     return out.value
-
-
-def call_handle(name: str, *args) -> int:
-    handle = call_out(name, *args)
-    if handle == 0:
-        # A trap inside the library returns 0 with the outputs untouched.
-        raise ArteryError(f"{name} trapped with code {library().blood_last_trap_code()}")
-    return handle
 
 
 def text(value: str) -> tuple[bytes, int]:
@@ -129,6 +131,7 @@ def take_result(result: int) -> bytes:
     try:
         size = _SIZE(0)
         address = lib.artery_result_data(result, ctypes.byref(size))
+        _check_trap(lib, "artery_result_data")
         return ctypes.string_at(address, size.value) if address else b""
     finally:
         lib.artery_result_free(result)
