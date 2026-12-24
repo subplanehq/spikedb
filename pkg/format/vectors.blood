@@ -7,6 +7,9 @@ pub struct VectorHeader {
     pub metric: artery.core.Metric
     pub dim: u32
     pub stride: u32
+    /// The column whose equal values the graph of these vectors has more links between, for searches
+    /// that filter on it.
+    pub filter_field: Option<u32> = .None
 }
 
 pub const VECTOR_HEADER_BYTES: u64 = 64
@@ -29,6 +32,7 @@ pub fn VectorHeader.push(h: VectorHeader, mut out: std.bytes.Bytes) {
     out.push_u32_le(h.metric.tag())
     out.push_u32_le(h.dim)
     out.push_u32_le(h.stride)
+    out.push_u32_le(match h.filter_field { .Some(f) => f + 1, .None => 0 })
     out.resize(start + VECTOR_HEADER_BYTES, 0)
 }
 
@@ -48,5 +52,6 @@ pub fn VectorHeader.open(section: [u8], docs: u32) -> VectorHeader fails { arter
     if section.len() - VECTOR_HEADER_BYTES != docs.to_u64() * stride.to_u64() {
         fail .Corrupt { what: "vector section does not hold $docs rows", at: 12 }
     }
-    VectorHeader { encoding, metric, dim, stride }
+    let filter = std.bytes.load_u32_le(section, 16)
+    VectorHeader { encoding, metric, dim, stride, filter_field: if filter == 0 { .None } else { .Some(filter - 1) } }
 }
