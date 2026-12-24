@@ -1,0 +1,98 @@
+namespace artery.storage
+
+/// The sections of a segment that storage owns: the schema, the data of every column but vectors,
+/// and validity for each column with nulls. Append the index sections and pass them all to
+/// `artery.format.encode_segment`.
+pub fn encode_columns(rows: artery.core.Batch) -> Vec<artery.format.Part> fails { artery.core.Error } {
+    rows.validate()?
+    let parts: Vec<artery.format.Part> = [
+        artery.format.Part { kind: .Schema, field: 0, bytes: encode_schema(rows.schema) }
+    ]
+    for i in 0..rows.columns.len() {
+        let field = i.to_u32()
+        let column = rows.columns[i]
+        if !(rows.schema.fields[i].kind is .Vector { .. }) {
+            let bytes = std.bytes.Bytes.new()
+            push_data(mut bytes, column.data)
+            parts.push(artery.format.Part { kind: .ColumnData, field, bytes })
+        }
+        if column.valid is .Some(valid) {
+            if valid.count() != rows.rows {
+                let bytes = std.bytes.Bytes.new()
+                push_bits(mut bytes, valid)
+                parts.push(artery.format.Part { kind: .ColumnValid, field, bytes })
+            }
+        }
+    }
+    parts
+}
+
+/// One column's bytes. `valid` is empty when it has no nulls.
+@derive(Copy)
+priv struct StoredColumn { kind: artery.core.ColumnType, data: [u8], valid: [u8] }
+
+/// The scalar columns of a segment, read in place. Opening checks each column's size, so no access
+/// below leaves its section whatever the bytes are.
+pub struct SegmentColumns { priv docs: u32, priv columns: Vec<StoredColumn> }
+
+/// Opens the columns of the segment `head` was read from; `file` is its bytes.
+pub fn SegmentColumns.open(head: artery.format.Segment, file: [u8]) -> SegmentColumns from { file } fails { artery.core.Error } {
+    let schema = decode_schema(head.bytes(file, .Schema, 0)?)?
+    let docs = head.docs
+    let none: [u8] = file[0..0]
+    let columns: Vec<StoredColumn> = Vec.with_capacity(schema.fields.len())
+    for i in 0..schema.fields.len() {
+        let field = i.to_u32()
+        let kind = schema.fields[i].kind
+        let data = if kind is .Vector { .. } { none } else { head.bytes(file, .ColumnData, field)? }
+        let sized = match kind {
+            .Vector { .. } => true
+            .Str => {
+                let ends = docs.to_u64() * 4
+                data.len() >= ends
+                    && (if docs == 0 { 0 } else { std.bytes.load_u32_le(data, ends - 4).to_u64() }) == data.len() - ends
+            }
+            _ => data_len(kind, docs) == .Some(data.len())
+        }
+        if !sized { fail corrupt("column $field does not hold $docs rows") }
+        let valid = if head.find(.ColumnValid, field) is .None { none } else { head.bytes(file, .ColumnValid, field)? }
+        if valid.len() != 0 && valid.len() != bits_len(docs) { fail corrupt("column $field has validity of the wrong length") }
+        columns.push(StoredColumn { kind, data, valid })
+    }
+    SegmentColumns { docs, columns }
+}
+
+impl artery.core.Columns for SegmentColumns {
+    fn len(s: Self) -> u32 { s.docs }
+    fn is_null(s: Self, field: u32, doc: u32) -> bool {
+        assert doc < s.docs
+        let valid = s.columns[field.to_u64()].valid
+        valid.len() != 0 && (std.bytes.load_u64_le(valid, (doc / 64).to_u64() * 8) >> (doc % 64)) & 1 == 0
+    }
+    fn bool_at(s: Self, field: u32, doc: u32) -> bool {
+        let c = s.columns[field.to_u64()]
+        assert c.kind is .Bool && doc < s.docs
+        c.data[doc.to_u64()] != 0
+    }
+    fn int_at(s: Self, field: u32, doc: u32) -> i64 {
+        let c = s.columns[field.to_u64()]
+        assert c.kind is .I64 && doc < s.docs
+        std.bytes.load_i64_le(c.data, doc.to_u64() * 8)
+    }
+    fn float_at(s: Self, field: u32, doc: u32) -> f64 {
+        let c = s.columns[field.to_u64()]
+        assert c.kind is .F64 && doc < s.docs
+        std.f64.from_bits(std.bytes.load_u64_le(c.data, doc.to_u64() * 8))
+    }
+    /// Offsets that make no sense read as empty text: only a checksum can tell which row is damaged.
+    fn bytes_at(s: Self, field: u32, doc: u32) -> [u8] {
+        let c = s.columns[field.to_u64()]
+        assert c.kind is .Str && doc < s.docs
+        let i = doc.to_u64()
+        let text = c.data[s.docs.to_u64() * 4..]
+        let start = if i == 0 { 0 } else { std.bytes.load_u32_le(c.data, i * 4 - 4).to_u64() }
+        let end = std.bytes.load_u32_le(c.data, i * 4).to_u64()
+        if start > end || end > text.len() { return text[0..0] }
+        text[start..end]
+    }
+}

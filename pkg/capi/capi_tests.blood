@@ -1,0 +1,65 @@
+namespace artery.capi
+
+priv fn every_type() -> artery.core.Batch {
+    let field = artery.core.Field { name: "flag", kind: .Bool, nullable: true }
+    let valid = artery.core.DocBits.all(3)
+    valid.remove(1)
+    artery.core.Batch {
+        schema: artery.core.Schema {
+            fields: [
+                field
+                artery.core.Field { name: "n", kind: .I64 }
+                artery.core.Field { name: "x", kind: .F64, nullable: true }
+                artery.core.Field { name: "word", kind: .Str, nullable: true }
+                artery.core.Field { name: "v", kind: .Vector { dim: 2, encoding: .I8, metric: .Cosine }, nullable: true }
+            ]
+        }
+        rows: 3
+        columns: [
+            artery.core.Column { data: .Bool([true, false, true]) }
+            artery.core.Column { data: .I64([-1, 0, 1 << 60]) }
+            artery.core.Column { data: .F64([0.5, 0.0, -2.0]), valid: .Some(valid.clone()) }
+            artery.core.Column { data: .Str { ends: [2, 2, 5], bytes: b"hiyou".to_vec() }, valid: .Some(valid.clone()) }
+            artery.core.Column { data: .Vector { dim: 2, values: [1.0, 2.0, 0.0, 0.0, 5.0, 6.0] }, valid: .Some(valid.clone()) }
+        ]
+    }
+}
+
+test "rows survive a trip through Arrow" {
+    let sent = every_type()
+    let got = read_arrow(batch_stream(sent)?)?
+    got.validate()?
+    assert got.schema == sent.schema && got.rows == 3
+    for f in 0..5u32 {
+        for row in 0..3u32 { assert artery.core.Columns.is_null(got, f, row) == artery.core.Columns.is_null(sent, f, row) }
+    }
+    assert artery.core.Columns.bool_at(got, 0, 2) && !artery.core.Columns.bool_at(got, 0, 1)
+    assert artery.core.Columns.int_at(got, 1, 2) == 1 << 60 && artery.core.Columns.int_at(got, 1, 0) == -1
+    assert artery.core.Columns.float_at(got, 2, 2) == -2.0
+    assert artery.core.Columns.bytes_at(got, 3, 2) == b"you"[..]
+    let .Vector { values, .. } = got.columns[4].data else { fail artery.core.Error.Poisoned }
+    assert values == [1.0, 2.0, 0.0, 0.0, 5.0, 6.0]
+    assert read_arrow(schema_stream(sent.schema)?)?.schema == sent.schema
+}
+
+test "bad Arrow bytes are refused, never trapped on" {
+    let good = batch_stream(every_type())?
+    for cut in 0..good.len() {
+        // A stream may end after a whole message, so some prefixes are good.
+        let _ = try read_arrow(good.view_of()[0..cut])
+    }
+    for at in 0..good.len() {
+        let bad = good.view_of().to_vec()
+        bad[at] ^= 0x55
+        if (try read_arrow(bad)) is .Ok(b) { let _ = try b.validate() }
+    }
+}
+
+test "query options are read, and misspelt ones refused" {
+    let q = read_query(std.bytes.of_str(r#"{"vector": [1, 2.5], "text": "a \"b\"", "limit": 3, "metric": "dot", "select": [], "ef": null, "fusion": {"linear": {"weight": 0.25}}}"#), .None)?
+    assert q.vector == .Some([1.0, 2.5]) && q.text == .Some("a \"b\"") && q.limit == 3 && q.ef == 64
+    assert q.metric == .Some(.Dot) && q.select == .Some([]) && q.fusion == .Linear { weight: 0.25 }
+    assert read_query([], .Some([1.0]))?.vector == .Some([1.0])
+    let wrong: [str; 6] = ["{\"limt\": 3}", "{\"limit\": -1}", "{\"limit\": 5000000000}", "[1]", "{\"metric\": \"l1\"}", "{\"fusion\": {}}"]
+    for w in wrong { assert (try read_query(std.bytes.of_str(w), .None)) is .Err(.Invalid { .. }) }
+}

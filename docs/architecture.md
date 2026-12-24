@@ -25,6 +25,7 @@
 | `artery.filter` | `where` parser and evaluator | none |
 | `artery.fusion` | RRF and weighted fusion | none |
 | `artery.storage` | Log, manifest, segment files, mapping, locks, recovery | `std.sys.Fs` |
+| `artery.webfs` | `std.sys.Fs` for WebAssembly, answered by JavaScript | JavaScript imports |
 | `artery.engine` | Joins all of the above | through storage |
 | `artery.capi` | Exported C functions | through engine |
 
@@ -57,12 +58,27 @@ Indexes see `u32` document numbers inside one segment. Only the engine and fusio
 
 ## A write, and a search
 
-`Table.add` validates the batch, logs it, then keeps it in memory. `Table.optimize` turns logged rows
-into one immutable segment with its indexes and publishes it, which atomically replaces the manifest
-and trims the log. Deletes are a bitmap per segment.
+`Table.add` validates the batch, logs it, then keeps it in memory, where searches scan it.
+`Table.optimize` turns the logged rows into one immutable segment with its indexes and publishes it,
+which atomically replaces the manifest and trims the log. It folds in segments up to twice the size
+of what it has gathered so far, so sizes grow geometrically and there are only ever a few, and any
+segment that is a fifth deleted. Deletes are a bitmap per segment; row ids change when a segment is
+rewritten.
+
+A segment holds every column, a value index for each scalar column, a text index for each string
+column, and for each vector column its rows plus, from 1,024 rows up, a graph. A vector column's
+encoding and metric come from the newest segment's vector header, which is how `Table.create_index`
+changes them: it rewrites the whole table.
 
 `Table.search` runs the filter to a `DocBits` for each segment and removes deleted rows. In a segment
-`artery.filter.eval_indexed` reads the `ColumnIndex` sections that `build_index` made at `optimize`; rows
-not yet in one are scanned with `eval`. It then
-searches the graph, which scans instead when few rows are left, runs BM25 with table-wide statistics, scans rows
-not yet in a segment, and merges by `RowId`.
+`artery.filter.eval_indexed` reads the `ColumnIndex` sections that `build_index` made at `optimize`;
+rows not yet in one are scanned with `eval`. It then searches the graph, which scans instead when few
+rows are left, runs BM25 with table-wide statistics, scans rows not yet in a segment, and merges by
+`RowId`. A query for another metric than the graph was built for is answered by scanning. A hybrid
+query takes the best `max(limit, ef)` of each side into fusion.
+
+## The C library
+
+`artery.capi` keeps open databases, tables and results in `std.hot`, whose handles are checked, so a
+stale or mistyped one is an error rather than a crash. Every call that uses files goes through `run`,
+and its export chooses the file system. `shim.c` holds the last error of each thread.

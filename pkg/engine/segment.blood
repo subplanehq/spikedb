@@ -1,0 +1,152 @@
+namespace artery.engine
+
+/// Segments smaller than this get no graph: scanning them is as fast.
+priv const GRAPH_MIN_DOCS: u32 = 1024
+
+/// The `Vectors` a segment stores for column `field`.
+priv fn open_vectors(m: artery.storage.Mapped, field: u32) -> artery.vector.Vectors from { m } fails { artery.core.Error } {
+    let file = m.bytes()
+    let rows = m.head.bytes(file, .Vectors, field)?
+    let side = m.head.bytes(file, .VectorSide, field)?
+    artery.vector.Vectors.open(rows, side, m.head.docs)?
+}
+
+@derive(Copy)
+priv struct SegmentSize { docs: u32, live: u32 }
+
+/// Which segments to fold into the one `optimize` is about to write for `fresh` new rows.
+///
+/// A segment joins when it is at most twice what has been gathered so far, smallest first. Segment
+/// sizes then grow geometrically, so there are only ever a few to search and each row is rewritten
+/// a logarithmic number of times. One that is a fifth deleted is always rewritten, since searches
+/// still walk through its deleted rows.
+priv fn choose_merge(fresh: u64, sizes: [SegmentSize]) -> Vec<u64> {
+    let order = [i for i in 0..sizes.len()]
+    order.sort_by { a, b => sizes[a].live.cmp(sizes[b].live) }
+    let gathered = fresh
+    let out: Vec<u64> = []
+    for i in order {
+        let live = sizes[i].live.to_u64()
+        let worn = (sizes[i].docs - sizes[i].live).to_u64() * 5 >= sizes[i].docs.to_u64()
+        let small = live <= gathered * 2
+        if (worn || small) && gathered + live < std.u32.MAX.to_u64() {
+            out.push(i)
+            gathered += live
+        }
+    }
+    out.sort()
+    out
+}
+
+/// The set documents of `0..docs`, less those not in `live`.
+priv fn live_docs(live: Option<artery.core.DocBits>, docs: u32) -> Vec<u32> {
+    match live {
+        .Some(bits) => docs_of(bits)
+        .None => [d for d in 0..docs]
+    }
+}
+
+priv fn docs_of(bits: artery.core.DocBits) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(artery.core.DocBits.count(bits).to_u64())
+    let words = bits.words()
+    for i in 0..words.len() {
+        let w = words[i]
+        while w != 0 {
+            out.push((i * 64).to_u32() + w.trailing_zeros().to_u32())
+            w &= w - 1
+        }
+    }
+    out
+}
+
+/// A vector column on its way into a segment.
+priv struct VectorColumn { field: u32, encoding: artery.core.Encoding, data: artery.vector.Encoded }
+
+/// The file for one segment holding the live rows of the segments at positions `merge`, then the
+/// live logged rows. `.None` when there are none.
+priv fn build_segment(t: Table, merge: [u64], schema: artery.core.Schema) -> Option<std.bytes.Bytes> fails { artery.core.Error } {
+    let segments = t.store.segments()
+    let rows = new_rows(schema.clone())
+    let vectors: Vec<VectorColumn> = []
+    for f in 0..schema.fields.len() {
+        if schema.fields[f].kind is .Vector { dim, encoding, metric } {
+            vectors.push(VectorColumn { field: f.to_u32(), encoding, data: artery.vector.Encoded.new(dim, encoding, metric)? })
+        }
+    }
+    for i in merge {
+        let docs = live_docs(t.live[i], segments[i].head.docs)
+        let columns = segments[i].columns()?
+        for f in 0..schema.fields.len() {
+            push_column(mut rows, f, columns, f.to_u32(), docs)?
+        }
+        for v in 0..vectors.len() {
+            push_stored(mut vectors[v], open_vectors(segments[i], vectors[v].field)?, docs)?
+        }
+        rows.len += docs.len().to_u32()
+    }
+    let docs = docs_of(live_fresh(t))
+    for f in 0..schema.fields.len() {
+        push_column(mut rows, f, t.fresh, f.to_u32(), docs)?
+    }
+    for v in 0..vectors.len() {
+        let f = vectors[v].field.to_u64()
+        for doc in docs { vectors[v].data.push(vector_at(t.fresh, f, doc))? }
+    }
+    rows.len += docs.len().to_u32()
+    if rows.len == 0 { return .None }
+    .Some(encode_rows(move rows, t.store.schema(), move vectors)?)
+}
+
+/// Appends stored vectors. Those already in the right encoding are copied as they are, so merging
+/// never loses precision.
+priv fn push_stored(mut to: VectorColumn, from: artery.vector.Vectors, docs: [u32]) fails { artery.core.Error } {
+    if from.header.encoding == to.encoding {
+        for doc in docs { to.data.push_row(from, doc)? }
+        return
+    }
+    let values: Vec<f32> = []
+    for doc in docs {
+        values.clear()
+        from.decode(doc, mut values)
+        to.data.push(values)?
+    }
+}
+
+/// The segment records `stored`, the schema the table was created with, whatever the vectors are now
+/// encoded as: their own headers say that.
+priv fn encode_rows(move rows: Rows, stored: artery.core.Schema, move vectors: Vec<VectorColumn>) -> std.bytes.Bytes fails { artery.core.Error } {
+    let docs = rows.len
+    let batch = into_batch(move rows)
+    batch.schema = stored.clone()
+    // Storage writes no vectors but checks that the batch has them, so it gets zeros.
+    for f in 0..batch.columns.len() {
+        if stored.fields[f].kind is .Vector { dim, .. } {
+            batch.columns[f].data = .Vector { dim, values: Vec.filled(docs.to_u64() * dim.to_u64(), 0.0f32) }
+        }
+    }
+    let parts = artery.storage.encode_columns(batch)?
+    for f in 0..batch.columns.len() {
+        if stored.fields[f].kind is .Vector { dim, .. } { batch.columns[f].data = .Vector { dim, values: [] } }
+    }
+    for f in 0..batch.schema.fields.len() {
+        let kind = batch.schema.fields[f].kind
+        if kind is .Vector { .. } { continue }
+        parts.push(artery.format.Part { kind: .ColumnIndex, field: f.to_u32(), bytes: artery.filter.build_index(batch, f.to_u32(), kind)? })
+        if kind is .Str {
+            let artery.text.Encoded { terms, postings, norms } = artery.text.build(batch, f.to_u32())?
+            parts.push(artery.format.Part { kind: .TextTerms, field: f.to_u32(), bytes: terms })
+            parts.push(artery.format.Part { kind: .TextPostings, field: f.to_u32(), bytes: postings })
+            parts.push(artery.format.Part { kind: .TextNorms, field: f.to_u32(), bytes: norms })
+        }
+    }
+    for column in move vectors {
+        let VectorColumn { field, data, .. } = move column
+        if docs >= GRAPH_MIN_DOCS {
+            let graph = artery.graph.build(artery.vector.Vectors.open(data.rows, data.side, docs)?, artery.graph.BuildOptions {})?
+            parts.push(artery.format.Part { kind: .Graph, field, bytes: graph })
+        }
+        parts.push(artery.format.Part { kind: .Vectors, field, bytes: move data.rows })
+        parts.push(artery.format.Part { kind: .VectorSide, field, bytes: move data.side })
+    }
+    artery.format.encode_segment(docs, parts)
+}

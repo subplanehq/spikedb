@@ -1,0 +1,136 @@
+/// The manifest: which files make up the table. Publishing writes a new one and then points
+/// `CURRENT` at it, and that rename is the only moment anything changes.
+namespace artery.storage
+
+priv const MANIFEST_MAGIC: [u8; 8] = b"ARTERYM\0"
+priv const MANIFEST_VERSION: u32 = 1
+priv const MANIFEST_HEADER: u64 = 72
+
+/// One live segment. `head` is the checksum in the segment's own header, so a manifest cannot be
+/// paired with another file of the same name.
+priv struct Entry { id: u32, docs: u32, file_len: u64, head: u64, deleted: Option<artery.core.DocBits> }
+
+priv struct Manifest {
+    number: u64
+    log: u64
+    /// The last operation whose effect is in the segments: the log starts after it.
+    published: u64
+    next_segment: u32
+    schema: artery.core.Schema
+    segments: Vec<Entry>
+}
+
+priv fn encode_manifest(m: Manifest) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(MANIFEST_MAGIC)
+    out.push_u32_le(MANIFEST_VERSION)
+    out.push_u32_le(0)
+    out.push_u64_le(0)
+    out.push_u64_le(0)
+    out.push_u64_le(m.number)
+    out.push_u64_le(m.log)
+    out.push_u64_le(m.published)
+    out.push_u32_le(m.next_segment)
+    out.push_u32_le(m.segments.len().to_u32())
+    let schema = encode_schema(m.schema)
+    out.push_u64_le(schema.len())
+    out.push_bytes(schema)
+    for s in m.segments {
+        out.push_u32_le(s.id)
+        out.push_u32_le(s.docs)
+        out.push_u64_le(s.file_len)
+        out.push_u64_le(s.head)
+        match s.deleted {
+            .Some(bits) => {
+                out.push_u32_le(1)
+                push_bits(mut out, bits)
+            }
+            .None => out.push_u32_le(0)
+        }
+    }
+    let len = out.len()
+    out.put_u64_le(16, len)
+    let sum = manifest_checksum(out)
+    out.put_u64_le(24, sum)
+    out
+}
+
+priv fn manifest_checksum(bytes: [u8]) -> u64 {
+    let h = std.hash.Xxh64.new(0)
+    h.update(bytes[0..24])
+    h.update(bytes[32..])
+    h.finish()
+}
+
+priv fn decode_manifest(bytes: [u8]) -> Manifest fails { artery.core.Error } {
+    if bytes.len() < MANIFEST_HEADER || bytes[0..8] != MANIFEST_MAGIC[..] { fail corrupt("not an ArteryDB manifest") }
+    let version = std.bytes.load_u32_le(bytes, 8)
+    if version != MANIFEST_VERSION { fail .Version { found: version, supported: MANIFEST_VERSION } }
+    if std.bytes.load_u64_le(bytes, 16) != bytes.len() { fail .Corrupt { what: "manifest length", at: 16 } }
+    if manifest_checksum(bytes) != std.bytes.load_u64_le(bytes, 24) { fail .Corrupt { what: "manifest checksum", at: 24 } }
+    let r = std.bytes.Reader.new(bytes[32..])
+    let number = need_u64(mut r, "manifest")?
+    let log = need_u64(mut r, "manifest")?
+    let published = need_u64(mut r, "manifest")?
+    let next_segment = need_u32(mut r, "manifest")?
+    let count = need_u32(mut r, "manifest")?
+    let schema_len = need_u64(mut r, "manifest")?
+    let schema = decode_schema(need_bytes(mut r, schema_len, "manifest")?)?
+    let segments: Vec<Entry> = []
+    for _ in 0..count {
+        let id = need_u32(mut r, "manifest")?
+        let docs = need_u32(mut r, "manifest")?
+        let file_len = need_u64(mut r, "manifest")?
+        let head = need_u64(mut r, "manifest")?
+        let deleted: Option<artery.core.DocBits> = if need_u32(mut r, "manifest")? == 0 { .None } else {
+            .Some(read_bits(need_bytes(mut r, bits_len(docs), "manifest")?, docs)?)
+        }
+        if id >= next_segment { fail corrupt("manifest names segment $id before it was given out") }
+        segments.push(Entry { id, docs, file_len, head, deleted })
+    }
+    if !r.is_empty() { fail corrupt("manifest has bytes after its end") }
+    Manifest { number, log, published, next_segment, schema, segments }
+}
+
+priv fn current_path(dir: str) -> str { "$dir/CURRENT" }
+priv fn lock_path(dir: str) -> str { "$dir/LOCK" }
+priv fn manifest_path(dir: str, number: u64) -> str { "$dir/MANIFEST-$number" }
+priv fn log_path(dir: str, number: u64) -> str { "$dir/wal-$number.log" }
+priv fn segment_path(dir: str, id: u32) -> str { "$dir/seg-$id.art" }
+
+/// The manifest `CURRENT` names.
+priv fn read_manifest(dir: str) -> Manifest needs { std.sys.Fs } fails { artery.core.Error } {
+    let current = read_file(current_path(dir))?
+    let text = current.to_str() ?? ""
+    let number = if text.starts_with("MANIFEST-") { std.text.parse_u64(text["MANIFEST-".len()..]) ?? 0 } else { 0 }
+    // Written back, the number must give the same bytes: no other spelling is accepted.
+    if number == 0 || text != "MANIFEST-$number" { fail corrupt("CURRENT does not name a manifest") }
+    let m = decode_manifest(read_file(manifest_path(dir, number))?)?
+    if m.number != number { fail corrupt("manifest $number calls itself ${m.number}") }
+    m
+}
+
+/// The names of the files a manifest needs, itself included.
+priv fn live_files(m: Manifest) -> Vec<str> {
+    let names: Vec<str> = ["MANIFEST-${m.number}", "wal-${m.log}.log"]
+    for s in m.segments { names.push("seg-${s.id}.art") }
+    names
+}
+
+/// Removes files of ours that are not in `live`: what a crash or a failed publish left behind.
+///
+/// Those files also mean the last publish may have stopped between renaming `CURRENT` and flushing
+/// that name. Writes made on top would vanish with the name in a power loss, so it is flushed first.
+/// Creating a table leaves no such trace, which is why `is_new` flushes regardless.
+priv fn sweep(dir: str, live: Vec<str>, is_new: bool) needs { std.sys.Fs } fails { artery.core.Error } {
+    let entries = try { std.sys.Fs.list(dir)? } catch { e => fail io_error(e, dir) }
+    let stale = [e.name.clone() for e in entries if is_table_file(e.name) && !live.contains(e.name)]
+    if is_new || !stale.is_empty() { sync_dir(dir)? }
+    for name in stale { discard_file("$dir/$name") }
+}
+
+priv fn is_table_file(name: str) -> bool {
+    name.starts_with("MANIFEST-") || name.starts_with(".CURRENT.")
+        || (name.starts_with("wal-") && name.ends_with(".log"))
+        || (name.starts_with("seg-") && name.ends_with(".art"))
+}

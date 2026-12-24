@@ -1,0 +1,192 @@
+namespace artery.engine
+
+/// One column of [[Rows]]. Only the vectors its type uses are filled.
+priv struct RowColumn {
+    bools: Vec<bool> = []
+    ints: Vec<i64> = []
+    floats: Vec<f64> = []
+    ends: Vec<u32> = []
+    bytes: Vec<u8> = []
+    values: Vec<f32> = []
+    /// A bit per row, set where the value is missing. Rows past the end of it are present.
+    missing: Vec<u64> = []
+}
+
+/// Rows that can still grow: the ones logged since the last segment, and the ones being gathered
+/// into a new segment or a result. Laid out as [[artery.core.Batch]] is.
+priv struct Rows { schema: artery.core.Schema, len: u32, columns: Vec<RowColumn> }
+
+priv fn new_rows(move schema: artery.core.Schema) -> Rows {
+    let columns = [RowColumn {} for _ in schema.fields]
+    Rows { schema, len: 0, columns }
+}
+
+priv fn set_missing(mut c: RowColumn, row: u32) {
+    let word = (row / 64).to_u64()
+    for _ in c.missing.len()..word + 1 { c.missing.push(0) }
+    c.missing[word] |= 1u64 << (row % 64)
+}
+
+priv fn is_missing(c: RowColumn, row: u32) -> bool {
+    let word = (row / 64).to_u64()
+    word < c.missing.len() && (c.missing[word] >> (row % 64)) & 1 == 1
+}
+
+/// Fails before changing anything if the rows would not fit in 32-bit row numbers and offsets.
+priv fn check_room(r: Rows, b: artery.core.Batch) fails { artery.core.Error } {
+    let limit = std.u32.MAX.to_u64() - 1
+    if r.len.to_u64() + b.rows.to_u64() > limit { fail too_big() }
+    for i in 0..b.columns.len() {
+        if b.columns[i].data is .Str { bytes, .. } {
+            if r.columns[i].bytes.len() + bytes.len() > limit { fail too_big() }
+        }
+    }
+}
+
+priv fn too_big() -> artery.core.Error {
+    .Invalid { what: "more than 4 billion rows or 4 GB of text in one column between calls to optimize" }
+}
+
+/// Appends a validated batch of the same schema that [[check_room]] accepted.
+priv fn push_batch(mut r: Rows, b: artery.core.Batch) {
+    for i in 0..b.columns.len() {
+        match b.columns[i].data {
+            .Bool(v) => r.columns[i].bools.append_copy(v)
+            .I64(v) => r.columns[i].ints.append_copy(v)
+            .F64(v) => r.columns[i].floats.append_copy(v)
+            .Str { ends, bytes } => {
+                let base = r.columns[i].bytes.len().to_u32()
+                r.columns[i].ends.reserve(ends.len())
+                for end in ends { r.columns[i].ends.push(base + end) }
+                r.columns[i].bytes.append_copy(bytes)
+            }
+            .Vector { values, .. } => r.columns[i].values.append_copy(values)
+        }
+        if b.columns[i].valid is .Some(valid) {
+            for row in 0..b.rows {
+                if !artery.core.DocBits.contains(valid, row) { set_missing(mut r.columns[i], r.len + row) }
+            }
+        }
+    }
+    r.len += b.rows
+}
+
+/// Appends one stored column's values for `docs` to column `to`. Vector columns only get their
+/// nulls here: their values come from [[push_vector]].
+priv fn push_column<C: artery.core.Columns>(mut r: Rows, to: u64, from: C, field: u32, docs: [u32]) fails { artery.core.Error } {
+    let kind = r.schema.fields[to].kind
+    for i in 0..docs.len() {
+        if from.is_null(field, docs[i]) { set_missing(mut r.columns[to], r.len + i.to_u32()) }
+    }
+    match kind {
+        .Bool => for doc in docs { r.columns[to].bools.push(from.bool_at(field, doc)) }
+        .I64 => for doc in docs { r.columns[to].ints.push(from.int_at(field, doc)) }
+        .F64 => for doc in docs { r.columns[to].floats.push(from.float_at(field, doc)) }
+        .Str => for doc in docs {
+            if !from.is_null(field, doc) { r.columns[to].bytes.push_bytes(from.bytes_at(field, doc)) }
+            if r.columns[to].bytes.len() >= std.u32.MAX.to_u64() { fail too_big() }
+            r.columns[to].ends.push(r.columns[to].bytes.len().to_u32())
+        }
+        .Vector { .. } => ()
+    }
+}
+
+/// Row `row` of vector column `field`. Unspecified for a null.
+priv fn vector_at(r: Rows, field: u64, row: u32) -> [f32] {
+    let n = r.columns[field].values.len() / r.len.to_u64()
+    let at = row.to_u64() * n
+    r.columns[field].values.view_of()[at..at + n]
+}
+
+priv fn into_batch(move r: Rows) -> artery.core.Batch {
+    let Rows { schema, len, columns } = move r
+    let out: Vec<artery.core.Column> = []
+    let i: u64 = 0
+    for c in move columns {
+        let RowColumn { bools, ints, floats, ends, bytes, values, missing } = move c
+        let data: artery.core.ColumnData = match schema.fields[i].kind {
+            .Bool => .Bool(move bools)
+            .I64 => .I64(move ints)
+            .F64 => .F64(move floats)
+            .Str => .Str { ends: move ends, bytes: move bytes }
+            .Vector { dim, .. } => .Vector { dim, values: move values }
+        }
+        let valid: Option<artery.core.DocBits> = .None
+        if !missing.is_empty() {
+            let bits = artery.core.DocBits.all(len)
+            for row in 0..len {
+                let word = (row / 64).to_u64()
+                if word >= missing.len() { break }
+                if (missing[word] >> (row % 64)) & 1 == 1 { bits.remove(row) }
+            }
+            valid = .Some(move bits)
+        }
+        out.push(artery.core.Column { data: move data, valid: move valid })
+        i += 1
+    }
+    artery.core.Batch { schema, rows: len, columns: out }
+}
+
+impl artery.core.Columns for Rows {
+    fn len(s: Self) -> u32 { s.len }
+    fn is_null(s: Self, field: u32, doc: u32) -> bool { is_missing(s.columns[field.to_u64()], doc) }
+    fn bool_at(s: Self, field: u32, doc: u32) -> bool { s.columns[field.to_u64()].bools[doc.to_u64()] }
+    fn int_at(s: Self, field: u32, doc: u32) -> i64 { s.columns[field.to_u64()].ints[doc.to_u64()] }
+    fn float_at(s: Self, field: u32, doc: u32) -> f64 { s.columns[field.to_u64()].floats[doc.to_u64()] }
+    fn bytes_at(s: Self, field: u32, doc: u32) -> [u8] {
+        let c = s.columns[field.to_u64()]
+        let i = doc.to_u64()
+        let start = if i == 0 { 0 } else { c.ends[i - 1].to_u64() }
+        c.bytes.view_of()[start..c.ends[i].to_u64()]
+    }
+}
+
+/// Rearranges a batch into exactly `schema`: columns are matched by name, a missing nullable column
+/// is filled with nulls, and whole numbers are accepted where the table holds fractions.
+priv fn conform(move rows: artery.core.Batch, schema: artery.core.Schema) -> artery.core.Batch fails { artery.core.Error } {
+    rows.validate()?
+    let artery.core.Batch { schema: from, rows: n, columns } = move rows
+    for field in from.fields {
+        if schema.index_of(field.name) is .None { fail .Invalid { what: "the table has no column '${field.name}'" } }
+    }
+    let given: Vec<Option<artery.core.Column>> = []
+    for c in move columns { given.push(.Some(move c)) }
+    let out: Vec<artery.core.Column> = []
+    for field in schema.fields {
+        let found: Option<artery.core.Column> = match from.index_of(field.name) {
+            .Some(i) => std.mem.replace(mut given[i.to_u64()], .None)
+            .None => .None
+        }
+        match move found {
+            .Some(c) => out.push(widen(move c, field.kind))
+            .None => {
+                if !field.nullable { fail .Invalid { what: "no value for column '${field.name}'" } }
+                out.push(null_column(field.kind, n))
+            }
+        }
+    }
+    let done = artery.core.Batch { schema: schema.clone(), rows: n, columns: out }
+    done.validate()?
+    done
+}
+
+priv fn widen(move c: artery.core.Column, kind: artery.core.ColumnType) -> artery.core.Column {
+    let artery.core.Column { data, valid } = move c
+    if kind is .F64 && data is .I64(ints) {
+        let floats = [x.to_f64() for x in ints]
+        return artery.core.Column { data: .F64(move floats), valid: move valid }
+    }
+    artery.core.Column { data: move data, valid: move valid }
+}
+
+priv fn null_column(kind: artery.core.ColumnType, rows: u32) -> artery.core.Column {
+    let n = rows.to_u64()
+    let data: artery.core.ColumnData = match kind {
+        .Bool => .Bool(Vec.filled(n, false))
+        .I64 => .I64(Vec.filled(n, 0))
+        .F64 => .F64(Vec.filled(n, 0.0))
+        .Str => .Str { ends: Vec.filled(n, 0), bytes: [] }
+        .Vector { dim, .. } => .Vector { dim, values: Vec.filled(n * dim.to_u64(), 0.0) }
+    }
+    artery.core.Column { data: move data, valid: .Some(artery.core.DocBits.none(rows)) }
+}

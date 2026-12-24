@@ -20,6 +20,9 @@ pub enum Op {
     Delete(Vec<artery.core.RowId>)
 }
 
+/// The segment id that row ids of logged rows may use: no segment ever has it.
+pub const LOG_SEGMENT: u32 = 0xffff_ffff
+
 /// A published segment, mapped. `bytes()` lives as long as the table is open.
 pub linear struct Mapped {
     pub id: u32
@@ -31,62 +34,473 @@ pub linear struct Mapped {
 
 pub fn Mapped.bytes(m: Mapped) -> [u8] { m.map.view_of() }
 
+/// The segment's scalar columns, read in place.
+pub fn Mapped.columns(m: Mapped) -> SegmentColumns fails { artery.core.Error } {
+    SegmentColumns.open(m.head, m.map.view_of())?
+}
+
 /// An open table directory. Linear, so forgetting to `close` it does not compile. One writer at a
-/// time, held by a file lock; readers see the last published manifest.
+/// time, held by a file lock; a read-only table takes no lock and keeps showing the state that was
+/// published, and the operations that were logged, when it was opened.
 pub linear struct Table {
     priv dir: str
+    priv options: Options
     priv schema: artery.core.Schema
     priv segments: Vec<Mapped>
+    /// Number of the live manifest, and of its log.
+    priv manifest: u64
+    priv log_number: u64
+    priv published: u64
+    priv next_segment: u32
+    priv log: std.os.Fd
+    /// Where the next frame goes, and its sequence.
+    priv log_end: u64
     priv next_seq: u64
+    /// The last operation known to be on stable storage.
+    priv durable: u64
+    priv poisoned: bool
+    /// `.None` when read-only.
+    priv lock: Option<std.os.Fd>
 }
 
 /// Creates the directory with an empty manifest. Fails `Exists` if there is a table already.
-pub fn Table.create(_dir: str, _schema: artery.core.Schema, _options: Options) -> Table needs { std.sys.Fs } fails { artery.core.Error } {
-    fail .Unsupported { what: "storage" }
+pub fn Table.create(dir: str, schema: artery.core.Schema, options: Options) -> Table needs { std.sys.Fs } fails { artery.core.Error } {
+    if options.read_only { fail .Invalid { what: "a new table cannot be read-only" } }
+    check_schema(schema)?
+    if exists(current_path(dir))? { fail .Exists { what: "table $dir" } }
+    make_dirs(dir)?
+    {
+        let lock = take_lock(dir)?
+        defer std.sys.Fs.close_quiet(move lock)
+        if exists(current_path(dir))? { fail .Exists { what: "table $dir" } }
+        // Without `CURRENT` this is no table yet, only what an interrupted create or drop left.
+        sweep(dir, [], true)?
+        write_new(log_path(dir, 1), log_header(0, 0))?
+        let m = Manifest { number: 1, log: 1, published: 0, next_segment: 0, schema: schema.clone(), segments: [] }
+        write_new(manifest_path(dir, 1), encode_manifest(m))?
+        sync_dir(dir)?
+        replace_file(current_path(dir), "MANIFEST-1")?
+    }
+    Table.open(dir, options)?
 }
 
 /// Opens the last published state. Operations logged after it are not applied here: `replay` hands
-/// them over.
-pub fn Table.open(_dir: str, _options: Options) -> Table needs { std.sys.Fs } fails { artery.core.Error } {
-    fail .Unsupported { what: "storage" }
+/// them over. A writer also finishes recovery: it cuts off an unfinished write and removes files a
+/// crash left behind.
+pub fn Table.open(dir: str, options: Options) -> Table needs { std.sys.Fs } fails { artery.core.Error } {
+    if !exists(current_path(dir))? { fail .NotFound { what: "table $dir" } }
+    if options.read_only { return open_reader(dir, options)? }
+    open_files(dir, options, .Some(take_lock(dir)?))?
+}
+
+/// Opens every file the live manifest names. A writer, which passes the lock it took, also repairs
+/// the log's end.
+priv fn open_files(dir: str, options: Options, move lock: Option<std.os.Fd>) -> Table needs { std.sys.Fs } fails { artery.core.Error } {
+    errdefer close_some(move lock)
+    let m = read_manifest(dir)?
+    let segments = map_segments(dir, m)?
+    errdefer { let _ = unmap_all(move segments) }
+    let log = open_file(log_path(dir, m.log), if options.read_only { .Read } else { .ReadWrite })?
+    errdefer std.sys.Fs.close_quiet(move log)
+    let scan = recover_log(log, m, log_path(dir, m.log), options.read_only)?
+    if !options.read_only { sweep(dir, live_files(m), m.number == 1)? }
+    Table {
+        dir: dir.clone()
+        options
+        segments
+        manifest: m.number
+        log_number: m.log
+        published: m.published
+        next_segment: m.next_segment
+        log
+        log_end: scan.end
+        next_seq: scan.last + 1
+        durable: scan.last
+        poisoned: false
+        lock
+        schema: m.schema.clone()
+    }
+}
+
+priv fn close_some(move held: Option<std.os.Fd>) needs { std.sys.Fs } {
+    if move held is .Some(fd) { std.sys.Fs.close_quiet(move fd) }
+}
+
+/// How often a reader starts over because a writer published, and removed old files, meanwhile.
+priv const READER_TRIES: u32 = 100
+
+priv fn open_reader(dir: str, options: Options) -> Table needs { std.sys.Fs } fails { artery.core.Error } {
+    for _ in 0..READER_TRIES {
+        let before = read_file(current_path(dir))?
+        let opened = try open_files(dir, options, .None)
+        match move opened {
+            .Ok(t) => return t
+            .Err(e) => {
+                let now = read_file(current_path(dir))?
+                if now.view_of() == before.view_of() { fail e }
+            }
+        }
+    }
+    fail .Io { path: dir.clone(), what: "republished faster than it can be opened" }
+}
+
+/// Finds the log's end. For a writer, an unfinished write is cut off for good and the rest is
+/// flushed: later frames will claim that what came before them is durable.
+priv fn recover_log(fd: std.os.Fd, m: Manifest, path: str, read_only: bool) -> LogScan needs { std.sys.Fs } fails { artery.core.Error } {
+    let bytes = std.bytes.Bytes.new()
+    try {
+        let size = std.sys.Fs.size(fd)?
+        // Read by position, so a file cut short meanwhile gives fewer bytes and not an error.
+        while bytes.len() < size {
+            let at = bytes.len()
+            if std.sys.Fs.read_at(fd, at, size - at, mut bytes)? == 0 { break }
+        }
+    } catch { e => fail io_error(e, path) }
+    let scan = scan_log(bytes)?
+    if scan.base != m.published { fail corrupt("log starts after operation ${scan.base}, expected ${m.published}") }
+    if !read_only {
+        if scan.end != bytes.len() { truncate_file(fd, scan.end, path)? }
+        // Even if nothing is left: a process that died may have cut the log without flushing that.
+        sync_file(fd, path)?
+    }
+    scan
+}
+
+priv fn map_segments(dir: str, m: Manifest) -> Vec<Mapped> needs { std.sys.Fs } fails { artery.core.Error } {
+    let out: Vec<Mapped> = Vec.new_linear()
+    errdefer { let _ = unmap_all(move out) }
+    for entry in m.segments { out.push_linear(map_segment(dir, entry)?) }
+    out
+}
+
+priv fn map_segment(dir: str, entry: Entry) -> Mapped needs { std.sys.Fs } fails { artery.core.Error } {
+    let map = map_file(segment_path(dir, entry.id))?
+    errdefer { let _ = unmap(move map) }
+    let head = check_segment(map.view_of(), entry)?
+    Mapped { id: entry.id, head, deleted: entry.deleted.clone(), map }
+}
+
+priv fn check_segment(file: [u8], entry: Entry) -> artery.format.Segment fails { artery.core.Error } {
+    let head = artery.format.Segment.open(file)?
+    if segment_checksum(file) != entry.head || head.docs != entry.docs || head.file_len != entry.file_len {
+        fail corrupt("segment ${entry.id} is not the file that was published")
+    }
+    head
+}
+
+/// The checksum in a segment's header. It covers the section table, and so every section's checksum.
+priv fn segment_checksum(file: [u8]) -> u64 { std.bytes.load_u64_le(file, 32) }
+
+priv fn unmap_all(move segments: Vec<Mapped>) -> bool {
+    let ok = true
+    segments.drain_with { move m =>
+        let Mapped { map, .. } = move m
+        if !unmap(move map) { ok = false }
+    }
+    ok
 }
 
 pub fn Table.schema(t: Table) -> view artery.core.Schema { t.schema }
 
-pub fn Table.segments(t: Table) -> [Mapped] { t.segments.view_of() }
+pub fn Table.segments(t: Table) -> [Mapped] { t.segments.view_linear() }
+
+/// The last logged operation, or 0 when there never was one.
+pub fn Table.last_seq(t: Table) -> u64 { t.next_seq - 1 }
+
+/// The last operation the segments include. Sequences have no gaps, so entry `i` of [[Table.replay]]
+/// is operation `published_seq() + 1 + i`.
+pub fn Table.published_seq(t: Table) -> u64 { t.published }
+
+/// The id the next published segment gets. Ids are never used again.
+pub fn Table.next_segment_id(t: Table) -> u32 { t.next_segment }
 
 /// Every operation logged since the last publish, oldest first. A torn last write is dropped;
 /// damage anywhere else fails `Corrupt`.
-pub fn Table.replay(_t: Table) -> Vec<Op> needs { std.sys.Fs } fails { artery.core.Error } {
-    fail .Unsupported { what: "storage" }
+pub fn Table.replay(t: Table) -> Vec<Op> needs { std.sys.Fs } fails { artery.core.Error } {
+    if t.poisoned { fail .Poisoned }
+    let ops: Vec<Op> = []
+    if t.log_end == LOG_HEADER { return ops }
+    let log = read_prefix(t.log, t.log_end, log_path(t.dir, t.log_number))?
+    let at = LOG_HEADER
+    while at < log.len() {
+        let f = logged_frame(log, at)?
+        ops.push(decode_op(log, f, t.schema)?)
+        at = f.next
+    }
+    ops
+}
+
+/// The frame at `at` in a part of the log that was already found whole.
+priv fn logged_frame(log: [u8], at: u64) -> artery.format.Frame fails { artery.core.Error } {
+    let .Frame(f) = artery.format.read_frame(log, at) else { fail .Corrupt { what: "damaged log record", at } }
+    if !is_whole(log, f) { fail .Corrupt { what: "damaged log record", at } }
+    f
+}
+
+priv fn Table.check_writable(t: Table) fails { artery.core.Error } {
+    if t.poisoned { fail .Poisoned }
+    if t.options.read_only { fail .Invalid { what: "the table is open read-only" } }
 }
 
 /// Logs one operation and returns its sequence number. If this fails, the operation will not
-/// reappear after a crash, or the table is `Poisoned`.
-pub fn Table.append(mut _t: Table, _op: Op) -> u64 needs { std.sys.Fs } fails { artery.core.Error } {
-    fail .Unsupported { what: "storage" }
+/// reappear after a crash, or the table is `Poisoned`. An inserted batch must have the table's schema.
+pub fn Table.append(mut t: Table, op: Op) -> u64 needs { std.sys.Fs } fails { artery.core.Error } {
+    t.check_writable()?
+    if op is .Insert(batch) {
+        if batch.schema != t.schema { fail .Invalid { what: "the batch does not have the table's schema" } }
+        batch.validate()?
+    }
+    let seq = t.next_seq
+    let frame = encode_op(seq, t.durable, op)?
+    let path = log_path(t.dir, t.log_number)
+    let commit = t.options.durability is .Commit
+    let written = try { write_file_at(t.log, t.log_end, frame, path)? }
+    if written is .Err(e) {
+        t.roll_back()?
+        fail e.clone()
+    }
+    if commit {
+        let synced = try { sync_file(t.log, path)? }
+        if synced is .Err(e) {
+            // The kernel may have dropped every unflushed page and will report success next time.
+            if t.durable + 1 != seq {
+                t.poisoned = true
+                fail .Poisoned
+            }
+            t.roll_back()?
+            fail e.clone()
+        }
+        t.durable = seq
+    }
+    t.log_end += frame.len()
+    t.next_seq = seq + 1
+    seq
+}
+
+/// Durably cuts off a frame that failed part way, so no crash can bring it back.
+priv fn Table.roll_back(mut t: Table) needs { std.sys.Fs } fails { artery.core.Error } {
+    let path = log_path(t.dir, t.log_number)
+    let cut = try {
+        truncate_file(t.log, t.log_end, path)?
+        sync_file(t.log, path)?
+    }
+    if cut is .Err(_) {
+        t.poisoned = true
+        fail .Poisoned
+    }
+    t.durable = t.next_seq - 1
+}
+
+/// Puts every logged operation on stable storage: what `Lazy` appends leave undone.
+pub fn Table.flush(mut t: Table) needs { std.sys.Fs } fails { artery.core.Error } {
+    t.check_writable()?
+    if t.durable + 1 == t.next_seq { return }
+    let synced = try { sync_file(t.log, log_path(t.dir, t.log_number))? }
+    if synced is .Err(_) {
+        t.poisoned = true
+        fail .Poisoned
+    }
+    t.durable = t.next_seq - 1
 }
 
 /// Atomically adds `add` (whole segment files) and drops the segments in `drop`, replaces the
 /// deleted-row bitmaps, and trims the log up to and including `through`. After a crash the table
 /// has all of this or none of it.
+///
+/// New segments get the next ids in order, starting at [[Table.next_segment_id]], so `deleted` may
+/// name them; they follow the kept ones in [[Table.segments]]. Segments `deleted` does not name keep
+/// their bitmaps. Everything logged is durable afterwards, trimmed or not. If this fails, the table is as it was, or it is `Poisoned`.
 pub fn Table.publish(
-    mut _t: Table,
-    _add: [std.bytes.Bytes],
-    _drop: [u32],
-    _deleted: [(u32, artery.core.DocBits)],
-    _through: u64,
+    mut t: Table,
+    add: [std.bytes.Bytes],
+    drop: [u32],
+    deleted: [(u32, artery.core.DocBits)],
+    through: u64,
 ) needs { std.sys.Fs } fails { artery.core.Error } {
-    fail .Unsupported { what: "storage" }
+    t.check_writable()?
+    let m = t.plan(add, drop, deleted, through)?
+    t.flush()?
+    let staged = try t.stage(m, add)
+    match move staged {
+        .Ok(staged) => {
+            let committed = try { replace_file(current_path(t.dir), "MANIFEST-${m.number}")? }
+            match committed {
+                .Ok(_) => t.adopt(m, move staged)
+                .Err(e) => {
+                    release(move staged)
+                    // Only if `CURRENT` still reads as before did nothing change.
+                    let current = try read_file(current_path(t.dir))
+                    let same = match current {
+                        .Ok(bytes) => bytes.view_of() == std.bytes.of_str("MANIFEST-${t.manifest}")
+                        .Err(_) => false
+                    }
+                    if !same {
+                        t.poisoned = true
+                        fail .Poisoned
+                    }
+                    t.discard_staged(m)
+                    fail e
+                }
+            }
+        }
+        .Err(e) => {
+            t.discard_staged(m)
+            fail e
+        }
+    }
 }
 
-/// Unmaps, unlocks and closes. Everything is released even if this fails.
-pub fn Table.close(move t: Table) needs { std.sys.Fs } fails { artery.core.Error } {
-    let Table { dir, segments, .. } = move t
-    let failed = false
-    segments.drain_with { move m =>
-        let Mapped { map, .. } = move m
-        try { std.ReadMap.close(move map)? } catch { std.os.Errno { .. } => failed = true }
+/// Checks a publish and works out the manifest it leads to.
+priv fn Table.plan(
+    t: Table, add: [std.bytes.Bytes], drop: [u32], deleted: [(u32, artery.core.DocBits)], through: u64,
+) -> Manifest fails { artery.core.Error } {
+    if through < t.published || through >= t.next_seq {
+        fail .Invalid { what: "cannot publish through $through: the log holds ${t.published + 1} to ${t.next_seq - 1}" }
     }
-    if failed { fail .Io { path: dir, what: "unmap" } }
+    if add.len() > (LOG_SEGMENT - t.next_segment).to_u64() { fail .Invalid { what: "out of segment ids" } }
+    let segments: Vec<Entry> = []
+    let live = t.segments()
+    for id in drop {
+        if !(live.any { s => s.id == id }) { fail .NotFound { what: "segment $id" } }
+    }
+    for s in live {
+        if !(drop.any { id => id == s.id }) {
+            segments.push(Entry {
+                id: s.id
+                docs: s.head.docs
+                file_len: s.head.file_len
+                head: segment_checksum(s.bytes())
+                deleted: s.deleted.clone()
+            })
+        }
+    }
+    let next = t.next_segment
+    for file in add {
+        let head = try { artery.format.Segment.open(file)? } catch { e => fail .Invalid { what: "not a segment: $e" } }
+        let schema = try { decode_schema(head.bytes(file, .Schema, 0)?)? } catch { e => fail .Invalid { what: "segment schema: $e" } }
+        if schema != t.schema { fail .Invalid { what: "the segment does not have the table's schema" } }
+        segments.push(Entry { id: next, docs: head.docs, file_len: head.file_len, head: segment_checksum(file), deleted: .None })
+        next += 1
+    }
+    for entry in deleted {
+        let .Some(i) = segments.find_index { s => s.id == entry.0 } else { fail .NotFound { what: "segment ${entry.0}" } }
+        if entry.1.len() != segments[i].docs {
+            fail .Invalid { what: "segment ${entry.0} has ${segments[i].docs} rows, its bitmap ${entry.1.len()}" }
+        }
+        segments[i].deleted = if entry.1.count() == 0 { .None } else { .Some(entry.1.clone()) }
+    }
+    Manifest {
+        number: t.manifest + 1
+        log: if through == t.published { t.log_number } else { t.log_number + 1 }
+        published: through
+        next_segment: next
+        schema: t.schema.clone()
+        segments
+    }
+}
+
+/// Files a publish has written, flushed and opened, before anything refers to them.
+priv linear struct Staged { segments: Vec<Mapped>, log: Option<std.os.Fd>, log_end: u64 }
+
+priv fn release(move s: Staged) needs { std.sys.Fs } {
+    let Staged { segments, log, .. } = move s
+    let _ = unmap_all(move segments)
+    close_some(move log)
+}
+
+priv fn Table.stage(t: Table, m: Manifest, add: [std.bytes.Bytes]) -> Staged needs { std.sys.Fs } fails { artery.core.Error } {
+    let segments: Vec<Mapped> = Vec.new_linear()
+    errdefer { let _ = unmap_all(move segments) }
+    let first = m.segments.len() - add.len()
+    for i in 0..add.len() {
+        let entry = m.segments[first + i]
+        write_new(segment_path(t.dir, entry.id), add[i])?
+        segments.push_linear(map_segment(t.dir, entry)?)
+    }
+    write_new(manifest_path(t.dir, m.number), encode_manifest(m))?
+    let path = log_path(t.dir, m.log)
+    let log_end = t.log_end
+    if m.log != t.log_number {
+        let log = t.trimmed_log(m.published)?
+        write_new(path, log)?
+        log_end = log.len()
+    }
+    // The names must be durable before `CURRENT` can lead to them.
+    sync_dir(t.dir)?
+    let log: Option<std.os.Fd> = if m.log == t.log_number { .None } else { .Some(open_file(path, .ReadWrite)?) }
+    Staged { segments, log, log_end }
+}
+
+/// A log holding only the operations after `through`.
+priv fn Table.trimmed_log(t: Table, through: u64) -> std.bytes.Bytes needs { std.sys.Fs } fails { artery.core.Error } {
+    let last = t.next_seq - 1
+    let out = log_header(through, last)
+    if through == last { return out }
+    let log = read_prefix(t.log, t.log_end, log_path(t.dir, t.log_number))?
+    let at = LOG_HEADER
+    let from = log.len()
+    while at < log.len() {
+        let f = logged_frame(log, at)?
+        if f.seq == through + 1 { from = at }
+        at = f.next
+    }
+    out.push_bytes(log.view_of()[from..])
+    out
+}
+
+priv fn Table.discard_staged(t: Table, m: Manifest) needs { std.sys.Fs } {
+    for s in m.segments {
+        if s.id >= t.next_segment { discard_file(segment_path(t.dir, s.id)) }
+    }
+    if m.log != t.log_number { discard_file(log_path(t.dir, m.log)) }
+    discard_file(manifest_path(t.dir, m.number))
+}
+
+/// Takes on the state that was just published, and removes the files only the old one used.
+priv fn Table.adopt(mut t: Table, m: Manifest, move staged: Staged) needs { std.sys.Fs } {
+    let Staged { segments: fresh, log, log_end } = move staged
+    let all = std.mem.replace(mut t.segments, Vec.new_linear())
+    all.drain_with { move s => t.keep_segment(m, move s) }
+    fresh.drain_with { move s => t.keep_segment(m, move s) }
+    if move log is .Some(fd) {
+        std.sys.Fs.close_quiet(std.mem.replace(mut t.log, move fd))
+        discard_file(log_path(t.dir, t.log_number))
+        t.log_number = m.log
+        t.log_end = log_end
+        t.durable = t.next_seq - 1
+    }
+    discard_file(manifest_path(t.dir, t.manifest))
+    t.manifest = m.number
+    t.published = m.published
+    t.next_segment = m.next_segment
+}
+
+priv fn Table.keep_segment(mut t: Table, m: Manifest, move s: Mapped) needs { std.sys.Fs } {
+    if (m.segments.find_index { e => e.id == s.id }) is .Some(i) {
+        s.deleted = m.segments[i].deleted.clone()
+        t.segments.push_linear(move s)
+        return
+    }
+    let Mapped { id, map, .. } = move s
+    let _ = unmap(move map)
+    discard_file(segment_path(t.dir, id))
+}
+
+/// Reads everything and checks every checksum. Opening skips the segments' contents, which this
+/// does not; it takes as long as reading the whole table.
+pub fn Table.verify(t: Table) needs { std.sys.Fs } fails { artery.core.Error } {
+    for s in t.segments() { s.head.verify(s.bytes())? }
+    if t.poisoned { fail .Poisoned }
+    let _ = t.replay()?
+}
+
+/// Flushes, unmaps, unlocks and closes. Everything is released even if this fails.
+pub fn Table.close(move t: Table) needs { std.sys.Fs } fails { artery.core.Error } {
+    let flushed: Result<(), artery.core.Error> = if t.poisoned || t.options.read_only { .Ok(()) } else { try t.flush() }
+    let Table { dir, segments, log, lock, .. } = move t
+    let unmapped = unmap_all(move segments)
+    std.sys.Fs.close_quiet(move log)
+    close_some(move lock)
+    flushed?
+    if !unmapped { fail .Io { path: dir, what: "unmap" } }
 }

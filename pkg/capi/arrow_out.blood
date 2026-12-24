@@ -1,0 +1,97 @@
+/// [[artery.core.Batch]] to Arrow IPC.
+namespace artery.capi
+
+/// The result columns whose Arrow type differs from the one they are held in.
+priv fn is_score(name: str) -> bool { name == "_distance" || name == "_score" || name == "_relevance_score" }
+
+priv fn write_field(f: artery.core.Field) -> arrow.Field {
+    let metadata: Vec<arrow.MetadataEntry> = []
+    let kind: arrow.DataType = match f.kind {
+        .Bool => .Boolean
+        .I64 => if f.name == "_rowid" { .UInt64 } else { .Int64 }
+        .F64 => if is_score(f.name) { .Float32 } else { .Float64 }
+        .Str => .Utf8
+        .Vector { dim, encoding, metric } => {
+            metadata.push(arrow.MetadataEntry { key: ENCODING_KEY, value: encoding_name(encoding) })
+            metadata.push(arrow.MetadataEntry { key: METRIC_KEY, value: metric_name(metric) })
+            .FixedSizeList { item: Box.new(vector_item()), list_size: dim.to_i32() }
+        }
+    }
+    arrow.Field { name: f.name.clone(), data_type: move kind, nullable: f.nullable, metadata: move metadata }
+}
+
+priv fn vector_item() -> arrow.Field { arrow.Field.new("item", .Float32, true) }
+
+priv fn write_schema(s: artery.core.Schema) -> arrow.Schema {
+    arrow.Schema.new([write_field(f) for f in s.fields])
+}
+
+/// A stream with the schema and no batches.
+priv fn schema_stream(s: artery.core.Schema) -> std.bytes.Bytes fails { artery.core.Error } {
+    try { arrow.write_stream(write_schema(s), [])? } catch { e => fail arrow_failed(e) }
+}
+
+/// A stream with one record batch.
+priv fn batch_stream(b: artery.core.Batch) -> std.bytes.Bytes fails { artery.core.Error } {
+    let schema = write_schema(b.schema)
+    try {
+        let columns: Vec<arrow.Array> = []
+        for i in 0..b.columns.len() {
+            columns.push(write_column(b.columns[i], schema.fields[i].data_type, b.rows.to_u64())?)
+        }
+        let batch = arrow.RecordBatch.with_row_count(schema.clone(), move columns, b.rows.to_u64())?
+        arrow.write_stream(schema, [move batch])?
+    } catch { e => fail arrow_failed(e) }
+}
+
+priv fn write_nulls(c: artery.core.Column, rows: u64) -> arrow.NullBuffer fails { arrow.Error } {
+    let .Some(valid) = c.valid else { return arrow.NullBuffer.none(rows) }
+    let bytes = std.bytes.Bytes.with_capacity(rows / 8 + 8)
+    for w in valid.words() { bytes.push_u64_le(w) }
+    arrow.NullBuffer.from_buffer(arrow.Buffer.from_bytes(move bytes), 0, rows)?
+}
+
+priv fn primitive(move kind: arrow.DataType, move bytes: std.bytes.Bytes, move nulls: arrow.NullBuffer, rows: u64) -> arrow.Array fails { arrow.Error } {
+    .Primitive(arrow.PrimitiveArray.from_parts(move kind, arrow.Buffer.from_bytes(move bytes), move nulls, 0, rows)?)
+}
+
+priv fn write_column(c: artery.core.Column, kind: arrow.DataType, rows: u64) -> arrow.Array fails { arrow.Error } {
+    let nulls = write_nulls(c, rows)?
+    match c.data {
+        .Bool(v) => {
+            let bits = arrow.BitmapBuilder.with_capacity(rows)
+            for x in v { bits.append(x) }
+            .Boolean(arrow.BooleanArray.from_parts(bits.finish_buffer(), move nulls, 0, rows)?)
+        }
+        .I64(v) => {
+            let bytes = std.bytes.Bytes.with_capacity(rows * 8)
+            for x in v { bytes.push_u64_le(x.to_u64()) }
+            primitive(kind.clone(), move bytes, move nulls, rows)?
+        }
+        .F64(v) => {
+            let bytes = std.bytes.Bytes.with_capacity(rows * 8)
+            if kind is .Float32 {
+                for x in v { bytes.push_u32_le(x.to_f32().to_bits()) }
+            } else {
+                for x in v { bytes.push_u64_le(x.to_bits()) }
+            }
+            primitive(kind.clone(), move bytes, move nulls, rows)?
+        }
+        .Str { ends, bytes } => {
+            // Arrow's 32-bit offsets are signed.
+            if bytes.len() > std.i32.MAX.to_u64() { fail .SizeLimit }
+            let offsets = std.bytes.Bytes.with_capacity(rows * 4 + 4)
+            offsets.push_u32_le(0)
+            for end in ends { offsets.push_u32_le(end) }
+            .Binary(arrow.BinaryArray.from_parts(
+                .Utf8, arrow.Buffer.from_bytes(move offsets), arrow.Buffer.from_slice(bytes), move nulls, 0, rows,
+            )?)
+        }
+        .Vector { dim, values } => {
+            let bytes = std.bytes.Bytes.with_capacity(values.len() * 4)
+            for x in values { bytes.push_u32_le(x.to_bits()) }
+            let items = primitive(.Float32, move bytes, arrow.NullBuffer.none(values.len()), values.len())?
+            .FixedSizeList(arrow.FixedSizeListArray.from_parts(vector_item(), dim.to_i32(), move items, move nulls, 0, rows)?)
+        }
+    }
+}

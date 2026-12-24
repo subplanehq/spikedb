@@ -1,0 +1,94 @@
+/// The JSON arguments, as `docs/abi.md` defines them. A key that is not listed there is refused, so a
+/// misspelt option cannot be silently ignored.
+namespace artery.capi
+
+priv fn json_failed(what: str, expected: str, at: u64) -> artery.core.Error {
+    .Invalid { what: "the $what is not the JSON it should be: expected $expected at byte $at" }
+}
+
+priv fn as_u32(c: std.json.Cursor) -> u32 fails { std.json.Bad, artery.core.Error } {
+    let n = c.as_u64()?
+    if n > std.u32.MAX.to_u64() { fail artery.core.Error.Invalid { what: "$n is too large" } }
+    n.to_u32()
+}
+
+/// `vector` is the query vector when the caller passed it outside the JSON.
+priv fn read_query(json: [u8], move vector: Option<Vec<f32>>) -> artery.core.Query fails { artery.core.Error } {
+    let q = artery.core.Query { vector: move vector }
+    if json.len() == 0 { return q }
+    try {
+        let c = std.json.Cursor.new(json)
+        while c.next_field()? is .Some(f) {
+            let v = f.value
+            let key = f.key_str()?
+            if v.kind()? is .Null { continue }
+            if key == "vector" {
+                if q.vector is .Some(_) { fail artery.core.Error.Invalid { what: "the query has two vectors" } }
+                let values: Vec<f32> = []
+                while v.next_elem()? is .Some(x) { values.push(x.as_f64()?.to_f32()) }
+                q.vector = .Some(move values)
+            } else if key == "vector_column" { q.vector_column = .Some(v.as_str()?)
+            } else if key == "text" { q.text = .Some(v.as_str()?)
+            } else if key == "text_column" { q.text_column = .Some(v.as_str()?)
+            } else if key == "filter" { q.filter = .Some(v.as_str()?)
+            } else if key == "limit" { q.limit = as_u32(v)?
+            } else if key == "ef" { q.ef = as_u32(v)?
+            } else if key == "metric" { q.metric = .Some(metric_named(v.as_str()?)?)
+            } else if key == "fusion" { q.fusion = read_fusion(v)?
+            } else if key == "select" {
+                let names: Vec<str> = []
+                while v.next_elem()? is .Some(x) { names.push(x.as_str()?) }
+                q.select = .Some(move names)
+            } else {
+                fail artery.core.Error.Invalid { what: "unknown query field '$key'" }
+            }
+        }
+    } catch {
+        std.json.Bad { expected, at, .. } => fail json_failed("query", expected, at)
+        _ => ?
+    }
+    q
+}
+
+priv fn read_fusion(c: std.json.Cursor) -> artery.core.Fusion fails { std.json.Bad, artery.core.Error } {
+    if c.opt_field("rrf")? is .Some(rrf) {
+        let k = rrf.f64_or("k", 60.0)?
+        if !(k >= 0.0) { fail artery.core.Error.Invalid { what: "rrf.k must not be negative" } }
+        return .Rrf { k: k.to_f32() }
+    }
+    if c.opt_field("linear")? is .Some(linear) {
+        let weight = linear.f64_or("weight", 0.7)?
+        if !(weight >= 0.0 && weight <= 1.0) { fail artery.core.Error.Invalid { what: "linear.weight must be from 0 to 1" } }
+        return .Linear { weight: weight.to_f32() }
+    }
+    fail artery.core.Error.Invalid { what: "fusion must be rrf or linear" }
+}
+
+priv struct IndexOptions {
+    column: Option<str> = .None
+    metric: Option<artery.core.Metric> = .None
+    encoding: Option<artery.core.Encoding> = .None
+}
+
+priv fn read_index_options(json: [u8]) -> IndexOptions fails { artery.core.Error } {
+    let o = IndexOptions {}
+    if json.len() == 0 { return o }
+    try {
+        let c = std.json.Cursor.new(json)
+        while c.next_field()? is .Some(f) {
+            let v = f.value
+            let key = f.key_str()?
+            if v.kind()? is .Null { continue }
+            if key == "column" { o.column = .Some(v.as_str()?)
+            } else if key == "metric" { o.metric = .Some(metric_named(v.as_str()?)?)
+            } else if key == "encoding" { o.encoding = .Some(encoding_named(v.as_str()?)?)
+            } else {
+                fail artery.core.Error.Invalid { what: "unknown index option '$key'" }
+            }
+        }
+    } catch {
+        std.json.Bad { expected, at, .. } => fail json_failed("index options", expected, at)
+        _ => ?
+    }
+    o
+}
