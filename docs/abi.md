@@ -219,7 +219,8 @@ column to give it another one, and may use what the search adds. With only `comp
   `regexp_match`, `regexp_replace`, `regexp_count`, `regexp_instr` and the operators), powers, logarithms and
   trigonometry, and `initcap`, `lpad`, `rpad`, `repeat`, `reverse`, `translate`, `ascii`, `chr`, `to_hex`,
   `levenshtein`, `find_in_set`, `substr_index`, `bit_length`, `factorial`, `gcd`, `lcm`, the functions on times
-  except `to_date`, sums with dates and times, `array_position` and `array_to_string`.
+  except `to_date`, sums with dates and times, casts of them to text, and on lists
+  all but `array_has` of a column and a constant, `array_length` and `empty`.
 
 Text takes single quotes and names that are not plain words take backticks. Double quotes hold a column name in
 `filter` and text in `compute`, as in LanceDB. `CASE` is not supported.

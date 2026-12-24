@@ -315,6 +315,7 @@ priv fn time_arithmetic(f: Func, move a: Value, move b: Value, at: u64) -> Value
 /// A time as text.
 priv fn shown_time(move v: Value) -> Value fails { artery.core.Error } {
     let at = v.at
+    if SMALL { fail bad("${describe(v)} cannot be cast to text in the browser", at) }
     let m = v.meaning.clone() ?? .Null
     let zone = zone_of(m)
     if zone is .Named { fail no_zone(m, "", at) }
@@ -500,7 +501,7 @@ priv fn time_row(f: Func, args: [Block], i: u64, mut out: Block) -> Option<bool>
                 fail e
             }
         }
-        .ShowTime { day, zone, clock } => show_time(args[0].int(i), day, zone, clock, mut out.bytes)
+        .ShowTime { day, zone, clock } => if !SMALL { show_time(args[0].int(i), day, zone, clock, mut out.bytes) }
         .DatePart { part, day } => if !SMALL {
             if part is .Epoch { out.floats.push(if day == 1 { args[0].int(i).to_f64() * 86400.0 } else { args[0].int(i).to_f64() / (day / 86_400).to_f64() }) } else { out.ints.push(date_part(args[0].int(i), part, day)) }
         }
