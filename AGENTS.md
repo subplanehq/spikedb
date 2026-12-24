@@ -10,7 +10,7 @@ tools/install-blood.sh                 # the pinned Blood compiler, into ~/.bloo
 export PATH="$HOME/.blood/bin:$PATH"
 blood pkg fetch                        # dependencies, once per checkout
 blood test pkg/graph/                  # one package, while you work
-tools/check.sh                         # everything CI runs, once before you push
+tools/check.sh                         # every check, before you push and merge: there is no CI
 ```
 
 `blood check` and `blood lint pkg/` are fast. Fix lint warnings; `unused_needs` advice on a function that
