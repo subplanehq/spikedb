@@ -73,6 +73,10 @@ The first few vector searches after opening walk the graph twice (`cold.blood`).
 (`artery.graph.Explorer`) knows which rows and links it needs next and asks the disk for them
 together (`Mapped.read_ahead`), where the search proper would wait for one page after another.
 
+Once at least half of the logged rows, and 1,024 of them, have been deleted again, `Table.delete` writes
+a new log with only the others (`Table.tidy`), so that a table nobody optimizes stays in proportion to
+the rows it holds.
+
 `Table.optimize` turns the logged rows into one immutable segment with its indexes and publishes it,
 which atomically replaces the manifest and trims the log. It folds in segments up to twice the size
 of what it has gathered so far, so sizes grow geometrically and there are only ever a few, and any

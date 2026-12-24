@@ -145,3 +145,36 @@ test "a hybrid search answers the same on one thread and on two" {
         assert t.search(artery.core.Query { vector: .Some(circle(20.0)), text: .Some("number20"), limit: 1 })?.rows == 1
     }
 }
+
+test "rows that come and go do not pile up in a table that is never optimized" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("artery")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let db = connect(dir.join("db"))?
+        {
+            let t = db.create_table("t", points(0, 3000, .I8))?
+            defer t.close()?
+            t.optimize()?
+            for i in 1..30u32 {
+                t.add(points(i * 3000, i * 3000 + 500, .I8))?
+                // Searching makes the codes that then have to follow the rows.
+                assert near_ids(mut t, (i * 3000).to_f32() + 100.1, 1, .Some("id >= ${i * 3000}"))? == [(i * 3000 + 100).to_i64()]
+                assert t.delete("id >= 3000 AND id < ${i * 3000}")? == if i == 1 { 0 } else { 500 }
+                assert t.delete("id = $i")? == 1
+                assert t.logged.rows.len <= 2100
+            }
+            assert t.store.segments()[0].deleted is .Some(_)
+            assert t.count_rows(.None)? == 3000 - 29 + 500
+        }
+        let t = db.open_table("t")?
+        defer t.close()?
+        assert t.logged.rows.len <= 2100 && t.count_rows(.None)? == 3000 - 29 + 500
+        assert near_ids(mut t, 87_100.1, 2, .Some("id >= 3000"))? == [87_100, 87_101]
+        assert near_ids(mut t, 87_109.0, 1, .Some("id = 87109"))? == []
+        assert t.count_rows(.Some("id < 100"))? == 71
+        assert t.delete("id >= 0")? == 3000 - 29 + 500
+        assert t.count_rows(.None)? == 0
+        t.add(points(0, 10, .I8))?
+        assert t.count_rows(.None)? == 10
+    }
+}
