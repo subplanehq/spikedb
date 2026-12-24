@@ -251,7 +251,7 @@ pub fn Table.delete(mut t: Table, filter: str) -> u64 needs { std.sys.Fs } fails
 }
 
 /// Writes logged rows out as an indexed segment and merges small ones.
-pub fn Table.optimize(mut t: Table) needs { std.sys.Fs } fails { artery.core.Error } {
+pub fn Table.optimize(mut t: Table) needs { std.sys.Fs, std.tasks.Tasks } fails { artery.core.Error } {
     let sizes: Vec<SegmentSize> = []
     for i in 0..t.live.len() {
         let docs = t.store.segments()[i].head.docs
@@ -277,7 +277,7 @@ pub fn Table.create_index(
     column: Option<str>,
     metric: Option<artery.core.Metric>,
     encoding: Option<artery.core.Encoding>,
-) needs { std.sys.Fs } fails { artery.core.Error } {
+) needs { std.sys.Fs, std.tasks.Tasks } fails { artery.core.Error } {
     let field = vector_field(t.schema, column)?
     let schema = t.schema.clone()
     let .Vector { dim, encoding: old_encoding, metric: old_metric } = schema.fields[field].kind else { return }
@@ -295,7 +295,7 @@ pub fn Table.create_index(
 
 /// Replaces the segments at positions `merge`, and every logged row, with one segment built to
 /// `schema`, and publishes pending deletes for the rest.
-priv fn rewrite(mut t: Table, merge: [u64], move schema: artery.core.Schema) needs { std.sys.Fs } fails { artery.core.Error } {
+priv fn rewrite(mut t: Table, merge: [u64], move schema: artery.core.Schema) needs { std.sys.Fs, std.tasks.Tasks } fails { artery.core.Error } {
     let add: Vec<std.bytes.Bytes> = []
     if build_segment(t, merge, schema)? is .Some(bytes) { add.push(move bytes) }
     let drop: Vec<u32> = []

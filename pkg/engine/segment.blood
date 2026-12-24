@@ -65,7 +65,7 @@ priv struct VectorColumn { field: u32, encoding: artery.core.Encoding, data: art
 
 /// The file for one segment holding the live rows of the segments at positions `merge`, then the
 /// live logged rows. `.None` when there are none.
-priv fn build_segment(t: Table, merge: [u64], schema: artery.core.Schema) -> Option<std.bytes.Bytes> fails { artery.core.Error } {
+priv fn build_segment(t: Table, merge: [u64], schema: artery.core.Schema) -> Option<std.bytes.Bytes> needs { std.tasks.Tasks } fails { artery.core.Error } {
     let segments = t.store.segments()
     let rows = new_rows(schema.clone())
     let vectors: Vec<VectorColumn> = []
@@ -115,7 +115,7 @@ priv fn push_stored(mut to: VectorColumn, from: artery.vector.Vectors, docs: [u3
 
 /// The segment records `stored`, the schema the table was created with, whatever the vectors are now
 /// encoded as: their own headers say that.
-priv fn encode_rows(move rows: Rows, stored: artery.core.Schema, move vectors: Vec<VectorColumn>) -> std.bytes.Bytes fails { artery.core.Error } {
+priv fn encode_rows(move rows: Rows, stored: artery.core.Schema, move vectors: Vec<VectorColumn>) -> std.bytes.Bytes needs { std.tasks.Tasks } fails { artery.core.Error } {
     let docs = rows.len
     let batch = into_batch(move rows)
     batch.schema = stored.clone()
