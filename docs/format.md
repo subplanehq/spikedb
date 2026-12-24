@@ -63,6 +63,27 @@ Side data is 8 bytes a row: `scale: f32`, `norm2: f32`. `norm2` is the squared l
 For `I8`, `dot(a, b)` is about `scale_a * scale_b * dot_i8(a, b)`, and L2 is
 `norm2_a + norm2_b - 2 * dot(a, b)`, clamped at 0. `Bit` distances only rank candidates.
 
+## Graph (*built*)
+
+A 64-byte header, then the layers from the bottom up. All fields are `u32`.
+
+| Bytes | Field |
+|---|---|
+| 0..4 | layout: 0 HNSW, 1 Vamana |
+| 4..8 | number of documents |
+| 8..12 | `m`, 2 to 256 |
+| 12..16 | entry: a slot in the top layer, or `0xffffffff` in an empty graph |
+| 16..20 | number of upper layers, at most 8; Vamana has none |
+| 20..24 | zero |
+| 24..56 | slots in each upper layer, lowest first |
+| 56..64 | zero |
+
+The bottom layer is one row of `2 * m` neighbors a document. An upper layer of `n` slots is `n`
+document numbers in ascending order, then `n` slots saying where each document is one layer down,
+then `n` rows of `m` neighbors. Neighbors are slots in the same layer, which on the bottom layer are
+document numbers. `0xffffffff` ends a row early. Every document can be reached along the bottom
+layer from the entry's document.
+
 ## Scalar columns
 
 - `Bool`: one byte a row, 0 or 1.
