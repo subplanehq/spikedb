@@ -1,0 +1,117 @@
+namespace artery.storage
+
+/// Every file call of this package, with failures as `artery.core.Error`.
+priv fn io_error(e: std.sys.IoError, path: str) -> artery.core.Error {
+    .Io { path: path.clone(), what: e.kind.message() }
+}
+
+priv fn open_file(path: str, how: std.sys.OpenHow) -> std.os.Fd needs { std.sys.Fs } fails { artery.core.Error } {
+    try { std.sys.Fs.open(path, how)? } catch { e => fail io_error(e, path) }
+}
+
+priv fn exists(path: str) -> bool needs { std.sys.Fs } fails { artery.core.Error } {
+    try { std.sys.Fs.exists(path)? } catch { e => fail io_error(e, path) }
+}
+
+priv fn read_file(path: str) -> std.bytes.Bytes needs { std.sys.Fs } fails { artery.core.Error } {
+    let out = std.bytes.Bytes.new()
+    try { std.sys.Fs.read_into(path, mut out)? } catch { e => fail io_error(e, path) }
+    out
+}
+
+/// The first `len` bytes of an open file.
+priv fn read_prefix(fd: std.os.Fd, len: u64, path: str) -> std.bytes.Bytes needs { std.sys.Fs } fails { artery.core.Error } {
+    try { std.bytes.Bytes.from_vec(std.sys.Fs.read_exact_at(fd, 0, len)?) } catch { e => fail io_error(e, path) }
+}
+
+priv fn sync_file(fd: std.os.Fd, path: str) needs { std.sys.Fs } fails { artery.core.Error } {
+    try { std.sys.Fs.sync(fd, .Stable)? } catch { e => fail io_error(e, path) }
+}
+
+priv fn sync_dir(dir: str) needs { std.sys.Fs } fails { artery.core.Error } {
+    try { std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir))? } catch { e => fail io_error(e, dir) }
+}
+
+/// Writes and flushes a file nothing refers to yet. Its name is durable only after [[sync_dir]].
+priv fn write_new(path: str, bytes: [u8]) needs { std.sys.Fs } fails { artery.core.Error } {
+    let fd = open_file(path, .Truncate)?
+    defer std.sys.Fs.close_quiet(move fd)
+    try { std.sys.Fs.write_all(fd, bytes)? } catch { e => fail io_error(e, path) }
+    sync_file(fd, path)?
+}
+
+/// Removes a file nothing refers to any more. A failure only leaves litter, which the next
+/// writer to open the table sweeps up.
+priv fn discard_file(path: str) needs { std.sys.Fs } {
+    let _ = try std.sys.Fs.remove(path)
+}
+
+/// Maps a file read-only. Where the platform cannot map (WebAssembly), reads it instead.
+priv fn map_file(path: str) -> std.ReadMap needs { std.sys.Fs } fails { artery.core.Error } {
+    try { return std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path))? } catch {
+        e => if e.kind != std.sys.io_of(std.os.ENOSYS, "").kind { fail io_error(e, path) }
+    }
+    std.ReadMap.from_bytes(read_file(path)?)
+}
+
+priv fn unmap(move map: std.ReadMap) -> bool {
+    try {
+        std.ReadMap.close(move map)?
+        true
+    } catch { std.os.Errno { .. } => false }
+}
+
+/// Creates `dir` and whatever is missing above it, durably: each new name is flushed into its parent.
+priv fn make_dirs(dir: str) needs { std.sys.Fs } fails { artery.core.Error } {
+    let missing: Vec<str> = []
+    let at = dir.clone()
+    while !exists(at)? {
+        let up = parent_dir(at)
+        if up == at { break }
+        missing.push(up.clone())
+        at = up
+    }
+    try { std.sys.Fs.make_dir_all(dir)? } catch { e => fail io_error(e, dir) }
+    for parent in missing { sync_dir(parent)? }
+    // An earlier attempt may have made the table's or the database's directory and stopped before
+    // flushing it. Directories we did not make may not be ours to open, so failing here is fine.
+    let database = parent_dir(dir)
+    for parent in [database.clone(), parent_dir(database)] {
+        if !missing.contains(parent) { let _ = try sync_dir(parent) }
+    }
+}
+
+priv fn parent_dir(path: str) -> str {
+    let up = std.path.parent_in(std.path.host_flavor(), path) ?? "."
+    if up.is_empty() { "." } else { up }
+}
+
+priv fn truncate_file(fd: std.os.Fd, len: u64, path: str) needs { std.sys.Fs } fails { artery.core.Error } {
+    try { std.sys.Fs.truncate(fd, len)? } catch { e => fail io_error(e, path) }
+}
+
+priv fn write_file_at(fd: std.os.Fd, at: u64, bytes: [u8], path: str) needs { std.sys.Fs } fails { artery.core.Error } {
+    try { let _ = std.sys.Fs.write_at(fd, at, bytes)? } catch { e => fail io_error(e, path) }
+}
+
+/// Takes the writer's lock on a table directory; closing the descriptor gives it back.
+priv fn take_lock(dir: str) -> std.os.Fd needs { std.sys.Fs } fails { artery.core.Error } {
+    let path = lock_path(dir)
+    let fd = open_file(path, .ReadWriteCreateNoFollow)?
+    let held = try {
+        std.sys.Fs.lock(fd, .ExclusiveNonBlocking)?
+        // Dropping a table removes its lock file: a lock on a removed one keeps nobody out.
+        let (mine, there) = (std.sys.Fs.stat_fd(fd)?, std.sys.Fs.stat(path)?)
+        mine.inode == there.inode && mine.inode_hi == there.inode_hi && mine.dev == there.dev
+    }
+    let error: Option<artery.core.Error> = match held {
+        .Ok(true) => .None
+        .Ok(false) => .Some(.Locked { path })
+        .Err(e) => .Some(if e.kind is .WouldBlock { .Locked { path } } else { io_error(e, path) })
+    }
+    if error is .Some(e) {
+        std.sys.Fs.close_quiet(move fd)
+        fail e.clone()
+    }
+    fd
+}
