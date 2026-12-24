@@ -4,13 +4,16 @@ import json
 import os
 from collections.abc import Iterator
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import pyarrow as pa
 
 from . import _arrow, _handles, _native
 from .exceptions import NotFoundError
 from .table import Table
+
+if TYPE_CHECKING:
+    from .pydantic import LanceModel
 
 
 def connect(uri: str | os.PathLike) -> "DBConnection":
@@ -26,11 +29,14 @@ class DBConnection:
         self.uri = uri
         self._db = _handles.Database(str(Path(uri).expanduser().resolve()))
 
-    def table_names(self) -> list[str]:
-        """All table names, sorted."""
+    def table_names(self, page_token: str | None = None, limit: int | None = None) -> list[str]:
+        """Table names, sorted: all of them, or the first `limit` after `page_token`."""
         with self._db.lock:
             result = _native.call_out("artery_table_names", self._db.raw)
-        return json.loads(_native.take_result(result))
+        names = json.loads(_native.take_result(result))
+        if page_token is not None:
+            names = [name for name in names if name > page_token]
+        return names[:limit]
 
     def list_tables(self) -> list[str]:
         return self.table_names()
@@ -39,14 +45,18 @@ class DBConnection:
         self,
         name: str,
         data: Any = None,
-        schema: pa.Schema | None = None,
+        schema: "pa.Schema | type[LanceModel] | None" = None,
         mode: str = "create",
         exist_ok: bool = False,
+        on_bad_vectors: str = "error",
+        fill_value: float = 0.0,
     ) -> Table:
         """Creates a table from rows, a schema, or both.
 
         `data` is a list of dictionaries, a pandas or polars frame, or Arrow data. With
         `mode="overwrite"` an existing table is dropped first; the new rows are checked before that.
+        `on_bad_vectors` is for vectors that are missing, have the wrong length, or hold a NaN: `error`,
+        `drop` the row, `fill` the gaps with `fill_value`, or store `null`.
 
         A vector field's metadata may set `artery.encoding` (`f32`, `f16`, `i8`, `bit`) and
         `artery.metric` (`l2`, `cosine`, `dot`).
@@ -57,7 +67,11 @@ class DBConnection:
             raise ValueError("Either data or schema must be provided")
         if exist_ok and mode == "create" and name in self:
             return self.open_table(name)
-        rows = _arrow.stored_schema(schema).empty_table() if data is None else _arrow.to_table(data, schema)
+        schema = None if schema is None else _arrow.as_schema(schema)
+        if data is None:
+            rows = _arrow.stored_schema(schema).empty_table()
+        else:
+            rows = _arrow.to_table(data, schema, on_bad_vectors, fill_value)
         buffer, arguments = _native.rows(rows)
         handle = _handles.create(self._db, name, arguments, mode == "overwrite")
         del buffer
