@@ -14,6 +14,7 @@ to its own. A higher one fails `Version` (status 7) before anything else in the 
 | Manifest, log | 1 | the start | |
 | | 1 | PR 59 | notes after a log's end and in `wal-<n>.end`; older builds cut off the first and skip the second |
 | Manifest | 2 | bytes, lists, structs, dates | type 5, and fields with details; still 1 for a table that has neither |
+| Log | 2 | `update` and `merge_insert` | operation 3, and a time in every operation |
 | Segment file | 1 | the start | see below |
 | | 2 | PR 56 | none in the layout: it marks files free of what version 1 may hold |
 | Column value index | 1, 2 | the start, PR 23 | cuts in place of a bitmap for every 64 bins |
@@ -48,7 +49,7 @@ change to the bytes of a file or to what they mean, including how words are spli
    `ARTERY_SAMPLE=$PWD/pkg/engine/samples/<name> blood test pkg/engine/ -k "a new table passes"`.
    Name it by the segment version, and by the commit if that has several. If the change is to
    something the sample table lacks, add that to a new table of its own in `sample_tests.blood`, as
-   those with links by tag (`samples/links-*`) and of every type (`samples/types-*`) are.
+   those with links by tag (`samples/links-*`) of every type (`samples/types-*`) and with changed rows (`samples/changes-*`) are.
 6. Add a line to the table above.
 
 `blood test pkg/engine/` opens every saved table, compares every row and every kind of query with what
@@ -282,7 +283,7 @@ Payload length `u32`, kind `u32`, sequence `u64`, XXH64 `u64` over the first 16 
 then the payload, zero-padded to 8 bytes.
 ## Log (*built*)
 
-A 40-byte header: `ARTERYW\0`, version `u32` (1), zero `u32`, `base` `u64`, `sealed` `u64`, and XXH64 of
+A 40-byte header: `ARTERYW\0`, version `u32` (2), zero `u32`, `base` `u64`, `sealed` `u64`, and XXH64 of
 those 32 bytes. Frames follow. The first has sequence `base + 1` and the rest count up from there;
 those up to `sealed` were flushed before the file was published.
 
@@ -290,10 +291,15 @@ those up to `sealed` were flushed before the file was published.
 |---|---|---|
 | 1 | Insert | rows `u32`, then for each column: 1 and its validity or 0 (`u32`), data length `u64`, data |
 | 2 | Delete | count `u64`, then row ids `u64` |
+| 3 | Change | as a delete, then as an insert: both happen or neither |
 
-A payload is `durable` `u64`, the body, zeros to a multiple of 8, and the mark `ARTERYOP`. `durable` is
-the last sequence that was on stable storage when the frame was written. Columns are laid out as in
+A payload is `durable` `u64`, `time` `u64`, the body, zeros to a multiple of 8, and the mark `ARTERYOP`. `durable` is
+the last sequence that was on stable storage when the frame was written. `time` is when that was, in
+microseconds since 1970, or 0 if the writer had no clock. Columns are laid out as in
 segments, except that vectors are always `f32` values with no padding.
+
+A log of version 1 has no times and no operation 3. It is read, and written anew as version 2 before
+anything is added to it.
 
 At the first bad frame, where sequence `s` should be, the log is damaged and does not open if any later
 frame has `durable >= s`, if `s <= sealed`, or if nothing is missing: the file ends in the mark and no

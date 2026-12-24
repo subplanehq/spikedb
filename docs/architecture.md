@@ -73,7 +73,12 @@ The first few vector searches after opening walk the graph twice (`cold.blood`).
 (`artery.graph.Explorer`) knows which rows and links it needs next and asks the disk for them
 together (`Mapped.read_ahead`), where the search proper would wait for one page after another.
 
-Once at least half of the logged rows, and 1,024 of them, have been deleted again, `Table.delete` writes
+`Table.update` and `Table.merge` (`change.blood`) delete the rows they change and log them again with
+their new values, as one operation, or as one new log if they are too many for that. Merging hashes the
+keys of the new rows and looks up every row of the table in them, or, for a few keys, only those that the
+column's index names.
+
+Once at least half of the logged rows, and 1,024 of them, have been deleted again, a delete or change writes
 a new log with only the others (`Table.tidy`), so that a table nobody optimizes stays in proportion to
 the rows it holds.
 

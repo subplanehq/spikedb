@@ -117,9 +117,9 @@ priv const OPS: [Op; 17] = [
 priv struct Call { op: Op, handle: u64, a: [u8], b: [u8], vector: [f32] }
 
 /// Where each target keeps its files: WebAssembly asks JavaScript for them. Only an export may choose
-/// a file system. Large work is spread over the machine's cores, which for WebAssembly is one.
-priv bundle NativeFiles = { std.sys.SystemFs, std.tasks.PoolTasks }
-priv bundle WebFiles = { artery.webfs.Host, artery.webfs.WebFs, std.tasks.PoolTasks }
+/// a file system. There is no clock in WebAssembly. Large work is spread over the machine's cores, which for WebAssembly is one.
+priv bundle NativeFiles = { std.sys.SystemFs, std.tasks.PoolTasks, std.sys.Clock.Live }
+priv bundle WebFiles = { artery.webfs.Host, artery.webfs.WebFs, std.tasks.PoolTasks, std.sys.Clock.Fixed }
 
 /// Has the shim remember which file locks this thread holds, for [[guarded]].
 priv layer std.sys.Fs.NotingLocks: std.sys.Fs needs { std.sys.Fs, Shim } {
@@ -157,7 +157,7 @@ pub fn run_call(op: u32, handle: u64, a: [u8], b: [u8], vector: [f32], mut out: 
     provide { NativeFiles, Shim } { provide { std.sys.Fs.NotingLocks } { run(Call { op, handle, a, b, vector }, mut out) } }
 }
 
-priv fn run(call: Call, mut out: u64) -> i32 needs { std.sys.Fs, std.tasks.Tasks, Shim } {
+priv fn run(call: Call, mut out: u64) -> i32 needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, Shim } {
     try {
         out = perform(call)?
         0
@@ -167,7 +167,12 @@ priv fn run(call: Call, mut out: u64) -> i32 needs { std.sys.Fs, std.tasks.Tasks
     }
 }
 
-priv fn perform(call: Call) -> u64 needs { std.sys.Fs, std.tasks.Tasks, Shim } fails { artery.core.Error, BadHandle } {
+/// Microseconds since 1970, or 0 where there is no clock.
+priv fn time() -> u64 needs { std.sys.Clock } {
+    if ONE_THREAD { 0 } else { (std.num.max(std.sys.Clock.wall().ns, 0) / 1000).cast_unsigned() }
+}
+
+priv fn perform(call: Call) -> u64 needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, Shim } fails { artery.core.Error, BadHandle } {
     let h = call.handle
     match call.op {
         .Connect => {
@@ -180,6 +185,7 @@ priv fn perform(call: Call) -> u64 needs { std.sys.Fs, std.tasks.Tasks, Shim } f
         .TableNames => new_result(json_of(database(h)?.table_names()?))?
         .CreateTable => {
             let (db, name) = (database(h)?, text(call.a, "table name")?)
+            db.set_time(time())
             new_pool(db, name, db.create_table(name, read_arrow(call.b)?)?)?
         }
         .OpenTable => {
@@ -258,7 +264,8 @@ priv enum TableCall {
 
 /// Answers a number of rows, or the handle of a result. Whatever reads catches up with other writers
 /// first; whatever writes does so by itself.
-priv fn run_on(mut t: artery.engine.Table, move call: TableCall) -> u64 needs { std.sys.Fs, std.tasks.Tasks } fails { artery.core.Error } {
+priv fn run_on(mut t: artery.engine.Table, move call: TableCall) -> u64 needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { artery.core.Error } {
+    t.set_time(time())
     match move call {
         .Add(rows) => {
             t.add(move rows)?

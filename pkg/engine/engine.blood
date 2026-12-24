@@ -14,7 +14,7 @@ priv fn is_reserved(name: str) -> bool {
 }
 
 /// A directory of tables. Holds no open files, so it needs no closing.
-pub struct Database { priv dir: str }
+pub struct Database { priv dir: str, priv now: u64 = 0 }
 
 /// Opens the database at `path`, creating the directory if it is missing.
 pub fn connect(path: str) -> Database needs { std.sys.Fs } fails { artery.core.Error } {
@@ -24,6 +24,9 @@ pub fn connect(path: str) -> Database needs { std.sys.Fs } fails { artery.core.E
     }
     Database { dir: path.clone() }
 }
+
+/// The time that tables are created with from now on, as in [[Table.set_time]].
+pub fn Database.set_time(mut db: Database, now: u64) { db.now = now }
 
 /// Table names, sorted.
 pub fn Database.table_names(db: Database) -> Vec<str> needs { std.sys.Fs } fails { artery.core.Error } {
@@ -45,7 +48,7 @@ pub fn Database.create_table(db: Database, name: str, move rows: artery.core.Bat
     let schema = rows.schema.clone()
     check_room(new_rows(schema.clone()), rows)?
     let first: Option<artery.storage.Op> = if rows.rows == 0 { .None } else { .Some(.Insert(move rows)) }
-    let store = artery.storage.Table.create_with(dir, schema, first, OPEN)?
+    let store = artery.storage.Table.create_with(dir, schema, first, artery.storage.Options { now: db.now, ..OPEN })?
     Table.load(move store, first)?
 }
 

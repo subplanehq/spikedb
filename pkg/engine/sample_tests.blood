@@ -373,6 +373,58 @@ test "saved tables of every type still pass" {
     }
 }
 
+/// A log with an update and a merge in it, of rows in a segment and of rows in the log.
+priv fn write_changed(db: Database) needs { std.sys.Fs, std.tasks.Tasks } fails { artery.core.Error } {
+    let t = db.create_table("changed", plain_batch(changed_start(), ALL_PLAIN))?
+    defer t.close()?
+    t.optimize()?
+    t.add(plain_batch([changed_row(i, 0) for i in 20i64..30], ALL_PLAIN))?
+    t.set_time(1_700_000_000_000_000)
+    let _ = t.update(.Some("id < 5 OR id >= 25"), plain_batch([changed_row(0, 100)], ["mark", "vector"]))?
+    let _ = t.merge(Merge { on: ["id"], update: true, insert: true, delete: true, delete_where: .Some("id = 12") }, plain_batch([changed_row(i, 200) for i in 27i64..33], ["id", "text", "mark", "vector"]))?
+}
+
+priv fn changed_row(id: i64, mark: i64) -> Plain { Plain { id: .Some(id), mark: .Some(mark), kept: id + 1 } }
+
+priv fn changed_start() -> Vec<Plain> { [changed_row(i, 0) for i in 0i64..20] }
+
+priv fn check_changed(mut t: Table) needs { std.sys.Fs, std.tasks.Tasks } fails { artery.core.Error } {
+    let want = [if i >= 30 { Plain { id: .Some(i), mark: .Some(200), kept: 0 } } else { changed_row(i, if i >= 27 { 200 } else if i < 5 || i >= 25 { 100 } else { 0 }) } for i in 0i64..33 if i != 12]
+    assert read_plain(mut t)? == want
+}
+
+/// Set `ARTERY_CHANGED_SAMPLE` to a new directory to have this leave a sample there.
+test "a table with changed rows passes the check that saved ones have to" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("artery")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let db = connect(std.sys.Env.var_non_empty("ARTERY_CHANGED_SAMPLE") ?? dir.join("db")?)?
+        write_changed(db)?
+        let t = db.open_table("changed")?
+        defer t.close()?
+        check_changed(mut t)?
+    }
+}
+
+test "saved tables with changed rows still pass" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let seen: u32 = 0
+        for writer in std.sys.Fs.list(SAMPLES)? {
+            if !writer.name.starts_with("changes-") { continue }
+            seen += 1
+            let dir = std.r#test.TempDir.with_prefix("artery")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            copy_table("$SAMPLES/${writer.name}/changed.artery", dir.join("changed.artery")?)?
+            let t = connect(dir.path())?.open_table("changed")?
+            defer t.close()?
+            check_changed(mut t)?
+            t.optimize()?
+            check_changed(mut t)?
+        }
+        assert seen >= 1
+    }
+}
+
 priv fn ints(n: i64, move meaning: Option<artery.core.Meaning>) -> artery.core.Batch {
     artery.core.Batch {
         schema: artery.core.Schema { fields: [artery.core.Field { name: "n", kind: .I64, nullable: true, meaning }] }
