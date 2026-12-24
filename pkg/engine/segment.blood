@@ -67,6 +67,19 @@ priv fn first_docs(bits: artery.core.DocBits, most: u64) -> Vec<u32> {
 /// A vector column on its way into a segment.
 priv struct VectorColumn { field: u32, encoding: artery.core.Encoding, data: artery.vector.Encoded }
 
+/// Whether to build a column's graph from codes, even if they are too large to keep in the file. They
+/// pay for themselves once a row is several times the size of its code. `Bit` rows are codes already.
+priv fn codes_speed_builds(h: artery.format.VectorHeader) -> bool {
+    artery.vector.codes_help(h.encoding, h.dim) || (!(h.encoding is .Bit) && h.stride >= 512)
+}
+
+/// Finds a stored row's neighbors by the codes of its column.
+priv struct RowProbes { codes: artery.vector.Codes, vectors: artery.vector.Vectors }
+
+impl artery.graph.Probes<artery.vector.CodeScorer> for RowProbes {
+    fn probe(s: Self, doc: u32) -> artery.vector.CodeScorer { s.codes.query_row(s.vectors, doc) }
+}
+
 /// The file for one segment holding the live rows of the segments at positions `merge`, then the
 /// live logged rows. `.None` when there are none.
 priv fn build_segment(t: Table, merge: [u64], schema: artery.core.Schema) -> Option<std.bytes.Bytes> needs { std.tasks.Tasks } fails { artery.core.Error } {
@@ -145,8 +158,18 @@ priv fn encode_rows(move rows: Rows, stored: artery.core.Schema, move vectors: V
     for column in move vectors {
         let VectorColumn { field, data, .. } = move column
         if docs >= GRAPH_MIN_DOCS {
-            let graph = artery.graph.build(artery.vector.Vectors.open(data.rows, data.side, docs)?, artery.graph.BuildOptions {})?
-            parts.push(artery.format.Part { kind: .Graph, field, bytes: graph })
+            let stored = artery.vector.Vectors.open(data.rows, data.side, docs)?
+            if codes_speed_builds(stored.header) {
+                let bytes = artery.vector.encode_codes(stored)
+                let codes = artery.vector.Codes.open(bytes, stored.header.dim, docs)?
+                let graph = artery.graph.build_coarse(stored, RowProbes { codes, vectors: stored }, artery.graph.BuildOptions {})?
+                parts.push(artery.format.Part { kind: .Graph, field, bytes: graph })
+                if artery.vector.codes_help(stored.header.encoding, stored.header.dim) {
+                    parts.push(artery.format.Part { kind: .VectorCodes, field, bytes: move bytes })
+                }
+            } else {
+                parts.push(artery.format.Part { kind: .Graph, field, bytes: artery.graph.build(stored, artery.graph.BuildOptions {})? })
+            }
         }
         parts.push(artery.format.Part { kind: .Vectors, field, bytes: move data.rows })
         parts.push(artery.format.Part { kind: .VectorSide, field, bytes: move data.side })

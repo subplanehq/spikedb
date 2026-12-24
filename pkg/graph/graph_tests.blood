@@ -95,6 +95,59 @@ test "both layouts find over 95% of the true neighbors, filtered or not" {
     }
 }
 
+/// Distances up to a tenth off, always by the same amount for the same document.
+priv struct Rough { cloud: view Cloud, query: Vec<f32> }
+
+impl artery.core.Scorer for Rough {
+    fn len(s: Self) -> u32 { s.cloud.count() }
+    fn dist(s: Self, doc: u32) -> f32 {
+        squared(s.query, s.cloud.row(doc)) * (0.9 + 0.2 * (std.rand.splitmix_word(3, doc.to_u64()) % 1000).to_f32() / 1000.0)
+    }
+}
+
+priv struct RoughProbes { cloud: view Cloud }
+
+impl artery.graph.Probes<Rough> for RoughProbes {
+    fn probe(s: Self, doc: u32) -> Rough { Rough { cloud: s.cloud, query: s.cloud.row(doc).to_vec() } }
+}
+
+test "rough distances find the candidates and exact ones rank them" {
+    let cloud = clustered(1, 3000, 16, 20)
+    let lent: view Cloud = cloud
+    let scratch = artery.graph.Scratch.new()
+    for layout in LAYOUTS {
+        let options = artery.graph.BuildOptions { m: 8, ef: 64, layout }
+        let section = provide { std.tasks.PoolTasks } { artery.graph.build_coarse(cloud, RoughProbes { cloud: lent }, options)? }
+        assert reached(section, entry(section)) == 3000
+        let g = artery.graph.Graph.open(section, 3000)?
+        // One in 1, 2, 6 and 100 pass: a walk, a walk through the rest, one past them, and a scan.
+        for step in [1u32, 2, 6, 100] {
+            let docs = artery.core.DocBits.none(3000)
+            for doc in 0..3000u32 { if doc % step == 0 { docs.insert(doc) } }
+            let rng = std.rand.seeded(99)
+            let (hit, all): (u64, u64) = (0, 0)
+            for _ in 0..50 {
+                let query = query_near(cloud, mut rng)
+                let exact = FromPoint { cloud: lent, query: query.clone() }
+                let want = artery.core.flat_search(exact, docs, 10)
+                let got = artery.graph.search_coarse(g, Rough { cloud: lent, query: move query }, exact, docs, 10, 40, mut scratch)?
+                assert got.len() == want.len()
+                for i in 0..got.len() {
+                    assert docs.contains(got[i].doc) && got[i].dist == exact.dist(got[i].doc)
+                    assert i == 0 || got[i - 1] < got[i]
+                    if want.contains(got[i]) { hit += 1 }
+                }
+                all += want.len()
+            }
+            assert hit * 100 > all * 95
+        }
+        let q = Rough { cloud: lent, query: [0.0f32 for _ in 0..16u64] }
+        let exact = FromPoint { cloud: lent, query: [0.0f32 for _ in 0..16u64] }
+        assert artery.graph.search_coarse(g, q, exact, artery.core.AllDocs { n: 3000 }, 0, 10, mut scratch)?.is_empty()
+        assert artery.graph.search_coarse(g, q, exact, artery.core.DocBits.none(3000), 5, 10, mut scratch)?.is_empty()
+    }
+}
+
 /// Follows the bottom layer's links as `docs/format.md` lays them out, counting the documents met.
 priv fn reached(section: [u8], entry: u32) -> u64 {
     let (docs, width) = (std.bytes.load_u32_le(section, 4), std.bytes.load_u32_le(section, 8).to_u64() * 2)

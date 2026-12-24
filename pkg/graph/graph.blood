@@ -6,12 +6,21 @@ priv const PAST_BELOW: u32 = 3
 /// A walk with no filter to give up on.
 priv const EVERYWHERE: Walk = .Through { limit: 0xffff_ffff_ffff_ffff }
 
-/// Whether scoring the `passing` documents beats walking the graph for `keep` of them. In units of
-/// one distance: a scan also tests every document, about 64 for the price of one, and a filtered
-/// walk was measured to need about `64 + 4 * all / passing` for each candidate kept. A walk's
-/// recall also falls off where this picks the scan.
-priv fn scan_is_cheaper(passing: u64, all: u64, keep: u64) -> bool {
-    passing <= keep || (passing < all && passing + all / 64 <= keep * (64 + 4 * all / passing))
+/// What a filtered walk costs for each candidate it keeps, in units of one distance: about
+/// `each + sparse * all / passing`, as measured.
+@derive(Copy)
+priv struct WalkCost { each: u64, sparse: u64 }
+
+priv const EXACT_WALK: WalkCost = WalkCost { each: 64, sparse: 4 }
+
+/// Coarse distances are cheap, so following links weighs more.
+priv const COARSE_WALK: WalkCost = WalkCost { each: 26, sparse: 14 }
+
+/// Whether scoring the `passing` documents beats walking the graph for `keep` of them. A scan also
+/// tests every document, about 64 for the price of one distance. A walk's recall also falls off
+/// where this picks the scan.
+priv fn scan_is_cheaper(passing: u64, all: u64, keep: u64, walk: WalkCost) -> bool {
+    passing <= keep || (passing < all && passing + all / 64 <= keep * (walk.each + walk.sparse * all / passing))
 }
 
 /// Up to `k` of the nearest documents in `docs`, best first, keeping `ef` candidates (at least
@@ -19,15 +28,39 @@ priv fn scan_is_cheaper(passing: u64, all: u64, keep: u64) -> bool {
 /// filter does not cut the graph apart. When the graph would cost more than scoring every document
 /// in `docs`, this does that instead, so it never does much more work than `flat_search`.
 pub fn search<S: artery.core.Scorer, D: artery.core.DocSet>(g: Graph, scorer: S, docs: D, k: u32, ef: u32, mut scratch: Scratch) -> Vec<artery.core.Near> fails { artery.core.Error } {
+    let passing = std.num.min(docs.count(), g.docs)
+    let want = std.num.min(k, passing).to_u64()
+    if want == 0 { return [] }
+    collect(g, scorer, docs, want, std.num.max(k, ef).to_u64(), EXACT_WALK, mut scratch)?
+    take_nearest(mut scratch, want)
+}
+
+/// `search` with two scorers of the same documents: `coarse`, cheap and only roughly right, finds
+/// candidates, and `exact` picks the best `k` of them and gives their distances. It keeps half as
+/// many candidates again as `ef` says, which makes up for the recall that `coarse` loses.
+pub fn search_coarse<C: artery.core.Scorer, S: artery.core.Scorer, D: artery.core.DocSet>(g: Graph, coarse: C, exact: S, docs: D, k: u32, ef: u32, mut scratch: Scratch) -> Vec<artery.core.Near> fails { artery.core.Error } {
+    if exact.len() != g.docs {
+        fail .Invalid { what: "graph has ${g.docs} documents but the scorer has ${exact.len()}" }
+    }
+    let passing = std.num.min(docs.count(), g.docs)
+    let want = std.num.min(k, passing).to_u64()
+    if want == 0 { return [] }
+    let keep = std.num.max(k, ef).to_u64() * 3 / 2
+    collect(g, coarse, docs, std.num.min(keep, passing.to_u64()), keep, COARSE_WALK, mut scratch)?
+    rescore(exact, mut scratch)
+    take_nearest(mut scratch, want)
+}
+
+/// Leaves in `t.best` at least the nearest `want` documents of `docs` that a search keeping `keep`
+/// candidates finds. `want` is not zero, nor more than `docs` holds.
+priv fn collect<S: artery.core.Scorer, D: artery.core.DocSet>(g: Graph, scorer: S, docs: D, want: u64, keep: u64, cost: WalkCost, mut t: Scratch) fails { artery.core.Error } {
     if scorer.len() != g.docs {
         fail .Invalid { what: "graph has ${g.docs} documents but the scorer has ${scorer.len()}" }
     }
     let passing = std.num.min(docs.count(), g.docs)
-    let want = std.num.min(k, passing).to_u64()
-    let keep = std.num.max(k, ef).to_u64()
-    if want == 0 { return [] }
-    if scan_is_cheaper(passing.to_u64(), g.docs.to_u64(), keep) {
-        return artery.core.flat_search(scorer, docs, want)
+    if scan_is_cheaper(passing.to_u64(), g.docs.to_u64(), keep, cost) {
+        scan(scorer, docs, want, mut t)
+        return
     }
     let slot = g.entry
     let root = stored_layer(g, g.upper).doc(slot)
@@ -35,17 +68,14 @@ pub fn search<S: artery.core.Scorer, D: artery.core.DocSet>(g: Graph, scorer: S,
     let at = g.upper
     while at > 0 {
         let layer = stored_layer(g, at)
-        let _ = beam(scorer, layer, artery.core.AllDocs { n: g.docs }, slot, slot, 1, EVERYWHERE, mut scratch)?
-        slot = slot_below(layer, nearest(scratch, slot))?
+        let _ = beam(scorer, layer, artery.core.AllDocs { n: g.docs }, slot, slot, 1, EVERYWHERE, mut t)?
+        slot = slot_below(layer, nearest(t, slot))?
         at -= 1
     }
     let bottom = stored_layer(g, 0)
     if passing < g.docs / PAST_BELOW {
-        let _ = beam(scorer, bottom, docs, slot, root, keep, .Past, mut scratch)?
-        if scratch.best.len() == keep { return take_nearest(mut scratch, want) }
+        let _ = beam(scorer, bottom, docs, slot, root, keep, .Past, mut t)?
+        if t.best.len() == keep { return }
     }
-    if beam(scorer, bottom, docs, slot, root, keep, .Through { limit: passing.to_u64() }, mut scratch)? {
-        return take_nearest(mut scratch, want)
-    }
-    artery.core.flat_search(scorer, docs, want)
+    if !beam(scorer, bottom, docs, slot, root, keep, .Through { limit: passing.to_u64() }, mut t)? { scan(scorer, docs, want, mut t) }
 }
