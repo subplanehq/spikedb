@@ -1,59 +1,322 @@
 namespace artery.engine
 
+/// Columns a result adds, so no table may have its own.
+priv const ROW_ID: str = "_rowid"
+priv const DISTANCE: str = "_distance"
+priv const SCORE: str = "_score"
+priv const RELEVANCE: str = "_relevance_score"
+
+priv fn is_reserved(name: str) -> bool {
+    name == ROW_ID || name == DISTANCE || name == SCORE || name == RELEVANCE
+}
+
 /// A directory of tables. Holds no open files, so it needs no closing.
 pub struct Database { priv dir: str }
 
 /// Opens the database at `path`, creating the directory if it is missing.
-pub fn connect(_path: str) -> Database needs { std.sys.Fs } fails { artery.core.Error } {
-    fail .Unsupported { what: "engine" }
+pub fn connect(path: str) -> Database needs { std.sys.Fs } fails { artery.core.Error } {
+    if path.is_empty() { fail .Invalid { what: "the database path is empty" } }
+    try { std.sys.Fs.make_dir_all(path)? } catch {
+        std.sys.IoError { kind, .. } => fail .Io { path: path.clone(), what: "$kind" }
+    }
+    Database { dir: path.clone() }
 }
 
 /// Table names, sorted.
-pub fn Database.table_names(_db: Database) -> Vec<str> needs { std.sys.Fs } fails { artery.core.Error } {
-    fail .Unsupported { what: "engine" }
+pub fn Database.table_names(db: Database) -> Vec<str> needs { std.sys.Fs } fails { artery.core.Error } {
+    artery.storage.list_tables(db.dir)?
 }
 
 /// Creates a table holding `rows`, which may be empty: its schema is the table's.
-pub fn Database.create_table(_db: Database, _name: str, move _rows: artery.core.Batch) -> Table needs { std.sys.Fs } fails { artery.core.Error } {
-    fail .Unsupported { what: "engine" }
+pub fn Database.create_table(db: Database, name: str, move rows: artery.core.Batch) -> Table needs { std.sys.Fs } fails { artery.core.Error } {
+    check_name(name)?
+    rows.validate()?
+    for field in rows.schema.fields {
+        if is_reserved(field.name) { fail .Invalid { what: "'${field.name}' is a name search results use" } }
+    }
+    check_vectors(rows)?
+    let store = artery.storage.Table.create(artery.storage.table_dir(db.dir, name), rows.schema, artery.storage.Options {})?
+    let t = Table.load(move store)?
+    if rows.rows > 0 {
+        try { t.add(move rows)? } catch {
+            e => {
+                close_quiet(move t)
+                let _ = try artery.storage.drop_table(db.dir, name)
+                fail e
+            }
+        }
+    }
+    t
 }
 
 /// Opens a table and replays its log.
-pub fn Database.open_table(_db: Database, _name: str) -> Table needs { std.sys.Fs } fails { artery.core.Error } {
-    fail .Unsupported { what: "engine" }
+pub fn Database.open_table(db: Database, name: str) -> Table needs { std.sys.Fs } fails { artery.core.Error } {
+    check_name(name)?
+    let store = artery.storage.Table.open(artery.storage.table_dir(db.dir, name), artery.storage.Options {})?
+    Table.load(move store)?
 }
 
-pub fn Database.drop_table(_db: Database, _name: str) needs { std.sys.Fs } fails { artery.core.Error } {
-    fail .Unsupported { what: "engine" }
+pub fn Database.drop_table(db: Database, name: str) needs { std.sys.Fs } fails { artery.core.Error } {
+    check_name(name)?
+    artery.storage.drop_table(db.dir, name)?
+}
+
+/// A table name becomes a directory name, so it may not reach outside the database.
+priv fn check_name(name: str) fails { artery.core.Error } {
+    let bad = name.is_empty() || name.len() > 200 || name.starts_with(".")
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if c < ' ' || c == '/' || c == '\\' || c == ':' { bad = true }
+    }
+    if bad { fail .Invalid { what: "'$name' cannot be a table name" } }
 }
 
 /// An open table: published segments plus the rows logged since, which are searched by scanning.
-pub linear struct Table { priv store: artery.storage.Table, priv fresh: Vec<artery.core.Batch> }
-
-pub fn Table.schema(t: Table) -> view artery.core.Schema { t.store.schema() }
-
-pub fn Table.count_rows(_t: Table, _filter: Option<str>) -> u64 fails { artery.core.Error } {
-    fail .Unsupported { what: "engine" }
+pub linear struct Table {
+    priv store: artery.storage.Table
+    /// The stored schema, with each vector column's encoding and metric as last indexed.
+    priv schema: artery.core.Schema
+    priv fresh: Rows
+    /// Deleted rows of `fresh`.
+    priv fresh_gone: Vec<u32>
+    /// For each segment, the rows not deleted. `.None` when that is all of them.
+    priv live: Vec<Option<artery.core.DocBits>>
+    /// Indexes over `fresh`, by field. Built by the first search that needs them and dropped by
+    /// the next write.
+    priv fresh_vectors: Vec<Option<artery.vector.Encoded>>
+    priv fresh_text: Vec<Option<artery.text.Encoded>>
+    priv scratch: artery.graph.Scratch
 }
 
-pub fn Table.add(mut _t: Table, move _rows: artery.core.Batch) needs { std.sys.Fs } fails { artery.core.Error } {
-    fail .Unsupported { what: "engine" }
+priv fn close_store(move store: artery.storage.Table) needs { std.sys.Fs } {
+    let _ = try artery.storage.Table.close(move store)
+}
+
+priv fn close_quiet(move t: Table) needs { std.sys.Fs } {
+    let _ = try t.close()
+}
+
+priv fn Table.load(move store: artery.storage.Table) -> Table needs { std.sys.Fs } fails { artery.core.Error } {
+    errdefer close_store(move store)
+    let ops = store.replay()?
+    let schema = indexed_schema(store)?
+    let fresh = new_rows(schema.clone())
+    let gone: Vec<u32> = []
+    let live = live_rows(store)
+    for op in ops {
+        match op {
+            .Insert(rows) => {
+                check_room(fresh, rows)?
+                push_batch(mut fresh, rows)
+            }
+            .Delete(ids) => mark_deleted(store, fresh.len, ids, mut live, mut gone)?
+        }
+    }
+    let n = schema.fields.len()
+    Table {
+        store
+        schema
+        fresh
+        fresh_gone: gone
+        live
+        fresh_vectors: [.None for _ in 0..n]
+        fresh_text: [.None for _ in 0..n]
+        scratch: artery.graph.Scratch.new()
+    }
+}
+
+/// The stored schema with every vector column's encoding and metric taken from the newest segment,
+/// which is where `create_index` leaves them.
+priv fn indexed_schema(store: artery.storage.Table) -> artery.core.Schema fails { artery.core.Error } {
+    let schema = store.schema().to_owned()
+    let segments = store.segments()
+    if segments.is_empty() { return schema }
+    for i in 0..schema.fields.len() {
+        if schema.fields[i].kind is .Vector { .. } {
+            let head = open_vectors(segments[segments.len() - 1], i.to_u32())?.header
+            schema.fields[i].kind = .Vector { dim: head.dim, encoding: head.encoding, metric: head.metric }
+        }
+    }
+    schema
+}
+
+priv fn live_rows(store: artery.storage.Table) -> Vec<Option<artery.core.DocBits>> {
+    let out: Vec<Option<artery.core.DocBits>> = []
+    for m in store.segments() {
+        match m.deleted {
+            .Some(dead) => {
+                let bits = dead.clone()
+                bits.invert()
+                out.push(.Some(move bits))
+            }
+            .None => out.push(.None)
+        }
+    }
+    out
+}
+
+/// Applies one logged delete. Ids come from disk on replay, so they are checked.
+priv fn mark_deleted(
+    store: artery.storage.Table,
+    fresh: u32,
+    ids: [artery.core.RowId],
+    mut live: Vec<Option<artery.core.DocBits>>,
+    mut gone: Vec<u32>,
+) fails { artery.core.Error } {
+    let segments = store.segments()
+    let at: u64 = 0
+    for id in ids {
+        if id.segment == artery.storage.LOG_SEGMENT {
+            if id.doc >= fresh { fail .Corrupt { what: "the log deletes a row it never added", at: 0 } }
+            gone.push(id.doc)
+            continue
+        }
+        while at < segments.len() && segments[at].id != id.segment { at += 1 }
+        if at == segments.len() {
+            at = 0
+            while at < segments.len() && segments[at].id != id.segment { at += 1 }
+        }
+        if at == segments.len() || id.doc >= segments[at].head.docs {
+            fail .Corrupt { what: "the log deletes a row that is not in the table", at: 0 }
+        }
+        let bits: artery.core.DocBits = match std.mem.replace(mut live[at], .None) {
+            .Some(b) => b
+            .None => artery.core.DocBits.all(segments[at].head.docs)
+        }
+        bits.remove(id.doc)
+        live[at] = .Some(move bits)
+    }
+}
+
+/// The table's columns. A vector column's encoding and metric are those of its index.
+pub fn Table.schema(t: Table) -> view artery.core.Schema { t.schema }
+
+pub fn Table.count_rows(t: Table, filter: Option<str>) -> u64 fails { artery.core.Error } {
+    let allowed = allowed_rows(t, filter)?
+    let segments = t.store.segments()
+    let n: u64 = 0
+    for i in 0..allowed.len() {
+        let docs = if i < segments.len() { segments[i].head.docs } else { t.fresh.len }
+        n += match allowed[i] { .Some(bits) => artery.core.DocBits.count(bits).to_u64(), .None => docs.to_u64() }
+    }
+    n
+}
+
+pub fn Table.add(mut t: Table, move rows: artery.core.Batch) needs { std.sys.Fs } fails { artery.core.Error } {
+    let batch = conform(move rows, t.store.schema())?
+    if batch.rows == 0 { return }
+    check_vectors(batch)?
+    check_room(t.fresh, batch)?
+    let op: artery.storage.Op = .Insert(move batch)
+    let _ = t.store.append(op)?
+    if op is .Insert(logged) { push_batch(mut t.fresh, logged) }
+    forget_fresh_indexes(mut t)
+}
+
+priv fn forget_fresh_indexes(mut t: Table) {
+    for i in 0..t.schema.fields.len() {
+        t.fresh_vectors[i] = .None
+        t.fresh_text[i] = .None
+    }
+}
+
+/// Refuses vectors an index cannot hold, before they reach the log.
+priv fn check_vectors(b: artery.core.Batch) fails { artery.core.Error } {
+    for i in 0..b.columns.len() {
+        let field = b.schema.fields[i]
+        let .Vector { dim, encoding, .. } = field.kind else { continue }
+        let .Vector { values, .. } = b.columns[i].data else { continue }
+        let most: f32 = if encoding is .F16 { 65504.0 } else { std.f32.MAX }
+        for j in 0..values.len() {
+            // Written so that NaN fails it too.
+            if values[j].abs() <= most { continue }
+            let row = (j / dim.to_u64()).to_u32()
+            let null = match b.columns[i].valid { .Some(v) => !artery.core.DocBits.contains(v, row), .None => false }
+            if !null { fail .Invalid { what: "'${field.name}' has a value in row $row that $encoding cannot hold" } }
+        }
+    }
 }
 
 /// Deletes the rows matching `filter` and returns how many there were.
-pub fn Table.delete(mut _t: Table, _filter: str) -> u64 needs { std.sys.Fs } fails { artery.core.Error } {
-    fail .Unsupported { what: "engine" }
+pub fn Table.delete(mut t: Table, filter: str) -> u64 needs { std.sys.Fs } fails { artery.core.Error } {
+    let ids = matching_rows(t, .Some(filter.clone()))?
+    let n = ids.len()
+    if n == 0 { return 0 }
+    let op: artery.storage.Op = .Delete(move ids)
+    let _ = t.store.append(op)?
+    if op is .Delete(logged) {
+        mark_deleted(t.store, t.fresh.len, logged, mut t.live, mut t.fresh_gone)?
+    }
+    n
 }
 
 /// Writes logged rows out as an indexed segment and merges small ones.
-pub fn Table.optimize(mut _t: Table) needs { std.sys.Fs } fails { artery.core.Error } {
-    fail .Unsupported { what: "engine" }
+pub fn Table.optimize(mut t: Table) needs { std.sys.Fs } fails { artery.core.Error } {
+    let sizes: Vec<SegmentSize> = []
+    for i in 0..t.live.len() {
+        let docs = t.store.segments()[i].head.docs
+        sizes.push(SegmentSize {
+            docs
+            live: match t.live[i] { .Some(bits) => artery.core.DocBits.count(bits), .None => docs }
+        })
+    }
+    let merge = choose_merge(t.fresh.len.to_u64() - t.fresh_gone.len(), sizes)
+    let fresh = t.fresh.len > 0
+    if !fresh && merge.is_empty() { return }
+    let schema = t.schema.clone()
+    rewrite(mut t, merge, move schema)?
 }
 
-/// Best first. The result has the selected columns plus `_rowid`, and `_distance` (vector),
-/// `_score` (text) or `_relevance_score` (hybrid), named as LanceDB names them.
-pub fn Table.search(_t: Table, _query: artery.core.Query) -> artery.core.Batch fails { artery.core.Error } {
-    fail .Unsupported { what: "engine" }
+/// Rebuilds a vector column's index for `metric`, storing vectors as `encoding`. `.None` keeps what
+/// the column has. Fails `Invalid` on a table without rows, which has nowhere to record the choice:
+/// give the column its settings when creating the table instead.
+///
+/// Turning a smaller encoding back into a larger one does not recover the lost precision.
+pub fn Table.create_index(
+    mut t: Table,
+    column: Option<str>,
+    metric: Option<artery.core.Metric>,
+    encoding: Option<artery.core.Encoding>,
+) needs { std.sys.Fs } fails { artery.core.Error } {
+    let field = vector_field(t.schema, column)?
+    let schema = t.schema.clone()
+    let .Vector { dim, encoding: old_encoding, metric: old_metric } = schema.fields[field].kind else { return }
+    schema.fields[field].kind = .Vector {
+        dim
+        encoding: encoding.unwrap_or(old_encoding)
+        metric: metric.unwrap_or(old_metric)
+    }
+    if t.count_rows(.None)? == 0 {
+        fail .Invalid { what: "the table has no rows to index; set the column's metric and encoding when creating it" }
+    }
+    let all = [i for i in 0..t.live.len()]
+    rewrite(mut t, all, move schema)?
+}
+
+/// Replaces the segments at positions `merge`, and every logged row, with one segment built to
+/// `schema`, and publishes pending deletes for the rest.
+priv fn rewrite(mut t: Table, merge: [u64], move schema: artery.core.Schema) needs { std.sys.Fs } fails { artery.core.Error } {
+    let add: Vec<std.bytes.Bytes> = []
+    if build_segment(t, merge, schema)? is .Some(bytes) { add.push(move bytes) }
+    let drop: Vec<u32> = []
+    let deleted: Vec<(u32, artery.core.DocBits)> = []
+    for i in 0..t.live.len() {
+        let id = t.store.segments()[i].id
+        if merge.find_index({ at => at == i }) is .Some(_) {
+            drop.push(id)
+        } else if t.live[i] is .Some(live) {
+            let dead = live.clone()
+            dead.invert()
+            deleted.push((id, move dead))
+        }
+    }
+    let through = t.store.last_seq()
+    t.store.publish(add, drop, deleted, through)?
+    t.live = live_rows(t.store)
+    t.fresh = new_rows(schema.clone())
+    t.fresh_gone = []
+    t.schema = move schema
+    forget_fresh_indexes(mut t)
 }
 
 pub fn Table.close(move t: Table) needs { std.sys.Fs } fails { artery.core.Error } {
