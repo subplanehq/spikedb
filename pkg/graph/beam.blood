@@ -13,6 +13,8 @@ pub struct Scratch {
     priv passed: Vec<u32>
     /// The batch's documents, in layers where a slot is not its document, and its distances.
     priv docs: Vec<u32>
+    /// The row being read.
+    priv row: Vec<u32>
     priv dists: Vec<f32>
     /// Slots still to expand, as complemented keys so the nearest is on top.
     priv frontier: std.BinaryHeap<u64>
@@ -25,7 +27,7 @@ pub struct Scratch {
 }
 
 pub fn Scratch.new() -> Scratch {
-    Scratch { visited: [], queued: [], n: 0, passed: [], docs: [], dists: [], frontier: std.BinaryHeap.new(), best: std.BinaryHeap.new(), trail: [], hidden: [] }
+    Scratch { visited: [], queued: [], n: 0, passed: [], docs: [], row: [], dists: [], frontier: std.BinaryHeap.new(), best: std.BinaryHeap.new(), trail: [], hidden: [] }
 }
 
 /// A distance and a slot in one integer that sorts as `artery.core.Near` does: by distance, NaN
@@ -47,12 +49,13 @@ pub fn Scratch.new() -> Scratch {
     std.f32.from_bits(if bits >> 31 == 1 { bits & 0x7fff_ffff } else { ~bits })
 }
 
-priv fn Scratch.reset(mut t: Scratch, slots: u32, batch: u64) {
+priv fn Scratch.reset(mut t: Scratch, slots: u32, width: u64, batch: u64) {
     for slot in t.queued.view_of()[0..t.n] { t.visited[(slot / 64).to_u64()] = 0 }
     for slot in t.passed { t.visited[(slot / 64).to_u64()] = 0 }
     let words = (slots.to_u64() + 63) / 64
     if t.visited.len() < words { t.visited = Vec.filled(words, 0) }
     if t.dists.len() < batch { t.dists = Vec.filled(batch, 0.0) }
+    if t.row.len() < width { t.row = Vec.filled(width, 0) }
     t.n = 0
     t.passed.clear()
     t.frontier.clear()
@@ -104,7 +107,7 @@ priv enum Walk {
 /// `t.best` the `ef` nearest slots found whose documents are in `docs`. On the bottom layer `root`
 /// is the document every other can be reached from. Traps unless both are below `links.count()`.
 priv fn beam<S: artery.core.Scorer, L: Links, D: artery.core.DocSet>(scorer: S, links: L, docs: D, start: u32, root: u32, ef: u64, walk: Walk, mut t: Scratch) -> bool fails { artery.core.Error } {
-    t.reset(links.count(), links.width() * 2)
+    t.reset(links.count(), links.width(), links.width() * 2)
     t.make_room(3)
     for slot in [start, root] {
         t.queued[t.n] = slot
@@ -158,7 +161,7 @@ priv fn beam<S: artery.core.Scorer, L: Links, D: artery.core.DocSet>(scorer: S, 
 
 /// Leaves in `t.best` the nearest `keep` documents of `docs`, by scoring them all.
 priv fn scan<S: artery.core.Scorer, D: artery.core.DocSet>(scorer: S, docs: D, keep: u64, mut t: Scratch) {
-    t.reset(0, SCAN_BATCH + 64)
+    t.reset(0, 0, SCAN_BATCH + 64)
     t.docs.clear()
     let words = (scorer.len().to_u64() + 63) / 64
     for w in 0..words {
@@ -192,21 +195,21 @@ priv fn rescore<S: artery.core.Scorer>(exact: S, mut t: Scratch) {
     for i in 0..n { t.best.push(pack(t.dists[i], t.docs[i])) }
 }
 
-/// Neighbor `i` of `slot`, checked, or `NONE` at the end of the row.
-@inline(always) priv fn checked_neighbor<L: Links>(links: L, slot: u32, i: u64) -> u32 fails { artery.core.Error } {
-    let next = links.neighbor(slot, i)
-    if next >= links.count() && next != NONE {
-        fail .Corrupt { what: "graph neighbor $next of ${links.count()}", at: 0 }
-    }
-    next
+/// Reads `slot`'s row into the front of `t.row` and returns its length, having checked it.
+@inline(always) priv fn Scratch.read<L: Links>(mut t: Scratch, links: L, slot: u32) -> u64 fails { artery.core.Error } {
+    let n = links.read(slot, mut t.row)
+    let top: u32 = 0
+    for next in t.row.view_of()[0..n] { top = if next > top { next } else { top } }
+    if top >= links.count() { fail .Corrupt { what: "graph neighbor $top of ${links.count()}", at: 0 } }
+    n
 }
 
 /// Queues the unseen neighbors of `slot`.
 @inline(always) priv fn Scratch.expand<L: Links>(mut t: Scratch, links: L, slot: u32) fails { artery.core.Error } {
     t.make_room(links.width() + 1)
-    for i in 0..links.width() {
-        let next = checked_neighbor(links, slot, i)?
-        if next == NONE { break }
+    let n = t.read(links, slot)?
+    for i in 0..n {
+        let next = t.row[i]
         t.queued[t.n] = next
         t.n += t.visit(next)
     }
@@ -218,36 +221,63 @@ priv fn rescore<S: artery.core.Scorer>(exact: S, mut t: Scratch) {
 priv fn Scratch.expand_past<L: Links, D: artery.core.DocSet>(mut t: Scratch, links: L, docs: D, slot: u32) fails { artery.core.Error } {
     let width = links.width()
     let from = t.n
-    // How many of `hidden` are in use. Like `queued`, it has room for one row more than it needs.
-    let hidden: u64 = 1
-    t.make_room(width * 2)
-    if t.hidden.len() < width + 2 { grow(mut t.hidden, width + 2) }
-    t.hidden[0] = slot
-    let (at, near): (u64, u64) = (0, 1)
-    while at < hidden && t.n - from < width && (at < near || (t.n - from < PAST_ENOUGH && at < width * PAST_ROWS)) {
+    t.make_room(width * 2 + 1)
+    if t.hidden.len() < width + 1 { grow(mut t.hidden, width + 1) }
+    let near = t.sort_row(links, docs, slot, 0)?
+    for i in 0..near { links.warm(t.hidden[i]) }
+    let at: u64 = 0
+    while at < near && t.n - from < width {
         let row = t.hidden[at]
-        at += 1
-        if t.hidden.len() < hidden + width + 1 { grow(mut t.hidden, (hidden + width) * 2) }
-        for i in 0..width {
-            let next = checked_neighbor(links, row, i)?
-            if next == NONE { break }
-            let new = t.visit(next)
-            let passes: u64 = if docs.contains(links.doc(next)) { new } else { 0 }
-            t.queued[t.n] = next
-            t.n += passes
-            t.hidden[hidden] = next
-            hidden += new - passes
+        let n = t.read(links, row)?
+        for i in 0..n {
+            let next = t.row[i]
+            // Few pass, so this branch is easy to guess, and the rest need no marking.
+            if docs.contains(links.doc(next)) {
+                t.queued[t.n] = next
+                t.n += t.visit(next)
+            }
         }
-        if at == 1 {
-            near = hidden
-            for i in 1..near { links.warm(t.hidden[i]) }
-        } else { t.passed.push(row) }
-    }
-    // Those not looked past yet may still lead somewhere from another slot.
-    while at < hidden {
-        let skipped = t.hidden[at]
-        t.visited[(skipped / 64).to_u64()] &= ~(1u64 << (skipped % 64))
+        t.passed.push(row)
         at += 1
+    }
+    if t.n - from < PAST_ENOUGH {
+        // Read the same rows again, now for the way onward.
+        let (hidden, read): (u64, u64) = (near, 0)
+        while read < hidden && read < width * PAST_ROWS && t.n - from < PAST_ENOUGH {
+            let row = t.hidden[read]
+            if t.hidden.len() < hidden + width + 1 { grow(mut t.hidden, (hidden + width) * 2) }
+            hidden = t.sort_row(links, docs, row, hidden)?
+            if read >= near { t.passed.push(row) }
+            read += 1
+        }
+        at = std.num.max(at, read)
+        t.forget(at, hidden)
+    } else { t.forget(at, near) }
+}
+
+/// Queues the unseen neighbors of `slot` that pass, and adds the others to the first `hidden` of
+/// `t.hidden`. Returns how many those are then.
+@inline(always) priv fn Scratch.sort_row<L: Links, D: artery.core.DocSet>(mut t: Scratch, links: L, docs: D, slot: u32, hidden: u64) -> u64 fails { artery.core.Error } {
+    let end = hidden
+    let n = t.read(links, slot)?
+    for i in 0..n {
+        let next = t.row[i]
+        let new = t.visit(next)
+        let passes: u64 = if docs.contains(links.doc(next)) { new } else { 0 }
+        t.queued[t.n] = next
+        t.n += passes
+        t.hidden[end] = next
+        end += new - passes
+    }
+    end
+}
+
+/// Unmarks slots `from..to` of `t.hidden`: not looked past yet, they may still lead somewhere from
+/// another slot.
+@inline priv fn Scratch.forget(mut t: Scratch, from: u64, to: u64) {
+    for i in from..to {
+        let slot = t.hidden[i]
+        t.visited[(slot / 64).to_u64()] &= ~(1u64 << (slot % 64))
     }
 }
 

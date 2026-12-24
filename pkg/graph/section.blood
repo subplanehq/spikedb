@@ -66,9 +66,9 @@ priv fn row_bytes(m: u32, layer: u32, bits: u32) -> u64 { (row_width(m, layer) *
 priv trait Links {
     fn count(s: Self) -> u32;
     fn width(s: Self) -> u64;
-    /// Neighbor `i` of `slot`, or `NONE` when the row ended before it. Traps unless
-    /// `slot < count()` and `i < width()`; the result is unchecked.
-    fn neighbor(s: Self, slot: u32, i: u64) -> u32;
+    /// Writes the neighbors of `slot` to `out` and returns how many there are. They are unchecked:
+    /// see `Scratch.read`. Traps unless `slot < count()` and `out` holds `width()`.
+    fn read(s: Self, slot: u32, mut out: [u32]) -> u64;
     /// The document at `slot`, unchecked. Traps unless `slot < count()`.
     fn doc(s: Self, slot: u32) -> u32;
     /// Whether this is the bottom layer, where `doc(slot)` is `slot`.
@@ -106,12 +106,21 @@ priv fn slot_below(l: StoredLayer, slot: u32) -> u32 fails { artery.core.Error }
 impl Links for StoredLayer {
     @inline fn count(s: Self) -> u32 { s.count }
     @inline fn width(s: Self) -> u64 { s.width }
-    @inline fn neighbor(s: Self, slot: u32, i: u64) -> u32 {
-        let bit = i * s.bits
-        let word = std.bytes.load_u64_le(s.bytes, s.rows_at + slot.to_u64() * s.row_bytes + bit / 8) >> (bit % 8)
+    /// Sums cannot overflow: rows lie inside `bytes`, which `Graph.open` measured.
+    @inline(always) @overflow(wrap)
+    fn read(s: Self, slot: u32, mut out: [u32]) -> u64 {
+        let at = s.rows_at + slot.to_u64() * s.row_bytes
+        let row = s.bytes[at..at + s.row_bytes + TAIL]
+        assert out.len() >= s.width
         let none = (1u64 << s.bits) - 1
-        let id = word & none
-        if id == none { NONE } else { id.to_u32() }
+        let bit: u64 = 0
+        for i in 0..s.width {
+            let id = (std.bytes.load_u64_le(row, bit >> 3) >> (bit & 7)) & none
+            if id == none { return i }
+            out[i] = id.to_u32()
+            bit += s.bits
+        }
+        s.width
     }
     @inline fn doc(s: Self, slot: u32) -> u32 {
         if s.docs_at == 0 { slot } else { std.bytes.load_u32_le(s.bytes, s.docs_at + slot.to_u64() * 4) }

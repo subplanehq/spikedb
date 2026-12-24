@@ -98,6 +98,25 @@ test "words too long to be words are dropped" {
     assert artery.text.tokenize(long[1..256])?.len() == 1
 }
 
+test "ASCII splits into the same words 64 bytes at a time" (seed: u64) {
+    let rng = std.tape.fresh(seed)
+    for _ in 0..200u64 {
+        let text: Vec<u8> = []
+        let usual: [u8] = "azAZ09mQ"
+        // The more often a byte is any at all, the shorter the words.
+        let odd = rng.pick(300) + 1
+        for _ in 0..rng.pick(700) { text.push(if rng.pick(odd) == 0 { rng.pick(128).to_u8() } else { usual[rng.pick(8)] }) }
+        let fast = artery.text.Row.new()
+        let slow = artery.text.Row.new()
+        assert fast.split_ascii(text)
+        slow.split_any(text)
+        assert fast.len() == slow.len()
+        for i in 0..fast.len() { assert fast.word(i) == slow.word(i) }
+    }
+    let row = artery.text.Row.new()
+    assert !row.split([97u8, 255]) && row.split([97u8, 32, 98]) && row.len() == 2
+}
+
 test "length norms never decrease and stay within 3.2%" {
     let last: u8 = 0
     for len in 0..600_000u32 {
@@ -176,25 +195,76 @@ test "search agrees with scoring every row" (seed: u64) {
     }
 }
 
-test "words repeated hundreds of times still search exactly" {
+test "words in most rows and words repeated hundreds of times still search exactly" {
     let rows: Vec<str> = []
-    for i in 0..1500u64 {
+    let n = 9000u64
+    for i in 0..n {
         let row = ""
-        // Counts on both sides of 255, where bounds stop counting.
-        for _ in 0..(i * 37) % 600 { row.push("again ") }
-        for _ in 0..(i * 11) % 90 { row.push("other ") }
+        // Counts on both sides of 15, where four bits end, and of 255, where bounds stop counting.
+        for _ in 0..if i % 97 == 0 { (i * 7) % 600 } else { (i * 37) % 19 } { row.push("again ") }
+        for _ in 0..(i * 11) % 17 { row.push("other ") }
+        if i % 5 < 4 { row.push("most ") }
+        if i % 41 == 0 { row.push("rare ") }
+        // Whole windows without one of the words.
+        if i > 4500 { row.push("late ") }
         rows.push(row)
     }
     let e = artery.text.build(column(rows, false), 0)?
-    let index = artery.text.Index.open(e.terms, e.postings, e.norms, 1500)?
-    let terms = ["other", "again"]
-    let docs = artery.core.AllDocs { n: 1500 }
-    for k in [1u32, 7, 300] {
+    let index = artery.text.Index.open(e.terms, e.postings, e.norms, n.to_u32())?
+    let docs = artery.core.AllDocs { n: n.to_u32() }
+    let some = artery.core.DocBits.none(n.to_u32())
+    for doc in 0..n { if doc % 700 == 3 || doc / 900 == 5 { some.insert(doc.to_u32()) } }
+    let all = ["other", "again", "most", "rare", "late"]
+    for terms in [all[0..2], all[0..5], all[2..4], all[4..5]] {
         let stats = stats_of(index, terms)?
-        assert index.search(terms, stats, artery.text.Bm25 {}, docs, k)? == flat(rows, terms, stats, artery.text.Bm25 {}, docs, k)?
-        let steep = artery.text.Bm25 { k1: 900.0, b: 0.0 }
-        assert index.search(terms, stats, steep, docs, k)? == flat(rows, terms, stats, steep, docs, k)?
+        for bm25 in [artery.text.Bm25 {}, artery.text.Bm25 { k1: 900.0, b: 0.0 }] {
+            for k in [1u32, 300] {
+                assert index.search(terms, stats, bm25, docs, k)? == flat(rows, terms, stats, bm25, docs, k)?
+                assert index.search(terms, stats, bm25, some, k)? == flat(rows, terms, stats, bm25, some, k)?
+            }
+        }
     }
+}
+
+test "postings of the first layout are still read" (seed: u64) {
+    let rng = std.tape.fresh(seed)
+    let rows = sample(mut rng, 1500, 60, 12)
+    let e = artery.text.build(column(rows, false), 0)?
+    let lists: Map<str, Vec<u64>> = Map.new()
+    for doc in 0..rows.len() {
+        let counts: Map<str, u32> = Map.new()
+        for word in artery.text.tokenize(rows[doc])? { counts.insert(word.clone(), (counts.get(word) ?? 0) + 1) }
+        for entry in counts.into_entries() {
+            let list = lists.remove(entry.0) ?? []
+            list.push(artery.text.posting(doc.to_u32(), entry.1))
+            lists.insert(entry.0.clone(), move list)
+        }
+    }
+    // With norms for many more documents, no term is in enough of them for a dense list.
+    let norms = e.norms.clone()
+    norms.resize(e.norms.len() * 10, 0)
+    let words = lists.keys()
+    words.sort()
+    let terms = artery.text.TermsWriter.new()
+    let postings = std.bytes.Bytes.new()
+    for word in words {
+        let list = lists.get(word) ?? []
+        let at = postings.len()
+        if list.len() >= 128 { postings.push_u64_le(0) }
+        artery.text.push_list(list, norms, mut postings)?
+        terms.add(word, artery.text.Found { docs: list.len().to_u32(), at, len: postings.len() - at })?
+    }
+    postings.push_u64_le(0)
+    let old = e.norms.clone()
+    old.put_u32_le(8, 0)
+    let first = artery.text.Index.open(terms.finish()?, postings, old, 1500)?
+    let docs = artery.core.AllDocs { n: 1500 }
+    let asked = ["w0", "w1", "w7", "w30"]
+    let stats = stats_of(first, asked)?
+    assert stats.found[0] * 6 > 1500
+    assert first.search(asked, stats, artery.text.Bm25 {}, docs, 50)? == flat(rows, asked, stats, artery.text.Bm25 {}, docs, 50)?
+    old.put_u32_le(8, 2)
+    assert (try artery.text.Index.open(e.terms, e.postings, old, 1500)) is .Err(.Version { found: 2, supported: 1 })
 }
 
 test "a row scores the same whichever segment holds it" {

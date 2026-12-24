@@ -17,31 +17,61 @@ pub fn fuse(
         .Rrf { k } => if !(k >= 0.0 && k < 1.0e30) { fail .Invalid { what: "the RRF constant must be 0 or more" } }
         .Linear { weight } => if !(weight >= 0.0 && weight <= 1.0) { fail .Invalid { what: "the fusion weight must be between 0 and 1" } }
     }
-    // Rows are only added, so a row's place in the map is its place in `totals`.
-    let places: Map<artery.core.RowId, ()> = Map.with_capacity(vector.len() + text.len())
-    let totals: Vec<Total> = Vec.with_capacity(vector.len() + text.len())
+    let totals = Totals.new(vector.len() + text.len())
     let near = parts(vector, how, true)
     for i in 0..vector.len() {
-        let at = places.ensure(vector[i].0, ())
-        if at == totals.len() { totals.push(Total { row: vector[i].0, sum: near[i] }) }
+        let at = totals.place_of(vector[i].0)
+        if at == totals.rows.len() { totals.rows.push(Total { row: vector[i].0, sum: near[i] }) }
     }
     let found = parts(text, how, false)
     for i in 0..text.len() {
-        let at = places.ensure(text[i].0, ())
-        if at == totals.len() { totals.push(Total { row: text[i].0 }) }
-        if !totals[at].in_text {
-            totals[at].sum += found[i]
-            totals[at].in_text = true
+        let at = totals.place_of(text[i].0)
+        if at == totals.rows.len() { totals.rows.push(Total { row: text[i].0 }) }
+        if !totals.rows[at].in_text {
+            totals.rows[at].sum += found[i]
+            totals.rows[at].in_text = true
         }
     }
     let top = artery.core.TopK.new<artery.core.Scored>(limit.to_u64())
-    for t in totals { let _ = top.push(artery.core.Scored { row: t.row, score: t.sum.to_f32() }) }
+    let worst = -1.0f32
+    for t in totals.rows {
+        let score = t.sum.to_f32()
+        // Most rows end here. Those that tie may still win by their number.
+        if score < worst { continue }
+        if top.push(artery.core.Scored { row: t.row, score }) && top.is_full() {
+            if top.worst() is .Some(last) { worst = last.score }
+        }
+    }
     top.finish()
 }
 
 /// What a row has so far, and whether the text list has added to it.
 @derive(Copy)
 priv struct Total { row: artery.core.RowId, sum: f64 = 0.0, in_text: bool = false }
+
+/// The rows in the order they came, and a hash table of their places plus one. Zero is a free slot, and
+/// at least three quarters are free.
+priv struct Totals { rows: Vec<Total>, slots: Vec<u32> }
+
+priv fn Totals.new(most: u64) -> Totals {
+    let size: u64 = 16
+    while size < most * 4 { size *= 2 }
+    Totals { rows: Vec.with_capacity(most), slots: Vec.filled(size, 0) }
+}
+
+/// Where `row` is in `rows`. If it is new that is the end, where the caller must put it.
+@overflow(wrap)
+priv fn Totals.place_of(mut t: Totals, row: artery.core.RowId) -> u64 {
+    let mask = t.slots.len() - 1
+    let at = ((row.to_u64() * 0x9e37_79b9_7f4a_7c15) >> 32) & mask
+    while t.slots[at] != 0 {
+        let place = t.slots[at].to_u64() - 1
+        if t.rows[place].row == row { return place }
+        at = (at + 1) & mask
+    }
+    t.slots[at] = (t.rows.len() + 1).to_u32()
+    t.rows.len()
+}
 
 /// What each place in `list` is worth. `near` marks distances, which take `Linear`'s `weight`;
 /// scores take the rest of it.
