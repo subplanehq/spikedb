@@ -1,0 +1,107 @@
+/// Tables with `I8` vectors long enough to be turned before they are rounded, and those from before that was
+/// done.
+namespace artery.engine
+
+/// Enough for a graph.
+priv const WIDE_ROWS: u32 = 1100
+priv const WIDE_DIM: u32 = 96
+
+/// Three elements are large in every row, as in embeddings.
+priv fn wide_vector(i: u32) -> Vec<f32> { [mixed(i + 1, j) + (if j % 40 == 3 { 9.0 } else { 0.0 }) for j in 0..WIDE_DIM] }
+
+priv fn wide_rows(from: u32, to: u32) -> artery.core.Batch {
+    let values: Vec<f32> = []
+    for i in from..to { values.append_copy(wide_vector(i)) }
+    artery.core.Batch {
+        schema: artery.core.Schema {
+            fields: [
+                artery.core.Field { name: "id", kind: .I64 }
+                artery.core.Field { name: "vector", kind: .Vector { dim: WIDE_DIM, encoding: .I8, metric: .L2 } }
+            ]
+        }
+        rows: to - from
+        columns: [
+            artery.core.Column { data: .I64([i.to_i64() for i in from..to]) }
+            artery.core.Column { data: .Vector { dim: WIDE_DIM, values } }
+        ]
+    }
+}
+
+/// `rows` rows are there, each comes back as it was and is nearest to itself, and distances are right.
+priv fn check_wide(mut t: Table, rows: u32) needs { std.sys.Fs, std.tasks.Tasks } fails { artery.core.Error } {
+    let all = t.search(artery.core.Query { limit: 10_000 })?
+    assert all.rows == rows
+    for row in 0..rows {
+        let want = wide_vector(artery.core.Columns.int_at(all, 0, row).to_u32())
+        let got = sample_vector(all, 1, row)
+        // Half a step of a row that was not turned, and what turning it later may add.
+        for j in 0..WIDE_DIM.to_u64() { assert (got[j] - want[j]).abs() < 0.08 }
+    }
+    for i in 0..50u32 {
+        let at = i * 7919 % rows
+        for metric in [artery.core.Metric.L2, .Cosine] {
+            let near = t.search(artery.core.Query { vector: .Some(wide_vector(at)), metric: .Some(metric), limit: 5 })?
+            assert near.rows == 5 && artery.core.Columns.int_at(near, 0, 0) == at.to_i64()
+            if metric is .Cosine { continue }
+            for row in 0..5u32 {
+                let (exact, other): (f32, Vec<f32>) = (0.0, wide_vector(artery.core.Columns.int_at(near, 0, row).to_u32()))
+                let from = wide_vector(at)
+                for j in 0..WIDE_DIM.to_u64() { exact += (other[j] - from[j]) * (other[j] - from[j]) }
+                assert (artery.core.Columns.float_at(near, 3, row).to_f32().sqrt() - exact.sqrt()).abs() < 0.3
+            }
+        }
+    }
+}
+
+priv fn are_turned(t: Table) -> Vec<bool> fails { artery.core.Error } {
+    let out: Vec<bool> = []
+    for m in t.store.segments() {
+        let turned = stored_vectors(m, 1)?.header.turned
+        assert m.head.version == if turned { 3u32 } else { 2 }
+        out.push(turned)
+    }
+    out
+}
+
+/// Set `ARTERY_WIDE_SAMPLE` to a new directory to have this leave a sample there.
+test "a table with turned vectors passes the check that saved ones have to" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("artery")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let db = connect(std.sys.Env.var_non_empty("ARTERY_WIDE_SAMPLE") ?? dir.join("db")?)?
+        let t = db.create_table("wide", wide_rows(0, WIDE_ROWS))?
+        defer t.close()?
+        t.optimize()?
+        // The log of before is not worth keeping in a sample.
+        let _ = t.clean(std.u64.MAX)?
+        check_wide(mut t, WIDE_ROWS)?
+        assert are_turned(t)? == [true]
+    }
+}
+
+test "saved tables with long int8 vectors still pass, beside new rows and once rewritten" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let seen: u32 = 0
+        for writer in std.sys.Fs.list(SAMPLES)? {
+            if !writer.name.starts_with("wide-") { continue }
+            seen += 1
+            let dir = std.r#test.TempDir.with_prefix("artery")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            copy_table("$SAMPLES/${writer.name}/wide.artery", dir.join("wide.artery")?)?
+            let t = connect(dir.path())?.open_table("wide")?
+            defer t.close()?
+            check_wide(mut t, WIDE_ROWS)?
+            t.add(wide_rows(WIDE_ROWS, WIDE_ROWS + 100))?
+            check_wide(mut t, WIDE_ROWS + 100)?
+            t.optimize()?
+            // The rows are too many to join a hundred new ones.
+            assert are_turned(t)? == [writer.name != "wide-2", true]
+            check_wide(mut t, WIDE_ROWS + 100)?
+            t.create_index(.None, .None, .None, .None)?
+            assert !are_turned(t)?.contains(false)
+            check_wide(mut t, WIDE_ROWS + 100)?
+            t.store.verify()?
+        }
+        assert seen >= 2
+    }
+}
