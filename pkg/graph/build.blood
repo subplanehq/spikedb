@@ -474,15 +474,29 @@ priv fn Builder.encode(b: Builder) -> std.bytes.Bytes {
     out.push_u32_le(b.options.m)
     out.push_u32_le(if b.layers[0].count == 0 { NONE } else { b.entry })
     out.push_u32_le(b.layers.len().to_u32() - 1)
+    let bits = id_bits(b.layers[0].count)
+    out.push_u32_le(bits)
     out.resize(COUNTS_AT, 0)
     for at in 1..b.layers.len() { out.push_u32_le(b.layers[at].count) }
     out.resize(HEADER, 0)
     for layer in b.layers {
         for doc in layer.docs { out.push_u32_le(doc) }
         for slot in layer.down { out.push_u32_le(slot) }
-        for slot in 0..layer.count.to_u64() {
-            for i in 0..layer.width { out.push_u32_le(key_slot(layer.cells[slot * layer.room + i])) }
+        for slot in 0..layer.count {
+            // The bits not written yet, and how many there are.
+            let (held, n): (u64, u32) = (0, 0)
+            for i in 0..layer.width {
+                held |= (layer.neighbor(slot, i).to_u64() & ((1u64 << bits) - 1)) << n
+                n += bits
+                while n >= 8 {
+                    out.push_byte((held & 0xff).to_u8())
+                    held >>= 8
+                    n -= 8
+                }
+            }
+            if n > 0 { out.push_byte(held.to_u8()) }
         }
     }
+    out.resize(out.len() + TAIL, 0)
     out
 }

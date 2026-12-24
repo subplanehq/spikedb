@@ -135,16 +135,7 @@ priv fn encode_rows(move rows: Rows, stored: artery.core.Schema, move vectors: V
     let docs = rows.len
     let batch = into_batch(move rows)
     batch.schema = stored.clone()
-    // Storage writes no vectors but checks that the batch has them, so it gets zeros.
-    for f in 0..batch.columns.len() {
-        if stored.fields[f].kind is .Vector { dim, .. } {
-            batch.columns[f].data = .Vector { dim, values: Vec.filled(docs.to_u64() * dim.to_u64(), 0.0f32) }
-        }
-    }
     let parts = artery.storage.encode_columns(batch)?
-    for f in 0..batch.columns.len() {
-        if stored.fields[f].kind is .Vector { dim, .. } { batch.columns[f].data = .Vector { dim, values: [] } }
-    }
     let fields = [f.to_u32() for f in 0..batch.columns.len()]
     let built = if std.os.target() is .Wasm { [try index_column(batch, f) for f in fields] } else {
         std.tasks.par_map_dynamic(fields, 1, { f => try index_column(batch, f) })
@@ -158,17 +149,17 @@ priv fn encode_rows(move rows: Rows, stored: artery.core.Schema, move vectors: V
     for column in move vectors {
         let VectorColumn { field, data, .. } = move column
         if docs >= GRAPH_MIN_DOCS {
-            let stored = artery.vector.Vectors.open(data.rows, data.side, docs)?
-            if codes_speed_builds(stored.header) {
-                let bytes = artery.vector.encode_codes(stored)
-                let codes = artery.vector.Codes.open(bytes, stored.header.dim, docs)?
-                let graph = artery.graph.build_coarse(stored, RowProbes { codes, vectors: stored }, artery.graph.BuildOptions {})?
+            let rows = artery.vector.Vectors.open(data.rows, data.side, docs)?
+            if codes_speed_builds(rows.header) {
+                let bytes = artery.vector.encode_codes(rows)
+                let codes = artery.vector.Codes.open(bytes, rows.header.dim, docs)?
+                let graph = artery.graph.build_coarse(rows, RowProbes { codes, vectors: rows }, artery.graph.BuildOptions {})?
                 parts.push(artery.format.Part { kind: .Graph, field, bytes: graph })
-                if artery.vector.codes_help(stored.header.encoding, stored.header.dim) {
+                if artery.vector.codes_help(rows.header.encoding, rows.header.dim) {
                     parts.push(artery.format.Part { kind: .VectorCodes, field, bytes: move bytes })
                 }
             } else {
-                parts.push(artery.format.Part { kind: .Graph, field, bytes: artery.graph.build(stored, artery.graph.BuildOptions {})? })
+                parts.push(artery.format.Part { kind: .Graph, field, bytes: artery.graph.build(rows, artery.graph.BuildOptions {})? })
             }
         }
         parts.push(artery.format.Part { kind: .Vectors, field, bytes: move data.rows })
