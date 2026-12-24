@@ -13,7 +13,8 @@ to its own. A higher one fails `Version` (status 7) before anything else in the 
 |---|---|---|---|
 | Manifest, log | 1 | the start | |
 | | 1 | PR 59 | notes after a log's end and in `wal-<n>.end`; older builds cut off the first and skip the second |
-| Manifest | 2 | bytes, lists, structs, dates | type 5, and fields with details; still 1 for a table that has neither |
+| Manifest | 2 | PR 74: bytes, lists, structs, dates | type 5, and fields with details; still 1 for a table that has neither |
+| | 3 | PR 78: text rules | the third number of a `Str` field, 0 before, says how its text is split; still 1 or 2 when that is 0 in all |
 | Segment file | 1 | the start | see below |
 | | 2 | PR 56 | none in the layout: it marks files free of what version 1 may hold |
 | Column value index | 1, 2 | the start, PR 23 | cuts in place of a bitmap for every 64 bins |
@@ -48,7 +49,8 @@ change to the bytes of a file or to what they mean, including how words are spli
    `ARTERY_SAMPLE=$PWD/pkg/engine/samples/<name> blood test pkg/engine/ -k "a new table passes"`.
    Name it by the segment version, and by the commit if that has several. If the change is to
    something the sample table lacks, add that to a new table of its own in `sample_tests.blood`, as
-   those with links by tag (`samples/links-*`) and of every type (`samples/types-*`) are.
+   those with links by tag (`samples/links-*`), of every type (`samples/types-*`) and with text rules
+   (`samples/texts-*`) are.
 6. Add a line to the table above.
 
 `blood test pkg/engine/` opens every saved table, compares every row and every kind of query with what
@@ -77,7 +79,7 @@ exists: row ids of logged rows use it. Whoever holds the lock removes files no m
 | Bytes | Field |
 |---|---|
 | 0..8 | `ARTERYM\0` |
-| 8..12 | version, 1 or 2 |
+| 8..12 | version, 1 to 3 |
 | 12..16 | zero |
 | 16..24 | file length |
 | 24..32 | XXH64 of the file without this field |
@@ -120,6 +122,13 @@ of its value.
 A struct is stored as its fields, each a column named by its path, such as `address.city`. The struct
 itself is a column of `true`, null where the whole struct is, and so are its fields there. A list is one
 value: `pkg/core/cells.blood` has its bytes.
+
+For a `Str` field that is not in a list the dimension's place holds its text rules (`artery.core.TextRules`): bit 0 the column
+is picked for text search, 1 case is kept, 2 stems, 3 stop words are left out, 4 accents are folded, bits
+5 and 6 the words (0 runs of letters and digits, 1 between spaces, 2 the whole text), bits 16 to 31 the
+length from which words are left out, 0 for none. The other bits are zero, or the manifest is refused.
+Every text index in the segments was built by its column's rules, so changing them rewrites those indexes
+and the manifest in one step. Tables from before have 0 there, which is how they split text.
 
 ## Segment file (*built*)
 
@@ -225,7 +234,9 @@ layer from the entry's document.
 
 ## Text index (*built*)
 
-Terms are lowercased words; `pkg/text/tokenize.blood` defines them, and changing it changes the format.
+Terms are words as the column's text rules leave them: `pkg/text/tokenize.blood`, with English stems and
+stop words in `stem.blood` and accents in `fold.blood`. Changing what any rule does to a word changes the
+format, and needs a new rule beside the old one.
 
 - **Terms** (5): sorted by bytes, in front-coded blocks of 64, each LZ4 if that is shorter. A table
   of blocks and their first terms comes first, so a lookup reads one block. A term has the number of

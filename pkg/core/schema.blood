@@ -14,6 +14,61 @@ pub enum ColumnType {
     Vector { dim: u32, encoding: Encoding, metric: Metric = .L2 }
 }
 
+/// What a text index takes for a word to begin with.
+@derive(Copy, Eq, Show)
+pub enum WordRule {
+    /// Runs of letters and digits.
+    Letters
+    /// Whatever stands between spaces.
+    Spaces
+    /// The whole text.
+    Whole
+}
+
+/// How a text column is split into the words that searches find it by. The defaults are LanceDB's.
+@derive(Copy, Eq, Show)
+pub struct TextRules {
+    /// Whether the column was picked to be searched. While any column is, a query that names none
+    /// searches only those.
+    pub picked: bool = false
+    pub words: WordRule = .Letters
+    pub lower_case: bool = true
+    /// Whether forms of an English word count as one: "refunds" as "refund".
+    pub stem: bool = true
+    /// Whether to leave out English words like "the".
+    pub drop_stop_words: bool = true
+    /// Whether to drop accents, so that "café" is "cafe".
+    pub fold_accents: bool = true
+    /// Words of this many bytes or more are left out. 0 is for the longest an index can hold.
+    pub max_len: u32 = 40
+}
+
+/// The rules of tables from before there was a choice.
+pub fn TextRules.plain() -> TextRules { TextRules { stem: false, drop_stop_words: false, fold_accents: false, max_len: 0 } }
+
+priv fn flag(on: bool, bit: u32) -> u32 { if on { 1 << bit } else { 0 } }
+
+/// The on-disk tag. Never renumber. 0 is [[TextRules.plain]], and stays so.
+pub fn TextRules.tag(r: TextRules) -> u32 {
+    flag(r.picked, 0) | flag(!r.lower_case, 1) | flag(r.stem, 2) | flag(r.drop_stop_words, 3) | flag(r.fold_accents, 4)
+        | match r.words { .Letters => 0, .Spaces => 1 << 5, .Whole => 2 << 5 }
+        | (std.num.min(r.max_len, 0xffff) << 16)
+}
+
+pub fn TextRules.from_tag(tag: u32) -> Option<TextRules> {
+    let words: WordRule = match (tag >> 5) & 3 { 0 => .Letters, 1 => .Spaces, 2 => .Whole, _ => return .None }
+    if tag & 0xff80 != 0 { return .None }
+    .Some(TextRules {
+        picked: tag & 1 != 0
+        words
+        lower_case: tag & 2 == 0
+        stem: tag & 4 != 0
+        drop_stop_words: tag & 8 != 0
+        fold_accents: tag & 16 != 0
+        max_len: tag >> 16
+    })
+}
+
 /// What a caller sees of a column, where that is more than its [[ColumnType]] says.
 @derive(Eq, Show)
 pub enum Meaning {
@@ -58,6 +113,8 @@ pub struct Field {
     pub name: str
     pub kind: ColumnType
     pub nullable: bool = false
+    /// Only used for `Str`, and not inside a list.
+    pub text: TextRules = TextRules {}
     pub meaning: Option<Meaning> = .None
     /// What the caller noted on the column, kept for them. Nothing here is read.
     pub notes: Vec<(str, str)> = []

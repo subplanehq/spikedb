@@ -108,6 +108,21 @@ before it returns, so the table must have rows; for an empty one, set the field 
 rows with equal values there, which makes those searches faster, takes about 60 bytes a row and slows
 the build. It is off by default, stays on through later calls, and `""` turns it off.
 
+For a string column, `{"column": "text", "text": {}}` picks it for text search and splits its text by the
+rules given, each of which may be left out:
+
+| Key | Default | Meaning |
+|---|---|---|
+| `words` | `"letters"` | A word is a run of letters and digits. `"spaces"`: whatever is between spaces. `"whole"`: the whole value. |
+| `lower_case` | `true` | Upper and lower case match. |
+| `stem` | `true` | Forms of an English word match: "refund" and "refunds". |
+| `drop_stop_words` | `true` | Leaves out common English words such as "the". |
+| `fold_accents` | `true` | "cafe" matches "café". |
+| `max_len` | `40` | Leaves out words of this many bytes or more. `0` keeps all; at most 65535. |
+
+The defaults are also what a new table has before any call. A table from before there were rules matches
+words that differ only in case, until this call. It takes empty tables too, and later calls replace the rules.
+
 `{}` rebuilds every index from the stored rows, also in a table without a vector column. It does not
 read the old indexes, so it repairs a damaged one.
 
@@ -149,6 +164,6 @@ The fields of `artery.core.Query`, all optional:
 ```
 
 `metric` is `l2`, `cosine` or `dot`. `fusion` is `{"rrf": {"k": 60}}` or `{"linear": {"weight": 0.7}}`.
-Without `text_column` every string column is searched and a row gets its best column's score.
+Without `text_column` the string columns picked by a `text` index are searched, or all when none is, and a row gets its best column's score.
 `"select": []` returns no table columns, and a query with neither `vector` nor `text` returns rows in
 storage order. Results carry the selected columns, then `_rowid`, then `_distance`, `_score` or `_relevance_score`.

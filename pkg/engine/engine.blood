@@ -530,6 +530,16 @@ pub fn Table.create_index(
     rebuild(mut t, .Index { column: column.clone(), metric, encoding, filter_column: filter_column.clone() })?
 }
 
+/// Picks a string column to be searched, splits its text by `rules`, and indexes new rows as `optimize`
+/// does. While any column is picked, text queries that name none search only the picked ones.
+///
+/// A table that is made now has LanceDB's rules, those of `TextRules {}`, from the start, and one from
+/// before there were any keeps lower-casing alone until this is called. Other rules mean reading the
+/// column again and writing every segment anew, but not building its graphs again.
+pub fn Table.create_text_index(mut t: Table, column: str, rules: artery.core.TextRules) needs { std.sys.Fs, std.tasks.Tasks } fails { artery.core.Error } {
+    rebuild(mut t, .Text { column: column.clone(), rules: artery.core.TextRules { picked: true, ..rules } })?
+}
+
 /// The column a `filter_column` setting means. `.None` when it is empty.
 priv fn filter_field(schema: artery.core.Schema, name: str) -> Option<u32> fails { artery.core.Error } {
     if name.is_empty() { return .None }
@@ -543,6 +553,7 @@ priv fn filter_field(schema: artery.core.Schema, name: str) -> Option<u32> fails
 priv enum Rebuild {
     Fold
     Index { column: Option<str>, metric: Option<artery.core.Metric>, encoding: Option<artery.core.Encoding>, filter_column: Option<str> }
+    Text { column: str, rules: artery.core.TextRules }
 }
 
 /// How often to build a segment while others may write. If someone else publishes first it was built
@@ -564,10 +575,27 @@ priv fn rebuild_once(mut t: Table, why: Rebuild) -> bool needs { std.sys.Fs, std
     let schema = t.schema.clone()
     let filter_fields = t.filter_fields.clone()
     let groups: Vec<Vec<u64>> = []
+    let split_again: Option<u32> = .None
     match why {
         .Fold => {
-            let merge = choose_merge(t.logged.rows.len.to_u64() - t.logged.gone.len(), logged_text(t.logged), segment_sizes(t))
+            let merge = small_segments(t)
             if t.logged.rows.len == 0 && merge.is_empty() { return true }
+            groups.push(move merge)
+        }
+        .Text { column, rules } => {
+            let field = text_fields(schema, .Some(column.clone()))?[0]
+            let old = schema.fields[field].text
+            schema.fields[field].text = rules
+            let merge = small_segments(t)
+            if t.logged.rows.len == 0 && merge.is_empty() && old == rules { return true }
+            let same = artery.core.TextRules { picked: rules.picked, ..old }
+            if same != rules {
+                split_again = .Some(field.to_u32())
+                // Copied as it is, a segment of an older version could pass for one of this version.
+                for i in 0..t.live.len() {
+                    if t.store.segments()[i].head.version < artery.format.SEGMENT_VERSION && !merge.contains(i) { groups.push([i]) }
+                }
+            }
             groups.push(move merge)
         }
         .Index { column, metric, encoding, filter_column } => {
@@ -587,8 +615,13 @@ priv fn rebuild_once(mut t: Table, why: Rebuild) -> bool needs { std.sys.Fs, std
             groups = group_all(segment_sizes(t), logged_text(t.logged), t.most_text)
         }
     }
-    let plan = plan_rewrite(t, move groups, schema, filter_fields)?
-    publish_rewrite(mut t, move plan)?
+    let plan = plan_rewrite(t, move groups, schema, filter_fields, split_again)?
+    publish_rewrite(mut t, move plan, schema)?
+}
+
+/// The segments that `optimize` would fold the logged rows into.
+priv fn small_segments(t: Table) -> Vec<u64> {
+    choose_merge(t.logged.rows.len.to_u64() - t.logged.gone.len(), logged_text(t.logged), segment_sizes(t))
 }
 
 /// The rows of `segment` that go into new segment `into`, counting from 0.
@@ -598,6 +631,9 @@ priv struct Moving { segment: u32, live: artery.core.DocBits, into: u32 }
 priv struct Rewrite {
     /// Positions of the segments they replace.
     merge: Vec<u64>
+    /// How many of those, from the first, are replaced by the new segment at the same place in `files`,
+    /// where each document keeps its number and deleted ones are still there.
+    copied: u64
     files: Vec<std.bytes.Bytes>
     /// Their rows, in order.
     moving: Vec<Moving>
@@ -607,11 +643,22 @@ priv struct Rewrite {
 }
 
 /// Builds one segment to `schema` and `filter_fields` from each group of segments, given by their
-/// positions. The last group also takes every logged row. None is built for a group without rows.
-priv fn plan_rewrite(t: Table, move groups: Vec<Vec<u64>>, schema: artery.core.Schema, filter_fields: [Option<u32>]) -> Rewrite needs { std.tasks.Tasks } fails { artery.core.Error } {
+/// positions. The last group also takes every logged row. None is built for a group without rows. If
+/// there is a string column to `split_again`, copies the segments in no group with a new index for that.
+priv fn plan_rewrite(t: Table, move groups: Vec<Vec<u64>>, schema: artery.core.Schema, filter_fields: [Option<u32>], split_again: Option<u32>) -> Rewrite needs { std.tasks.Tasks } fails { artery.core.Error } {
     let files: Vec<std.bytes.Bytes> = []
     let moving: Vec<Moving> = []
     let merge: Vec<u64> = []
+    if split_again is .Some(field) {
+        for i in 0..t.live.len() {
+            if groups.any({ g => g.contains(i) }) { continue }
+            let m = t.store.segments()[i]
+            if !SINGLE { moving.push(Moving { segment: m.id, live: artery.core.DocBits.all(m.head.docs), into: files.len().to_u32() }) }
+            files.push(split_segment(m, stored_schema(t, schema), field)?)
+            merge.push(i)
+        }
+    }
+    let copied = files.len()
     for g in 0..groups.len() {
         let (last, into) = (g + 1 == groups.len(), files.len().to_u32())
         if !SINGLE {
@@ -624,15 +671,23 @@ priv fn plan_rewrite(t: Table, move groups: Vec<Vec<u64>>, schema: artery.core.S
         if build_segment(t, groups[g], last, schema, filter_fields)? is .Some(bytes) { files.push(move bytes) }
         merge.append_copy(groups[g])
     }
-    Rewrite { merge, files, moving, through: t.store.last_seq(), logged: t.logged.rows.len }
+    Rewrite { merge, copied, files, moving, through: t.store.last_seq(), logged: t.logged.rows.len }
+}
+
+/// The schema that segments and the manifest record: vectors as they were when the table was created, and
+/// texts by the rules in `schema`.
+priv fn stored_schema(t: Table, schema: artery.core.Schema) -> artery.core.Schema {
+    let out = t.store.schema().to_owned()
+    for f in 0..out.fields.len() { out.fields[f].text = schema.fields[f].text }
+    out
 }
 
 /// Publishes a rewrite, and pending deletes for the segments it leaves alone. What others logged
 /// meanwhile stays in the log. False if another process published first, which may have taken the
 /// segments away. Leaves the table's lock taken.
-priv fn publish_rewrite(mut t: Table, move plan: Rewrite) -> bool needs { std.sys.Fs } fails { artery.core.Error } {
+priv fn publish_rewrite(mut t: Table, move plan: Rewrite, schema: artery.core.Schema) -> bool needs { std.sys.Fs } fails { artery.core.Error } {
     let .Some(later) = t.begin()? else { return false }
-    let Rewrite { merge, files, moving, through, logged } = move plan
+    let Rewrite { merge, copied, files, moving, through, logged } = move plan
     let moved: Vec<(u64, Vec<artery.core.RowId>)> = []
     if !SINGLE && later.any({ ids => !ids.is_empty() }) {
         let places = new_places(moving)
@@ -643,13 +698,18 @@ priv fn publish_rewrite(mut t: Table, move plan: Rewrite) -> bool needs { std.sy
         }
     }
     let drop = [t.store.segments()[i].id for i in merge]
-    if files.is_empty() && drop.len() == t.live.len() && later.is_empty() {
-        // Nothing is left. The segments knew how vectors are indexed, so now the table has to.
-        t.store.replace_all(t.schema, [])?
-        t.reload([])?
-        return true
+    let deleted = deleted_rows(t, merge)
+    for at in 0..copied {
+        if t.live[merge[at]] is .Some(live) {
+            let dead = live.clone()
+            dead.invert()
+            deleted.push((t.store.next_segment_id() + at.to_u32(), move dead))
+        }
     }
-    t.store.publish_moved(files, drop, deleted_rows(t, merge), through, moved)?
+    // The segments know how vectors are indexed. When none is left the table's schema has to.
+    let empty = files.is_empty() && drop.len() == t.live.len() && later.is_empty()
+    let stored = if empty { schema.clone() } else { stored_schema(t, schema) }
+    t.store.publish_moved(files, drop, deleted, through, moved, stored)?
     t.reload([])?
     true
 }

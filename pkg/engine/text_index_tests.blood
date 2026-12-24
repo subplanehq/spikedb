@@ -1,0 +1,192 @@
+/// Picking the columns that text queries search, and the rules their text is split by.
+namespace artery.engine
+
+/// The rows of `sample` whose tags and texts have the forms of words that the rules are about.
+priv fn sayings(from: u32, to: u32) -> artery.core.Batch {
+    let out = sample(from, to)
+    let (tags, texts): (Vec<str>, Vec<str>) = ([], [])
+    for i in from..to {
+        tags.push((if i % 2 == 0 { "refund" } else { "the office" }).clone())
+        texts.push("${["refunds", "Café", "running"][(i % 3).to_u64()]} number$i")
+    }
+    out.columns[1] = strings(tags)
+    out.columns[2] = strings(texts)
+    out
+}
+
+priv fn found(mut t: Table, text: str, column: Option<str> = .None) -> Vec<i64> needs { std.sys.Fs, std.tasks.Tasks } fails { artery.core.Error } {
+    let out = ids(t.search(artery.core.Query { text: .Some(text.clone()), text_column: column.clone(), limit: 100_000, select: .Some(["id"]) })?)
+    out.sort()
+    out
+}
+
+/// Those of `rows` that leave `rest` when divided by `by`.
+priv fn every(rows: [i64], by: i64, rest: i64) -> Vec<i64> { [i for i in rows if i % by == rest] }
+
+/// Every question has the same answer whether rows are logged or in segments.
+priv fn check_default(mut t: Table, rows: [i64]) needs { std.sys.Fs, std.tasks.Tasks } fails { artery.core.Error } {
+    for column in [Option<str>.None, .Some("text")] {
+        assert found(mut t, "REFUNDING", column)? == every(rows, 3, 0)
+        assert found(mut t, "cafes", column)? == every(rows, 3, 1)
+        assert found(mut t, "the office", column)?.is_empty()
+    }
+    assert found(mut t, "office", .Some("tag"))? == every(rows, 2, 1)
+    assert ids(t.search(artery.core.Query { vector: .Some(circle(50.2)), limit: 3 })?) == [50, 51, 49]
+}
+
+test "text queries search the picked columns, by each one's rules" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("artery")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let db = connect(dir.join("db"))?
+        let rows = span(0, 1200)
+        {
+            let t = db.create_table("docs", sayings(0, 1100))?
+            defer t.close()?
+            t.optimize()?
+            t.add(sayings(1100, 1200))?
+            // Until a column is picked, all of them are searched.
+            assert found(mut t, "refund")? == [i for i in rows if i % 2 == 0 || i % 3 == 0]
+            t.create_text_index("text", artery.core.TextRules {})?
+            assert t.logged.rows.len == 0
+            check_default(mut t, rows)?
+            t.add(sayings(1200, 1210))?
+            check_default(mut t, span(0, 1210))?
+            let _ = t.delete("id >= 1200 OR id = 7 OR id = 9")?
+            rows = [i for i in rows if i != 7 && i != 9]
+            check_default(mut t, rows)?
+        }
+        let t = db.open_table("docs")?
+        defer t.close()?
+        check_default(mut t, rows)?
+        // Rows keep their numbers and the graph stays: only the index of the text is made again.
+        let ids_before = [m.head.find(.Graph, 3) is .Some(_) for m in t.store.segments()]
+        t.create_text_index("text", artery.core.TextRules { stem: false, fold_accents: false })?
+        assert [m.head.find(.Graph, 3) is .Some(_) for m in t.store.segments()] == ids_before && ids_before[0]
+        t.verify()?
+        assert found(mut t, "refund")?.is_empty() && found(mut t, "cafe")?.is_empty()
+        assert found(mut t, "refunds café")? == [i for i in rows if i % 3 != 2]
+        assert ids(t.search(artery.core.Query { vector: .Some(circle(50.2)), limit: 3 })?) == [50, 51, 49]
+        assert t.count_rows(.None)? == rows.len()
+        // The other column has kept its own rules.
+        assert found(mut t, "refunds", .Some("tag"))? == every(rows, 2, 0)
+        t.create_text_index("tag", artery.core.TextRules { drop_stop_words: false })?
+        assert found(mut t, "the")? == every(rows, 2, 1)
+        assert (try t.create_text_index("id", artery.core.TextRules {})) is .Err(.Invalid { .. })
+        assert (try t.create_text_index("no", artery.core.TextRules {})) is .Err(.Invalid { .. })
+    }
+}
+
+test "a table without rows remembers the picked column and its rules" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("artery")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let db = connect(dir.join("db"))?
+        {
+            let t = db.create_table("docs", sayings(0, 0))?
+            defer t.close()?
+            t.create_text_index("tag", artery.core.TextRules { words: .Whole, max_len: 0 })?
+            assert t.store.segments().is_empty()
+        }
+        let t = db.open_table("docs")?
+        defer t.close()?
+        t.add(sayings(0, 10))?
+        assert found(mut t, "refund")? == every(span(0, 10), 2, 0) && found(mut t, "office")?.is_empty()
+        t.optimize()?
+        assert found(mut t, "refund")? == every(span(0, 10), 2, 0) && found(mut t, "THE OFFICE")? == every(span(0, 10), 2, 1)
+    }
+}
+
+test "a word asked for in two forms counts twice" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("artery")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let t = connect(dir.join("db"))?.create_table("docs", sayings(0, 30))?
+        defer t.close()?
+        let one = t.search(artery.core.Query { text: .Some("refund"), limit: 1 })?
+        let two = t.search(artery.core.Query { text: .Some("refund refunds"), limit: 1 })?
+        let .Some(i) = one.schema.index_of("_score") else { return }
+        assert artery.core.Columns.float_at(two, i, 0) == artery.core.Columns.float_at(one, i, 0) * 2.0
+    }
+}
+
+test "text saved by every earlier version keeps its rules until they are changed" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for writer in ["1-63d12da", "1-83c30a0", "1-f0140dc", "2"] {
+            let dir = std.r#test.TempDir.with_prefix("artery")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            copy_table("$SAMPLES/$writer/sample.artery", dir.join("sample.artery")?)?
+            let db = connect(dir.path())?
+            {
+                let t = db.open_table("sample")?
+                defer t.close()?
+                assert t.schema.fields[5].text == artery.core.TextRules.plain()
+                assert found(mut t, "ecole")?.is_empty()
+                t.create_text_index("text", artery.core.TextRules {})?
+            }
+            let t = db.open_table("sample")?
+            defer t.close()?
+            let accented = [i.to_i64() for i in sample_ids() if i % 6 == 1]
+            assert found(mut t, "ecole")? == accented && found(mut t, "écoles")? == accented
+            // Forms of the same word, which plain rules keep apart.
+            assert found(mut t, "ete")? == [i.to_i64() for i in sample_ids() if i % 6 == 4]
+            assert t.schema.fields[4].text == artery.core.TextRules.plain()
+            check_sample(mut t)?
+            for m in t.store.segments() { assert m.head.version == artery.format.SEGMENT_VERSION }
+        }
+    }
+}
+
+
+/// Two segments and a log, with deleted rows in each, and rules other than those of a new table.
+priv fn write_texts(db: Database) needs { std.sys.Fs, std.tasks.Tasks } fails { artery.core.Error } {
+    let t = db.create_table("texts", sayings(0, 60))?
+    defer t.close()?
+    t.create_text_index("tag", artery.core.TextRules { words: .Spaces, stem: false, max_len: 7 })?
+    t.create_text_index("text", artery.core.TextRules { lower_case: false, fold_accents: false })?
+    let _ = t.delete("id = 3")?
+    t.add(sayings(60, 70))?
+    t.optimize()?
+    t.add(sayings(70, 80))?
+    let _ = t.delete("id = 4 OR id = 61 OR id = 72")?
+}
+
+priv fn check_texts_table(mut t: Table) needs { std.sys.Fs, std.tasks.Tasks } fails { artery.core.Error } {
+    let rows = [i for i in span(0, 80) if i != 3 && i != 4 && i != 61 && i != 72]
+    assert found(mut t, "refund")? == [i for i in rows if i % 2 == 0 || i % 3 == 0]
+    assert found(mut t, "Refund CAFÉ cafe")?.is_empty() == false && found(mut t, "Café", .Some("text"))? == every(rows, 3, 1)
+    assert found(mut t, "café", .Some("text"))?.is_empty() && found(mut t, "refunds", .Some("tag"))?.is_empty()
+    assert found(mut t, "office")? == every(rows, 2, 1) && found(mut t, "the")?.is_empty()
+}
+
+/// Set `ARTERY_TEXTS_SAMPLE` to a new directory to have this leave a sample there.
+test "a table with text rules passes the check that saved ones have to" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("artery")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let db = connect(std.sys.Env.var_non_empty("ARTERY_TEXTS_SAMPLE") ?? dir.join("db")?)?
+        write_texts(db)?
+        let t = db.open_table("texts")?
+        defer t.close()?
+        check_texts_table(mut t)?
+    }
+}
+
+test "saved tables with text rules still pass" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let seen: u32 = 0
+        for writer in std.sys.Fs.list(SAMPLES)? {
+            if !writer.name.starts_with("texts-") { continue }
+            seen += 1
+            let dir = std.r#test.TempDir.with_prefix("artery")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            copy_table("$SAMPLES/${writer.name}/texts.artery", dir.join("texts.artery")?)?
+            let t = connect(dir.path())?.open_table("texts")?
+            defer t.close()?
+            check_texts_table(mut t)?
+            t.create_index(.None, .None, .None, .None)?
+            check_texts_table(mut t)?
+        }
+        assert seen >= 1
+    }
+}
