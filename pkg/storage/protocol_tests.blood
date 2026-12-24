@@ -1,0 +1,223 @@
+/// The commit protocol as a finite model, checked in every reachable state.
+///
+/// The crash tests run the real code, but on a simulated disk that lands all names of a directory
+/// together and never writes early. This model assumes neither: whatever was not flushed may or may
+/// not survive, each thing on its own. It proves the order of flushes, not the code, so a change to
+/// `append`, `publish` or recovery needs the same change here.
+namespace artery.storage.tests
+
+@derive(Copy, Eq, Hash, Show)
+priv enum Phase {
+    Idle
+    /// `append` wrote a frame.
+    Written
+    /// That failed, and the frame was cut off again.
+    CutOff
+    /// `publish` wrote its files, then flushed them, then flushed their names, then renamed `CURRENT`.
+    Staged
+    FilesFlushed
+    NamesFlushed
+    Renamed
+    /// No process has the table open.
+    Closed
+    /// Recovery has flushed `CURRENT`'s name.
+    Recovering
+}
+
+/// The end of the log past the flushed operations.
+@derive(Copy, Eq, Hash, Show)
+priv enum Tail {
+    Clean
+    /// Readable, and no one was told how it went.
+    Pending
+    /// Cut off, but the cut is not flushed; no one was told how it went.
+    CutPending
+    /// The caller was told it is safe. Not flushed: only a bug gets here.
+    Claimed
+    /// Cut off, not flushed, and the caller was told it is gone. Only a bug gets here.
+    Refused
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv enum Broken { No, TableLost, OperationLost, OperationRevived }
+
+@derive(Copy, Eq, Hash, Show)
+priv struct Disk {
+    phase: Phase
+    /// Operations a caller was told are safe, or that a reopened table showed.
+    known: u8
+    tail: Tail
+    /// Whether `CURRENT`, and the files it leads to, and their names, are flushed.
+    current: bool
+    files: bool
+    names: bool
+    /// The state `CURRENT` led to before: whether its files are there, and the operations in them.
+    old: bool
+    old_known: u8
+    broken: Broken
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv enum Act {
+    /// Goes one step on in whatever is under way.
+    Next
+    Append
+    Publish
+    /// A write or flush fails.
+    Fail
+    /// The process dies; the kernel still has its writes.
+    Kill
+    /// The power goes. Each flag says whether something unflushed survived.
+    PowerLoss { tail: bool, current: bool, files: bool, names: bool }
+}
+
+/// The protocol, or the protocol with one mistake.
+@derive(Copy, Eq, Show)
+priv enum Mistake {
+    None
+    AppendWithoutFlush
+    RollBackWithoutFlush
+    PublishUnflushedFiles
+    PublishUnflushedNames
+    RemoveOldBeforeFlush
+    RecoverWithoutNameFlush
+    RecoverWithoutLogFlush
+}
+
+@derive(Copy)
+priv struct Protocol { mistake: Mistake, max: u8 }
+
+impl verify.Named<Act> for Protocol {
+    fn action_name(_m: Self, a: Act) -> str { "$a" }
+}
+
+impl verify.Model<Disk, Act> for Protocol {
+    fn init(_m: Self, mut out: Vec<Disk>) {
+        out.push(Disk {
+            phase: .Idle, known: 0, tail: .Clean, current: true, files: true, names: true
+            old: false, old_known: 0, broken: .No
+        })
+    }
+
+    fn actions(m: Self, s: Disk, mut out: Vec<Act>) {
+        if s.broken != .No { return }
+        match s.phase {
+            .Idle => {
+                if s.known < m.max { out.push(.Append) }
+                out.push(.Publish)
+            }
+            .Written | .Staged | .FilesFlushed | .NamesFlushed => {
+                out.push(.Next)
+                out.push(.Fail)
+            }
+            _ => out.push(.Next)
+        }
+        if s.phase != .Closed { out.push(.Kill) }
+        for tail in [false, true] {
+            for current in [false, true] {
+                for files in [false, true] {
+                    for names in [false, true] { out.push(.PowerLoss { tail, current, files, names }) }
+                }
+            }
+        }
+    }
+
+    fn step(m: Self, s: Disk, a: Act) -> Option<Disk> {
+        match a {
+            .Append => if s.phase is .Idle { .Some(Disk { phase: .Written, tail: .Pending, ..s }) } else { .None }
+            .Publish => if s.phase is .Idle { .Some(Disk { phase: .Staged, ..s }) } else { .None }
+            .Fail => match s.phase {
+                .Written => .Some(Disk { phase: .CutOff, tail: .CutPending, ..s })
+                .Staged | .FilesFlushed | .NamesFlushed => .Some(Disk { phase: .Idle, ..s })
+                _ => .None
+            }
+            .Kill => if s.phase is .Closed { .None } else { .Some(Disk { phase: .Closed, ..s }) }
+            .Next => m.advance(s)
+            .PowerLoss { tail, current, files, names } => .Some(power_loss(s, tail, current, files, names))
+        }
+    }
+
+    fn check(_m: Self, s: Disk, mut broken: Vec<verify.FailureId>) {
+        if s.broken != .No { broken.push(verify.FailureId.invariant("crash", .Custom("${s.broken}"))) }
+    }
+}
+
+priv fn Protocol.advance(m: Protocol, s: Disk) -> Option<Disk> {
+    let bug = m.mistake
+    match s.phase {
+        // The flush returns, so the caller hears that the operation is safe.
+        .Written => .Some(Disk {
+            phase: .Idle, known: s.known + 1
+            tail: if bug == .AppendWithoutFlush { .Claimed } else { .Clean }, ..s
+        })
+        // The cut is flushed, so the caller hears that the operation failed.
+        .CutOff => .Some(Disk { phase: .Idle, tail: if bug == .RollBackWithoutFlush { .Refused } else { .Clean }, ..s })
+        .Staged => .Some(Disk { phase: .FilesFlushed, ..s })
+        // One flush of the directory lands every name in it, `CURRENT` too.
+        .FilesFlushed => .Some(if bug == .PublishUnflushedNames { Disk { phase: .NamesFlushed, ..s } } else {
+            Disk { phase: .NamesFlushed, current: true, files: s.files, names: true, ..s }
+        })
+        .NamesFlushed => .Some(Disk {
+            phase: .Renamed, tail: .Clean, current: false
+            files: bug != .PublishUnflushedFiles, names: bug != .PublishUnflushedNames
+            old: bug != .RemoveOldBeforeFlush, old_known: s.known, ..s
+        })
+        // The rename is flushed, and then the old files go.
+        .Renamed => .Some(Disk { phase: .Idle, current: true, names: true, old: false, ..s })
+        .Closed => .Some(if bug == .RecoverWithoutNameFlush { Disk { phase: .Recovering, ..s } } else {
+            Disk { phase: .Recovering, current: true, names: true, old: false, ..s }
+        })
+        // Whatever the log shows now is what the table holds from here on.
+        .Recovering => {
+            let kept = bug == .RecoverWithoutLogFlush
+            .Some(match s.tail {
+                .Pending => Disk { phase: .Idle, known: s.known + 1, tail: if kept { .Claimed } else { .Clean }, ..s }
+                .CutPending => Disk { phase: .Idle, tail: if kept { .Refused } else { .Clean }, ..s }
+                _ => Disk { phase: .Idle, ..s }
+            })
+        }
+        .Idle => .None
+    }
+}
+
+/// What the disk holds when the power comes back.
+priv fn power_loss(s: Disk, tail: bool, current: bool, files: bool, names: bool) -> Disk {
+    let after = Disk {
+        phase: .Closed, tail: .Clean, current: true, files: true, names: true, old: false, old_known: 0, ..s
+    }
+    if !s.current && !current {
+        // `CURRENT` is back to what it was.
+        if !s.old { return Disk { broken: .TableLost, ..after } }
+        if s.old_known < s.known { return Disk { broken: .OperationLost, ..after } }
+        return after
+    }
+    if !(s.files || files) || !(s.names || names) { return Disk { broken: .TableLost, ..after } }
+    match s.tail {
+        .Clean => after
+        .Pending | .CutPending => if tail { Disk { known: s.known + 1, ..after } } else { after }
+        .Claimed => if tail { after } else { Disk { broken: .OperationLost, ..after } }
+        .Refused => if tail { Disk { broken: .OperationRevived, ..after } } else { after }
+    }
+}
+
+test "verify: no order of steps, failures and power losses breaks the commit protocol" {
+    let model = verify.spec<Protocol, Disk, Act>(Protocol { mistake: .None, max: 4 })
+    let space = model.explore(.{ name: "commit_protocol", deadlock: true })
+    assert space.states_len() > 50
+}
+
+test "verify: the model catches each flush left out" {
+    for (mistake, kind) in [
+        (Mistake.AppendWithoutFlush, Broken.OperationLost)
+        (Mistake.RollBackWithoutFlush, Broken.OperationRevived)
+        (Mistake.PublishUnflushedFiles, Broken.TableLost)
+        (Mistake.PublishUnflushedNames, Broken.TableLost)
+        (Mistake.RemoveOldBeforeFlush, Broken.TableLost)
+        (Mistake.RecoverWithoutNameFlush, Broken.OperationLost)
+        (Mistake.RecoverWithoutLogFlush, Broken.OperationLost)
+    ] {
+        let found = verify.spec<Protocol, Disk, Act>(Protocol { mistake, max: 4 })
+            .try_explore(.{ name: "commit_protocol", deadlock: false })
+        verify.breaks("$mistake", found.verdict, op: .Some("crash"), kind: .Some(.Custom("$kind"))).assert_caught()
+    }
+}

@@ -158,11 +158,15 @@ priv fn World.settle(mut w: World, move found: Option<Model>, when: str) {
     w.allowed = [found]
 }
 
+priv fn World.lose_power(mut w: World, seed: u64) needs { std.sys.Fs, std.sim.Disk } fails { std.sys.IoError } {
+    let _ = std.sim.Disk.run(.CutCrash { seed })?
+    if !std.sys.Fs.exists("$DIR/CURRENT")? { w.settle(.None, "crash") }
+}
+
 /// Cuts the power, then checks that the table opens as something allowed and still works.
 priv fn World.crash(mut w: World, seed: u64) needs { std.sys.Fs, std.sim.Disk } fails { std.sys.IoError } {
     std.sim.Disk.faults(.{ eio_at: 0, space: 0 })
-    let _ = std.sim.Disk.run(.CutCrash { seed })?
-    if !std.sys.Fs.exists("$DIR/CURRENT")? { w.settle(.None, "crash") }
+    w.lose_power(seed)?
     w.run([.Insert { start: 77, rows: 1 }, .Reopen, .Publish { keep: 0, add: 1, drop: false, delete: false }, .Reopen], false)
     if w.now.log != [] { w.bad.push("the table stopped working after a crash") }
 }
@@ -267,4 +271,57 @@ test "a disk error at any write is reported and loses nothing" (seed: u64) {
             }
         }
     }
+}
+
+/// A step chosen at random. Values never repeat within a run, so no two states look alike.
+priv fn random_step(mut rng: std.Tape, at: u64) -> Step {
+    match rng.pick(8) {
+        0 | 1 | 2 => .Insert { start: at.to_i64() + 1, rows: rng.pick(60).to_u32() + 1 }
+        3 => .Delete { rows: rng.pick(200).to_u32() + 1 }
+        4 | 5 => .Publish { keep: rng.pick(4), add: rng.pick(3).to_u32() * 20, drop: rng.pick(3) == 0, delete: rng.pick(3) == 0 }
+        6 => .Flush
+        _ => .Reopen
+    }
+}
+
+/// Rounds of random work on one disk. Each may be cut short at any write, may meet a failing or full
+/// disk, and may lose only its process before it loses power.
+test "random sessions, crashes and disk errors never lose or invent anything" (seed: u64) {
+    let rng = std.tape.fresh(seed)
+    let (cuts, errors, at) = (0u64, 0u64, 0u64)
+    for run in 0..12u64 {
+        provide { std.sim.SimDisk, std.sys.SimFs } {
+            let w = World.new(if run % 2 == 0 { .Commit } else { .Lazy })
+            let used: u64 = 0
+            for _ in 0..12u64 {
+                let script: Vec<Step> = []
+                for _ in 0..rng.pick(9) + 1 {
+                    script.push(random_step(mut rng, at))
+                    at += 1
+                }
+                let cut = rng.pick(3) != 0
+                used += rng.pick(40)
+                std.sim.Disk.faults(.{
+                    eio_at: if cut { 0 } else { used }
+                    space: if !cut && rng.pick(3) == 0 { 40_000 } else { 0 }
+                    drop_dirty_on_sync_eio: rng.pick(2) == 0
+                    subsector_tear: rng.pick(2) == 0
+                })
+                let _ = std.sim.Disk.run(.Cut { at: if cut { rng.pick(50) + 1 } else { 0 }, before: rng.pick(2) == 0 })?
+                w.run(script, true)
+                if std.sim.Disk.run(.CutState)? is .Cut { hit: true, .. } { cuts += 1 }
+                errors += w.errors
+                w.errors = 0
+                if rng.pick(3) == 0 {
+                    let _ = std.sim.Disk.run(.Cut { at: 0, before: false })?
+                    w.run([.Insert { start: 100_000 + at.to_i64(), rows: 9 }], true)
+                }
+                w.lose_power(rng.pick(1 << 40))?
+                std.sim.Disk.faults(.{ eio_at: 0, space: 0 })
+                w.run([.Reopen], false)
+            }
+            assert w.bad == []
+        }
+    }
+    assert cuts > 10 && errors > 10
 }
