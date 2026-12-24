@@ -82,3 +82,10 @@ query takes the best `max(limit, ef)` of each side into fusion.
 `artery.capi` keeps open databases, tables and results in `std.hot`, whose handles are checked, so a
 stale or mistyped one is an error rather than a crash. Every call that uses files goes through `run`,
 and its export chooses the file system. `shim.c` holds the last error of each thread.
+
+## The WebAssembly module
+
+It has to be small to download, so it is compiled another way than the native library.
+`tools/wasm-cc` stands between Blood and clang: everything is built for size and linked as one unit,
+apart from the functions its `HOT` pattern names, which are built for speed. Add a function there when
+a browser profile shows it. Then `bindings/wasm/scripts/build.mjs` runs Binaryen and prints the size.
