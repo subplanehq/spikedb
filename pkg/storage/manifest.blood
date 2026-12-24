@@ -104,7 +104,13 @@ priv fn segment_path(dir: str, id: u32) -> str { "$dir/seg-$id.art" }
 
 /// The manifest `CURRENT` names.
 priv fn read_manifest(dir: str) -> Manifest needs { std.sys.Fs } fails { artery.core.Error } {
-    named_manifest(dir, read_file(current_path(dir))?)?
+    named_manifest(dir, read_current(dir)?)?
+}
+
+priv fn read_current(dir: str) -> std.bytes.Bytes needs { std.sys.Fs } fails { artery.core.Error } {
+    let out = std.bytes.Bytes.new()
+    try { std.sys.Fs.read_into(current_path(dir), mut out)? } catch { e => fail table_error(e, current_path(dir), dir) }
+    out
 }
 
 /// The manifest that `current`, the contents of `CURRENT`, names.

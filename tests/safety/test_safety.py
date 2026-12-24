@@ -136,6 +136,21 @@ def test_power_losses_are_harsh_enough_to_notice_missing_flushes(preload, scratc
     assert _lose_power(trace, TABLES, list(range(10, 60)), scratch, 1, flushes=False)
 
 
+def test_dropping_a_table_keeps_others_out_until_its_files_are_gone(preload, scratch):
+    """Else the drop could go on to remove files of a table that was created there meanwhile."""
+    trace, disk, let_go = scratch / "trace", Disk(), 0
+    run(PYTHON, preload, scratch / "whole", TABLES, trace=trace)
+    for change in read_trace(trace):
+        if change.op == "N":
+            continue
+        folder = change.path.removesuffix("/LOCK")
+        if Path(folder).name == "t.artery" and change.op in "UR":
+            assert [path for path in disk.now if path.startswith(folder + "/")] == [folder + "/LOCK"]
+            let_go += 1
+        disk.change(change)
+    assert let_go == 1
+
+
 def every(package) -> int:
     """How many changes to go on by. Python takes longer to start, and below the package both are the same."""
     return 4 if package is PYTHON else 1

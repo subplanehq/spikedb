@@ -263,3 +263,28 @@ test "a power loss at any write of two alternating processes keeps every acknowl
         }
     }
 }
+
+test "whoever stops while dropping a table has kept others out until its files were gone" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let at: u64 = 0
+        let whole = false
+        while !whole {
+            at += 1
+            let _ = std.sim.Disk.run(.Reset)?
+            artery.storage.Table.create_with("/x/db/b.artery", schema(), [.Insert(rows(1, 3))], SHARED)?.close()?
+            let _ = std.sim.Disk.run(.Cut { at, before: true })?
+            whole = (try artery.storage.drop_table("/x/db", "b", true)) is .Ok(_) && !(std.sys.Fs.exists("/x/db/b.artery.dropped") ?? true)
+            let _ = std.sim.Disk.run(.Cut { at: 0, before: false })?
+            if std.sys.Fs.exists("/x/db/b.artery")? && !std.sys.Fs.exists("/x/db/b.artery/LOCK")? {
+                assert std.sys.Fs.list("/x/db/b.artery")?.is_empty()
+            }
+            // Whatever is left is no table, and in nobody's way.
+            if artery.storage.list_tables("/x/db")? == [] {
+                artery.storage.Table.create_with("/x/db/b.artery", schema(), [.Insert(rows(7, 1))], SHARED)?.close()?
+                artery.storage.drop_table("/x/db", "b", true)?
+                assert std.sys.Fs.list("/x/db")?.is_empty()
+            }
+        }
+        assert at > 3
+    }
+}

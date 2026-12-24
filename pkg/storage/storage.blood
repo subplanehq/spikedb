@@ -175,8 +175,7 @@ pub fn Table.create_with(dir: str, schema: artery.core.Schema, ops: [Op], option
     if options.read_only { fail .Invalid { what: "a new table cannot be read-only" } }
     schema.validate()?
     if exists(current_path(dir))? { fail .Exists { what: "table $dir" } }
-    make_dirs(dir)?
-    let lock = take_lock(dir, options.can_share())?
+    let lock = lock_new(dir, options.can_share())?
     match (try exists(current_path(dir))) {
         .Ok(false) => ()
         .Ok(true) => {
@@ -201,7 +200,7 @@ pub fn Table.create_with(dir: str, schema: artery.core.Schema, ops: [Op], option
                         sync_dir(dir)?
                     }
                 }
-                if undone is .Ok(_) { let _ = try std.sys.Fs.remove_tree(dir) }
+                if undone is .Ok(_) { let _ = try remove_table(dir) }
                 let _ = release_all(move t)
                 if undone is .Err(_) { fail .Poisoned }
                 fail e.clone()
@@ -211,6 +210,21 @@ pub fn Table.create_with(dir: str, schema: artery.core.Schema, ops: [Op], option
             t
         }
     }
+}
+
+/// Makes the directory of a new table and takes its lock.
+priv fn lock_new(dir: str, wait: bool) -> std.os.Fd needs { std.sys.Fs } fails { artery.core.Error } {
+    for _ in 0..REPLACE_TRIES {
+        make_dirs(dir)?
+        let lock = try take_lock(dir, wait)
+        match move lock {
+            .Ok(fd) => return move fd
+            // Whoever drops a table of this name removed the directory in between.
+            .Err(.NotFound { .. }) => ()
+            .Err(e) => fail e
+        }
+    }
+    fail .Io { path: dir.clone(), what: "dropped faster than it can be created" }
 }
 
 /// Everything of a new table but `CURRENT`, on stable storage. Until that is there this is no table,
@@ -228,7 +242,7 @@ priv fn stage_new(dir: str, schema: artery.core.Schema, ops: [Op], options: Opti
     let log = match move opened {
         .Ok(fd) => fd
         .Err(e) => {
-            let _ = try std.sys.Fs.remove_tree(dir)
+            let _ = try remove_table(dir)
             unlock(move lock)
             fail e
         }
@@ -263,7 +277,7 @@ priv fn stage_new(dir: str, schema: artery.core.Schema, ops: [Op], options: Opti
         sync_dir(dir)?
     }
     if filled is .Err(e) {
-        let _ = try std.sys.Fs.remove_tree(dir)
+        let _ = try remove_table(dir)
         let _ = release_all(move t)
         fail e.clone()
     }
@@ -309,9 +323,9 @@ priv fn open_shared(dir: str, options: Options) -> Table needs { std.sys.Fs } fa
 priv fn open_files(dir: str, options: Options, move lock: Option<std.os.Fd>) -> Table needs { std.sys.Fs } fails { artery.core.Error } {
     errdefer unlock(move lock)
     let repair = lock is .Some(_)
-    let current: Option<std.os.Fd> = if options.can_share() { .Some(open_file(current_path(dir), .Read)?) } else { .None }
+    let current: Option<std.os.Fd> = if options.can_share() { .Some(try { std.sys.Fs.open(current_path(dir), .Read)? } catch { e => fail table_error(e, current_path(dir), dir) }) } else { .None }
     errdefer close_some(move current)
-    let named = if current is .Some(fd) { read_open(fd, current_path(dir))? } else { read_file(current_path(dir))? }
+    let named = if current is .Some(fd) { read_open(fd, current_path(dir))? } else { read_current(dir)? }
     let m = named_manifest(dir, named)?
     let segments = map_segments(dir, m)?
     errdefer { let _ = unmap_all(move segments) }
@@ -367,12 +381,12 @@ priv const READER_TRIES: u32 = 100
 priv fn open_reader(dir: str, options: Options) -> Table needs { std.sys.Fs } fails { artery.core.Error } {
     let damaged: u32 = 0
     for _ in 0..READER_TRIES {
-        let before = read_file(current_path(dir))?
+        let before = read_current(dir)?
         let opened = try open_files(dir, options, .None)
         match move opened {
             .Ok(t) => return t
             .Err(e) => {
-                let now = read_file(current_path(dir))?
+                let now = read_current(dir)?
                 if e is .Corrupt { .. } { damaged += 1 }
                 // A log that is cut off and written again while it is read can look damaged.
                 if now.view_of() == before.view_of() && (!(e is .Corrupt { .. }) || damaged == 3) { fail e }

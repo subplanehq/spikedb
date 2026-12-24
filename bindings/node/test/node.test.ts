@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
 import { pathToFileURL } from "node:url";
+import { promisify } from "node:util";
 import { Worker } from "node:worker_threads";
 import * as arterydb from "arterydb";
 import { suite } from "./suite.ts";
@@ -34,6 +35,40 @@ test("a table that another process replaces goes on with its new columns", { ski
   await table.add([{ name: "b" }]);
   assert.deepEqual((await table.schema()).fields.map((f) => f.name), ["name"]);
   assert.deepEqual((await table.query().toArray()).map((row) => row.name), ["a", "b"]);
+  await table.close();
+});
+
+test("tables replaced by other processes are whole for whoever reads and writes them", { skip: ONE_AT_A_TIME }, async () => {
+  const at = join(root, "contended");
+  const whole = (writer: number) => Array.from({ length: 20 }, (_, i) => ({ id: i, writer, vector: [i, writer] }));
+  const table = await (await arterydb.connect(at)).createTable("docs", whole(0));
+  const script = `
+    import { connect } from ${JSON.stringify(new URL("../dist/index.js", import.meta.url).href)};
+    const [, at, writer] = process.argv;
+    const db = await connect(at);
+    const rows = Array.from({ length: 20 }, (_, i) => ({ id: i, writer: Number(writer), vector: [i, Number(writer)] }));
+    for (let i = 0; i < 60; i++) await db.createTable("docs", rows, { mode: "overwrite" });`;
+  let running = 2;
+  const others = [1, 2].map((writer) =>
+    promisify(execFile)(process.execPath, ["--input-type=module", "-e", script, at, String(writer)]).finally(() => running--));
+  const read = async () => {
+    while (running > 0) {
+      const rows = await table.query().limit(1000).toArray();
+      const made = rows.filter((row) => row.writer >= 0);
+      assert.equal(made.length, 20);
+      assert.equal(new Set(made.map((row) => row.writer)).size, 1);
+      assert.equal((await table.search([1, 1]).limit(5).toArray()).length, 5);
+    }
+  };
+  const write = async () => {
+    while (running > 0) {
+      await table.add([{ id: 100, writer: -1, vector: [0, 0] }]);
+      await table.optimize();
+    }
+  };
+  await Promise.all([...others, read(), read(), write()]);
+  const last = await table.query().limit(1000).toArray();
+  assert.equal(last.filter((row) => row.writer > 0).length, 20);
   await table.close();
 });
 
