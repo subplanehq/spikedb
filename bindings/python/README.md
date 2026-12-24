@@ -55,4 +55,5 @@ This writes a `<name>.artery` beside each `<name>.lance`, keeps the metric of ea
 - Filters always run before ranking.
 - Not here yet: `update`, `merge_insert`, versions and `checkout`, schema changes, and remote databases. `add` returns nothing, because there is no version number to report, and there are no `index_stats`.
 - `add(mode="overwrite")` and `create_table(mode="overwrite")` drop the old table and then write the new one. A crash in between loses the old rows.
+- Searches do not check the rows and indexes they read, so after damage on disk they can return wrong rows without an error. `table.verify()` reads the whole table and raises `CorruptError` if anything is damaged. A damaged index is repaired by `create_index()`; damaged rows have to come from a copy.
 - When the disk is completely full, `delete` and `optimize` fail too, because both write before they free anything.

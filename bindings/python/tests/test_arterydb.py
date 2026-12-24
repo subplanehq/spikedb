@@ -7,7 +7,7 @@ import pyarrow as pa
 import pytest
 
 import arterydb
-from arterydb.exceptions import DimensionError, FilterError, InvalidInputError, NotFoundError
+from arterydb.exceptions import CorruptError, DimensionError, FilterError, InvalidInputError, NotFoundError
 from arterydb.rerankers import LinearCombinationReranker, RRFReranker
 
 ROWS = [{"id": i, "text": f"word{i} shared", "vector": [float(i), 1.0]} for i in range(20)]
@@ -188,3 +188,16 @@ def test_returns_every_row_without_a_limit(table):
     assert table.search("more").limit(None).to_arrow().num_rows == 5000
     table.optimize()
     assert table.search().where("text = 'more'").to_arrow().num_rows == 5000
+
+
+def test_verify_finds_damage(db, tmp_path):
+    table = db.create_table("t", data=[{"id": 1, "text": "unmistakable", "vector": [1.0, 2.0]}])
+    table.optimize()
+    table.verify()
+    table.close()
+    [segment] = tmp_path.rglob("seg-*.art")
+    data = segment.read_bytes()
+    segment.write_bytes(data.replace(b"unmistakable", b"unmistakabbe"))
+    assert segment.read_bytes() != data
+    with pytest.raises(CorruptError):
+        db.open_table("t").verify()
