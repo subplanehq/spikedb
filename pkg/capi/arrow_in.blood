@@ -290,16 +290,37 @@ priv fn read_column(meta: [u8], mut c: Cursor, body: [u8], name: str, layout: La
         .Vector { dim } => {
             let present = next_valid(meta, mut c, body, rows * dim)?
             let data = part(next_buffer(meta, mut c, body)?, 0, rows * dim * 4)?
-            to.values.reserve(rows * dim)
-            for i in 0..rows {
-                let kept = has(valid, i)
-                for j in i * dim..(i + 1) * dim {
-                    if kept && !has(present, j) { fail .Invalid { what: "'$name' has a vector with a missing element" } }
-                    to.values.push(if kept { f32_at(data, j * 4) } else { 0.0 })
+            let values = floats(data)
+            if !valid.is_empty() || !present.is_empty() {
+                for i in 0..rows {
+                    let kept = has(valid, i)
+                    for j in i * dim..(i + 1) * dim {
+                        if !kept { values[j] = 0.0 }
+                        if kept && !has(present, j) { fail .Invalid { what: "'$name' has a vector with a missing element" } }
+                    }
                 }
             }
+            // Most streams have one batch, whose values then move without a copy.
+            if to.values.is_empty() { to.values = move values } else { to.values.append_copy(values) }
         }
     }
+}
+
+/// Little-endian floats, read eight at a time.
+priv fn floats(data: [u8]) -> Vec<f32> {
+    let n = data.len() / 4
+    let out: Vec<f32> = Vec.filled(n, 0.0)
+    let to = out.slice_mut(0, n)
+    let i: u64 = 0
+    while i + 8 <= n {
+        std.simd.f32x8.store_slice(std.simd.f32x8.load(data, i * 4), mut to, i)
+        i += 8
+    }
+    while i < n {
+        to[i] = f32_at(data, i * 4)
+        i += 1
+    }
+    out
 }
 
 priv fn f32_at(data: [u8], at: u64) -> f32 { std.f32.from_bits(std.bytes.load_u32_le(data, at)) }
