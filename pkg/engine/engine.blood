@@ -377,6 +377,10 @@ priv fn check_vectors(b: artery.core.Batch, schema: artery.core.Schema) fails { 
         let field = schema.fields[i]
         let .Vector { dim, encoding, .. } = field.kind else { continue }
         let .Vector { values, .. } = b.columns[i].data else { continue }
+        if encoding is .U8 {
+            if artery.core.not_a_byte(values) is .Some(j) { fail .Invalid { what: "'${field.name}' holds bytes, and row ${j / dim.to_u64()} has a value that is not a whole number from 0 to 255" } }
+            continue
+        }
         let most: f32 = if encoding is .F16 { 65504.0 } else { std.f32.MAX }
         if artery.kernel.largest(values) <= most { continue }
         for j in 0..values.len() {
@@ -517,10 +521,10 @@ pub fn Table.create_text_index(mut t: Table, column: str, rules: artery.core.Tex
 /// The column a `filter_column` setting means. `.None` when it is empty.
 priv fn filter_field(schema: artery.core.Schema, name: str) -> Option<u32> fails { artery.core.Error } {
     if name.is_empty() { return .None }
-    let .Some(f) = schema.index_of(name) else { fail .Invalid { what: "the table has no column '$name'" } }
-    if schema.fields[f.to_u64()].kind is .Vector { .. } { fail .Invalid { what: "'$name' is a vector column, which filters cannot use" } }
-    if schema.fields[f.to_u64()].kind is .Bytes { fail .Invalid { what: "'$name' holds bytes or lists, which nothing can be equal to in a filter" } }
-    .Some(f)
+    let f = field_named(schema, name)?
+    if schema.fields[f].kind is .Vector { .. } { fail .Invalid { what: "'$name' is a vector column, which filters cannot use" } }
+    if schema.fields[f].kind is .Bytes { fail .Invalid { what: "'$name' holds bytes or lists, which nothing can be equal to in a filter" } }
+    .Some(f.to_u32())
 }
 
 /// Why segments are rewritten.
@@ -576,6 +580,10 @@ priv fn rebuild_once(mut t: Table, why: Rebuild) -> bool needs { std.sys.Fs, std
             if column is .Some(_) || metric is .Some(_) || encoding is .Some(_) || filter_column is .Some(_) {
                 let field = vector_field(schema, column)?
                 let .Vector { dim, encoding: old_encoding, metric: old_metric } = schema.fields[field].kind else { return true }
+                if (old_encoding is .U8) != (encoding.unwrap_or(old_encoding) is .U8) {
+                    fail .Invalid { what: "vectors of bytes cannot become vectors of numbers, nor the other way round" }
+                }
+                artery.core.check_metric(old_encoding, metric.unwrap_or(old_metric))?
                 schema.fields[field].kind = .Vector {
                     dim
                     encoding: encoding.unwrap_or(old_encoding)

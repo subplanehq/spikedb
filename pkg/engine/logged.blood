@@ -14,7 +14,7 @@ struct Logged {
 }
 
 priv fn new_logged(schema: artery.core.Schema) -> Logged fails { artery.core.Error } {
-    let vectors = [new_vector_log(if field.kind is .Vector { dim, .. } { dim } else { 1 })? for field in schema.fields]
+    let vectors = [match field.kind { .Vector { dim, encoding, .. } => new_vector_log(dim, encoding)?, _ => new_vector_log(1)? } for field in schema.fields]
     let texts: Vec<Vec<TextRun>> = [[] for _ in schema.fields]
     Logged { rows: new_rows(schema.clone()), vectors, texts, gone: [] }
 }
