@@ -68,6 +68,23 @@ priv fn matching_rows(t: Table, filter: Option<str>) -> Vec<artery.core.RowId> f
     out
 }
 
+/// The columns that `filter` keeps a single value of.
+priv fn fixed_fields(t: Table, filter: Option<str>) -> Vec<u32> fails { artery.core.Error } {
+    let .Some(text) = filter else { return [] }
+    let out: Vec<u32> = []
+    add_fixed(artery.filter.parse(text, t.schema)?, mut out)
+    out
+}
+
+priv fn add_fixed(e: artery.filter.Expr, mut out: Vec<u32>) {
+    match e {
+        .Compare { op, field, .. } => { if op == .Eq { out.push(field) } }
+        .In { field, values } => { if values.len() == 1 { out.push(field) } }
+        .And(parts) => { for part in parts { add_fixed(part, mut out) } }
+        _ => {}
+    }
+}
+
 /// The vector column a query or index means: the one named, or the only one.
 priv fn vector_field(schema: artery.core.Schema, name: Option<str>) -> u64 fails { artery.core.Error } {
     if name is .Some(n) {
@@ -112,8 +129,10 @@ pub fn Table.search(mut t: Table, query: artery.core.Query) -> artery.core.Batch
     let k = if hybrid { std.num.max(query.limit, query.ef) } else { query.limit }
     // Bring the indexes of logged rows up to date first, so that the searches only read.
     let field: u64 = 0
+    let fixed: Vec<u32> = []
     if query.vector is .Some(_) {
         field = vector_field(t.schema, query.vector_column)?
+        if t.filter_fields[field] is .Some(_) { fixed = fixed_fields(t, query.filter)? }
         if t.logged.rows.len >= CODED_MIN_ROWS { t.logged.vectors[field].encode()? }
     }
     let columns: Vec<u64> = []
@@ -135,7 +154,7 @@ pub fn Table.search(mut t: Table, query: artery.core.Query) -> artery.core.Batch
         let parts = text_parts(t, columns)?
         scope {
             let words = fork { search_text(parts, text, allowed, k)? }
-            let mine = try search_vectors(t, mut scratch, field, v, query.metric, allowed, k, query.ef, cold)
+            let mine = try search_vectors(t, mut scratch, field, v, query.metric, allowed, fixed, k, query.ef, cold)
             let theirs = std.tasks.Task.join(move words)
             match move mine {
                 .Ok(rows) => { near = move rows }
@@ -147,7 +166,7 @@ pub fn Table.search(mut t: Table, query: artery.core.Query) -> artery.core.Batch
             }
         }
     } else {
-        if query.vector is .Some(v) { near = search_vectors(t, mut scratch, field, v, query.metric, allowed, k, query.ef, cold)? }
+        if query.vector is .Some(v) { near = search_vectors(t, mut scratch, field, v, query.metric, allowed, fixed, k, query.ef, cold)? }
         if query.text is .Some(text) { matches = search_text(text_parts(t, columns)?, text, allowed, k)? }
     }
     t.scratch = move scratch
@@ -181,6 +200,7 @@ priv fn search_vectors(
     query: [f32],
     metric: Option<artery.core.Metric>,
     allowed: [Option<artery.core.DocBits>],
+    fixed: [u32],
     k: u32,
     ef: u32,
     cold: bool,
@@ -210,6 +230,9 @@ priv fn search_vectors(
             }
             // A filter leads the search elsewhere, so there this would mostly read for nothing.
             if cold && !(std.os.target() is .Wasm) && allowed[i] is .None { if graph is .Some(g) { warm_up(segments[i], f, g, vectors, scorer, place, codes, std.num.max(k, ef))? } }
+        }
+        if vectors.header.filter_field is .Some(by_field) && graph is .Some(g) {
+            if fixed.find_index({ x => x == by_field }) is .Some(_) { graph = .Some(g.in_one_group()) }
         }
         let found = match (allowed[i], t.present[i][field]) {
             (.Some(a), .Some(b)) => {

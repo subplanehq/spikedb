@@ -245,9 +245,9 @@ test "a column with codes gives the distances and nearly all the rows a scan doe
 priv fn index_points(db: Database) needs { std.sys.Fs, std.tasks.Tasks } fails { artery.core.Error } {
     let t = db.create_table("points", points(0, 50, .F32))?
     defer t.close()?
-    t.create_index(.Some("vector"), .Some(.Cosine), .Some(.F16))?
+    t.create_index(.Some("vector"), .Some(.Cosine), .Some(.F16), .None)?
     assert t.schema().fields[1].kind == .Vector { dim: 4, encoding: .F16, metric: .Cosine }
-    assert (try t.create_index(.Some("id"), .None, .None)) is .Err(.Invalid { .. })
+    assert (try t.create_index(.Some("id"), .None, .None, .None)) is .Err(.Invalid { .. })
 }
 
 test "an index can be rebuilt smaller and for another metric" {
@@ -315,11 +315,11 @@ test "a table with too much text for one segment can be indexed" {
             t.add(sample(40, 80))?
             // Room for forty rows, not for all of them.
             t.most_text = 1500
-            t.create_index(.None, .Some(.Cosine), .Some(.F16))?
+            t.create_index(.None, .Some(.Cosine), .Some(.F16), .Some("tag"))?
             assert t.store.segments().len() == 2 && t.logged.rows.len == 0
             check_answers(mut t, 80)?
             t.most_text = MOST_TEXT
-            t.create_index(.None, .None, .None)?
+            t.create_index(.None, .None, .None, .None)?
             assert t.store.segments().len() == 1
             check_answers(mut t, 80)?
         }
@@ -328,7 +328,7 @@ test "a table with too much text for one segment can be indexed" {
         let again = db.open_table("t")?
         defer again.close()?
         let .Vector { metric, encoding, .. } = again.schema().fields[3].kind else { assert false; return }
-        assert metric is .Cosine && encoding is .F16
+        assert metric is .Cosine && encoding is .F16 && again.filter_fields[3] == .Some(1)
     }
 }
 
@@ -371,7 +371,7 @@ test "values no index can hold are refused before they are logged" {
         // What counts is how the column is stored now, not when the table was made.
         t.add(one_vector([70_000.0, 0.0, 0.0, 0.0]))?
         assert t.delete("id IS NULL")? == 1
-        t.create_index(.None, .None, .Some(.F16))?
+        t.create_index(.None, .None, .Some(.F16), .None)?
         assert (try t.add(one_vector([70_000.0, 0.0, 0.0, 0.0]))) is .Err(.Invalid { .. })
         t.add(one_vector([65_504.0, 0.0, 0.0, 0.0]))?
         t.optimize()?
@@ -460,6 +460,65 @@ test "the first searches of a reopened table answer like the later ones" {
     }
 }
 
+/// How many cells the newest segment's graph has for links between rows of one `kind`.
+priv fn kind_links(t: Table) -> u32 fails { artery.core.Error } {
+    let segments = t.store.segments()
+    let last = segments[segments.len() - 1]
+    std.bytes.load_u32_le(last.head.bytes(last.bytes(), .Graph, 1)?, 60)
+}
+
+priv fn write_kinds(db: Database) needs { std.sys.Fs, std.tasks.Tasks } fails { artery.core.Error } {
+    let rows = noise(4000)
+    rows.schema.fields.push(field("kind", .Str))
+    rows.schema.fields[2].nullable = true
+    let kinds = strings(["k${i % 5}" for i in 0..4000u64])
+    let valid = artery.core.DocBits.all(4000)
+    for doc in 0..4000u32 { if doc % 5 == 4 { valid.remove(doc) } }
+    kinds.valid = .Some(move valid)
+    rows.columns.push(move kinds)
+    let t = db.create_table("kinds", move rows)?
+    defer t.close()?
+    assert (try t.create_index(.Some("vector"), .None, .None, .Some("nope"))) is .Err(.Invalid { .. })
+    assert (try t.create_index(.Some("vector"), .None, .None, .Some("vector"))) is .Err(.Invalid { .. })
+    t.optimize()?
+    assert kind_links(t)? == 0
+    t.create_index(.Some("vector"), .None, .None, .Some("kind"))?
+    assert kind_links(t)? > 0
+    // Changing something else keeps it, and so does opening the table again.
+    t.create_index(.Some("vector"), .None, .Some(.F16), .None)?
+    assert kind_links(t)? > 0
+}
+
+test "a filter column is linked, remembered, and can be taken away" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("artery")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let db = connect(dir.join("db"))?
+        write_kinds(db)?
+        let again = db.open_table("kinds")?
+        defer again.close()?
+        again.create_index(.Some("vector"), .None, .Some(.F16), .None)?
+        assert kind_links(again)? > 0
+        for filter in ["kind = 'k1'", "kind IN ('k1')", "id >= 0 AND kind = 'k1'", "kind = 'k1' AND id < 500", "kind = 'k1' OR kind = 'k2'", "kind != 'k1'", "kind IS NULL"] {
+            let query = artery.core.Query { vector: .Some(Vec.filled(256, 0.1)), filter: .Some(filter.clone()), limit: 5, ef: 50 }
+            let got = ids(again.search(query)?)
+            assert got.len() == 5
+            for id in got {
+                let kind = id % 5
+                assert match filter {
+                    "kind = 'k1' AND id < 500" => kind == 1 && id < 500
+                    "kind = 'k1' OR kind = 'k2'" => kind == 1 || kind == 2
+                    "kind != 'k1'" => kind != 1 && kind != 4
+                    "kind IS NULL" => kind == 4
+                    _ => kind == 1
+                }
+            }
+        }
+        again.create_index(.Some("vector"), .None, .None, .Some(""))?
+        assert kind_links(again)? == 0
+    }
+}
+
 /// Flips a bit in the middle of a section of the table's only segment.
 priv fn damage(dir: str, kind: artery.format.SectionKind, field: u32) needs { std.sys.Fs } fails { artery.core.Error, std.sys.IoError } {
     let path = "$dir/seg-0.art"
@@ -493,7 +552,7 @@ test "rows that were damaged on disk are not copied into a new segment" {
             t.add(sample(100, 200))?
             let merged = try t.optimize()
             if rows {
-                assert merged is .Err(.Corrupt { .. }) && (try t.create_index(.None, .None, .None)) is .Err(.Corrupt { .. })
+                assert merged is .Err(.Corrupt { .. }) && (try t.create_index(.None, .None, .None, .None)) is .Err(.Corrupt { .. })
                 assert t.count_rows(.None)? == 200
             } else {
                 // Indexes are made anew, so the damage is gone.

@@ -5,6 +5,8 @@ test "tables saved by every earlier version give the right rows, before and afte
         let writers = [e.name.clone() for e in std.sys.Fs.list(SAMPLES)?]
         assert writers.len() >= 4
         for writer in writers {
+            // Another table: see `sample_tests.blood`.
+            if writer.starts_with("links-") { continue }
             let dir = std.r#test.TempDir.with_prefix("artery")?
             defer std.r#test.TempDir.close_quiet(move dir)
             let from = "$SAMPLES/$writer/sample.artery"
@@ -24,7 +26,7 @@ test "tables saved by every earlier version give the right rows, before and afte
                     for u in t.upgrades { assert !is_outdated(u) }
                     check_sample(mut t)?
                 }
-                if step == 1 { t.create_index(.None, .None, .None)? }
+                if step == 1 { t.create_index(.None, .None, .None, .None)? }
                 t.store.verify()?
                 if step == 2 {
                     for m in t.store.segments() { assert m.head.version == artery.format.SEGMENT_VERSION }
@@ -59,7 +61,7 @@ test "every index can be rebuilt from the stored rows" {
         let t = db.open_table("sample")?
         defer t.close()?
         assert (try t.search(artery.core.Query { text: .Some("common") })) is .Err(_)
-        t.create_index(.None, .None, .None)?
+        t.create_index(.None, .None, .None, .None)?
         check_sample(mut t)?
         t.store.verify()?
     }
@@ -82,10 +84,10 @@ test "a table without a vector column can have its indexes rebuilt too" {
         let t = db.open_table("words")?
         defer t.close()?
         assert (try t.search(artery.core.Query { text: .Some("common") })) is .Err(_)
-        t.create_index(.None, .None, .None)?
+        t.create_index(.None, .None, .None, .None)?
         assert t.search(artery.core.Query { text: .Some("common"), limit: 500 })?.rows == 200
         assert t.count_rows(.Some("tag = 't7'"))? == 3
-        assert (try t.create_index(.None, .Some(.Dot), .None)) is .Err(.Invalid { .. })
+        assert (try t.create_index(.None, .Some(.Dot), .None, .None)) is .Err(.Invalid { .. })
     }
 }
 
