@@ -69,30 +69,31 @@ pub fn TopK.worst<T: std.Copy>(t: TopK<T>) -> Option<T> {
 
 /// Whether `x` was kept.
 pub fn TopK.push<T: std.Copy + std.Ord>(mut t: TopK<T>, move x: T) -> bool {
-    if t.heap.len() < t.k {
-        t.heap.push(move x)
-        let i = t.heap.len() - 1
+    // Moves the values on the way over by one place, then puts `x` in the place left free.
+    let n = t.heap.len()
+    if n < t.k {
+        t.heap.push(x)
+        let i = n
         while i > 0 {
             let up = (i - 1) / 2
-            if t.heap[i] <= t.heap[up] { break }
-            t.heap.swap(i, up)
+            if x <= t.heap[up] { break }
+            t.heap[i] = t.heap[up].clone()
             i = up
         }
+        t.heap[i] = x
         return true
     }
     if t.k == 0 || x >= t.heap[0] { return false }
-    t.heap[0] = move x
     let i: u64 = 0
-    let n = t.heap.len()
     loop {
-        let big = i
-        let l = 2 * i + 1
-        if l < n && t.heap[l] > t.heap[big] { big = l }
-        if l + 1 < n && t.heap[l + 1] > t.heap[big] { big = l + 1 }
-        if big == i { break }
-        t.heap.swap(i, big)
+        let big = 2 * i + 1
+        if big >= n { break }
+        if big + 1 < n { big += if t.heap[big + 1] > t.heap[big] { 1 } else { 0 } }
+        if t.heap[big] <= x { break }
+        t.heap[i] = t.heap[big].clone()
         i = big
     }
+    t.heap[i] = x
     true
 }
 
