@@ -46,7 +46,7 @@ header and table. Section checksums are checked on request, so readers bounds-ch
 
 `field` is the column's position in the schema, 0 for the schema itself.
 
-## Vectors (*header and `F32` built*)
+## Vectors (*built*)
 
 A 64-byte header (encoding, metric, dimension and stride as `u32`, then zeros), then one row per
 document. The stride rounds the row up to 64 bytes when that adds at most an eighth, otherwise to 4.
@@ -57,11 +57,14 @@ Side data is 8 bytes a row: `scale: f32`, `norm2: f32`. `norm2` is the squared l
 |---|---|---|
 | 0 | `F32` | values; scale is 1 |
 | 1 | `F16` | values; scale is 1 |
-| 2 | `I8` | `round(x / scale)`, where `scale = max(abs(x)) / 127`, or 1 for a zero vector |
+| 2 | `I8` | `round(x / scale)`, where `scale = max(abs(x)) / 127`, or 1 if that is zero |
 | 3 | `Bit` | bit `i % 8` of byte `i / 8` is set when `x[i] >= 0`; scale is 1 |
 
 For `I8`, `dot(a, b)` is about `scale_a * scale_b * dot_i8(a, b)`, and L2 is
-`norm2_a + norm2_b - 2 * dot(a, b)`, clamped at 0. `Bit` distances only rank candidates.
+`norm2_a + norm2_b - 2 * dot(a, b)`, clamped at 0.
+For `Bit`, `dot(a, b)` is about `sqrt(norm2_a * norm2_b) * cos(pi * hamming(a, b) / dim)`, which is good
+for ranking candidates but not for reporting. NaN, infinities and, for `F16`, values that round past
+65,504 cannot be stored as `F16` or `I8`.
 
 ## Scalar columns
 
