@@ -12,7 +12,7 @@ from .exceptions import BY_CODE, ArteryError
 
 ABI_VERSION = 1
 
-_NAME = "libarterydb.dylib" if sys.platform == "darwin" else "libarterydb.so"
+_NAME = {"darwin": "libarterydb.dylib", "win32": "arterydb.dll"}.get(sys.platform, "libarterydb.so")
 
 _U64 = ctypes.c_uint64
 _SIZE = ctypes.c_size_t
