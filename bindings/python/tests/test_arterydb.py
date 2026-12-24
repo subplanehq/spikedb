@@ -115,11 +115,11 @@ def test_refuses_what_it_would_get_wrong(table):
         RRFReranker(return_score="all")
     with pytest.warns(UserWarning, match="one tokenizer"):
         table.create_fts_index("text", stem=True)
-    with pytest.raises(InvalidInputError, match="'at' has type"):
-        table._db.create_table("u", data=pa.table({"at": pa.array([0], pa.timestamp("us"))}))
+    with pytest.raises(InvalidInputError, match="'m' has type"):
+        table._db.create_table("u", data=pa.table({"m": pa.array([[("k", 1)]], pa.map_(pa.string(), pa.int64()))}))
 
 
-def test_widens_narrow_types(db):
+def test_keeps_types_but_for_layouts_and_vectors(db):
     rows = pa.table(
         {
             "small": pa.array([1], pa.int8()),
@@ -129,7 +129,7 @@ def test_widens_narrow_types(db):
         }
     )
     table = db.create_table("w", data=rows)
-    assert table.schema.types == [pa.int64(), pa.float64(), pa.string(), pa.list_(pa.float32(), 2)]
+    assert table.schema.types == [pa.int8(), pa.float32(), pa.string(), pa.list_(pa.float32(), 2)]
     assert table.to_arrow().to_pylist() == [{"small": 1, "half": 0.5, "tag": "a", "vector": [1.0, 2.0]}]
 
 

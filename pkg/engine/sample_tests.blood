@@ -227,10 +227,7 @@ test "saved tables with links by tag still pass" {
             seen += 1
             let dir = std.r#test.TempDir.with_prefix("artery")?
             defer std.r#test.TempDir.close_quiet(move dir)
-            let from = "$SAMPLES/${writer.name}/linked.artery"
-            let to = dir.join("linked.artery")?
-            std.sys.Fs.make_dir_all(to)?
-            for file in std.sys.Fs.list(from)? { std.sys.Fs.write_atomic("$to/${file.name}", std.sys.Fs.read("$from/${file.name}")?)? }
+            copy_table("$SAMPLES/${writer.name}/linked.artery", dir.join("linked.artery")?)?
             let t = connect(dir.path())?.open_table("linked")?
             defer t.close()?
             check_linked(mut t)?
@@ -239,4 +236,164 @@ test "saved tables with links by tag still pass" {
         }
         assert seen >= 1
     }
+}
+
+priv fn copy_table(from: str, to: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(to)?
+    for file in std.sys.Fs.list(from)? { std.sys.Fs.write_atomic("$to/${file.name}", std.sys.Fs.read("$from/${file.name}")?)? }
+}
+
+priv fn field_of(name: str, kind: artery.core.ColumnType, meaning: artery.core.Meaning) -> artery.core.Field {
+    artery.core.Field { name: name.clone(), kind, nullable: true, meaning: .Some(meaning.clone()) }
+}
+
+/// Rows `from..to` with a column of every [[artery.core.Meaning]]. Row `i` has nulls where `i % 5` is 0.
+priv fn typed_rows(from: u32, to: u32) -> artery.core.Batch {
+    let fields: Vec<artery.core.Field> = [
+        artery.core.Field { name: "id", kind: .I64, notes: [("unit", "row")] }
+        field_of("small", .I64, .Int { bits: 16, signed: true })
+        field_of("half", .F64, .Float { bits: 32 })
+        field_of("day", .I64, .Date { bits: 32 })
+        field_of("hour", .I64, .Time { unit: .Micro })
+        field_of("at", .I64, .Timestamp { unit: .Micro, zone: "UTC" })
+        field_of("took", .I64, .Duration { unit: .Nano })
+        field_of("price", .Bytes, .Decimal { bits: 128, precision: 10, scale: 2 })
+        field_of("hash", .Bytes, .Fixed { size: 3 })
+        field_of("nothing", .Bool, .Null)
+        artery.core.Field { name: "blob", kind: .Bytes, nullable: true }
+        field_of("who", .Bool, .Struct { fields: 2 })
+        artery.core.Field { name: "who.name", kind: .Str, nullable: true }
+        artery.core.Field { name: "who.age", kind: .I64, nullable: true }
+        field_of("tags", .Bytes, .List { size: 0, items: [artery.core.Field { name: "item", kind: .Str, nullable: true }] })
+    ]
+    let columns: Vec<artery.core.Column> = []
+    for f in fields {
+        let valid = artery.core.DocBits.all(to - from)
+        for i in from..to { if f.nullable && (i % 5 == 0 || f.name == "nothing") { valid.remove(i - from) } }
+        let data: artery.core.ColumnData = match f.kind {
+            .Bool => .Bool([f.name == "who" for _ in from..to])
+            .I64 => .I64([i.to_i64() for i in from..to])
+            .F64 => .F64([i.to_f64() / 4.0 for i in from..to])
+            _ => {
+                let (ends, bytes): (Vec<u32>, Vec<u8>) = ([], [])
+                for i in from..to {
+                    if i % 5 != 0 { bytes.push_bytes(typed_bytes(f.name, i)) }
+                    ends.push(bytes.len().to_u32())
+                }
+                .Str { ends, bytes }
+            }
+        }
+        columns.push(artery.core.Column { data, valid: .Some(move valid) })
+    }
+    artery.core.Batch { schema: artery.core.Schema { fields }, rows: to - from, columns }
+}
+
+/// What a column held as bytes has in row `i`. A list is written out by hand: this is its format.
+priv fn typed_bytes(name: str, i: u32) -> Vec<u8> {
+    let low = (i % 256).to_u8()
+    if name == "price" { return [if j == 0 { low } else { 0u8 } for j in 0..16u32] }
+    if name == "hash" { return [low, 0, 255] }
+    if name == "blob" { return [0xff for _ in 0..i % 4] }
+    if name == "who.name" { return std.bytes.of_str("name$i") }
+    // Two items, of which the second is null.
+    [2, 0, 0, 0, 1, 1, 1, 0, 0, 0, 'a' + low % 26, 0]
+}
+
+priv const TYPED_ROWS: u32 = 60
+
+/// A segment, with a deleted row, and a log.
+priv fn write_typed(db: Database) needs { std.sys.Fs, std.tasks.Tasks } fails { artery.core.Error } {
+    let t = db.create_table("typed", typed_rows(0, TYPED_ROWS - 10))?
+    defer t.close()?
+    t.optimize()?
+    let _ = t.delete("id = 3")?
+    t.add(typed_rows(TYPED_ROWS - 10, TYPED_ROWS))?
+}
+
+priv fn check_typed(mut t: Table) needs { std.sys.Fs, std.tasks.Tasks } fails { artery.core.Error } {
+    let want = typed_rows(0, TYPED_ROWS)
+    assert t.schema() == want.schema
+    let all = t.search(artery.core.Query { limit: 1000 })?
+    assert all.rows == TYPED_ROWS - 1
+    for row in 0..all.rows {
+        let id = artery.core.Columns.int_at(all, 0, row).to_u32()
+        assert id != 3
+        for f in 0..want.schema.fields.len().to_u32() {
+            assert artery.core.Columns.is_null(all, f, row) == artery.core.Columns.is_null(want, f, id)
+            if artery.core.Columns.is_null(want, f, id) { continue }
+            match want.schema.fields[f.to_u64()].kind {
+                .Bool => { assert artery.core.Columns.bool_at(all, f, row) == artery.core.Columns.bool_at(want, f, id) }
+                .I64 => { assert artery.core.Columns.int_at(all, f, row) == artery.core.Columns.int_at(want, f, id) }
+                .F64 => { assert artery.core.Columns.float_at(all, f, row) == artery.core.Columns.float_at(want, f, id) }
+                _ => { assert artery.core.Columns.bytes_at(all, f, row) == artery.core.Columns.bytes_at(want, f, id) }
+            }
+        }
+    }
+    for f in want.schema.fields {
+        if f.nullable { assert t.count_rows(.Some("${f.name} IS NULL"))? == (if f.name == "nothing" { 59 } else { 12 }) }
+    }
+    assert t.count_rows(.Some("who.age >= 50"))? == 8 && t.count_rows(.Some("small = 7 AND half = 1.75"))? == 1
+
+    // A struct comes whole, however its parts were asked for, and a part by itself under its path.
+    let picked = t.search(artery.core.Query { limit: 1, select: .Some(["who.age", "who", "who.name"]) })?
+    assert [f.name.clone() for f in picked.schema.fields] == ["who", "who.name", "who.age", "_rowid"]
+    let part = t.search(artery.core.Query { limit: 1, select: .Some(["who.name"]) })?
+    assert part.schema.fields[0].name == "who.name"
+}
+
+/// Set `ARTERY_TYPED_SAMPLE` to a new directory to have this leave a sample there.
+test "a table of every type passes the check that saved ones have to" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("artery")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let db = connect(std.sys.Env.var_non_empty("ARTERY_TYPED_SAMPLE") ?? dir.join("db")?)?
+        write_typed(db)?
+        let t = db.open_table("typed")?
+        defer t.close()?
+        check_typed(mut t)?
+    }
+}
+
+test "saved tables of every type still pass" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let seen: u32 = 0
+        for writer in std.sys.Fs.list(SAMPLES)? {
+            if !writer.name.starts_with("types-") { continue }
+            seen += 1
+            let dir = std.r#test.TempDir.with_prefix("artery")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            copy_table("$SAMPLES/${writer.name}/typed.artery", dir.join("typed.artery")?)?
+            let t = connect(dir.path())?.open_table("typed")?
+            defer t.close()?
+            check_typed(mut t)?
+            t.create_index(.None, .None, .None, .None)?
+            check_typed(mut t)?
+        }
+        assert seen >= 1
+    }
+}
+
+priv fn ints(n: i64, move meaning: Option<artery.core.Meaning>) -> artery.core.Batch {
+    artery.core.Batch {
+        schema: artery.core.Schema { fields: [artery.core.Field { name: "n", kind: .I64, nullable: true, meaning }] }
+        rows: 1
+        columns: [artery.core.Column { data: .I64([n]) }]
+    }
+}
+
+priv fn goes_into(move b: artery.core.Batch, kind: artery.core.ColumnType, move meaning: Option<artery.core.Meaning>) -> bool {
+    let schema = artery.core.Schema { fields: [artery.core.Field { name: "n", kind, nullable: true, meaning }] }
+    (try conform(move b, schema)) is .Ok(_)
+}
+
+test "only values of a column's type, or numbers that fit it, go in" {
+    assert goes_into(ints(127, .None), .I64, .Some(.Int { bits: 8, signed: true }))
+    assert !goes_into(ints(128, .None), .I64, .Some(.Int { bits: 8, signed: true }))
+    assert goes_into(ints(255, .None), .I64, .Some(.Int { bits: 8, signed: false }))
+    assert !goes_into(ints(-1, .None), .I64, .Some(.Int { bits: 32, signed: false }))
+    assert goes_into(ints(5, .Some(.Int { bits: 8, signed: true })), .F64, .Some(.Float { bits: 32 }))
+    // A moment is not a number, and units are not mixed up.
+    assert !goes_into(ints(5, .None), .I64, .Some(.Date { bits: 32 }))
+    assert !goes_into(ints(5, .Some(.Timestamp { unit: .Milli, zone: "" })), .I64, .Some(.Timestamp { unit: .Micro, zone: "" }))
+    assert !goes_into(ints(5, .None), .Bool, .None)
 }

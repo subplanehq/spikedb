@@ -1,13 +1,22 @@
 import { ArteryError } from "./errors.js";
 import { Builder, Reader, type Ref } from "./flat.js";
 
-/**
- * What a column holds. A table's columns are the first five; `f32` and `u64` appear only in results,
- * as scores and row ids.
- */
+/** Arrow's units of time, by its numbers for them: seconds, milli-, micro- and nanoseconds. */
+export type Unit = 0 | 1 | 2 | 3;
+
+/** What a column holds. `size` is the length of every list, or 0 when they differ. */
 export type Kind =
-  | { type: "bool" | "int" | "float" | "text" | "f32" | "u64" }
-  | { type: "vector"; dim: number };
+  | { type: "bool" | "text" | "bytes" | "null" }
+  | { type: "int"; bits: number; signed: boolean }
+  | { type: "float"; bits: number }
+  | { type: "date"; bits: number }
+  | { type: "time" | "duration"; unit: Unit }
+  | { type: "timestamp"; unit: Unit; zone: string }
+  | { type: "decimal"; bits: number; precision: number; scale: number }
+  | { type: "fixed"; size: number }
+  | { type: "vector"; dim: number }
+  | { type: "struct"; fields: ColumnField[] }
+  | { type: "list"; size: number; item: ColumnField };
 
 export interface ColumnField {
   name: string;
@@ -16,14 +25,24 @@ export interface ColumnField {
   metadata: Map<string, string>;
 }
 
+/** An array that holds the numbers of a column. */
+export type Numbers =
+  | Int8Array | Uint8Array | Int16Array | Uint16Array | Int32Array | Uint32Array
+  | BigInt64Array | BigUint64Array | Float32Array | Float64Array;
+
 /** One column laid out as Arrow lays it out. */
 export interface Column {
-  /** Bits for `bool`, UTF-8 for `text`, otherwise one element a value. */
-  values: Uint8Array | BigInt64Array | BigUint64Array | Float64Array | Float32Array;
-  /** Where each text ends, after a leading 0. */
+  /**
+   * Bits for `bool`, UTF-8 for `text`, bytes for `bytes`, `fixed` and `decimal`, 16-bit patterns for the
+   * smallest `float`, otherwise one element a value. Empty for what holds other columns.
+   */
+  values: Numbers;
+  /** Where each text or list ends, after a leading 0. */
   offsets?: Int32Array;
   /** A bit a row, set where there is a value. Absent when there are no nulls. */
   valid?: Uint8Array;
+  /** The fields of a struct, or the items of all lists together. */
+  inside?: Column[];
 }
 
 export interface Batch {
@@ -47,7 +66,35 @@ const INT = 2;
 const FLOAT = 3;
 const UTF8 = 5;
 const BOOL = 6;
+const NULL = 1;
+const BINARY = 4;
+const DECIMAL = 7;
+const DATE = 8;
+const TIME = 9;
+const TIMESTAMP = 10;
+const LIST = 12;
+const STRUCT = 13;
+const FIXED_SIZE_BINARY = 15;
 const FIXED_SIZE_LIST = 16;
+const DURATION = 18;
+
+/** How a column's numbers are held, for the kinds that hold numbers. */
+export function numbersOf(kind: Kind): { new (length: number): Numbers; new (buffer: ArrayBufferLike, offset: number, length: number): Numbers; readonly BYTES_PER_ELEMENT: number } | null {
+  switch (kind.type) {
+    case "int": {
+      if (kind.bits === 64) return kind.signed ? BigInt64Array : BigUint64Array;
+      if (kind.bits === 32) return kind.signed ? Int32Array : Uint32Array;
+      if (kind.bits === 16) return kind.signed ? Int16Array : Uint16Array;
+      return kind.signed ? Int8Array : Uint8Array;
+    }
+    case "float": return kind.bits === 64 ? Float64Array : kind.bits === 32 ? Float32Array : Uint16Array;
+    case "date": return kind.bits === 64 ? BigInt64Array : Int32Array;
+    case "time": return kind.unit < 2 ? Int32Array : BigInt64Array;
+    case "timestamp":
+    case "duration": return BigInt64Array;
+    default: return null;
+  }
+}
 
 const pad8 = (n: number): number => (n + 7) & ~7;
 
@@ -86,19 +133,23 @@ function layout(fields: ColumnField[], batch: Batch) {
     bodies.push(bytes);
     length += pad8(bytes.length);
   };
-  batch.columns.forEach((column, i) => {
-    const kind = fields[i]!.kind;
+  const add = (kind: Kind, column: Column, rows: number): void => {
     let nulls = 0;
-    if (column.valid) for (let row = 0; row < batch.rows; row++) if (!bit(column.valid, row)) nulls++;
-    nodes.push([batch.rows, nulls]);
+    if (kind.type === "null") nulls = rows;
+    else if (column.valid) for (let row = 0; row < rows; row++) if (!bit(column.valid, row)) nulls++;
+    nodes.push([rows, nulls]);
+    if (kind.type === "null") return;
     push(nulls > 0 ? column.valid : undefined);
+    if (kind.type === "struct") return kind.fields.forEach((f, i) => add(f.kind, column.inside![i]!, rows));
+    if (column.offsets) push(column.offsets);
+    if (kind.type === "list") return add(kind.item.kind, column.inside![0]!, kind.size > 0 ? rows * kind.size : column.offsets!.at(-1)!);
     if (kind.type === "vector") {
-      nodes.push([batch.rows * kind.dim, 0]);
+      nodes.push([rows * kind.dim, 0]);
       push();
     }
-    if (column.offsets) push(column.offsets);
     push(column.values);
-  });
+  };
+  batch.columns.forEach((column, i) => add(fields[i]!.kind, column, batch.rows));
   return { nodes, buffers, bodies, length };
 }
 
@@ -116,15 +167,25 @@ function message(type: number, header: (b: Builder) => Ref, bodyLength: number):
 }
 
 function schema(b: Builder, fields: ColumnField[]): Ref {
-  const refs = fields.map((f) => fieldRef(b, f.name, f.kind, f.nullable, f.metadata));
+  const refs = fields.map((f) => fieldRef(b, f));
   const all = b.refs(refs);
   return b.table([b.i16(0), b.ref(all)]);
 }
 
-function fieldRef(b: Builder, name: string, kind: Kind, nullable: boolean, metadata: Map<string, string>): Ref {
+const VECTOR_ITEM: ColumnField = { name: "item", kind: { type: "float", bits: 32 }, nullable: true, metadata: new Map() };
+
+function childrenOf(kind: Kind): ColumnField[] {
+  switch (kind.type) {
+    case "vector": return [VECTOR_ITEM];
+    case "list": return [kind.item];
+    case "struct": return kind.fields;
+    default: return [];
+  }
+}
+
+function fieldRef(b: Builder, { name, kind, nullable, metadata }: ColumnField): Ref {
   const nameAt = b.string(name);
-  const child = kind.type === "vector" ? [fieldRef(b, "item", { type: "f32" }, true, new Map())] : [];
-  const children = b.refs(child);
+  const children = b.refs(childrenOf(kind).map((child) => fieldRef(b, child)));
   const pairs = [...metadata].map(([key, value]) => {
     const k = b.string(key);
     const v = b.string(value);
@@ -139,10 +200,21 @@ function typeRef(b: Builder, kind: Kind): [number, Ref] {
   switch (kind.type) {
     case "bool": return [BOOL, b.table([])];
     case "text": return [UTF8, b.table([])];
-    case "int": return [INT, b.table([b.i32(64), b.i8(1)])];
-    case "u64": return [INT, b.table([b.i32(64), b.i8(0)])];
-    case "float": return [FLOAT, b.table([b.i16(2)])];
-    case "f32": return [FLOAT, b.table([b.i16(1)])];
+    case "bytes": return [BINARY, b.table([])];
+    case "null": return [NULL, b.table([])];
+    case "int": return [INT, b.table([b.i32(kind.bits), b.i8(kind.signed ? 1 : 0)])];
+    case "float": return [FLOAT, b.table([b.i16(kind.bits === 64 ? 2 : kind.bits === 32 ? 1 : 0)])];
+    case "date": return [DATE, b.table([b.i16(kind.bits === 64 ? 1 : 0)])];
+    case "time": return [TIME, b.table([b.i16(kind.unit), b.i32(kind.unit < 2 ? 32 : 64)])];
+    case "timestamp": {
+      const zone = kind.zone === "" ? undefined : b.ref(b.string(kind.zone));
+      return [TIMESTAMP, b.table([b.i16(kind.unit), zone])];
+    }
+    case "duration": return [DURATION, b.table([b.i16(kind.unit)])];
+    case "decimal": return [DECIMAL, b.table([b.i32(kind.precision), b.i32(kind.scale), b.i32(kind.bits)])];
+    case "fixed": return [FIXED_SIZE_BINARY, b.table([b.i32(kind.size)])];
+    case "struct": return [STRUCT, b.table([])];
+    case "list": return kind.size > 0 ? [FIXED_SIZE_LIST, b.table([b.i32(kind.size)])] : [LIST, b.table([])];
     case "vector": return [FIXED_SIZE_LIST, b.table([b.i32(kind.dim)])];
   }
 }
@@ -159,58 +231,86 @@ export function decode(bytes: Uint8Array): Rows {
     const head = Reader.root(view, at + 8);
     const body = at + 8 + length;
     const inner = head.table(2)!;
-    if (head.i8(1) === SCHEMA) out.fields = inner.tables(1).map(readField);
+    if (head.i8(1) === SCHEMA) out.fields = inner.tables(1).map((f) => readField(f));
     else if (head.i8(1) === BATCH) out.batches.push(readBatch(out.fields, inner, bytes, body));
     at = body + pad8(head.i64(3));
   }
   return out;
 }
 
-function readField(f: Reader): ColumnField {
+function readField(f: Reader, inList = false): ColumnField {
   const metadata = new Map(f.tables(6).map((pair) => [pair.string(0), pair.string(1)]));
-  return { name: f.string(0), kind: readKind(f), nullable: f.i8(1) !== 0, metadata };
+  return { name: f.string(0), kind: readKind(f, inList), nullable: f.i8(1) !== 0, metadata };
 }
 
-function readKind(f: Reader): Kind {
+/** The engine writes every number of a type, also those that Arrow lets a writer leave out. */
+function readKind(f: Reader, inList: boolean): Kind {
   const type = f.table(3)!;
   switch (f.i8(2)) {
     case BOOL: return { type: "bool" };
     case UTF8: return { type: "text" };
-    case INT: if (type.i32(0) === 64) return { type: type.i8(1) !== 0 ? "int" : "u64" }; break;
-    case FLOAT: if (type.i16(0) !== 0) return { type: type.i16(0) === 2 ? "float" : "f32" }; break;
-    case FIXED_SIZE_LIST: return { type: "vector", dim: type.i32(0) };
+    case BINARY: return { type: "bytes" };
+    case NULL: return { type: "null" };
+    case INT: return { type: "int", bits: type.i32(0), signed: type.i8(1) !== 0 };
+    case FLOAT: return { type: "float", bits: [16, 32, 64][type.i16(0)]! };
+    case DATE: return { type: "date", bits: type.i16(0) === 0 ? 32 : 64 };
+    case TIME: return { type: "time", unit: type.i16(0) as Unit };
+    case TIMESTAMP: return { type: "timestamp", unit: type.i16(0) as Unit, zone: type.string(1) };
+    case DURATION: return { type: "duration", unit: type.i16(0) as Unit };
+    case DECIMAL: return { type: "decimal", precision: type.i32(0), scale: type.i32(1), bits: type.i32(2) };
+    case FIXED_SIZE_BINARY: return { type: "fixed", size: type.i32(0) };
+    case STRUCT: return { type: "struct", fields: f.tables(5).map((child) => readField(child, inList)) };
+    case LIST: return { type: "list", size: 0, item: readField(f.tables(5)[0]!, true) };
+    case FIXED_SIZE_LIST: {
+      const item = readField(f.tables(5)[0]!, true);
+      const size = type.i32(0);
+      if (!inList && item.kind.type === "float" && item.kind.bits === 32) return { type: "vector", dim: size };
+      return { type: "list", size, item };
+    }
   }
   throw new ArteryError("Unsupported", `the engine returned a type this package does not know in '${f.string(0)}'`);
 }
 
 function readBatch(fields: ColumnField[], head: Reader, bytes: Uint8Array, body: number): Batch {
-  const rows = head.i64(0);
   const buffers = head.pairs(2);
   let next = 0;
   const take = (): Uint8Array => {
     const [offset, length] = buffers[next++]!;
     return bytes.subarray(body + offset, body + offset + length);
   };
-  const columns = fields.map(({ kind }): Column => {
+  const read = (kind: Kind, rows: number): Column => {
+    if (kind.type === "null") return { values: NOTHING };
     const bits = take();
     const valid = bits.length > 0 ? { valid: bits } : {};
+    const array = numbersOf(kind);
+    if (array) return { values: typed(array, take(), rows), ...valid };
     switch (kind.type) {
-      case "bool": return { values: take(), ...valid };
-      case "int": return { values: typed(BigInt64Array, take(), rows), ...valid };
-      case "u64": return { values: typed(BigUint64Array, take(), rows), ...valid };
-      case "float": return { values: typed(Float64Array, take(), rows), ...valid };
-      case "f32": return { values: typed(Float32Array, take(), rows), ...valid };
-      case "text": {
-        const offsets = take();
-        return { offsets: typed(Int32Array, offsets, offsets.length === 0 ? 0 : rows + 1), values: take(), ...valid };
+      case "text":
+      case "bytes": {
+        const offsets = readOffsets(take(), rows);
+        return { offsets, values: take(), ...valid };
+      }
+      case "struct": return { values: NOTHING, inside: kind.fields.map((f) => read(f.kind, rows)), ...valid };
+      case "list": {
+        if (kind.size > 0) return { values: NOTHING, inside: [read(kind.item.kind, rows * kind.size)], ...valid };
+        const offsets = readOffsets(take(), rows);
+        return { values: NOTHING, offsets, inside: [read(kind.item.kind, offsets.at(-1) ?? 0)], ...valid };
       }
       case "vector": {
         take(); // Elements are never null.
         return { values: typed(Float32Array, take(), rows * kind.dim), ...valid };
       }
+      default: return { values: take(), ...valid };
     }
-  });
-  return { rows, columns };
+  };
+  const rows = head.i64(0);
+  return { rows, columns: fields.map(({ kind }) => read(kind, rows)) };
+}
+
+const NOTHING = new Uint8Array(0);
+
+function readOffsets(bytes: Uint8Array, rows: number): Int32Array {
+  return typed(Int32Array, bytes, bytes.length === 0 ? 0 : rows + 1);
 }
 
 interface TypedArray<T> {

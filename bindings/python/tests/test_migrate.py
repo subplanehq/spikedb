@@ -1,4 +1,3 @@
-import datetime
 
 import pyarrow as pa
 import pytest
@@ -66,16 +65,19 @@ def test_a_smaller_encoding_keeps_the_nearest_row(source):
     assert copied.search([299.0, 1.0, -149.5]).limit(1).to_list()[0]["id"] == 299
 
 
+MAP = pa.map_(pa.string(), pa.int64())
+
+
 def test_unsupported_columns_stop_the_table_unless_skipped(tmp_path, capsys):
     path = tmp_path / "db"
-    lancedb.connect(path).create_table("t", data=[{"id": 1, "at": datetime.datetime(2026, 1, 1), "vector": [1.0, 2.0]}])
+    lancedb.connect(path).create_table("t", data=pa.table({"id": [1], "m": pa.array([[("k", 1)]], MAP), "vector": pa.array([[1.0, 2.0]], pa.list_(pa.float32(), 2))}))
     assert migrate.main([str(path)]) == 1
     error = capsys.readouterr().err
-    assert "'at' has type timestamp" in error and "--skip-unsupported" in error
+    assert "'m' has type map" in error and "--skip-unsupported" in error
     assert [p.name for p in path.iterdir()] == ["t.lance"]
 
     assert migrate.main([str(path), "--skip-unsupported"]) == 0
-    assert "without at" in capsys.readouterr().out
+    assert "without m" in capsys.readouterr().out
     assert arterydb.connect(path).open_table("t").schema.names == ["id", "vector"]
 
 

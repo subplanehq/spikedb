@@ -25,33 +25,126 @@ priv const TYPE_I64: u32 = 1
 priv const TYPE_F64: u32 = 2
 priv const TYPE_STR: u32 = 3
 priv const TYPE_VECTOR: u32 = 4
+priv const TYPE_BYTES: u32 = 5
+/// Added to a type when [[push_details]] follows the field's name.
+priv const DETAILED: u32 = 256
+
+/// Whether an earlier version, which knows five types and nothing more of a field, can read a schema.
+priv fn is_basic(schema: artery.core.Schema) -> bool {
+    for field in schema.fields {
+        if field.kind is .Bytes || !(field.meaning is .None) || !field.notes.is_empty() { return false }
+    }
+    true
+}
 
 /// Field count, then for each field: type, nullable, dimension, encoding, metric and name length as
-/// `u32`, and the name.
+/// `u32`, the name, and [[push_details]] if there are any.
 priv fn encode_schema(schema: artery.core.Schema) -> std.bytes.Bytes {
     let out = std.bytes.Bytes.new()
-    out.push_u32_le(schema.fields.len().to_u32())
-    for field in schema.fields {
+    push_fields(mut out, schema.fields)
+    out
+}
+
+priv fn push_fields(mut out: std.bytes.Bytes, fields: [artery.core.Field]) {
+    out.push_u32_le(fields.len().to_u32())
+    for field in fields {
         let (tag, dim, encoding, metric) = match field.kind {
             .Bool => (TYPE_BOOL, 0u32, 0u32, 0u32)
             .I64 => (TYPE_I64, 0u32, 0u32, 0u32)
             .F64 => (TYPE_F64, 0u32, 0u32, 0u32)
             .Str => (TYPE_STR, 0u32, 0u32, 0u32)
+            .Bytes => (TYPE_BYTES, 0u32, 0u32, 0u32)
             .Vector { dim, encoding, metric } => (TYPE_VECTOR, dim, encoding.tag(), metric.tag())
         }
-        out.push_u32_le(tag)
+        let detailed = !(field.meaning is .None) || !field.notes.is_empty()
+        out.push_u32_le(if detailed { tag | DETAILED } else { tag })
         out.push_u32_le(if field.nullable { 1 } else { 0 })
         out.push_u32_le(dim)
         out.push_u32_le(encoding)
         out.push_u32_le(metric)
         out.push_u32_le(field.name.len().to_u32())
         out.push_str(field.name)
+        if detailed { push_details(mut out, field) }
     }
-    out
+}
+
+/// The meaning's tag as `u32`, never renumbered, and what goes with it; then the number of notes, and each
+/// note's key and value.
+priv fn push_details(mut out: std.bytes.Bytes, field: artery.core.Field) {
+    match field.meaning {
+        .None => out.push_u32_le(0)
+        .Some(.Int { bits, signed }) => push_numbers(mut out, [1, bits, if signed { 1 } else { 0 }])
+        .Some(.Float { bits }) => push_numbers(mut out, [2, bits])
+        .Some(.Date { bits }) => push_numbers(mut out, [3, bits])
+        .Some(.Time { unit }) => push_numbers(mut out, [4, unit.tag()])
+        .Some(.Timestamp { unit, zone }) => {
+            push_numbers(mut out, [5, unit.tag()])
+            push_name(mut out, zone)
+        }
+        .Some(.Duration { unit }) => push_numbers(mut out, [6, unit.tag()])
+        .Some(.Decimal { bits, precision, scale }) => push_numbers(mut out, [7, bits, precision, scale.cast_unsigned()])
+        .Some(.Fixed { size }) => push_numbers(mut out, [8, size])
+        .Some(.Struct { fields }) => push_numbers(mut out, [9, fields])
+        .Some(.List { size, items }) => {
+            push_numbers(mut out, [10, size])
+            push_fields(mut out, items)
+        }
+        .Some(.Null) => out.push_u32_le(11)
+    }
+    out.push_u32_le(field.notes.len().to_u32())
+    for note in field.notes {
+        push_name(mut out, note.0)
+        push_name(mut out, note.1)
+    }
+}
+
+priv fn push_numbers(mut out: std.bytes.Bytes, numbers: [u32]) { for x in numbers { out.push_u32_le(x) } }
+
+priv fn push_name(mut out: std.bytes.Bytes, name: str) {
+    out.push_u32_le(name.len().to_u32())
+    out.push_str(name)
+}
+
+priv fn need_name(mut r: std.bytes.Reader) -> str fails { artery.core.Error } {
+    let len = need_u32(mut r, "schema")?
+    let .Ok(name) = (try std.bytes.to_str(need_bytes(mut r, len.to_u64(), "schema")?)) else { fail corrupt("a name is not UTF-8") }
+    name.clone()
+}
+
+priv fn need_unit(mut r: std.bytes.Reader) -> artery.core.TimeUnit fails { artery.core.Error } {
+    let .Some(unit) = artery.core.TimeUnit.from_tag(need_u32(mut r, "schema")?) else { fail corrupt("unknown unit of time") }
+    unit
+}
+
+priv fn read_meaning(mut r: std.bytes.Reader, depth: u32) -> Option<artery.core.Meaning> fails { artery.core.Error } {
+    match need_u32(mut r, "schema")? {
+        0 => .None
+        1 => .Some(.Int { bits: need_u32(mut r, "schema")?, signed: need_u32(mut r, "schema")? != 0 })
+        2 => .Some(.Float { bits: need_u32(mut r, "schema")? })
+        3 => .Some(.Date { bits: need_u32(mut r, "schema")? })
+        4 => .Some(.Time { unit: need_unit(mut r)? })
+        5 => .Some(.Timestamp { unit: need_unit(mut r)?, zone: need_name(mut r)? })
+        6 => .Some(.Duration { unit: need_unit(mut r)? })
+        7 => .Some(.Decimal { bits: need_u32(mut r, "schema")?, precision: need_u32(mut r, "schema")?, scale: need_u32(mut r, "schema")?.cast_signed() })
+        8 => .Some(.Fixed { size: need_u32(mut r, "schema")? })
+        9 => .Some(.Struct { fields: need_u32(mut r, "schema")? })
+        10 => .Some(.List { size: need_u32(mut r, "schema")?, items: read_fields(mut r, depth + 1)? })
+        11 => .Some(.Null)
+        _ => fail corrupt("unknown kind of column")
+    }
 }
 
 priv fn decode_schema(bytes: [u8]) -> artery.core.Schema fails { artery.core.Error } {
     let r = std.bytes.Reader.new(bytes)
+    let fields = read_fields(mut r, 0)?
+    if !r.is_empty() { fail corrupt("schema has bytes after its end") }
+    let schema = artery.core.Schema { fields }
+    if (try schema.validate()) is .Err(_) { fail corrupt("schema is not valid") }
+    schema
+}
+
+priv fn read_fields(mut r: std.bytes.Reader, depth: u32) -> Vec<artery.core.Field> fails { artery.core.Error } {
+    if depth > artery.core.MAX_NESTING { fail corrupt("schema is nested too deep") }
     let count = need_u32(mut r, "schema")?
     let fields: Vec<artery.core.Field> = []
     for _ in 0..count {
@@ -63,7 +156,8 @@ priv fn decode_schema(bytes: [u8]) -> artery.core.Schema fails { artery.core.Err
         let len = need_u32(mut r, "schema")?
         let raw = need_bytes(mut r, len.to_u64(), "schema")?
         let name = std.bytes.to_str(raw) ?? ""
-        let kind: artery.core.ColumnType = match tag {
+        let name = name.clone()
+        let kind: artery.core.ColumnType = match tag & ~DETAILED {
             0 => .Bool
             1 => .I64
             2 => .F64
@@ -73,26 +167,17 @@ priv fn decode_schema(bytes: [u8]) -> artery.core.Schema fails { artery.core.Err
                 let .Some(metric) = artery.core.Metric.from_tag(metric) else { fail corrupt("unknown vector metric") }
                 .Vector { dim, encoding, metric }
             }
+            5 => .Bytes
             _ => fail corrupt("unknown column type $tag")
         }
-        fields.push(artery.core.Field { name: name.clone(), kind, nullable })
-    }
-    if !r.is_empty() { fail corrupt("schema has bytes after its end") }
-    let schema = artery.core.Schema { fields }
-    if (try check_schema(schema)) is .Err(_) { fail corrupt("schema is not valid") }
-    schema
-}
-
-/// Fails `Invalid` unless names are present and distinct and vectors have a usable dimension.
-priv fn check_schema(schema: artery.core.Schema) fails { artery.core.Error } {
-    for i in 0..schema.fields.len() {
-        let field = schema.fields[i]
-        if field.name.is_empty() { fail .Invalid { what: "field $i has no name" } }
-        if schema.index_of(field.name) != .Some(i.to_u32()) { fail .Invalid { what: "duplicate field '${field.name}'" } }
-        if field.kind is .Vector { dim, .. } {
-            if dim == 0 || dim > artery.core.MAX_DIM { fail .Invalid { what: "'${field.name}' has $dim dimensions" } }
+        let field = artery.core.Field { name, kind, nullable }
+        if tag & DETAILED != 0 {
+            field.meaning = read_meaning(mut r, depth)?
+            for _ in 0..need_u32(mut r, "schema")? { field.notes.push((need_name(mut r)?, need_name(mut r)?)) }
         }
+        fields.push(move field)
     }
+    fields
 }
 
 /// The bytes of a `ColumnData` section, or of a vector column in the log.
@@ -192,7 +277,7 @@ priv fn data_len(kind: artery.core.ColumnType, rows: u32) -> Option<u64> {
     match kind {
         .Bool => .Some(n)
         .I64 | .F64 => .Some(n * 8)
-        .Str => .None
+        .Str | .Bytes => .None
         .Vector { dim, .. } => .Some(n * dim.to_u64() * 4)
     }
 }
@@ -206,7 +291,7 @@ priv fn read_data(raw: [u8], kind: artery.core.ColumnType, rows: u32) -> artery.
         .Bool => .Bool([raw[i] != 0 for i in 0..n])
         .I64 => .I64([std.bytes.load_i64_le(raw, i * 8) for i in 0..n])
         .F64 => .F64(read_doubles(raw))
-        .Str => {
+        .Str | .Bytes => {
             if raw.len() < n * 4 { fail corrupt("text column is cut short") }
             .Str { ends: [std.bytes.load_u32_le(raw, i * 4) for i in 0..n], bytes: raw[n * 4..].to_vec() }
         }
