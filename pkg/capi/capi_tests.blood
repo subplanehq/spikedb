@@ -39,7 +39,7 @@ test "rows survive a trip through Arrow" {
     assert artery.core.Columns.bytes_at(got, 3, 2) == b"you"[..]
     let .Vector { values, .. } = got.columns[4].data else { fail artery.core.Error.Poisoned }
     assert values == [1.0, 2.0, 0.0, 0.0, 5.0, 6.0]
-    assert read_arrow(schema_stream(sent.schema)?)?.schema == sent.schema
+    assert read_arrow(schema_stream(sent.schema))?.schema == sent.schema
 }
 
 test "bad Arrow bytes are refused, never trapped on" {
@@ -52,6 +52,23 @@ test "bad Arrow bytes are refused, never trapped on" {
         let bad = good.view_of().to_vec()
         bad[at] ^= 0x55
         if (try read_arrow(bad)) is .Ok(b) { let _ = try b.validate() }
+    }
+}
+
+test "narrow integers widen and sliced text starts at its first offset" {
+    let bytes = b"\xff\x80\xff\xff\xff\xff\xff\xff"
+    assert int_at(bytes, 0, 1, true) == -1 && int_at(bytes, 0, 1, false) == 255
+    assert int_at(bytes, 0, 2, true) == -32513 && int_at(bytes, 0, 2, false) == 33023
+    assert int_at(bytes, 4, 4, true) == -1 && int_at(bytes, 4, 4, false) == 0xffff_ffff
+    for width in [4u64, 8] {
+        let offsets: Vec<u8> = []
+        for end in [2u64, 3, 5, 6] {
+            if width == 4 { offsets.push_u32_le(end.to_u32()) } else { offsets.push_u64_le(end) }
+        }
+        let got = Sink {}
+        read_text(offsets, b"--abcd", width, [0b101], "s", mut got)?
+        assert got.ends == [1, 1, 2] && got.bytes == b"ad".to_vec()
+        assert (try read_text(offsets, b"--abc", width, [], "s", mut got)) is .Err(.Invalid { .. })
     }
 }
 

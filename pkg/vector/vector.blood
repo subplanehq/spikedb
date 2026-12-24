@@ -30,6 +30,7 @@ pub fn Encoded.push(mut e: Encoded, values: [f32]) fails { artery.core.Error } {
     let h = e.header
     if values.len() != h.dim.to_u64() { fail .Dimension { want: h.dim, got: values.len().to_u32() } }
     let start = e.rows.len()
+    let packed = start + h.encoding.row_bytes(h.dim)
     let scale = match h.encoding {
         .F32 => {
             for x in values { e.rows.push_u32_le(x.to_bits()) }
@@ -52,13 +53,20 @@ pub fn Encoded.push(mut e: Encoded, values: [f32]) fails { artery.core.Error } {
             1.0f32
         }
     }
+    let row: [u8] = e.rows.view_of()[start..packed]
+    // The length of what was stored, not of `values`: see `docs/format.md`.
+    let norm2 = match h.encoding {
+        .F32 | .Bit => artery.kernel.norm2(values)
+        .F16 => artery.kernel.dot_f16_rows(row, row)
+        .I8 => i8_dot(row, row, scale, scale)
+    }
     e.rows.resize(start + h.stride.to_u64(), 0)
     e.side.push_u32_le(scale.to_bits())
-    e.side.push_u32_le(artery.kernel.norm2(values).to_bits())
+    e.side.push_u32_le(norm2.to_bits())
 }
 
 /// Copies a stored row unchanged. Merging segments this way loses nothing, where decoding and
-/// encoding again would lose the original length of an `I8` or `F16` vector. Fails `Invalid` if
+/// encoding again could round an `I8` vector a second time. Fails `Invalid` if
 /// the columns differ in dimension or encoding, and traps unless `doc` is below `from.len()`.
 pub fn Encoded.push_row(mut e: Encoded, from: Vectors, doc: u32) fails { artery.core.Error } {
     if from.header.dim != e.header.dim || from.header.encoding != e.header.encoding {
@@ -95,6 +103,12 @@ priv fn i8_scale(values: [f32]) -> f32 fails { artery.core.Error } {
 priv fn push_i8(mut out: std.bytes.Bytes, values: [f32], scale: f32) {
     // The clamp matters only when `scale` is subnormal, and so too coarse to land on 127.
     for x in values { out.push_byte(std.num.clamp((x / scale).round().to_i32(), -127, 127).to_u8()) }
+}
+
+/// The dot product of two decoded `I8` vectors.
+@inline
+priv fn i8_dot(a: [u8], b: [u8], a_scale: f32, b_scale: f32) -> f32 {
+    artery.kernel.dot_i8(a, b).to_f32() * (a_scale * b_scale)
 }
 
 priv fn push_bits(mut out: std.bytes.Bytes, values: [f32]) {
@@ -182,16 +196,17 @@ pub fn Vectors.query(v: Vectors, query: [f32], metric: artery.core.Metric) -> Qu
     }
     let floats: Vec<f32> = []
     let code = std.bytes.Bytes.new()
-    let scale: f32 = 1.0
+    let side = Side { scale: 1.0, norm2: artery.kernel.norm2(query) }
     match v.header.encoding {
         .F32 | .F16 => { floats = query.to_vec() }
         .I8 => {
-            scale = i8_scale(query)?
+            let scale = i8_scale(query)?
             push_i8(mut code, query, scale)
+            side = Side { scale, norm2: i8_dot(code, code, scale, scale) }
         }
         .Bit => push_bits(mut code, query)
     }
-    QueryScorer { vectors: v, metric, query: floats, code, side: Side { scale, norm2: artery.kernel.norm2(query) } }
+    QueryScorer { vectors: v, metric, query: floats, code, side }
 }
 
 /// `1 - cos`, or 1 if either vector is zero. In `f64` the product of two `f32` norms neither
@@ -242,7 +257,7 @@ impl artery.core.Scorer for QueryScorer {
                 from_dot(s.metric, artery.kernel.dot_f16(s.query, row), s.side, side)
             }
             .I8 => {
-                let dot = artery.kernel.dot_i8(s.code, row).to_f32() * (s.side.scale * side.scale)
+                let dot = i8_dot(s.code, row, s.side.scale, side.scale)
                 from_dot(s.metric, dot, s.side, side)
             }
             .Bit => {
@@ -285,7 +300,7 @@ impl artery.core.Points for Vectors {
             .F16 => if h.metric is .L2 { artery.kernel.l2_f16_rows(x, y) } else {
                 from_dot(h.metric, artery.kernel.dot_f16_rows(x, y), p, q)
             }
-            .I8 => from_dot(h.metric, artery.kernel.dot_i8(x, y).to_f32() * (p.scale * q.scale), p, q)
+            .I8 => from_dot(h.metric, i8_dot(x, y, p.scale, q.scale), p, q)
             .Bit => from_dot(h.metric, bit_dot(artery.kernel.hamming(x, y), h.dim, p, q), p, q)
         }
     }

@@ -1,0 +1,176 @@
+import type { Schema, Table as ArrowTable } from "apache-arrow";
+import { type Data, moreRows, toArrow } from "./data.js";
+import type { Driver } from "./driver.js";
+import { ArteryError } from "./errors.js";
+import type { IndexOptions } from "./indices.js";
+import { type ColumnField, decode, encode } from "./ipc.js";
+import { type IntoVector, Query, type VectorQuery } from "./query.js";
+
+/**
+ * An open table, shared by every `Table` for it. The engine lets one writer open a table, while
+ * programs written for LanceDB open the same one freely.
+ * @internal
+ */
+export class Shared {
+  private users = 0;
+  private closing: Promise<void> | null = null;
+  fields!: ColumnField[];
+
+  constructor(
+    private readonly driver: Driver,
+    readonly handle: bigint,
+    private readonly forget: () => void,
+  ) {}
+
+  async load(): Promise<this> {
+    this.fields = decode(await this.driver.schema(this.handle)).fields;
+    return this;
+  }
+
+  get open(): boolean {
+    return this.closing === null;
+  }
+
+  use(): void {
+    this.users++;
+  }
+
+  release(): Promise<void> {
+    this.users--;
+    return this.users <= 0 ? this.close() : Promise.resolve();
+  }
+
+  close(): Promise<void> {
+    if (!this.closing) {
+      this.closing = this.driver.closeTable(this.handle);
+      const done = (): void => this.forget();
+      this.closing.then(done, done);
+    }
+    return this.closing;
+  }
+}
+
+/** Closes a table whose last `Table` was dropped without `close`. */
+const dropped = new FinalizationRegistry<Shared>((shared) => {
+  shared.release().catch(() => {});
+});
+
+export class Table implements AsyncDisposable {
+  private isClosed = false;
+
+  /** @internal */
+  constructor(
+    readonly name: string,
+    private readonly driver: Driver,
+    private readonly shared: Shared,
+  ) {
+    shared.use();
+    dropped.register(this, shared, this);
+  }
+
+  isOpen(): boolean {
+    return !this.isClosed && this.shared.open;
+  }
+
+  /** Releases the table. LanceDB returns nothing here; awaiting this one waits for the files to close. */
+  async close(): Promise<void> {
+    if (this.isClosed) return;
+    this.isClosed = true;
+    dropped.unregister(this);
+    await this.shared.release();
+  }
+
+  [Symbol.asyncDispose](): Promise<void> {
+    return this.close();
+  }
+
+  display(): string {
+    return `Table(${this.name})`;
+  }
+
+  /** The table's columns, as an Arrow schema. Needs the `apache-arrow` package. */
+  async schema(): Promise<Schema> {
+    const { fields } = this.live();
+    return (await toArrow({ fields, batches: [] }, fields.map(({ name }, from) => ({ from, name })))).schema;
+  }
+
+  /** Adds rows. They are on disk, and searchable, when this resolves. */
+  async add(data: Data, options?: { mode?: "append" }): Promise<{ numRows: number }> {
+    const { fields, handle } = this.live();
+    if (options?.mode && options.mode !== "append") {
+      throw new ArteryError("Unsupported", 'To replace every row, use createTable with mode "overwrite"');
+    }
+    const rows = moreRows(data, fields);
+    if (rows.batches.length === 0) throw new ArteryError("Invalid", "There are no rows to add");
+    await this.driver.add(handle, encode(rows));
+    return { numRows: rows.batches[0]!.rows };
+  }
+
+  /** How many rows there are, or how many match a `where` expression. */
+  async countRows(filter = ""): Promise<number> {
+    return this.driver.count(this.live().handle, filter);
+  }
+
+  /** Deletes the rows matching a `where` expression. */
+  async delete(predicate: string): Promise<{ numDeletedRows: number }> {
+    const { handle } = this.live();
+    if (predicate.trim() === "") throw new ArteryError("Invalid", "delete needs an expression; \"true\" matches every row");
+    return { numDeletedRows: await this.driver.delete(handle, predicate) };
+  }
+
+  /** Every row, until you narrow it. */
+  query(): Query {
+    return new Query({ search: async (query, vector) => this.driver.search(this.live().handle, query, vector) });
+  }
+
+  /** Searches by vector, or by text if `query` is a string. For both: `query().nearestTo(v).fullTextSearch(s)`. */
+  search(query: string, queryType?: "auto" | "fts", ftsColumns?: string | string[]): Query;
+  search(query: IntoVector, queryType?: "auto" | "vector"): VectorQuery;
+  search(query: string | IntoVector, queryType = "auto", ftsColumns?: string | string[]): Query | VectorQuery {
+    if (typeof query !== "string") {
+      if (queryType === "fts") throw new ArteryError("Invalid", "Cannot perform full text search on a vector query");
+      return this.vectorSearch(query);
+    }
+    if (queryType !== "auto" && queryType !== "fts") {
+      const instead = "embed the text yourself, then use query().nearestTo(vector).fullTextSearch(text)";
+      throw new ArteryError("Unsupported", `ArteryDB does not turn text into vectors; ${instead}`);
+    }
+    return this.query().fullTextSearch(query, { columns: ftsColumns });
+  }
+
+  vectorSearch(vector: IntoVector): VectorQuery {
+    return this.query().nearestTo(vector);
+  }
+
+  /**
+   * Builds the index for a column, and chooses how a vector column is compared and stored. Searching
+   * works without one, by scanning.
+   */
+  async createIndex(column: string, options?: Partial<IndexOptions>): Promise<void> {
+    const { fields, handle } = this.live();
+    const field = fields.find((f) => f.name === column);
+    if (!field) throw new ArteryError("NotFound", `There is no column '${column}'`);
+    if (field.kind.type === "vector") {
+      const { metric, encoding } = options?.config ?? {};
+      await this.driver.createIndex(handle, JSON.stringify({ column, metric, encoding }));
+      await this.shared.load();
+    } else if (field.kind.type === "text") {
+      await this.driver.optimize(handle);
+    }
+  }
+
+  /** Indexes rows added since the last time and drops deleted ones. */
+  async optimize(): Promise<void> {
+    await this.driver.optimize(this.live().handle);
+  }
+
+  /** The whole table. Needs the `apache-arrow` package. */
+  async toArrow(): Promise<ArrowTable> {
+    return this.query().toArrow();
+  }
+
+  private live(): Shared {
+    if (!this.isOpen()) throw new ArteryError("Closed", `Table ${this.name} is closed`);
+    return this.shared;
+  }
+}

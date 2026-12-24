@@ -57,6 +57,7 @@ priv fn ids(b: artery.core.Batch) -> Vec<i64> {
     [artery.core.Columns.int_at(b, i, row) for row in 0..b.rows]
 }
 
+/// Runs the same questions against a table whatever mix of segments and logged rows holds it.
 priv fn check_answers(mut t: Table, rows: u32) fails { artery.core.Error } {
     assert t.count_rows(.None)? == rows.to_u64()
     assert t.count_rows(.Some("id < 9 AND tag = 'red'"))? == 3
@@ -68,11 +69,19 @@ priv fn check_answers(mut t: Table, rows: u32) fails { artery.core.Error } {
     let filtered = t.search(artery.core.Query { vector: .Some(circle(50.2)), limit: 2, filter: .Some("tag = 'red'") })?
     assert ids(filtered) == [51, 48]
 
+    let text = t.search(artery.core.Query { text: .Some("number77"), text_column: .Some("text"), limit: 5 })?
+    assert ids(text) == [77]
+    assert text.schema.index_of("_score") is .Some(_)
+
+    let both = t.search(artery.core.Query { vector: .Some(circle(20.0)), text: .Some("number20"), limit: 1 })?
+    assert ids(both) == [20]
+    assert both.schema.index_of("_relevance_score") is .Some(_)
+
     let scan = t.search(artery.core.Query { filter: .Some("id >= 60"), limit: 2, select: .Some(["id"]) })?
     assert ids(scan) == [60, 61] && scan.schema.fields.len() == 2
 }
 
-test "rows answer queries as soon as they are added" {
+test "a table answers the same from the log, from segments, and from both" {
     provide { std.sys.Host } {
         let dir = std.r#test.TempDir.with_prefix("artery")?
         defer std.r#test.TempDir.close_quiet(move dir)
@@ -81,6 +90,12 @@ test "rows answer queries as soon as they are added" {
         defer t.close()?
         t.add(sample(60, 100))?
         check_answers(mut t, 100)?
+        t.optimize()?
+        check_answers(mut t, 100)?
+        t.add(sample(100, 120))?
+        check_answers(mut t, 120)?
+        t.optimize()?
+        check_answers(mut t, 120)?
         assert db.table_names()? == ["docs"]
     }
 }
