@@ -167,6 +167,16 @@ indexes inside segments: **a search can return damaged rows, or miss some, witho
 and `artery_table_create_index` fail `6` rather than copy damaged rows. Index options of `{}` repair
 damaged indexes; damaged rows have to come from a copy.
 
+## A full disk
+
+A call that runs out of space fails `8` and changes nothing. To make room, delete rows:
+
+- Dropping a table needs no space. Deleting every row, or every row of a segment, needs about 16 KB and
+  frees theirs at once, if at least 1,024 rows go. Rows added since the last `artery_table_optimize` are
+  then written again, so it needs room for those that stay.
+- Other deletes need 8 bytes a row and free nothing until `artery_table_optimize`, which needs room for
+  the rows it writes again: at most those that are left.
+
 ## Query JSON
 
 The fields of `artery.core.Query`, all optional:
