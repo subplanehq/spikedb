@@ -16,11 +16,16 @@ export class Index {
   private constructor(
     /** @internal */ readonly metric?: DistanceType,
     /** @internal */ readonly encoding?: Encoding,
+    /** @internal */ readonly filterColumn?: string,
   ) {}
 
-  /** ArteryDB's own spelling: either option left out keeps what the column has. */
-  static graph(options: { distanceType?: DistanceType; encoding?: Encoding } = {}): Index {
-    return new Index(options.distanceType, options.encoding);
+  /**
+   * ArteryDB's own spelling: an option left out keeps what the column has. `filterColumn` names a
+   * column you often filter on with `=`. Vector searches with such a filter get faster, for about 60
+   * bytes a row and a slower `optimize`. It stays on until you pass `""`.
+   */
+  static graph(options: { distanceType?: DistanceType; encoding?: Encoding; filterColumn?: string } = {}): Index {
+    return new Index(options.distanceType, options.encoding, options.filterColumn);
   }
   static ivfFlat(options: VectorIndexOptions = {}): Index {
     return new Index(options.distanceType, "f32");

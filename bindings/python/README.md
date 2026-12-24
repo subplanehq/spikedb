@@ -42,6 +42,7 @@ This writes a `<name>.artery` beside each `<name>.lance`, keeps the metric of ea
 - There are no embedding functions: pass vectors, not strings, to a vector or hybrid search.
 - Every string column has a text index, so `create_fts_index` only indexes the newest rows.
 - Rows added since the last `optimize()` are found by scanning, so call it after a large `add`.
+- `create_index(filter_column="tag")` makes vector searches that filter on `tag = '...'` faster, for about 60 bytes a row and a slower `optimize`. It is off by default.
 - `nprobes`, `refine_factor`, `num_partitions` and `num_sub_vectors` are accepted and do nothing. They tune index types ArteryDB does not have; `ef` is the setting that trades speed for recall.
 - Filters always run before ranking.
 - Not here yet: `update`, `merge_insert`, versions and `checkout`, schema changes, the async API, and remote databases.

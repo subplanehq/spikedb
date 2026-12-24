@@ -72,6 +72,8 @@ pub linear struct Table {
     priv store: artery.storage.Table
     /// The stored schema, with each vector column's encoding and metric as last indexed.
     priv schema: artery.core.Schema
+    /// For each vector column, the column that searches of it are expected to filter on.
+    priv filter_fields: Vec<Option<u32>>
     priv logged: Logged
     /// For each segment, the rows not deleted. `.None` when that is all of them.
     priv live: Vec<Option<artery.core.DocBits>>
@@ -96,7 +98,7 @@ priv fn close_store(move store: artery.storage.Table) needs { std.sys.Fs } {
 /// `known` is the only operation in the log, if the caller has it already.
 priv fn Table.load(move store: artery.storage.Table, known: Option<artery.storage.Op>) -> Table needs { std.sys.Fs } fails { artery.core.Error } {
     errdefer close_store(move store)
-    let schema = indexed_schema(store)?
+    let (schema, filter_fields) = indexed_schema(store)?
     let logged = new_logged(schema)?
     let live = live_rows(store)
     let present = present_rows(store, schema)?
@@ -116,6 +118,7 @@ priv fn Table.load(move store: artery.storage.Table, known: Option<artery.storag
     Table {
         store
         schema
+        filter_fields
         logged
         live
         present
@@ -128,18 +131,23 @@ priv fn Table.load(move store: artery.storage.Table, known: Option<artery.storag
 }
 
 /// The stored schema with every vector column's encoding and metric taken from the newest segment,
-/// which is where `create_index` leaves them.
-priv fn indexed_schema(store: artery.storage.Table) -> artery.core.Schema fails { artery.core.Error } {
+/// which is where `create_index` leaves them, and with that each column's `filter_fields`.
+priv fn indexed_schema(store: artery.storage.Table) -> (artery.core.Schema, Vec<Option<u32>>) fails { artery.core.Error } {
     let schema = store.schema().to_owned()
+    let filter_fields: Vec<Option<u32>> = [.None for _ in 0..schema.fields.len()]
     let segments = store.segments()
-    if segments.is_empty() { return schema }
+    if segments.is_empty() { return (move schema, move filter_fields) }
     for i in 0..schema.fields.len() {
         if schema.fields[i].kind is .Vector { .. } {
             let head = stored_vectors(segments[segments.len() - 1], i.to_u32())?.header
             schema.fields[i].kind = .Vector { dim: head.dim, encoding: head.encoding, metric: head.metric }
+            if head.filter_field is .Some(f) {
+                if f.to_u64() >= schema.fields.len() { fail .Corrupt { what: "vectors filtered by column $f", at: 0 } }
+                filter_fields[i] = .Some(f)
+            }
         }
     }
-    schema
+    (move schema, move filter_fields)
 }
 
 priv fn live_rows(store: artery.storage.Table) -> Vec<Option<artery.core.DocBits>> {
@@ -355,7 +363,8 @@ pub fn Table.optimize(mut t: Table) needs { std.sys.Fs, std.tasks.Tasks } fails 
     let merge = choose_merge(t.logged.rows.len.to_u64() - t.logged.gone.len(), text, sizes)
     if t.logged.rows.len == 0 && merge.is_empty() { return }
     let schema = t.schema.clone()
-    rewrite(mut t, merge, move schema)?
+    let filter_fields = t.filter_fields.clone()
+    rewrite(mut t, merge, move schema, move filter_fields)?
 }
 
 /// Rebuilds a vector column's index for `metric`, storing vectors as `encoding`. `.None` keeps what
@@ -366,14 +375,20 @@ pub fn Table.optimize(mut t: Table) needs { std.sys.Fs, std.tasks.Tasks } fails 
 /// not, without reading the old indexes: that repairs one that is damaged.
 ///
 /// Turning a smaller encoding back into a larger one does not recover the lost precision.
+///
+/// `filter_column` names a column that searches often filter on with `=`. The graph then gets more
+/// links, between rows with the same value there, which makes those searches faster, the graph about
+/// 60 bytes a row larger and building it slower. An empty name goes back to none.
 pub fn Table.create_index(
     mut t: Table,
     column: Option<str>,
     metric: Option<artery.core.Metric>,
     encoding: Option<artery.core.Encoding>,
+    filter_column: Option<str>,
 ) needs { std.sys.Fs, std.tasks.Tasks } fails { artery.core.Error } {
     let schema = t.schema.clone()
-    if column is .Some(_) || metric is .Some(_) || encoding is .Some(_) {
+    let filter_fields = t.filter_fields.clone()
+    if column is .Some(_) || metric is .Some(_) || encoding is .Some(_) || filter_column is .Some(_) {
         let field = vector_field(schema, column)?
         let .Vector { dim, encoding: old_encoding, metric: old_metric } = schema.fields[field].kind else { return }
         schema.fields[field].kind = .Vector {
@@ -381,19 +396,28 @@ pub fn Table.create_index(
             encoding: encoding.unwrap_or(old_encoding)
             metric: metric.unwrap_or(old_metric)
         }
+        if filter_column is .Some(name) { filter_fields[field] = filter_field(schema, name)? }
     }
     if t.count_rows(.None)? == 0 {
         fail .Invalid { what: "the table has no rows to index; set the column's metric and encoding when creating it" }
     }
     let all = [i for i in 0..t.live.len()]
-    rewrite(mut t, all, move schema)?
+    rewrite(mut t, all, move schema, move filter_fields)?
+}
+
+/// The column a `filter_column` setting means. `.None` when it is empty.
+priv fn filter_field(schema: artery.core.Schema, name: str) -> Option<u32> fails { artery.core.Error } {
+    if name.is_empty() { return .None }
+    let .Some(f) = schema.index_of(name) else { fail .Invalid { what: "the table has no column '$name'" } }
+    if schema.fields[f.to_u64()].kind is .Vector { .. } { fail .Invalid { what: "'$name' is a vector column, which filters cannot use" } }
+    .Some(f)
 }
 
 /// Replaces the segments at positions `merge`, and every logged row, with one segment built to
-/// `schema`, and publishes pending deletes for the rest.
-priv fn rewrite(mut t: Table, merge: [u64], move schema: artery.core.Schema) needs { std.sys.Fs, std.tasks.Tasks } fails { artery.core.Error } {
+/// `schema` and `filter_fields`, and publishes pending deletes for the rest.
+priv fn rewrite(mut t: Table, merge: [u64], move schema: artery.core.Schema, move filter_fields: Vec<Option<u32>>) needs { std.sys.Fs, std.tasks.Tasks } fails { artery.core.Error } {
     let add: Vec<std.bytes.Bytes> = []
-    if build_segment(t, merge, schema)? is .Some(bytes) { add.push(move bytes) }
+    if build_segment(t, merge, schema, filter_fields)? is .Some(bytes) { add.push(move bytes) }
     let drop = [t.store.segments()[i].id for i in merge]
     let through = t.store.last_seq()
     t.store.publish(add, drop, deleted_rows(t, merge), through)?
@@ -402,6 +426,7 @@ priv fn rewrite(mut t: Table, merge: [u64], move schema: artery.core.Schema) nee
     t.upgrades = find_upgrades(t.store, schema)?
     t.logged = new_logged(schema)?
     t.schema = move schema
+    t.filter_fields = move filter_fields
 }
 
 pub fn Table.close(move t: Table) needs { std.sys.Fs } fails { artery.core.Error } {
