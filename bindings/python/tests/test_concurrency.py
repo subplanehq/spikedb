@@ -102,12 +102,53 @@ def test_a_forked_child_writes_beside_its_parent(tmp_path):
 
 @needs_fork
 @quiet_fork
-def test_forking_while_other_threads_hold_locks_does_not_hang_the_child(tmp_path):
+def test_forking_while_other_threads_are_busy_does_not_hang_the_child(tmp_path):
     db = arterydb.connect(tmp_path)
     table = db.create_table("t", batch(0, 0))
-    with table._shared._table.lock, table._db._db.lock:
+    with _handles._registry:
         assert in_child(table.count_rows) == BATCH
-        assert in_child(lambda: arterydb.connect(tmp_path).create_table("u", batch(0, 0)).count_rows()) == BATCH
+    busy = threading.Event()
+    busy.set()
+
+    def search():
+        while busy.is_set():
+            assert len(table.search([0.0, 0.0, 0.0, 1.0]).to_list()) == BATCH
+
+    def reopen():
+        while busy.is_set():
+            db.open_table("t").close()
+
+    def create_and_count(name: str) -> int:
+        return arterydb.connect(tmp_path).create_table(name, batch(0, 0)).count_rows() + table.count_rows()
+
+    with ThreadPoolExecutor(3) as pool:
+        jobs = [pool.submit(search), pool.submit(search), pool.submit(reopen)]
+        try:
+            for number in range(30):
+                assert in_child(lambda: create_and_count(f"u{number}")) == 2 * BATCH
+        finally:
+            busy.clear()
+        for job in jobs:
+            job.result()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="calls on a table take turns there")
+def test_searches_go_on_during_optimize(tmp_path):
+    rows = [{"id": i, "vector": [float(i * k % 101) for k in range(1, 33)]} for i in range(20_000)]
+    table = arterydb.connect(tmp_path).create_table("t", rows)
+    done, during = threading.Event(), 0
+
+    def optimize():
+        table.optimize()
+        done.set()
+
+    with ThreadPoolExecutor(1) as pool:
+        job = pool.submit(optimize)
+        while not done.is_set():
+            assert table.search(rows[7]["vector"]).limit(1).to_list()[0]["_distance"] == 0
+            during += 1
+        job.result()
+    assert during > 10
 
 
 def test_overwrites_at_once_leave_one_whole_table(tmp_path):
