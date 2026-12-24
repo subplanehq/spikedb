@@ -468,7 +468,7 @@ pub fn Table.delete(mut t: Table, filter: str) -> u64 needs { std.sys.Fs } fails
             t.stale = true
             mark_deleted(t.store, t.logged.rows.len, ids, mut t.live, mut t.logged.gone)?
             // Logging a delete takes 8 bytes a row, which a full disk may not have.
-            if !(n >= TIDY_MIN_ROWS && t.frees_space() && t.tidy()?) {
+            if !(n >= TIDY_MIN_ROWS && t.frees_space() && !t.store.is_building() && t.tidy()?) {
                 let _ = t.store.append(.Delete(move ids))?
                 t.stale = false
                 tidy_if_worn(mut t)
@@ -489,6 +489,8 @@ priv const TIDY_BATCH: u64 = 16_384
 priv fn tidy_if_worn(mut t: Table) needs { std.sys.Fs } {
     let gone = t.logged.gone.len()
     if gone < t.tidy_at || gone * 2 < t.logged.rows.len.to_u64() { return }
+    // It would have to be built again, in the end while everyone waits. The next delete tidies up.
+    if t.store.is_building() { return }
     // The rows are deleted whether or not this works. If it does not, say for want of space, it is
     // tried again when there is twice as much to gain.
     t.tidy_at = if (try t.tidy()) is .Ok(true) { TIDY_MIN_ROWS } else { gone * 2 }
@@ -611,7 +613,9 @@ priv const OPEN_BUILDS: u32 = 2
     for tried in 0..=OPEN_BUILDS {
         let alone = SINGLE || tried == OPEN_BUILDS
         if alone { let _ = begin_write(mut t)? } else { t.refresh()? }
+        t.store.begin_build()
         let done = try { rebuild_once(mut t, why)? }
+        t.store.end_build()
         t.store.end()
         if done? { return }
     }

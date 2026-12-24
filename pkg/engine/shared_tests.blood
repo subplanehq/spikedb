@@ -177,3 +177,37 @@ test "a segment built from a table that was replaced meanwhile is thrown away" {
         a.verify()?
     }
 }
+
+test "deletes do not publish while a segment is built, and tidy up afterwards" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("artery")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let db = connect(dir.join("db"))?
+        let a = db.create_table("docs", sample(0, 40))?
+        defer a.close()?
+        let b = db.open_table("docs")?
+        defer b.close()?
+        b.tidy_at = 20
+        a.store.begin_build()
+        let schema = a.schema.clone()
+        let plan = plan_rewrite(a, [[]], schema, a.filter_fields, .None)?
+        let before = b.generation()
+        assert b.delete("id < 30")? == 30
+        assert b.generation() == before
+        b.add(sample(40, 100))?
+        let published = try { publish_rewrite(mut a, move plan, schema)? }
+        a.store.end_build()
+        a.store.end()
+        assert published?
+        assert all_ids(mut a)? == span(30, 100) && all_ids(mut b)? == span(30, 100)
+        // The build is over, whether or not it published anything.
+        a.store.begin_build()
+        assert b.store.is_building()
+        a.store.end_build()
+        assert !b.store.is_building()
+        let now = b.generation()
+        assert b.delete("id >= 40 AND id < 80")? == 40
+        assert b.generation() > now && b.logged.rows.len == 20
+        assert all_ids(mut a)? == [i for i in span(30, 100) if i < 40 || i >= 80]
+    }
+}
