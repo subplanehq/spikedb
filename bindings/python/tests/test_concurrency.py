@@ -2,7 +2,6 @@
 
 import multiprocessing
 import os
-import resource
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -138,6 +137,7 @@ def test_closed_tables_leave_nothing_behind(tmp_path):
 @needs_fork
 @quiet_fork
 def test_a_write_that_ran_out_of_memory_is_an_error(tmp_path):
+    resource = pytest.importorskip("resource")
     db = arterydb.connect(tmp_path)
     rows = pa.table({"id": pa.array(range(200_000)), "text": pa.array(["some text " * 20] * 200_000)})
     table = db.create_table("t", schema=rows.schema)

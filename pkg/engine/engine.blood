@@ -31,6 +31,7 @@ pub fn Database.table_names(db: Database) -> Vec<str> needs { std.sys.Fs } fails
 /// a table with all of them or no table.
 pub fn Database.create_table(db: Database, name: str, move rows: artery.core.Batch) -> Table needs { std.sys.Fs } fails { artery.core.Error } {
     check_name(name)?
+    if is_device(name) { fail .Invalid { what: "'$name' cannot be a table name: Windows keeps it for a device" } }
     rows.validate()?
     for field in rows.schema.fields {
         if is_reserved(field.name) { fail .Invalid { what: "'${field.name}' is a name search results use" } }
@@ -65,6 +66,27 @@ priv fn check_name(name: str) fails { artery.core.Error } {
         if c < ' ' || c == '/' || c == '\\' || c == ':' { bad = true }
     }
     if bad { fail .Invalid { what: "'$name' cannot be a table name" } }
+}
+
+/// Whether Windows takes a file of this name for a device, whatever follows the first '.'. Refused
+/// everywhere when a table is made, so that a database can be copied to any computer.
+priv fn is_device(name: str) -> bool {
+    let end = 0u64
+    while end < name.len() && name.byte(end) != '.' { end += 1 }
+    if end == 3 {
+        for device in ["con", "prn", "aux", "nul"] {
+            if starts_like(name, device) { return true }
+        }
+    }
+    end == 4 && (starts_like(name, "com") || starts_like(name, "lpt")) && name.byte(3) >= '1' && name.byte(3) <= '9'
+}
+
+/// Whether `name`, which is long enough, starts with `letters` in either case.
+priv fn starts_like(name: str, letters: str) -> bool {
+    for i in 0..letters.len() {
+        if name.byte(i) | 32 != letters.byte(i) { return false }
+    }
+    true
 }
 
 /// An open table: published segments plus the rows logged since, which are searched by scanning.
