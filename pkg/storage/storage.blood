@@ -160,7 +160,8 @@ priv fn recover_log(fd: std.os.Fd, m: Manifest, path: str, read_only: bool) -> L
     if scan.base != m.published { fail corrupt("log starts after operation ${scan.base}, expected ${m.published}") }
     if !read_only {
         if scan.end != bytes.len() { truncate_file(fd, scan.end, path)? }
-        if bytes.len() != LOG_HEADER { sync_file(fd, path)? }
+        // Even if nothing is left: a process that died may have cut the log without flushing that.
+        sync_file(fd, path)?
     }
     scan
 }
