@@ -28,13 +28,15 @@ pub fn list_tables(database: str) -> Vec<str> needs { std.sys.Fs } fails { arter
     names
 }
 
-/// Removes a table. Fails `Locked` while a writer has it open. After a crash the table is whole or
+/// Removes a table. Fails `Locked` while a writer has it open, or with `wait` waits until none is
+/// writing. After a crash the table is whole or
 /// gone; files that are left over go when a table of that name is created again.
-pub fn drop_table(database: str, name: str) needs { std.sys.Fs } fails { artery.core.Error } {
+pub fn drop_table(database: str, name: str, wait: bool) needs { std.sys.Fs } fails { artery.core.Error } {
     let dir = table_dir(database, name)?
     if !exists(current_path(dir))? { fail .NotFound { what: "table '$name'" } }
-    let lock = take_lock(dir)?
+    let lock = take_lock(dir, wait)?
     defer release_lock(move lock)
+    if !exists(current_path(dir))? { fail .NotFound { what: "table '$name'" } }
     let current = current_path(dir)
     try { std.sys.Fs.remove(current)? } catch { e => fail io_error(e, current) }
     sync_dir(dir)?

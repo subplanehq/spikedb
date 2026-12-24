@@ -107,6 +107,23 @@ whose codes are too large to store. A query for another metric than the graph wa
 query takes the best `max(limit, ef)` of each side into fusion. From 400,000 rows on, the two sides
 are searched on two threads.
 
+## Several at once
+
+`Table`s of one directory, in one process or many, share it through its files (`Options.shared`).
+`Table.refresh` looks whether `CURRENT` is another file or the log has grown, applies new operations,
+and starts over after a publish. A write takes the lock, refreshes, appends and lets go
+(`Table.begin`, `Table.end`), and repairs what a writer that died left behind.
+
+`optimize` builds its segment without the lock and takes it to publish. Operations logged meanwhile
+stay in the log, where deletes of rows that moved get their new ids (`publish_moved`). If someone else
+published first the work is thrown away and done again, the third time under the lock.
+
+An engine `Table` does one thing at a time, so behind each handle `artery.capi` keeps a few
+(`pool.blood`): one a core for searches, one for writes and one for builds. Each holds its own copy of
+the logged rows, so a large log takes that much more memory while many search it. WebAssembly and
+Windows have one table a handle and do not share (`CAN_SHARE`): a publish replaces and removes files,
+which Windows refuses while anyone has them open.
+
 ## Crashes and damage
 
 A write is safe once the call returns: `add` and `delete` flush the log, and creating a table, `optimize`
@@ -153,3 +170,13 @@ WebAssembly the engine uses the types in `pkg/engine/single.blood`, which stand 
 Blood writes out common steps, such as appending to a string, wherever they are taken, so `tools/wasm-cc`
 turns the largest of them into calls. It finds them by the text Blood 0.0.22 writes: after changing the
 compiler version, compare the size.
+
+Some code is smaller there than in the native library, and gives the same results:
+
+- `tools/wasm-small.c` replaces standard functions that are long because they are fast, such as XXH64 and
+  UTF-8 validation. `tools/wasm-small.test.mjs` tests it.
+- Text search does without rough scores: see `best_docs` in `pkg/text/search.blood`.
+- `artery.storage.reason` and `Table.plan` say less about what went wrong, with the same error kinds.
+
+`bindings/wasm/scripts/order.mjs` puts functions that look alike next to each other, which gzip then
+finds.

@@ -9,8 +9,9 @@ clang write bitcode, so that the linker optimizes the whole module at once:
   place calls them: joined, they need more local variables, whose numbers compress worse.
 - Blood writes out the common steps of appending to text and of growing, copying and freeing a buffer at
   every place that takes them, a few hundred each. Outside hot functions they become calls to one copy.
-- A failed check stops the module without recording where. JavaScript never sees that record. To find
-  a trap, build without this script.
+- A few functions of the standard library are swapped for the small ones in wasm-small.c.
+- A failed check stops the module without recording where, and nothing unwinds. JavaScript never sees
+  that record. To find a trap, build without this script.
 """
 import hashlib
 import os
@@ -22,10 +23,8 @@ import tempfile
 # Where searches and index builds spend their time.
 HOT = re.compile(
     r"artery\.kernel\."
-    r"|artery\.graph\.(beam|search|checked_neighbor|key_|Scratch\.|Links_for)"
+    r"|artery\.graph\.checked_neighbor"
     r"|artery\.vector\.(artery_core_|cosine|from_dot|i8_dot|bit_dot|Vectors\.(row|side_of|packed)|Codes\.row|plane_bytes)"
-    r"|artery\.text\.(add_up|first_from|over|pick2|score_of|unpack_|Cursor\.|Page\.|Search\.)"
-    r"|artery\.core\.(flat_search|Ord_for|DocSet_for|TopK)"
 )
 
 DEFINE = re.compile(r'define [^@]*@("[^"]+"|[\w$.]+)\(')
@@ -67,6 +66,110 @@ DROP = re.compile(
 FUNCTION = re.compile(r"^define .*?^}$", re.S | re.M)
 # Names a place in the source, for reports that JavaScript never sees.
 SITE = re.compile(r"inttoptr \(i32 \d+ to ptr\)")
+
+# Bookkeeping for unwinding: each site tests a flag of the thread's, and skips its part without it.
+UNWIND = re.compile(r"(  %(?:uwb|uwe|css|csr)_ext\w* = )icmp .*")
+# Works out the constant that marks a kind of handle. All its inputs are known, so once inlined it is
+# gone.
+FOLD = re.compile(r"^define .*@blood\$std\.(?:hash\.(?:blake3_tag|mix_rows|mix_rows_scalar|round_scalar|g_scalar)|hot\.hot_box_tag\w*)\$")
+
+# The functions swapped for those in wasm-small.c, by name, with what they do instead. Those comparing
+# bytes all take two slices.
+SAME = """
+  %fits = icmp eq i64 %arg_0_len, %arg_1_len
+  br i1 %fits, label %look, label %no
+look:
+  %n = trunc i64 %arg_0_len to i32
+  %at = call i32 @wasm_differ(ptr %arg_0_ptr, ptr %arg_1_ptr, i32 %n)
+  %same = icmp eq i32 %at, %n
+  ret i1 %same
+no:
+  ret i1 false
+"""
+PREFIX = """
+  %less = icmp ult i64 %arg_0_len, %arg_1_len
+  %n = select i1 %less, i64 %arg_0_len, i64 %arg_1_len
+  %n.32 = trunc i64 %n to i32
+  %at = call i32 @wasm_differ(ptr %arg_0_ptr, ptr %arg_1_ptr, i32 %n.32)
+  %at.64 = zext i32 %at to i64
+  ret i64 %at.64
+"""
+# A failure is a 1, then where.
+VALIDATE = """
+  %n = trunc i64 %arg_0_len to i32
+  %at = call i32 @wasm_malformed(ptr %arg_0_ptr, i32 %n)
+  %bad = icmp ne i32 %at, %n
+  %bad.64 = zext i1 %bad to i64
+  %at.64 = zext i32 %at to i64
+  %half = insertvalue { i64, i64 } poison, i64 %bad.64, 0
+  %both = insertvalue { i64, i64 } %half, i64 %at.64, 1
+  ret { i64, i64 } %both
+"""
+SMALL = {
+    "bytes.eq": SAME,
+    "eq_long": SAME,
+    "eq_other": SAME,
+    "matches_long": SAME,
+    "slice_eq_nonempty": SAME,
+    "bytes.common_prefix_len": PREFIX,
+    "common_prefix_len_long": PREFIX,
+    "bytes.validate_utf8": VALIDATE,
+    "validate_utf8_slow": VALIDATE,
+    "str_eq": """
+  %same = call i32 @wasm_equal(ptr %arg_0, ptr %arg_1)
+  %yes = icmp ne i32 %same, 0
+  ret i1 %yes
+""",
+    "text.cmp": """
+  %order = call i32 @wasm_order(ptr %arg_0, ptr %arg_1)
+  %order.8 = trunc i32 %order to i8
+  ret i8 %order.8
+""",
+    "text.push_u64": """
+  call void @wasm_push_number(ptr %arg_0, i64 %arg_1, i32 0)
+  ret i8 0
+""",
+    "text.push_i64": """
+  %minus = icmp slt i64 %arg_1, 0
+  %turned = sub i64 0, %arg_1
+  %size = select i1 %minus, i64 %turned, i64 %arg_1
+  %sign = zext i1 %minus to i32
+  call void @wasm_push_number(ptr %arg_0, i64 %size, i32 %sign)
+  ret i8 0
+""",
+    "hash.Xxh64.new": """
+  call void @wasm_hash_new(ptr %__sret, i64 %arg_0)
+  ret void
+""",
+    "hash.Xxh64.update": """
+  call void @wasm_hash_add(ptr %arg_0, ptr %arg_1_ptr, i64 %arg_1_len)
+  ret i8 0
+""",
+    "hash.Xxh64.finish": """
+  %sum = call i64 @wasm_hash_end(ptr %arg_0)
+  ret i64 %sum
+""",
+    "hash.xxh64": """
+  %sum = call i64 @wasm_hash(ptr %arg_0_ptr, i64 %arg_0_len, i64 %arg_1)
+  ret i64 %sum
+""",
+}
+# Of the `slice_eq_nonempty`, only the one for bytes.
+SWAPPED = re.compile(
+    r"^(define [^@]*@blood\$std\.(" + "|".join(map(re.escape, SMALL)) + r")(?:\$|_[0-9a-f]+\$)(?![^\n]* align 8 %arg_0_ptr)[^\n]*\{\n).*?^\}$",
+    re.S | re.M,
+)
+SMALL_TYPES = """
+declare i32 @wasm_differ(ptr, ptr, i32) nounwind
+declare i32 @wasm_equal(ptr, ptr) nounwind
+declare i32 @wasm_order(ptr, ptr) nounwind
+declare i32 @wasm_malformed(ptr, i32) nounwind
+declare void @wasm_push_number(ptr, i64, i32) nounwind
+declare void @wasm_hash_new(ptr, i64) nounwind
+declare void @wasm_hash_add(ptr, ptr, i64) nounwind
+declare i64 @wasm_hash_end(ptr) nounwind
+declare i64 @wasm_hash(ptr, i64, i64) nounwind
+"""
 
 
 def share(ir: str, hot: set[str]) -> str:
@@ -186,6 +289,8 @@ done:
 
 
 def rewrite(ir: str) -> str:
+    ir = UNWIND.sub(r"\1or i1 false, false", ir)
+    ir = SWAPPED.sub(lambda m: m[1] + SMALL[m[2]] + "}", ir) + SMALL_TYPES
     lines = ir.split("\n")
     # What Blood always inlines, and what each function calls.
     always, calls, large, name, start = set(), {}, set(), "", 0
@@ -213,7 +318,9 @@ def rewrite(ir: str) -> str:
             name = DEFINE.match(line)[1]
             fast = name in hot
             line = line.replace(" alwaysinline", "").replace(" noinline", "")
-            if fast:
+            if FOLD.match(line):
+                line = line.replace(" cold", "").replace(" #0", " alwaysinline #0")
+            elif fast:
                 line = line.replace(" #0", f" {SPEED}")
             elif name in large:
                 line = line.replace(" #0", " noinline #0")

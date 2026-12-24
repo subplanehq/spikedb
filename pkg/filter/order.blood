@@ -45,8 +45,9 @@ priv fn radix_sort(mut keys: Vec<u64>, mut docs: Vec<u32>) {
 @derive(Copy)
 priv struct TextRun { from: u64, to: u64, depth: u64 }
 
-/// Below this many texts, comparing them is faster than sorting by eight bytes at a time.
-priv const FEW_TEXTS: u64 = 48
+/// Up to this many texts, comparing them is faster than sorting by eight bytes at a time. WebAssembly
+/// always compares, which is less code to download; next to building the graph it takes no time.
+priv const FEW_TEXTS: u64 = if std.os.target() is .Wasm { std.u64.MAX } else { 48 }
 
 /// [[sort_numbers]] for text.
 priv fn sort_texts<C: artery.core.Columns>(columns: C, field: u32, mut docs: Vec<u32>) -> Vec<u64> {
