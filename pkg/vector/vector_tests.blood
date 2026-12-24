@@ -34,3 +34,231 @@ test "a query of the wrong length is refused" {
     let v = artery.vector.Vectors.open(e.rows, e.side, 3)?
     assert (try v.query([1.0f32], .L2)) is .Err(.Dimension { want: 2, got: 1 })
 }
+
+priv const ENCODINGS: [artery.core.Encoding; 4] = [.F32, .F16, .I8, .Bit]
+priv const METRICS: [artery.core.Metric; 3] = [.L2, .Cosine, .Dot]
+
+/// `n` values in -1..1.
+priv fn noise(mut rng: std.Tape, n: u64) -> Vec<f32> {
+    [rng.pick(20_001).to_f32() / 10_000.0 - 1.0 for _ in 0..n]
+}
+
+/// The distance by definition, in `f64`.
+priv fn exact(metric: artery.core.Metric, a: [f32], b: [f32]) -> f32 {
+    let (dot, a2, b2, l2) = (0.0f64, 0.0f64, 0.0f64, 0.0f64)
+    for i in 0..a.len() {
+        let (x, y) = (a[i].to_f64(), b[i].to_f64())
+        dot += x * y
+        a2 += x * x
+        b2 += y * y
+        l2 += (x - y) * (x - y)
+    }
+    match metric {
+        .L2 => l2.to_f32()
+        .Dot => (1.0 - dot).to_f32()
+        .Cosine => if a2 * b2 > 0.0 { (1.0 - dot / (a2 * b2).sqrt()).to_f32() } else { 1.0 }
+    }
+}
+
+/// How far each encoding may stray per element, for values in -1..1. `F16` rounds by up to 2^-12 and
+/// `I8` by 1/254 on each side, and L2 doubles both. `Bit` is statistical: five standard deviations.
+priv fn slack(encoding: artery.core.Encoding) -> f32 {
+    match encoding { .F32 => 0.00001, .F16 => 0.002, .I8 => 0.02, .Bit => 0.5 }
+}
+
+test "every encoding scores near the exact distance, on one scale" (seed: u64) {
+    let rng = std.tape.fresh(seed)
+    for dim in [1u32, 3, 8, 31, 100, 257] {
+        let n = dim.to_u64()
+        let values = noise(mut rng, n * 6)
+        let query = noise(mut rng, n)
+        for encoding in ENCODINGS {
+            // A sign says too little about a short vector to bound.
+            if encoding is .Bit && dim < 257 { continue }
+            for metric in METRICS {
+                let e = artery.vector.encode(values, dim, encoding, metric)?
+                let v = artery.vector.Vectors.open(e.rows, e.side, 6)?
+                let s = v.query(query, metric)?
+                let room = slack(encoding) * (if metric is .Cosine { 1.0 } else { n.to_f32() })
+                for d in 0..6u32 {
+                    let at = d.to_u64() * n
+                    let want = exact(metric, query, values[at..at + n])
+                    assert (s.dist(d) - want).abs() <= room
+                    let pair = exact(metric, values[0..n], values[at..at + n])
+                    assert (v.dist_between(0, d) - pair).abs() <= room
+                }
+            }
+        }
+    }
+}
+
+test "dist_many and dist_between give exactly what dist gives" (seed: u64) {
+    let rng = std.tape.fresh(seed)
+    let dim: u32 = 70
+    let values = noise(mut rng, 70 * 50)
+    let docs: Vec<u32> = [rng.pick(50).to_u32() for _ in 0..90u64]
+    for encoding in ENCODINGS {
+        for metric in METRICS {
+            let e = artery.vector.encode(values, dim, encoding, metric)?
+            let v = artery.vector.Vectors.open(e.rows, e.side, 50)?
+            let s = v.query(values[70..140], metric)?
+            let out: Vec<f32> = Vec.filled(90, 0.0)
+            s.dist_many(docs, mut out)
+            for i in 0..90u64 { assert out[i] == s.dist(docs[i]) }
+            // The query is row 1 itself. `F16` rounds the row but not the query.
+            if !(encoding is .F16) {
+                for d in 0..50u32 { assert v.dist_between(1, d) == s.dist(d) }
+            }
+            for d in 0..50u32 { assert v.dist_between(d, 1) == v.dist_between(1, d) }
+        }
+    }
+}
+
+test "a vector is at cosine distance zero from itself" (seed: u64) {
+    let rng = std.tape.fresh(seed)
+    let values = noise(mut rng, 384)
+    let e = artery.vector.encode(values, 384, .F32, .Cosine)?
+    let v = artery.vector.Vectors.open(e.rows, e.side, 1)?
+    assert v.query(values, .Cosine)?.dist(0) == 0.0 && v.dist_between(0, 0) == 0.0
+}
+
+test "cosine holds for vectors whose squared lengths multiply out of f32 range" {
+    for size in [1.0e-15f32, 1.0e15] {
+        let e = artery.vector.encode([size, size], 2, .F32, .Cosine)?
+        let v = artery.vector.Vectors.open(e.rows, e.side, 1)?
+        assert (v.query([size, 0.0], .Cosine)?.dist(0) - 0.29289).abs() < 0.0001
+    }
+}
+
+test "a zero vector scores as documented in every encoding" {
+    for encoding in ENCODINGS {
+        let e = artery.vector.encode([0.0f32, 0.0], 2, encoding, .Cosine)?
+        let v = artery.vector.Vectors.open(e.rows, e.side, 1)?
+        assert v.query([1.0f32, 0.0], .Cosine)?.dist(0) == 1.0 && v.query([1.0f32, 0.0], .L2)?.dist(0) == 1.0
+        assert v.query([1.0f32, 0.0], .Dot)?.dist(0) == 1.0
+    }
+}
+
+priv fn decoded(values: [f32], dim: u32, encoding: artery.core.Encoding) -> Vec<f32> fails { artery.core.Error } {
+    let e = artery.vector.encode(values, dim, encoding, .L2)?
+    let docs = (values.len() / dim.to_u64()).to_u32()
+    let v = artery.vector.Vectors.open(e.rows, e.side, docs)?
+    let out: Vec<f32> = []
+    for d in 0..docs { v.decode(d, mut out) }
+    out
+}
+
+test "decode returns what each encoding kept" {
+    let values = [1.0f32, -0.5, 0.1, 0.0, -3.0, 4.0]
+    assert decoded(values, 3, .F32)? == values.to_vec()
+    let half = decoded(values, 3, .F16)?
+    let byte = decoded(values, 3, .I8)?
+    for i in 0..6u64 {
+        assert (half[i] - values[i]).abs() < 0.001
+        assert (byte[i] - values[i]).abs() <= 4.0 / 254.0 + 0.00001
+    }
+    assert decoded([3.0f32, -4.0], 2, .Bit)? == [std.f32.sqrt(12.5), -std.f32.sqrt(12.5)].to_vec()
+}
+
+test "stored bytes match docs/format.md" {
+    let i8 = artery.vector.encode([1.0f32, -2.54, 0.03], 3, .I8, .Dot)?
+    assert same(i8.rows.view_of()[64..67], [50u8, 129, 2]) && i8.rows.len() == 68
+    assert (std.f32.from_bits(std.bytes.load_u32_le(i8.side, 0)) - 0.02).abs() < 0.000001
+    let bit = artery.vector.encode([1.0f32, -1.0, 0.0, -0.1, 5.0, 5.0, -5.0, 5.0, -1.0, 2.0], 10, .Bit, .Dot)?
+    assert same(bit.rows.view_of()[64..66], [0b1011_0101u8, 0b10])
+    let half = artery.vector.encode([1.0f32, -2.0], 2, .F16, .Dot)?
+    assert same(half.rows.view_of()[64..68], [0u8, 0x3c, 0, 0xc0])
+}
+
+priv fn same(a: [u8], b: [u8]) -> bool { a == b }
+
+test "copied rows are identical, padding and side data included" {
+    for encoding in ENCODINGS {
+        let from = artery.vector.encode(POINTS, 2, encoding, .L2)?
+        let v = artery.vector.Vectors.open(from.rows, from.side, 3)?
+        let to = artery.vector.Encoded.new(2, encoding, .L2)?
+        for d in 0..3u32 { to.push_row(v, d)? }
+        assert to.len() == 3 && same(to.rows, from.rows) && same(to.side, from.side)
+        let other = artery.vector.Encoded.new(3, encoding, .L2)?
+        assert (try other.push_row(v, 0)) is .Err(.Invalid { .. })
+    }
+}
+
+test "values an encoding cannot hold are refused and leave the column whole" {
+    for bad in [std.f32.NAN, std.f32.INFINITY, 65_520.0] {
+        for encoding in [artery.core.Encoding.F16, .I8] {
+            if encoding is .I8 && bad.is_finite() { continue }
+            let e = artery.vector.encode(POINTS, 2, encoding, .L2)?
+            assert (try e.push([1.0f32, bad])) is .Err(.Invalid { .. })
+            assert e.len() == 3
+            let _ = artery.vector.Vectors.open(e.rows, e.side, 3)?
+        }
+    }
+    let e = artery.vector.encode([1.0f32, 2.0], 2, .I8, .L2)?
+    let v = artery.vector.Vectors.open(e.rows, e.side, 1)?
+    assert (try v.query([1.0f32, std.f32.NAN], .L2)) is .Err(.Invalid { .. })
+}
+
+test "bad shapes fail instead of trapping" {
+    assert (try artery.vector.encode([1.0f32], 0, .F32, .L2)) is .Err(.Invalid { .. })
+    assert (try artery.vector.encode([1.0f32, 2.0, 3.0], 2, .F32, .L2)) is .Err(.Invalid { .. })
+    let e = artery.vector.Encoded.new(2, .F32, .L2)?
+    assert (try e.push([1.0f32])) is .Err(.Dimension { want: 2, got: 1 })
+}
+
+test "the smallest vectors survive int8" {
+    let tiny = std.f32.from_bits(1)
+    let e = artery.vector.encode([tiny, -tiny, tiny * 200.0, 0.0], 2, .I8, .L2)?
+    let v = artery.vector.Vectors.open(e.rows, e.side, 2)?
+    assert v.query([1.0f32, 0.0], .Cosine)?.dist(0).is_finite()
+}
+
+/// Side data read from disk is only checked by checksum, on request, so any bits must be safe.
+test "damaged rows and side data never trap" (seed: u64) {
+    let rng = std.tape.fresh(seed)
+    for encoding in ENCODINGS {
+        let e = artery.vector.encode(noise(mut rng, 40), 10, encoding, .Cosine)?
+        for i in 64..e.rows.len() { e.rows.set(i, rng.pick(256).to_u8()) }
+        for i in 0..e.side.len() { e.side.set(i, if rng.pick(3) == 0 { 0xff } else { rng.pick(256).to_u8() }) }
+        let v = artery.vector.Vectors.open(e.rows, e.side, 4)?
+        for metric in METRICS {
+            let s = v.query(noise(mut rng, 10), metric)?
+            let out: Vec<f32> = Vec.filled(4, 0.0)
+            s.dist_many([0u32, 1, 2, 3], mut out)
+            let _ = v.dist_between(0, 3)
+        }
+        let back: Vec<f32> = []
+        v.decode(2, mut back)
+        assert back.len() == 10
+    }
+}
+
+/// Overlap of the ten nearest with the exact ten, over clustered points as embeddings are.
+priv fn recall(mut rng: std.Tape, encoding: artery.core.Encoding, keep: u64) -> f32 fails { artery.core.Error } {
+    let dim: u64 = 128
+    let n: u64 = 1000
+    let centers = noise(mut rng, dim * 20)
+    let values = noise(mut rng, dim * n)
+    for i in 0..n * dim { values[i] = values[i] * 0.7 + centers[(i / dim) % 20 * dim + i % dim] }
+    let truth = artery.vector.encode(values, dim.to_u32(), .F32, .Cosine)?
+    let coded = artery.vector.encode(values, dim.to_u32(), encoding, .Cosine)?
+    let t = artery.vector.Vectors.open(truth.rows, truth.side, n.to_u32())?
+    let c = artery.vector.Vectors.open(coded.rows, coded.side, n.to_u32())?
+    let all = artery.core.AllDocs { n: n.to_u32() }
+    let found: u64 = 0
+    for q in 0..20u64 {
+        let query = noise(mut rng, dim)
+        for i in 0..dim { query[i] = query[i] * 0.7 + centers[q * dim + i] }
+        let want = artery.core.flat_search(t.query(query, .Cosine)?, all, 10)
+        let got = artery.core.flat_search(c.query(query, .Cosine)?, all, keep)
+        for w in want { for g in got { if g.doc == w.doc { found += 1 } } }
+    }
+    found.to_f32() / 200.0
+}
+
+test "int8 and float16 keep the ten nearest, and one bit finds them among a hundred" {
+    let rng = std.tape.fresh(7)
+    assert recall(mut rng, .F16, 10)? >= 0.99
+    assert recall(mut rng, .I8, 10)? >= 0.95
+    assert recall(mut rng, .Bit, 100)? >= 0.95
+}
