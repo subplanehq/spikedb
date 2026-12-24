@@ -24,7 +24,10 @@ await build({
 execFileSync(process.execPath, [
   at("../node_modules/binaryen/bin/wasm-opt"),
   ...["simd", "bulk-memory", "nontrapping-float-to-int", "sign-ext", "mutable-globals"].map((name) => `--enable-${name}`),
-  at("../../../target/arterydb.wasm"), "-Oz", "--reorder-functions-by-name", "-o", at("../dist/arterydb.wasm"),
+  // Nothing lives in the first kilobyte, the far end of the stack, so an address plus a small constant
+  // never wraps around and can go into the load itself.
+  "--low-memory-unused", "--ignore-implicit-traps", "--one-caller-inline-max-function-size=0",
+  at("../../../target/arterydb.wasm"), "-Oz", "--flatten", "--rereloop", "-Oz", "-Oz", "--reorder-functions-by-name", "-o", at("../dist/arterydb.wasm"),
 ], { stdio: "inherit" });
 
 const size = (file) => gzipSync(readFileSync(at(`../dist/${file}`)), { level: 9 }).length;
