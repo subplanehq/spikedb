@@ -182,6 +182,7 @@ header and table. Section checksums are checked on request, so readers bounds-ch
 | 9 | Column validity | storage |
 | 10 | Column value index | filter |
 | 11 | Vector codes, optional | vector |
+| 12 | List index, optional | filter |
 
 `field` is the column's position in the file's own schema, 0 for the schema itself. Which column of the
 table that is, the manifest says.
