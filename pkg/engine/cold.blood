@@ -1,0 +1,62 @@
+/// The first searches of a table whose segments are still on disk. A search touches a few hundred
+/// scattered pages of the mapped file, and waits for the disk at each one that is not in memory. These
+/// ask for pages many at a time first, and the search proper then finds them there.
+namespace artery.engine
+
+/// How many searches after opening a table do this. By then the pages most searches share are in
+/// memory, and what this costs when everything is, a second walk of the graph, stops being paid.
+priv const COLD_SEARCHES: u32 = 16
+
+/// Asks for parts of a section, each a start and a length.
+priv fn read_parts(m: artery.storage.Mapped, kind: artery.format.SectionKind, field: u32, parts: [(u64, u64)]) needs { std.sys.Fs } {
+    let .Some(section) = m.head.find(kind, field) else { return }
+    for part in parts { m.read_ahead(section.offset + part.0, part.1) }
+}
+
+/// Brings into memory what a search of `graph` keeping `ef` candidates will read.
+priv fn warm_up(
+    m: artery.storage.Mapped,
+    field: u32,
+    graph: artery.graph.Graph,
+    vectors: artery.vector.Vectors,
+    exact: artery.vector.QueryScorer,
+    codes: Option<artery.vector.Codes>,
+    coarse: Option<artery.vector.CodeScorer>,
+    ef: u32,
+) needs { std.sys.Fs } fails { artery.core.Error } {
+    read_parts(m, .Graph, field, artery.graph.Explorer.prelude(graph))
+    let walk = artery.graph.Explorer.new(graph, if coarse is .Some(_) { ef.saturating_add(ef / 2) } else { ef })
+    loop {
+        let docs = walk.documents(graph)?.to_vec()
+        if codes is .Some(stored) && coarse is .Some(scorer) {
+            read_parts(m, .VectorCodes, field, [stored.place(doc) for doc in docs])
+            walk.score(graph, scorer)?
+        } else {
+            read_rows(m, field, vectors, docs)
+            walk.score(graph, exact)?
+        }
+        let .Some(links) = walk.links(graph) else { break }
+        read_parts(m, .Graph, field, [links])
+        walk.follow(graph)?
+    }
+    if coarse is .Some(_) { read_rows(m, field, vectors, walk.found()) }
+}
+
+priv fn read_rows(m: artery.storage.Mapped, field: u32, vectors: artery.vector.Vectors, docs: [u32]) needs { std.sys.Fs } {
+    let places = [vectors.places(doc) for doc in docs]
+    read_parts(m, .Vectors, field, [p.0 for p in places])
+    read_parts(m, .VectorSide, field, [p.1 for p in places])
+}
+
+/// Asks for the picked columns of `hits`, all at once.
+priv fn warm_values(t: Table, picked: [u64], hits: [artery.core.RowId]) needs { std.sys.Fs } fails { artery.core.Error } {
+    for m in t.store.segments() {
+        let docs = [hit.doc for hit in hits if hit.segment == m.id]
+        if docs.is_empty() { continue }
+        for f in picked {
+            if t.schema.fields[f].kind is .Vector { .. } {
+                read_rows(m, f.to_u32(), open_vectors(m, f.to_u32())?, docs)
+            } else { m.read_values_ahead(f.to_u32(), docs) }
+        }
+    }
+}

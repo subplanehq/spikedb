@@ -85,6 +85,8 @@ pub linear struct Table {
     priv scratch: artery.graph.Scratch
     /// [[SPLIT_MIN_ROWS]], unless a test wants the threads sooner.
     split_min_rows: u64
+    /// How many more searches expect their segments to be on disk.
+    cold_searches: u32
 }
 
 priv fn close_store(move store: artery.storage.Table) needs { std.sys.Fs } {
@@ -119,6 +121,7 @@ priv fn Table.load(move store: artery.storage.Table) -> Table needs { std.sys.Fs
         present
         scratch: artery.graph.Scratch.new()
         split_min_rows: SPLIT_MIN_ROWS
+        cold_searches: if std.os.target() is .Wasm { 0 } else { COLD_SEARCHES }
     }
 }
 

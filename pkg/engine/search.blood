@@ -102,7 +102,7 @@ priv fn text_fields(schema: artery.core.Schema, name: Option<str>) -> Vec<u64> f
 ///
 /// A vector query for another metric than the index was built with is answered by scanning, which
 /// is exact but slower.
-pub fn Table.search(mut t: Table, query: artery.core.Query) -> artery.core.Batch needs { std.tasks.Tasks } fails { artery.core.Error } {
+pub fn Table.search(mut t: Table, query: artery.core.Query) -> artery.core.Batch needs { std.sys.Fs, std.tasks.Tasks } fails { artery.core.Error } {
     let picked = pick_columns(t.schema, query.select)?
     let allowed = allowed_rows(t, query.filter)?
     // Each side of a hybrid query looks deeper than `limit`, so that a row ranked low by both can
@@ -122,6 +122,8 @@ pub fn Table.search(mut t: Table, query: artery.core.Query) -> artery.core.Batch
     }
     // Lent out and put back, because the threads below may share the table but not its scratch. A
     // search that fails loses it, and the next one makes another.
+    let cold = query.vector is .Some(_) && t.cold_searches > 0
+    if cold { t.cold_searches -= 1 }
     let scratch = std.mem.replace(mut t.scratch, artery.graph.Scratch.new())
     let near: Vec<(artery.core.RowId, f32)> = []
     let matches: Vec<(artery.core.RowId, f32)> = []
@@ -132,7 +134,7 @@ pub fn Table.search(mut t: Table, query: artery.core.Query) -> artery.core.Batch
         let parts = text_parts(t, columns)?
         scope {
             let words = fork { search_text(parts, text, allowed, k)? }
-            let mine = try search_vectors(t, mut scratch, field, v, query.metric, allowed, k, query.ef)
+            let mine = try search_vectors(t, mut scratch, field, v, query.metric, allowed, k, query.ef, cold)
             let theirs = std.tasks.Task.join(move words)
             match move mine {
                 .Ok(rows) => { near = move rows }
@@ -144,15 +146,19 @@ pub fn Table.search(mut t: Table, query: artery.core.Query) -> artery.core.Batch
             }
         }
     } else {
-        if query.vector is .Some(v) { near = search_vectors(t, mut scratch, field, v, query.metric, allowed, k, query.ef)? }
+        if query.vector is .Some(v) { near = search_vectors(t, mut scratch, field, v, query.metric, allowed, k, query.ef, cold)? }
         if query.text is .Some(text) { matches = search_text(text_parts(t, columns)?, text, allowed, k)? }
     }
     t.scratch = move scratch
     if hybrid {
         let merged = artery.fusion.fuse(near, matches, query.fusion, query.limit)?
+        if cold && !(std.os.target() is .Wasm) { warm_values(t, picked, [s.row for s in merged])? }
         return gather(t, picked, [(s.row, s.score) for s in merged], .Some(RELEVANCE))?
     }
-    if query.vector is .Some(_) { return gather(t, picked, near, .Some(DISTANCE))? }
+    if query.vector is .Some(_) {
+        if cold && !(std.os.target() is .Wasm) { warm_values(t, picked, [hit.0 for hit in near])? }
+        return gather(t, picked, near, .Some(DISTANCE))?
+    }
     if query.text is .Some(_) { return gather(t, picked, matches, .Some(SCORE))? }
     let hits: Vec<(artery.core.RowId, f32)> = []
     for i in 0..allowed.len() {
@@ -176,7 +182,8 @@ priv fn search_vectors(
     allowed: [Option<artery.core.DocBits>],
     k: u32,
     ef: u32,
-) -> Vec<(artery.core.RowId, f32)> needs { std.tasks.Tasks } fails { artery.core.Error } {
+    cold: bool,
+) -> Vec<(artery.core.RowId, f32)> needs { std.sys.Fs, std.tasks.Tasks } fails { artery.core.Error } {
     let .Vector { dim, metric: indexed, .. } = t.schema.fields[field].kind else { return [] }
     if query.len() != dim.to_u64() { fail .Dimension { want: dim, got: query.len().to_u32() } }
     for x in query {
@@ -192,11 +199,16 @@ priv fn search_vectors(
         let scorer = vectors.query(query, by)?
         let graph: Option<artery.graph.Graph> = .None
         let codes: Option<artery.vector.CodeScorer> = .None
+        let place: Option<artery.vector.Codes> = .None
         if by == vectors.header.metric && segments[i].head.find(.Graph, f) is .Some(_) {
             graph = .Some(artery.graph.Graph.open(segments[i].head.bytes(segments[i].bytes(), .Graph, f)?, segments[i].head.docs)?)
             if segments[i].head.find(.VectorCodes, f) is .Some(_) {
-                codes = .Some(artery.vector.Codes.open(segments[i].head.bytes(segments[i].bytes(), .VectorCodes, f)?, dim, segments[i].head.docs)?.query(query)?)
+                let stored = artery.vector.Codes.open(segments[i].head.bytes(segments[i].bytes(), .VectorCodes, f)?, dim, segments[i].head.docs)?
+                codes = .Some(stored.query(query)?)
+                place = .Some(stored)
             }
+            // A filter leads the search elsewhere, so there this would mostly read for nothing.
+            if cold && !(std.os.target() is .Wasm) && allowed[i] is .None { if graph is .Some(g) { warm_up(segments[i], f, g, vectors, scorer, place, codes, std.num.max(k, ef))? } }
         }
         let found = match (allowed[i], t.present[i][field]) {
             (.Some(a), .Some(b)) => nearest(scorer, graph, codes, both(a, b), k, ef, mut scratch)?
