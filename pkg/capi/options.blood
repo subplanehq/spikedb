@@ -2,66 +2,104 @@
 /// misspelt option cannot be silently ignored.
 namespace artery.capi
 
-priv fn json_failed(what: str, expected: str, at: u64) -> artery.core.Error {
+/// An object being read. `what` names it in messages.
+priv struct Options { fields: std.json.Cursor, what: str }
+
+/// One option. Each of the readers below turns a value of the wrong kind into an `Invalid`.
+priv struct Value { cursor: std.json.Cursor, what: str }
+
+priv fn Options.new(json: [u8], what: str) -> Options from { json } {
+    Options { fields: std.json.Cursor.new(json), what: what.clone() }
+}
+
+priv fn bad(what: str, e: std.json.Bad) -> artery.core.Error {
+    let std.json.Bad { expected, at, .. } = e
     .Invalid { what: "the $what is not the JSON it should be: expected $expected at byte $at" }
 }
 
-priv fn as_u32(c: std.json.Cursor) -> u32 fails { std.json.Bad, artery.core.Error } {
-    let n = c.as_u64()?
-    if n > std.u32.MAX.to_u64() { fail artery.core.Error.Invalid { what: "$n is too large" } }
+/// The next option that is not null.
+priv fn Options.next(mut o: Options) -> Option<(str, Value)> from { o } fails { artery.core.Error } {
+    try {
+        while o.fields.next_field()? is .Some(f) {
+            if f.value.kind()? is .Null { continue }
+            return .Some((f.key_str()?, Value { cursor: f.value, what: o.what.clone() }))
+        }
+        .None
+    } catch { e => fail bad(o.what, e) }
+}
+
+priv fn Value.text(v: Value) -> str fails { artery.core.Error } {
+    v.cursor.as_str() catch { e => fail bad(v.what, e) }
+}
+
+priv fn Value.whole(v: Value) -> u32 fails { artery.core.Error } {
+    let n = v.cursor.as_u64() catch { e => fail bad(v.what, e) }
+    if n > std.u32.MAX.to_u64() { fail .Invalid { what: "$n is too large" } }
     n.to_u32()
+}
+
+priv fn Value.numbers(v: Value) -> Vec<f32> fails { artery.core.Error } {
+    let out: Vec<f32> = []
+    let c = v.cursor
+    try {
+        while c.next_elem()? is .Some(x) { out.push(x.as_f64()?.to_f32()) }
+    } catch { e => fail bad(v.what, e) }
+    out
+}
+
+priv fn Value.texts(v: Value) -> Vec<str> fails { artery.core.Error } {
+    let out: Vec<str> = []
+    let c = v.cursor
+    try {
+        while c.next_elem()? is .Some(x) { out.push(x.as_str()?) }
+    } catch { e => fail bad(v.what, e) }
+    out
 }
 
 /// `vector` is the query vector when the caller passed it outside the JSON.
 priv fn read_query(json: [u8], move vector: Option<Vec<f32>>) -> artery.core.Query fails { artery.core.Error } {
     let q = artery.core.Query { vector: move vector }
     if json.len() == 0 { return q }
-    try {
-        let c = std.json.Cursor.new(json)
-        while c.next_field()? is .Some(f) {
-            let v = f.value
-            let key = f.key_str()?
-            if v.kind()? is .Null { continue }
-            if key == "vector" {
-                if q.vector is .Some(_) { fail artery.core.Error.Invalid { what: "the query has two vectors" } }
-                let values: Vec<f32> = []
-                while v.next_elem()? is .Some(x) { values.push(x.as_f64()?.to_f32()) }
-                q.vector = .Some(move values)
-            } else if key == "vector_column" { q.vector_column = .Some(v.as_str()?)
-            } else if key == "text" { q.text = .Some(v.as_str()?)
-            } else if key == "text_column" { q.text_column = .Some(v.as_str()?)
-            } else if key == "filter" { q.filter = .Some(v.as_str()?)
-            } else if key == "limit" { q.limit = as_u32(v)?
-            } else if key == "ef" { q.ef = as_u32(v)?
-            } else if key == "metric" { q.metric = .Some(metric_named(v.as_str()?)?)
-            } else if key == "fusion" { q.fusion = read_fusion(v)?
-            } else if key == "select" {
-                let names: Vec<str> = []
-                while v.next_elem()? is .Some(x) { names.push(x.as_str()?) }
-                q.select = .Some(move names)
-            } else {
-                fail artery.core.Error.Invalid { what: "unknown query field '$key'" }
-            }
+    let options = Options.new(json, "query")
+    while options.next()? is .Some((key, v)) {
+        if key == "vector" {
+            if q.vector is .Some(_) { fail .Invalid { what: "the query has two vectors" } }
+            q.vector = .Some(v.numbers()?)
+        } else if key == "vector_column" { q.vector_column = .Some(v.text()?)
+        } else if key == "text" { q.text = .Some(v.text()?)
+        } else if key == "text_column" { q.text_column = .Some(v.text()?)
+        } else if key == "filter" { q.filter = .Some(v.text()?)
+        } else if key == "limit" { q.limit = v.whole()?
+        } else if key == "ef" { q.ef = v.whole()?
+        } else if key == "metric" { q.metric = .Some(metric_named(v.text()?)?)
+        } else if key == "fusion" { q.fusion = read_fusion(v)?
+        } else if key == "select" { q.select = .Some(v.texts()?)
+        } else {
+            fail .Invalid { what: "unknown query field '$key'" }
         }
-    } catch {
-        std.json.Bad { expected, at, .. } => fail json_failed("query", expected, at)
-        _ => ?
     }
     q
 }
 
-priv fn read_fusion(c: std.json.Cursor) -> artery.core.Fusion fails { std.json.Bad, artery.core.Error } {
-    if c.opt_field("rrf")? is .Some(rrf) {
-        let k = rrf.f64_or("k", 60.0)?
-        if !(k >= 0.0) { fail artery.core.Error.Invalid { what: "rrf.k must not be negative" } }
+/// `{"rrf": {"k": 60}}` or `{"linear": {"weight": 0.7}}`, whose numbers may be left out.
+priv fn read_fusion(v: Value) -> artery.core.Fusion fails { artery.core.Error } {
+    let (rrf, linear) = try {
+        (option_in(v.cursor, "rrf", "k", 60.0)?, option_in(v.cursor, "linear", "weight", 0.7)?)
+    } catch { e => fail bad(v.what, e) }
+    if rrf is .Some(k) {
+        if !(k >= 0.0) { fail .Invalid { what: "rrf.k must not be negative" } }
         return .Rrf { k: k.to_f32() }
     }
-    if c.opt_field("linear")? is .Some(linear) {
-        let weight = linear.f64_or("weight", 0.7)?
-        if !(weight >= 0.0 && weight <= 1.0) { fail artery.core.Error.Invalid { what: "linear.weight must be from 0 to 1" } }
+    if linear is .Some(weight) {
+        if !(weight >= 0.0 && weight <= 1.0) { fail .Invalid { what: "linear.weight must be from 0 to 1" } }
         return .Linear { weight: weight.to_f32() }
     }
-    fail artery.core.Error.Invalid { what: "fusion must be rrf or linear" }
+    fail .Invalid { what: "fusion must be rrf or linear" }
+}
+
+priv fn option_in(c: std.json.Cursor, name: str, key: str, fallback: f64) -> Option<f64> fails { std.json.Bad } {
+    let .Some(inner) = c.opt_field(name)? else { return .None }
+    .Some(inner.f64_or(key, fallback)?)
 }
 
 priv struct IndexOptions {
@@ -73,22 +111,14 @@ priv struct IndexOptions {
 priv fn read_index_options(json: [u8]) -> IndexOptions fails { artery.core.Error } {
     let o = IndexOptions {}
     if json.len() == 0 { return o }
-    try {
-        let c = std.json.Cursor.new(json)
-        while c.next_field()? is .Some(f) {
-            let v = f.value
-            let key = f.key_str()?
-            if v.kind()? is .Null { continue }
-            if key == "column" { o.column = .Some(v.as_str()?)
-            } else if key == "metric" { o.metric = .Some(metric_named(v.as_str()?)?)
-            } else if key == "encoding" { o.encoding = .Some(encoding_named(v.as_str()?)?)
-            } else {
-                fail artery.core.Error.Invalid { what: "unknown index option '$key'" }
-            }
+    let options = Options.new(json, "index options")
+    while options.next()? is .Some((key, v)) {
+        if key == "column" { o.column = .Some(v.text()?)
+        } else if key == "metric" { o.metric = .Some(metric_named(v.text()?)?)
+        } else if key == "encoding" { o.encoding = .Some(encoding_named(v.text()?)?)
+        } else {
+            fail .Invalid { what: "unknown index option '$key'" }
         }
-    } catch {
-        std.json.Bad { expected, at, .. } => fail json_failed("index options", expected, at)
-        _ => ?
     }
     o
 }

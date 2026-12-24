@@ -21,21 +21,22 @@ priv struct SegmentSize { docs: u32, live: u32 }
 /// a logarithmic number of times. One that is a fifth deleted is always rewritten, since searches
 /// still walk through its deleted rows.
 priv fn choose_merge(fresh: u64, sizes: [SegmentSize]) -> Vec<u64> {
-    let order = [i for i in 0..sizes.len()]
-    order.sort_by { a, b => sizes[a].live.cmp(sizes[b].live) }
+    // Live rows above, position below: sorting these sorts by size.
+    let order = [(sizes[i].live.to_u64() << 32) | i for i in 0..sizes.len()]
+    order.sort_unstable()
     let gathered = fresh
-    let out: Vec<u64> = []
-    for i in order {
-        let live = sizes[i].live.to_u64()
+    let joins = Vec.filled(sizes.len(), false)
+    for x in order {
+        let i = x & 0xffff_ffff
+        let live = x >> 32
         let worn = (sizes[i].docs - sizes[i].live).to_u64() * 5 >= sizes[i].docs.to_u64()
         let small = live <= gathered * 2
         if (worn || small) && gathered + live < std.u32.MAX.to_u64() {
-            out.push(i)
+            joins[i] = true
             gathered += live
         }
     }
-    out.sort()
-    out
+    [i for i in 0..joins.len() if joins[i]]
 }
 
 /// The set documents of `0..docs`, less those not in `live`.
