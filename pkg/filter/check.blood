@@ -8,9 +8,43 @@ priv enum NumberKind { Bool, I64, F64 }
 @derive(Copy, Eq)
 priv struct Range { kind: NumberKind, lo: i64, hi: i64 }
 
+/// Texts from `lo` to `hi`, or to the last one. `above` leaves out `lo` itself, `below` leaves out `hi`.
+/// `only` says that the range is just `lo`, which is faster to test.
+priv struct TextRange { lo: Vec<u8>, above: bool, hi: Option<Vec<u8>>, below: bool, only: bool = false }
+
+priv fn over(r: TextRange, text: [u8]) -> bool {
+    match std.bytes.cmp(text, r.lo) { .Less => false, .Equal => !r.above, .Greater => true }
+}
+
+priv fn under(r: TextRange, text: [u8]) -> bool {
+    let .Some(hi) = r.hi else { return true }
+    match std.bytes.cmp(text, hi) { .Less => true, .Equal => !r.below, .Greater => false }
+}
+
+/// The texts in both ranges.
+priv fn meet(a: TextRange, b: TextRange) -> TextRange {
+    let (lo, above) = match std.bytes.cmp(a.lo, b.lo) {
+        .Less => (b.lo.clone(), b.above)
+        .Equal => (a.lo.clone(), a.above || b.above)
+        .Greater => (a.lo.clone(), a.above)
+    }
+    let .Some(x) = a.hi else { return TextRange { lo, above, hi: b.hi.clone(), below: b.below } }
+    let .Some(y) = b.hi else { return TextRange { lo, above, hi: .Some(x.clone()), below: a.below } }
+    let (hi, below) = match std.bytes.cmp(x, y) {
+        .Less => (x.clone(), a.below)
+        .Equal => (x.clone(), a.below || b.below)
+        .Greater => (y.clone(), b.below)
+    }
+    TextRange { lo, above, hi: .Some(hi), below }
+}
+
 /// One step of a `LIKE` pattern.
 @derive(Copy, Eq)
 priv enum Step { Any, One, Byte(u8) }
+
+/// A `LIKE` pattern. Without a `One` in it, `parts` has what stands before, between and after its
+/// `Any`s, and matching is a matter of finding each in turn. Otherwise `parts` is empty.
+priv struct Pattern { steps: Vec<Step>, parts: Vec<Vec<u8>> }
 
 /// What a non-null value must satisfy.
 priv enum Check {
@@ -19,10 +53,10 @@ priv enum Check {
     Range(Range)
     /// The key is one of these, sorted.
     Keys { kind: NumberKind, keys: Vec<i64> }
-    Text { op: Compare, value: Vec<u8> }
+    Text(TextRange)
     /// The text is one of these, sorted.
     Texts(Vec<Vec<u8>>)
-    Like(Vec<Step>)
+    Like(Pattern)
 }
 
 /// A predicate on one column: rows that are not null and whose check comes out as `want`.
@@ -59,7 +93,12 @@ priv fn literal_key(value: Literal) -> Option<(NumberKind, i64)> {
 priv fn compare_leaf(op: Compare, field: u32, value: Literal, want: bool) -> Leaf {
     let .Some((kind, key)) = literal_key(value) else {
         let text: Vec<u8> = if value is .Str(s) { std.bytes.of_str(s) } else { [] }
-        return Leaf { field, check: .Text { op, value: text }, want }
+        let range = match op {
+            .Eq | .Ne => TextRange { lo: text.clone(), above: false, hi: .Some(text), below: false, only: true }
+            .Lt | .Le => TextRange { lo: [], above: false, hi: .Some(text), below: op is .Lt }
+            .Gt | .Ge => TextRange { lo: text, above: op is .Gt, hi: .None, below: false }
+        }
+        return Leaf { field, check: .Text(range), want: want != (op is .Ne) }
     }
     let empty = Range { kind, lo: 1, hi: 0 }
     let range = match op {
@@ -82,6 +121,8 @@ priv fn in_leaf(field: u32, values: [Literal], want: bool) -> Leaf fails { arter
             keys.push(key)
         }
         keys.sort_unstable()
+        keys.dedup()
+        if keys.len() == 1 { return Leaf { field, check: .Range(Range { kind, lo: keys[0], hi: keys[0] }), want } }
         return Leaf { field, check: .Keys { kind, keys }, want }
     }
     let texts: Vec<Vec<u8>> = []
@@ -90,26 +131,53 @@ priv fn in_leaf(field: u32, values: [Literal], want: bool) -> Leaf fails { arter
         texts.push(std.bytes.of_str(s))
     }
     texts.sort_by { a, b => std.bytes.cmp(a, b) }
+    texts.dedup()
     Leaf { field, check: .Texts(texts), want }
 }
 
-priv fn like_steps(pattern: str) -> Vec<Step> {
+priv fn like_pattern(pattern: str) -> Pattern {
     let src: [u8] = pattern
     let steps: Vec<Step> = []
+    let parts: Vec<Vec<u8>> = [[]]
+    let plain = true
     let i: u64 = 0
     while i < src.len() {
         if src[i] == '%' {
             // A run of `%` means what one does.
-            if steps.is_empty() || steps[steps.len() - 1] != .Any { steps.push(.Any) }
+            if steps.is_empty() || steps[steps.len() - 1] != .Any {
+                steps.push(.Any)
+                parts.push([])
+            }
         } else if src[i] == '_' {
             steps.push(.One)
+            plain = false
         } else {
             if src[i] == '\\' && i + 1 < src.len() { i += 1 }
             steps.push(.Byte(src[i]))
+            let last = parts.len() - 1
+            parts[last].push(src[i])
         }
         i += 1
     }
-    steps
+    if !plain { parts.clear() }
+    Pattern { steps, parts }
+}
+
+priv fn like(text: [u8], p: Pattern) -> bool {
+    let n = p.parts.len()
+    if n == 0 { return like_steps(text, p.steps) }
+    let (first, last) = (p.parts[0].view_of(), p.parts[n - 1].view_of())
+    if n == 1 { return text == first }
+    if text.len() < first.len() + last.len() || !std.bytes.starts_with(text, first) || !std.bytes.ends_with(text, last) { return false }
+    // The leftmost place for each part leaves the most room for the next.
+    let (at, end) = (first.len(), text.len() - last.len())
+    for i in 1..n - 1 {
+        let part = p.parts[i].view_of()
+        let found = std.bytes.find(text, at, end, part)
+        if found + part.len() > end { return false }
+        at = found + part.len()
+    }
+    true
 }
 
 /// The start of the character after the one at `i`.
@@ -120,7 +188,7 @@ priv fn next_char(text: [u8], i: u64) -> u64 {
 }
 
 /// Takes no more than `text.len() * steps.len()` time: only the latest `%` is ever retried.
-priv fn like(text: [u8], steps: [Step]) -> bool {
+priv fn like_steps(text: [u8], steps: [Step]) -> bool {
     let i: u64 = 0
     let s: u64 = 0
     // Where to resume when a match fails: the step after the last `%`, and the text it starts from.
@@ -151,18 +219,6 @@ priv fn like(text: [u8], steps: [Step]) -> bool {
     true
 }
 
-priv fn text_passes(op: Compare, value: [u8], text: [u8]) -> bool {
-    let order = std.bytes.cmp(text, value)
-    match op {
-        .Eq => order is .Equal
-        .Ne => !(order is .Equal)
-        .Lt => order is .Less
-        .Le => !(order is .Greater)
-        .Gt => order is .Greater
-        .Ge => !(order is .Less)
-    }
-}
-
 /// The first position in sorted `keys` not below `key`.
 priv fn lower_key(keys: [i64], key: i64) -> u64 {
     let (lo, hi) = (0u64, keys.len())
@@ -190,62 +246,4 @@ priv fn has_key(keys: [i64], key: i64) -> bool {
 priv fn has_text(texts: [Vec<u8>], text: [u8]) -> bool {
     let at = lower_text(texts, text)
     at < texts.len() && std.bytes.cmp(texts[at], text) is .Equal
-}
-
-/// Whether a whole range of values, `min..=max`, passes.
-@derive(Copy, Eq)
-priv enum Verdict { All, None, Some }
-
-priv fn opposite(v: Verdict) -> Verdict {
-    match v { .All => .None, .None => .All, .Some => .Some }
-}
-
-priv fn judge_keys(check: Check, min: i64, max: i64) -> Verdict {
-    match check {
-        .Range(r) => {
-            if r.lo > r.hi || max < r.lo || min > r.hi { return .None }
-            if r.lo <= min && max <= r.hi { .All } else { .Some }
-        }
-        .Keys { keys, .. } => {
-            let at = lower_key(keys, min)
-            if at == keys.len() || keys[at] > max { return .None }
-            if min == max { .All } else { .Some }
-        }
-        _ => .None
-    }
-}
-
-priv fn judge_texts(check: Check, min: [u8], max: [u8]) -> Verdict {
-    let single = std.bytes.cmp(min, max) is .Equal
-    match check {
-        .Text { op, value } => {
-            let (first, last) = (text_passes(op, value, min), text_passes(op, value, max))
-            if single { return if first { .All } else { .None } }
-            let inside = text_passes(.Le, value, min) && text_passes(.Ge, value, max)
-            match op {
-                .Eq => if inside { .Some } else { .None }
-                .Ne => if inside { .Some } else { .All }
-                _ => if first && last { .All } else if first || last { .Some } else { .None }
-            }
-        }
-        .Texts(texts) => {
-            let at = lower_text(texts, min)
-            if at == texts.len() || std.bytes.cmp(texts[at], max) is .Greater { return .None }
-            if single { .All } else { .Some }
-        }
-        .Like(steps) => {
-            if single { return if like(min, steps) { .All } else { .None } }
-            let prefix: Vec<u8> = []
-            for step in steps {
-                let .Byte(b) = step else { break }
-                prefix.push(b)
-            }
-            // Texts starting with `prefix` sort at or after it, and before any text whose own first
-            // bytes sort after it.
-            let head = max[0..std.num.min(prefix.len(), max.len())]
-            let tail = min[0..std.num.min(prefix.len(), min.len())]
-            if std.bytes.cmp(head, prefix) is .Less || std.bytes.cmp(tail, prefix) is .Greater { .None } else { .Some }
-        }
-        _ => .None
-    }
 }

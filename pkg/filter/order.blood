@@ -1,0 +1,114 @@
+/// Puts a column's rows in order of value, for building its index.
+namespace artery.filter
+
+/// Sorts `docs`, which ascend, by their numbers, equal ones by document. Answers where in `docs` each
+/// distinct value starts.
+priv fn sort_numbers<C: artery.core.Columns>(columns: C, kind: NumberKind, field: u32, mut docs: Vec<u32>) -> Vec<u64> {
+    // With the sign bit flipped, keys sort as unsigned numbers.
+    let keys = [key_at(columns, kind, field, doc).to_u64() ^ (1u64 << 63) for doc in docs]
+    radix_sort(mut keys, mut docs)
+    [i for i in 0..keys.len() if i == 0 || keys[i - 1] != keys[i]]
+}
+
+/// Sorts `docs` by `keys`, and `keys` too, keeping the order of equal ones: a counting sort for each
+/// byte of the key, from the lowest, but for bytes that are the same in all of them.
+priv fn radix_sort(mut keys: Vec<u64>, mut docs: Vec<u32>) {
+    let n = keys.len()
+    if n < 2 { return }
+    let counts: Vec<u64> = Vec.filled(8 * 256, 0)
+    for key in keys {
+        for b in 0..8u64 { counts[b * 256 + ((key >> (b * 8)) & 0xff)] += 1 }
+    }
+    let to_keys: Vec<u64> = Vec.filled(n, 0)
+    let to_docs: Vec<u32> = Vec.filled(n, 0)
+    for b in 0..8u64 {
+        if counts[b * 256 + ((keys[0] >> (b * 8)) & 0xff)] == n { continue }
+        let next: [u64; 256] = [0; 256]
+        let sum: u64 = 0
+        for d in 0..256u64 {
+            next[d] = sum
+            sum += counts[b * 256 + d]
+        }
+        for i in 0..n {
+            let d = (keys[i] >> (b * 8)) & 0xff
+            let at = next[d]
+            to_keys[at] = keys[i]
+            to_docs[at] = docs[i]
+            next[d] = at + 1
+        }
+        std.mem.swap(mut keys, mut to_keys)
+        std.mem.swap(mut docs, mut to_docs)
+    }
+}
+
+/// Texts `from..to` that agree in their first `depth` bytes.
+@derive(Copy)
+priv struct TextRun { from: u64, to: u64, depth: u64 }
+
+/// Below this many texts, comparing them is faster than sorting by eight bytes at a time.
+priv const FEW_TEXTS: u64 = 48
+
+/// [[sort_numbers]] for text.
+priv fn sort_texts<C: artery.core.Columns>(columns: C, field: u32, mut docs: Vec<u32>) -> Vec<u64> {
+    let left: Vec<TextRun> = [TextRun { from: 0, to: docs.len(), depth: 0 }]
+    while left.try_pop() is .Some(run) {
+        if run.to - run.from < 2 { continue }
+        if run.to - run.from <= FEW_TEXTS {
+            // Not a stable sort, so equal texts are told apart by document.
+            let few = docs.slice_mut(run.from, run.to)
+            few.sort_unstable_by { a, b =>
+                let order = std.bytes.cmp(columns.bytes_at(field, a), columns.bytes_at(field, b))
+                if order is .Equal { a.cmp(b) } else { order }
+            }
+            continue
+        }
+        let part = docs.slice(run.from, run.to)
+        let depth = common_prefix(columns, field, part, run.depth)
+        let keys = [eight_bytes(columns.bytes_at(field, doc), depth) for doc in part]
+        radix_sort(mut keys, mut part)
+        for i in 0..part.len() { docs[run.from + i] = part[i] }
+        let start: u64 = 0
+        for i in 1..=keys.len() {
+            if i < keys.len() && keys[i] == keys[start] { continue }
+            let equal = part.slice(start, i)
+            let lengths = [columns.bytes_at(field, doc).len() for doc in equal]
+            if equal.len() > 1 {
+                let longest: u64 = 0
+                for n in lengths { longest = std.num.max(longest, n) }
+                if longest > depth + 8 {
+                    left.push(TextRun { from: run.from + start, to: run.from + i, depth: depth + 8 })
+                } else {
+                    // They differ at most in how many zero bytes they end in.
+                    radix_sort(mut lengths, mut equal)
+                    for j in 0..equal.len() { docs[run.from + start + j] = equal[j] }
+                }
+            }
+            start = i
+        }
+    }
+    [i for i in 0..docs.len() if i == 0 || columns.bytes_at(field, docs[i - 1]) != columns.bytes_at(field, docs[i])]
+}
+
+/// How many bytes, at least `depth`, all of `docs` start with. Those that end earlier count as going on
+/// in zeros, as they do in [[eight_bytes]].
+priv fn common_prefix<C: artery.core.Columns>(columns: C, field: u32, docs: [u32], depth: u64) -> u64 {
+    let first = columns.bytes_at(field, docs[0])
+    let most = first.len()
+    for doc in docs {
+        let text = columns.bytes_at(field, doc)
+        let end = std.num.min(most, text.len())
+        let i = depth
+        while i < end && text[i] == first[i] { i += 1 }
+        most = std.num.min(most, i)
+        if most <= depth { return depth }
+    }
+    most
+}
+
+/// The eight bytes of `text` from `at` as a number that sorts as they do, zeros past the end.
+priv fn eight_bytes(text: [u8], at: u64) -> u64 {
+    if at + 8 <= text.len() { return std.bytes.load_u64_be(text, at) }
+    let out: u64 = 0
+    for i in at..at + 8 { out = (out << 8) | (if i < text.len() { text[i].to_u64() } else { 0 }) }
+    out
+}
