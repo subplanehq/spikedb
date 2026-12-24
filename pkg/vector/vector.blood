@@ -32,7 +32,7 @@ pub fn Encoded.set_filter_field(mut e: Encoded, field: Option<u32>) {
 /// Rows encoded so far.
 pub fn Encoded.len(e: Encoded) -> u64 { e.side.len() / SIDE_BYTES }
 
-/// Encodes one more row. `F16` and `I8` cannot hold NaN, infinities or, for `F16`, magnitudes that
+/// Encodes one more row. `U8` holds only whole numbers from 0 to 255. `F16` and `I8` cannot hold NaN, infinities or, for `F16`, magnitudes that
 /// round past 65,504: those fail `Invalid` and leave the column as it was.
 pub fn Encoded.push(mut e: Encoded, values: [f32]) fails { artery.core.Error } {
     let h = e.header
@@ -45,6 +45,7 @@ pub fn Encoded.push(mut e: Encoded, values: [f32]) fails { artery.core.Error } {
             fail .Invalid { what: "a value is not a number or does not fit a float16 vector" }
         }
         .I8 => { scale = i8_scale(values)? }
+        .U8 => if artery.core.not_a_byte(values) is .Some(_) { fail not_bytes() }
     }
     let start = e.rows.len()
     e.rows.resize(start + h.stride.to_u64(), 0)
@@ -67,10 +68,16 @@ pub fn Encoded.push(mut e: Encoded, values: [f32]) fails { artery.core.Error } {
             artery.kernel.store_signs(values, mut row)
             artery.kernel.norm2(values)
         }
+        .U8 => {
+            for i in 0..values.len() { row[i] = values[i].to_u8() }
+            0.0
+        }
     }
     e.side.push_u32_le(scale.to_bits())
     e.side.push_u32_le(norm2.to_bits())
 }
+
+priv fn not_bytes() -> artery.core.Error { .Invalid { what: "a value is not a whole number from 0 to 255 and does not fit a vector of bytes" } }
 
 /// Copies a stored row unchanged. Merging segments this way loses nothing, where decoding and
 /// encoding again could round an `I8` vector a second time. Fails `Invalid` if
@@ -167,7 +174,8 @@ priv fn Vectors.side_of(v: Vectors, doc: u32) -> Side {
 }
 
 /// Appends document `doc` as `dim` floats: exactly what is stored for `F32` and `F16`, within half a
-/// scale step of the original for `I8`. `Bit` keeps only signs, so every element comes back with the
+/// scale step of the original for `I8`. `U8` gives whole
+/// numbers. `Bit` keeps only signs, so every element comes back with the
 /// same magnitude, chosen to give the original length. Traps unless `doc < len()`.
 pub fn Vectors.decode(v: Vectors, doc: u32, mut out: Vec<f32>) {
     let row = v.row(doc)
@@ -178,6 +186,7 @@ pub fn Vectors.decode(v: Vectors, doc: u32, mut out: Vec<f32>) {
         .F32 => { for i in 0..n { out.push(std.f32.from_bits(std.bytes.load_u32_le(row, i * 4))) } }
         .F16 => { for i in 0..n { out.push(artery.kernel.f16_at(row, i)) } }
         .I8 => { for i in 0..n { out.push(row[i].to_i8().to_f32() * side.scale) } }
+        .U8 => { for i in 0..n { out.push(row[i].to_f32()) } }
         .Bit => {
             let size = (side.norm2 / n.to_f32()).sqrt()
             for i in 0..n { out.push(if (row[i / 8] >> (i % 8).to_u8()) & 1 == 1 { size } else { -size }) }
@@ -191,7 +200,7 @@ pub struct QueryScorer {
     priv metric: artery.core.Metric
     /// The query itself, for `F32` and `F16`.
     priv query: Vec<f32>
-    /// The query encoded like a row, for `I8` and `Bit`.
+    /// The query encoded like a row, for `I8`, `Bit` and `U8`.
     priv code: Vec<u8>
     /// The query encoded like a row and widened, for `I8`.
     priv wide: Vec<i16>
@@ -202,11 +211,13 @@ pub struct QueryScorer {
 ///
 /// Distances are exact over `F32`, exact to the rounded values over `F16`, and estimates on the same
 /// scale over `I8` and `Bit`, so results from columns of any encoding can be merged. An `I8` column
-/// fails `Invalid` for a query holding NaN or an infinity.
+/// fails `Invalid` for a query holding NaN or an infinity, and a `U8` column for one that is not bytes. Fails
+/// `Invalid` too if [[artery.core.check_metric]] does.
 pub fn Vectors.query(v: Vectors, query: [f32], metric: artery.core.Metric) -> QueryScorer fails { artery.core.Error } {
     if query.len() != v.header.dim.to_u64() {
         fail .Dimension { want: v.header.dim, got: query.len().to_u32() }
     }
+    artery.core.check_metric(v.header.encoding, metric)?
     let floats: Vec<f32> = []
     let code: Vec<u8> = []
     let wide: Vec<i16> = []
@@ -223,6 +234,10 @@ pub fn Vectors.query(v: Vectors, query: [f32], metric: artery.core.Metric) -> Qu
         .Bit => {
             code = Vec.filled((query.len() + 7) / 8, 0)
             artery.kernel.store_signs(query, mut code)
+        }
+        .U8 => {
+            if artery.core.not_a_byte(query) is .Some(_) { fail not_bytes() }
+            code = [x.to_u8() for x in query]
         }
     }
     QueryScorer { vectors: v, metric, query: floats, code, wide, side }
@@ -250,6 +265,7 @@ priv fn element(encoding: artery.core.Encoding, row: [u8], i: u64) -> f64 {
         .F32 => std.f32.from_bits(std.bytes.load_u32_le(row, i * 4)).to_f64()
         .F16 => artery.kernel.f16_at(row, i).to_f64()
         .I8 | .Bit => row[i].to_i8().to_f64()
+        .U8 => row[i].to_f64()
     }
 }
 
@@ -274,6 +290,8 @@ priv fn Vectors.far(v: Vectors, metric: artery.core.Metric, encoding: artery.cor
     match metric {
         .L2 => std.num.max(a2 + b2 - 2.0 * dot, 0.0).to_f32()
         .Dot => (1.0 - dot).to_f32()
+        // A count of bits is always settled.
+        .Hamming => artery.kernel.hamming(a, b).to_f32()
         .Cosine => if a2 > 0.0 && b2 > 0.0 { 1.0 - (dot / (a2 * b2).sqrt()).to_f32() } else { 1.0 }
     }
 }
@@ -294,7 +312,7 @@ priv fn from_dot(metric: artery.core.Metric, dot: f32, a: Side, b: Side) -> f32 
             let d = a.norm2 + b.norm2 - 2.0 * dot
             if d < 0.0 { 0.0 } else { d }
         }
-        .Dot => 1.0 - dot
+        .Dot | .Hamming => 1.0 - dot
         .Cosine => cosine(dot, a, b)
     }
 }
@@ -335,7 +353,7 @@ priv fn QueryScorer.far(s: QueryScorer, row: [u8], side: Side) -> f32 {
             artery.kernel.store_f32(s.query, mut a)
             v.far(s.metric, .F32, a, s.side, b, side)
         }
-        .I8 | .Bit => v.far(s.metric, v.header.encoding, s.code, s.side, b, side)
+        .I8 | .Bit | .U8 => v.far(s.metric, v.header.encoding, s.code, s.side, b, side)
     }
 }
 
@@ -362,6 +380,7 @@ impl artery.core.Scorer for QueryScorer {
                 let dot = bit_dot(artery.kernel.hamming(s.code, row), v.header.dim, s.side, side)
                 from_dot(s.metric, dot, s.side, side)
             }
+            .U8 => return artery.kernel.hamming(s.code, row).to_f32()
         }
         if settled(s.metric, dist, s.side, side) { dist } else { s.far(row, side) }
     }
@@ -396,6 +415,7 @@ impl artery.core.Points for Vectors {
             }
             .I8 => from_dot(h.metric, i8_dot(x, y, p.scale, q.scale), p, q)
             .Bit => from_dot(h.metric, bit_dot(artery.kernel.hamming(x, y), h.dim, p, q), p, q)
+            .U8 => return artery.kernel.hamming(x, y).to_f32()
         }
         if settled(h.metric, dist, p, q) { dist } else { s.far(h.metric, h.encoding, x, p, y, q) }
     }

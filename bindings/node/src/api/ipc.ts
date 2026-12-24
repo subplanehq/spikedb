@@ -14,7 +14,8 @@ export type Kind =
   | { type: "timestamp"; unit: Unit; zone: string }
   | { type: "decimal"; bits: number; precision: number; scale: number }
   | { type: "fixed"; size: number }
-  | { type: "vector"; dim: number }
+  /** Of 32-bit floats, or of bytes that are compared bit by bit. */
+  | { type: "vector"; dim: number; bytes: boolean }
   | { type: "struct"; fields: ColumnField[] }
   | { type: "list"; size: number; item: ColumnField };
 
@@ -172,11 +173,12 @@ function schema(b: Builder, fields: ColumnField[]): Ref {
   return b.table([b.i16(0), b.ref(all)]);
 }
 
-const VECTOR_ITEM: ColumnField = { name: "item", kind: { type: "float", bits: 32 }, nullable: true, metadata: new Map() };
+const FLOAT_ITEM: Kind = { type: "float", bits: 32 };
+const BYTE_ITEM: Kind = { type: "int", bits: 8, signed: false };
 
 function childrenOf(kind: Kind): ColumnField[] {
   switch (kind.type) {
-    case "vector": return [VECTOR_ITEM];
+    case "vector": return [{ name: "item", kind: kind.bytes ? BYTE_ITEM : FLOAT_ITEM, nullable: true, metadata: new Map() }];
     case "list": return [kind.item];
     case "struct": return kind.fields;
     default: return [];
@@ -264,7 +266,8 @@ function readKind(f: Reader, inList: boolean): Kind {
     case FIXED_SIZE_LIST: {
       const item = readField(f.tables(5)[0]!, true);
       const size = type.i32(0);
-      if (!inList && item.kind.type === "float" && item.kind.bits === 32) return { type: "vector", dim: size };
+      if (!inList && item.kind.type === "float" && item.kind.bits === 32) return { type: "vector", dim: size, bytes: false };
+      if (!inList && item.kind.type === "int" && item.kind.bits === 8 && !item.kind.signed) return { type: "vector", dim: size, bytes: true };
       return { type: "list", size, item };
     }
   }
@@ -298,7 +301,7 @@ function readBatch(fields: ColumnField[], head: Reader, bytes: Uint8Array, body:
       }
       case "vector": {
         take(); // Elements are never null.
-        return { values: typed(Float32Array, take(), rows * kind.dim), ...valid };
+        return { values: typed<Numbers>(kind.bytes ? Uint8Array : Float32Array, take(), rows * kind.dim), ...valid };
       }
       default: return { values: take(), ...valid };
     }

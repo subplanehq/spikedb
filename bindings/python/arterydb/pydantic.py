@@ -34,23 +34,29 @@ _SCALARS = {
 }
 
 
-class _Dimensions(int):
-    """Marks a list annotation as a vector of this many numbers."""
+class _VectorType:
+    """Marks a list annotation as a vector."""
+
+    def __init__(self, kind: pa.DataType) -> None:
+        self.kind = kind
 
 
 def Vector(dim: int, value_type: pa.DataType = pa.float32(), nullable: bool = True) -> Any:
-    """The type of a vector field with `dim` numbers. Vectors are always stored as float32 or smaller."""
-    if not pa.types.is_floating(value_type):
-        raise InvalidInputError(f"a vector holds floats, not {value_type}")
+    """The type of a vector field with `dim` numbers. They are stored as float32 or smaller, or
+    as uint8 for vectors of bytes, which are compared by hamming distance."""
+    if not (pa.types.is_floating(value_type) or pa.types.is_uint8(value_type)):
+        raise InvalidInputError(f"a vector holds floats or uint8, not {value_type}")
+    is_bytes = pa.types.is_uint8(value_type)
+    mark = _VectorType(pa.list_(pa.uint8() if is_bytes else pa.float32(), dim))
     to_list = pydantic.BeforeValidator(lambda value: value.tolist() if hasattr(value, "tolist") else value)
-    kind = Annotated[list[float], pydantic.Field(min_length=dim, max_length=dim), to_list, _Dimensions(dim)]
-    return Annotated[kind | None, _Dimensions(dim)] if nullable else kind
+    kind = Annotated[list[int if is_bytes else float], pydantic.Field(min_length=dim, max_length=dim), to_list, mark]
+    return Annotated[kind | None, mark] if nullable else kind
 
 
-def _dimensions(annotation: Any, metadata: Any = ()) -> int | None:
+def _vector_type(annotation: Any, metadata: Any = ()) -> pa.DataType | None:
     for mark in (*metadata, *getattr(annotation, "__metadata__", ())):
-        if isinstance(mark, _Dimensions):
-            return int(mark)
+        if isinstance(mark, _VectorType):
+            return mark.kind
     return None
 
 
@@ -65,8 +71,8 @@ def _optional(name: str, kind: Any) -> tuple[Any, bool]:
 
 
 def _arrow_type(name: str, kind: Any) -> pa.DataType:
-    if (dim := _dimensions(kind)) is not None:
-        return pa.list_(pa.float32(), dim)
+    if (vector := _vector_type(kind)) is not None:
+        return vector
     if typing.get_origin(kind) is Annotated:
         return _arrow_type(name, typing.get_args(kind)[0])
     if kind in _SCALARS:
@@ -95,8 +101,8 @@ def _one_type(name: str, values: Any) -> pa.DataType:
 
 def _field(name: str, info: "pydantic.fields.FieldInfo") -> pa.Field:
     kind, nullable = _optional(name, info.annotation)
-    dim = _dimensions(info.annotation, info.metadata)
-    return pa.field(name, _arrow_type(name, kind) if dim is None else pa.list_(pa.float32(), dim), nullable)
+    vector = _vector_type(info.annotation, info.metadata)
+    return pa.field(name, _arrow_type(name, kind) if vector is None else vector, nullable)
 
 
 class LanceModel(pydantic.BaseModel):

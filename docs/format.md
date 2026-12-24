@@ -14,6 +14,7 @@ to its own. A higher one fails `Version` (status 7) before anything else in the 
 | Manifest, log | 1 | the start | |
 | | 1 | PR 59 | notes after a log's end and in `wal-<n>.end`; older builds cut off the first and skip the second |
 | Manifest | 2 | PR 74: bytes, lists, structs, dates | type 5, and fields with details; still 1 for a table that has neither |
+| | 2 | vectors of bytes | encoding 4 and metric 3, which builds of PR 74 take for damage |
 | | 3 | PR 78: text rules | the third number of a `Str` field, 0 before, says how its text is split; still 1 or 2 when that is 0 in all |
 | Segment file | 1 | the start | see below |
 | | 2 | PR 56 | none in the layout: it marks files free of what version 1 may hold |
@@ -49,8 +50,8 @@ change to the bytes of a file or to what they mean, including how words are spli
    `ARTERY_SAMPLE=$PWD/pkg/engine/samples/<name> blood test pkg/engine/ -k "a new table passes"`.
    Name it by the segment version, and by the commit if that has several. If the change is to
    something the sample table lacks, add that to a new table of its own in `sample_tests.blood`, as
-   those with links by tag (`samples/links-*`), of every type (`samples/types-*`) and with text rules
-   (`samples/texts-*`) are.
+   those with links by tag (`samples/links-*`), of every type (`samples/types-*`), with text rules
+   (`samples/texts-*`) and with vectors of bytes (`samples/bytes-*`) are.
 6. Add a line to the table above.
 
 `blood test pkg/engine/` opens every saved table, compares every row and every kind of query with what
@@ -176,12 +177,16 @@ length for `I8` would leave L2 off by a share of the vectors' lengths, not of th
 | 1 | `F16` | values; scale is 1 |
 | 2 | `I8` | `round(x / scale)`, where `scale = max(abs(x)) / 127`, or 1 if that is zero |
 | 3 | `Bit` | bit `i % 8` of byte `i / 8` is set when `x[i] >= 0`; scale is 1 |
+| 4 | `U8` | `x`, a whole number from 0 to 255; scale is 1 and `norm2` 0 |
 
 For `I8`, `dot(a, b)` is about `scale_a * scale_b * dot_i8(a, b)`, and L2 is
 `norm2_a + norm2_b - 2 * dot(a, b)`, clamped at 0.
 For `Bit`, `dot(a, b)` is about `sqrt(norm2_a * norm2_b) * cos(pi * hamming(a, b) / dim)`, which is good
 for ranking candidates but not for reporting. NaN, infinities and, for `F16`, values that round past
 65,504 cannot be stored as `F16` or `I8`.
+
+Metric tags are 0 L2, 1 cosine, 2 dot and 3 hamming, the number of bits that differ. `U8` goes with
+hamming and nothing else does. Such a column has no vector codes.
 
 ## Vector codes (*built*)
 

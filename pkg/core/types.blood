@@ -10,6 +10,8 @@ pub enum Metric {
     Cosine
     /// `1 - dot(a, b)`.
     Dot
+    /// How many bits differ, for vectors of bytes and only those: see [[check_metric]].
+    Hamming
 }
 
 /// How one vector element is stored.
@@ -21,6 +23,20 @@ pub enum Encoding {
     I8
     /// One sign bit per element, least significant bit first.
     Bit
+    /// Whole numbers from 0 to 255: bytes that stand for eight bits each, such as a hash.
+    U8
+}
+
+/// Bytes of bits compare by `Hamming`, everything else by any other metric.
+pub fn check_metric(encoding: Encoding, metric: Metric) fails { Error } {
+    if (encoding is .U8) == (metric is .Hamming) { return }
+    fail .Invalid { what: if encoding is .U8 { "vectors of bytes compare by hamming distance only" } else { "hamming distance is for vectors of bytes (uint8) only" } }
+}
+
+/// The first of `values` that is not a whole number from 0 to 255, which a `U8` vector cannot hold.
+pub fn not_a_byte(values: [f32]) -> Option<u64> {
+    // Written so that NaN is one too.
+    values.find_index({ x => !(x >= 0.0 && x <= 255.0 && x.floor() == x) })
 }
 
 /// Bytes one row of `dim` elements takes, without padding or per-row side data.
@@ -29,27 +45,27 @@ pub fn Encoding.row_bytes(e: Encoding, dim: u32) -> u64 {
     match e {
         .F32 => n * 4
         .F16 => n * 2
-        .I8 => n
+        .I8 | .U8 => n
         .Bit => (n + 7) / 8
     }
 }
 
 /// The on-disk tag. Never renumber.
 pub fn Encoding.tag(e: Encoding) -> u32 {
-    match e { .F32 => 0, .F16 => 1, .I8 => 2, .Bit => 3 }
+    match e { .F32 => 0, .F16 => 1, .I8 => 2, .Bit => 3, .U8 => 4 }
 }
 
 pub fn Encoding.from_tag(tag: u32) -> Option<Encoding> {
-    match tag { 0 => .Some(.F32), 1 => .Some(.F16), 2 => .Some(.I8), 3 => .Some(.Bit), _ => .None }
+    match tag { 0 => .Some(.F32), 1 => .Some(.F16), 2 => .Some(.I8), 3 => .Some(.Bit), 4 => .Some(.U8), _ => .None }
 }
 
 /// The on-disk tag. Never renumber.
 pub fn Metric.tag(m: Metric) -> u32 {
-    match m { .L2 => 0, .Cosine => 1, .Dot => 2 }
+    match m { .L2 => 0, .Cosine => 1, .Dot => 2, .Hamming => 3 }
 }
 
 pub fn Metric.from_tag(tag: u32) -> Option<Metric> {
-    match tag { 0 => .Some(.L2), 1 => .Some(.Cosine), 2 => .Some(.Dot), _ => .None }
+    match tag { 0 => .Some(.L2), 1 => .Some(.Cosine), 2 => .Some(.Dot), 3 => .Some(.Hamming), _ => .None }
 }
 
 /// The widest vector a column may hold.

@@ -96,10 +96,11 @@ def _plan(dataset, encoding: str, skip_unsupported: bool) -> tuple[pa.Schema, li
             reasons.append(str(error))
             continue
         if _arrow.is_vector(target.type):
-            metric = metrics.get(source.name, "l2")
-            if metric not in ("l2", "cosine", "dot"):
+            bytes_ = pa.types.is_uint8(target.type.value_type)
+            metric = metrics.get(source.name, "hamming" if bytes_ else "l2")
+            if metric not in (("hamming",) if bytes_ else ("l2", "cosine", "dot")):
                 raise MigrationError(f"column '{source.name}' is indexed by {metric}, which ArteryDB does not have")
-            target = target.with_metadata({"artery.encoding": encoding, "artery.metric": metric})
+            target = target.with_metadata({"artery.encoding": "u8" if bytes_ else encoding, "artery.metric": metric})
         fields.append(target)
     if skipped and not skip_unsupported:
         raise MigrationError("; ".join(reasons) + ". Pass --skip-unsupported to leave such columns out")
@@ -119,7 +120,7 @@ def _verify(dataset, table, rows: int) -> None:
     exact = [
         f.name
         for f in table.schema
-        if not _arrow.is_vector(f.type) or (f.metadata or {}).get(b"artery.encoding", b"f32") == b"f32"
+        if not _arrow.is_vector(f.type) or (f.metadata or {}).get(b"artery.encoding", b"f32") in (b"f32", b"u8")
     ]
     if not exact or rows == 0:
         return

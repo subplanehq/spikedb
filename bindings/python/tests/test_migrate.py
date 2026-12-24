@@ -75,6 +75,21 @@ def test_a_smaller_encoding_keeps_the_nearest_row(source):
     assert copied.search([299.0, 1.0, -149.5]).limit(1).to_list()[0]["id"] == 299
 
 
+@pytest.mark.parametrize("encoding", ["f32", "i8"])
+def test_vectors_of_bytes_stay_bytes(tmp_path, encoding):
+    path = tmp_path / "db"
+    rows = [{"id": i, "vector": [i, 255 - i]} for i in range(200)]
+    lancedb.connect(path).create_table("t", data=rows)
+    assert migrate.main([str(path), "--encoding", encoding]) == 0
+
+    def nearest(module):
+        return [row["_distance"] for row in module.connect(path).open_table("t").search([9, 9]).limit(5).to_list()]
+
+    copied = arterydb.connect(path).open_table("t")
+    assert copied.schema.field("vector").type == pa.list_(pa.uint8(), 2) and copied.to_arrow().to_pylist() == rows
+    assert nearest(arterydb) == nearest(lancedb)
+
+
 MAP = pa.map_(pa.string(), pa.int64())
 
 
