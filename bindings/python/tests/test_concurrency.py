@@ -1,9 +1,10 @@
-"""One table used by many threads, and by processes that were forked while it was open."""
+"""One table used by many threads and processes, some of them forked while it was open."""
 
 import multiprocessing
 import os
+import subprocess
+import sys
 import threading
-import time
 from concurrent.futures import ThreadPoolExecutor
 
 import pyarrow as pa
@@ -49,45 +50,54 @@ def in_child(work) -> list:
         child.join()
 
 
+def write_and_optimize(path, writer: int, adds: int):
+    table = arterydb.connect(path).open_table("t")
+    for number in range(adds):
+        table.add(batch(writer, number))
+        if number % 3 == 2:
+            assert table.delete(f"batch = {writer * 1000 + number}").num_deleted_rows == BATCH
+        if number % 10 == writer:
+            table.optimize()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="one process at a time there")
+def test_processes_write_and_read_one_table(tmp_path):
+    adds, writers = 30, (1, 2, 3)
+    table = arterydb.connect(tmp_path).create_table("t", batch(0, 0))
+    context = multiprocessing.get_context("spawn")
+    children = [context.Process(target=write_and_optimize, args=(tmp_path, w, adds)) for w in writers]
+    for child in children:
+        child.start()
+    while any(child.is_alive() for child in children):
+        seen: dict[int, int] = {}
+        for row in table.search().select(["batch"]).limit(100_000).to_list():
+            seen[row["batch"]] = seen.get(row["batch"], 0) + 1
+        assert set(seen.values()) == {BATCH}
+    assert [child.exitcode for child in children] == [0, 0, 0]
+    kept = [(0, 0)] + [(w, n) for w in writers for n in range(adds) if n % 3 != 2]
+    assert ids(table) == sorted(row["id"] for w, n in kept for row in batch(w, n))
+
+
 needs_fork = pytest.mark.skipif(not hasattr(os, "fork"), reason="needs fork")
 quiet_fork = pytest.mark.filterwarnings("ignore:.*use of fork.*:DeprecationWarning")
 
 
 @needs_fork
 @quiet_fork
-def test_a_forked_child_cannot_write_over_its_parents_rows(tmp_path):
+def test_a_forked_child_writes_beside_its_parent(tmp_path):
     db = arterydb.connect(tmp_path)
-    table = db.create_table("t", batch(0, 0))
-    for work in (lambda: table.add(batch(1, 0)), lambda: table.delete("true"), table.optimize, table.count_rows):
-        assert "LockedError" in in_child(work)  # the child opened it itself, and the parent has it
+    table = db.create_table("t", batch(0, 0) + batch(0, 1))
+
+    def write():
+        table.add(batch(1, 0))
+        table.delete("batch = 0")
+        table.optimize()
+        return ids(table)
+
+    assert in_child(write) == ids(table) == [row["id"] for row in batch(0, 1) + batch(1, 0)]
     table.add(batch(2, 0))
     table.close()
-    want = sorted(row["id"] for row in batch(0, 0) + batch(2, 0))
-    assert ids(db.open_table("t")) == want
-
-
-@needs_fork
-@quiet_fork
-def test_a_forked_child_reopens_a_table_its_parent_closed(tmp_path):
-    db = arterydb.connect(tmp_path)
-    table = db.create_table("t", batch(0, 0))
-
-    def add_once_free():
-        for _ in range(200):
-            try:
-                table.add(batch(1, 0))
-                return table.count_rows()
-            except arterydb.exceptions.LockedError:
-                time.sleep(0.05)
-
-    context = multiprocessing.get_context("fork")
-    ours, theirs = context.Pipe(duplex=False)
-    child = context.Process(target=lambda: theirs.send(add_once_free()))
-    child.start()
-    table.close()
-    assert ours.poll(30) and ours.recv() == 2 * BATCH
-    child.join()
-    assert table.count_rows() == 2 * BATCH
+    assert ids(db.open_table("t")) == [row["id"] for row in batch(0, 1) + batch(1, 0) + batch(2, 0)]
 
 
 @needs_fork
@@ -96,7 +106,7 @@ def test_forking_while_other_threads_hold_locks_does_not_hang_the_child(tmp_path
     db = arterydb.connect(tmp_path)
     table = db.create_table("t", batch(0, 0))
     with table._shared._table.lock, table._db._db.lock:
-        assert "LockedError" in in_child(table.count_rows)
+        assert in_child(table.count_rows) == BATCH
         assert in_child(lambda: arterydb.connect(tmp_path).create_table("u", batch(0, 0)).count_rows()) == BATCH
 
 
@@ -156,7 +166,7 @@ def test_a_write_that_ran_out_of_memory_is_an_error(tmp_path):
 
     if not os.path.exists("/proc/self/statm"):
         pytest.skip("needs /proc")
-    assert "ArteryError: artery_table_add stopped" in in_child(add_with_little_memory)
+    assert "ArteryError: the call ran out of memory" in in_child(add_with_little_memory)
 
 
 @needs_fork
@@ -186,7 +196,7 @@ def test_closing_in_a_forked_child_leaves_the_parents_lock(tmp_path):
         table.close()
         return arterydb.connect(tmp_path).open_table("t").count_rows()
 
-    assert "LockedError" in in_child(close_and_reopen)
+    assert in_child(close_and_reopen) == BATCH
     table.add(batch(1, 0))
     assert table.count_rows() == 2 * BATCH
 
@@ -255,3 +265,43 @@ def test_threads_can_open_and_close_one_table_at_once(tmp_path):
     with ThreadPoolExecutor(4) as pool:
         list(pool.map(use, range(4)))
     assert arterydb.connect(tmp_path).open_table("t").count_rows() == 101 * BATCH
+
+
+OUT_OF_MEMORY = """
+import resource, sys
+import numpy, pyarrow
+import arterydb
+
+def rows(first, count):
+    vectors = pyarrow.array(numpy.zeros(count * 256, "f4"))
+    return pyarrow.table({"id": numpy.arange(first, first + count),
+                          "vector": pyarrow.FixedSizeListArray.from_arrays(vectors, 256)})
+
+table = arterydb.connect(sys.argv[1]).open_table("t")
+table.count_rows()
+large, stopped, want = rows(0, 60_000), 0, 1
+for spare in range(60, 400, 20):
+    used = int(open("/proc/self/statm").read().split()[0]) * resource.getpagesize()
+    resource.setrlimit(resource.RLIMIT_AS, (used + (spare << 20), -1))
+    try:
+        table.add(large)
+        want += 60_000
+    except (arterydb.exceptions.ArteryError, MemoryError):
+        stopped += 1
+    resource.setrlimit(resource.RLIMIT_AS, (-1, -1))
+    assert table.count_rows() == want, (spare, want, table.count_rows())
+    if want > 1:
+        break
+table.add(rows(0, 1))
+assert stopped > 0 and table.count_rows() == want + 1
+"""
+
+
+@pytest.mark.skipif(not os.path.exists("/proc/self/statm"), reason="needs Linux")
+def test_running_out_of_memory_is_an_error_and_frees_the_table(tmp_path):
+    empty = [{"id": 0, "vector": [0.0] * 256}]
+    table = arterydb.connect(tmp_path).create_table("t", empty)
+    done = subprocess.run([sys.executable, "-c", OUT_OF_MEMORY, str(tmp_path)], timeout=60, capture_output=True, text=True,
+                          env={**os.environ, "PYTHONPATH": os.pathsep.join(sys.path)})
+    assert done.returncode == 0, done.stderr
+    table.add(empty)

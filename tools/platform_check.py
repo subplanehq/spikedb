@@ -81,8 +81,18 @@ def check_lock(base):
     directory = str(base / "lock")
     table = fresh(directory)
     writer = child("--write", directory)
-    _, error = writer.communicate(timeout=120)
-    assert "LockedError" in error, f"a second process was not refused: {error[-500:]}"
+    if WINDOWS:
+        _, error = writer.communicate(timeout=120)
+        assert "LockedError" in error, f"a second process was not refused: {error[-500:]}"
+        table.close()
+        return
+    for number in range(20):
+        table.add(rows(-20 * number - 20, -20 * number))
+        acknowledged = int(writer.stdout.readline())
+    assert table.count_rows("id >= 0") >= acknowledged - 400, "writes of a second process are missing"
+    writer.kill()
+    writer.wait()
+    assert table.count_rows("id < 0") == 400, "writes were lost to a second process"
     table.close()
 
 
@@ -159,7 +169,7 @@ def check_speed(base):
 
 
 CHECKS = {
-    "one writer at a time": check_lock,
+    "another process writing too": check_lock,
     "killed while writing": check_kill,
     "dropped and made again": check_drop,
     "path with accents and emoji": check_unicode_path,

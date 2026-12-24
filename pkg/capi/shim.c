@@ -1,10 +1,13 @@
-/* What Blood cannot do for itself: keep state per thread, hand out the address of a buffer, and look at
- * the processor. Freestanding, because the WebAssembly build has no C library. */
+/* What Blood cannot do for itself: keep state per thread, hand out the address of a buffer, carry on
+ * after a call that was stopped, and look at the processor. Freestanding, because the WebAssembly build
+ * has no C library. */
 #include <stddef.h>
 
 /* Not <stdint.h>, which on Linux includes the C library's: with it, building for a Mac from Linux fails. */
 typedef unsigned char uint8_t;
 typedef int int32_t;
+typedef unsigned int uint32_t;
+typedef unsigned long long uint64_t;
 
 #define HIDDEN __attribute__((visibility("hidden")))
 #define MESSAGE_MAX 2048
@@ -29,6 +32,79 @@ HIDDEN const uint8_t *artery_shim_address(const uint8_t *bytes, size_t len) {
     (void)len;
     return bytes;
 }
+
+extern int32_t artery_internal_run(uint32_t op, uint64_t handle, const uint8_t *a, size_t a_len, const uint8_t *b,
+                                   size_t b_len, const float *vector, size_t dim, uint64_t *out);
+
+#ifdef __wasm__
+HIDDEN int32_t artery_shim_call(uint32_t op, uint64_t handle, const uint8_t *a, size_t a_len, const uint8_t *b,
+                                size_t b_len, const float *vector, size_t dim, uint64_t *out) {
+    return artery_internal_run(op, handle, a, a_len, b, b_len, vector, dim, out);
+}
+#else
+#define STOPPED 101 /* as in capi.blood */
+
+/* Every library has these. Test programs do not and never get here, so they need not link: weak, which
+ * only Linux allows for a symbol that is nowhere. */
+#ifdef __linux__
+#pragma weak blood_last_trap_code
+#pragma weak blood_last_trap_msg
+#endif
+extern int32_t blood_last_trap_code(void);
+extern const char *blood_last_trap_msg(void);
+
+/* Runs a call as a library call of its own. If it runs out of memory or hits a bug it comes back at
+ * once with 0, without having released anything. */
+HIDDEN int32_t artery_shim_call(uint32_t op, uint64_t handle, const uint8_t *a, size_t a_len, const uint8_t *b,
+                                size_t b_len, const float *vector, size_t dim, uint64_t *out) {
+    int32_t status = artery_internal_run(op, handle, a, a_len, b, b_len, vector, dim, out);
+    if (status != 0 || blood_last_trap_code() == 0) return status;
+    static const char before[] = "the call ran out of memory or hit an internal error: ";
+    const char *why = blood_last_trap_msg();
+    message_len = 0;
+    for (const char *c = before; *c; c++) message[message_len++] = (uint8_t)*c;
+    for (; why && *why && message_len < MESSAGE_MAX; why++) message[message_len++] = (uint8_t)*why;
+    return STOPPED;
+}
+
+/* File locks this thread has, or is waiting for. A call takes one at a time; there is room to spare. */
+#define LOCKS_MAX 8
+static _Thread_local int locks[LOCKS_MAX];
+static _Thread_local int lock_count;
+static _Thread_local uint32_t lane;
+
+HIDDEN void artery_shim_note_lock(int32_t fd) {
+    if (lock_count < LOCKS_MAX) locks[lock_count++] = fd;
+}
+
+HIDDEN void artery_shim_forget_lock(int32_t fd) {
+    for (int i = 0; i < lock_count; i++) {
+        if (locks[i] == fd) locks[i--] = locks[--lock_count];
+    }
+}
+
+/* The descriptors belong to a table that nothing can reach any more, so they are closed too. On Windows
+ * no lock is noted, because tables are not shared there. */
+HIDDEN void artery_shim_release_locks(void) {
+#ifndef _WIN32
+    extern int flock(int fd, int how);
+    extern int close(int fd);
+    while (lock_count > 0) {
+        int fd = locks[--lock_count];
+        flock(fd, 8 /* LOCK_UN */);
+        close(fd);
+    }
+#endif
+}
+
+HIDDEN void artery_shim_note_lane(uint32_t number) { lane = number; }
+
+HIDDEN uint32_t artery_shim_take_lane(void) {
+    uint32_t number = lane;
+    lane = 0;
+    return number;
+}
+#endif
 
 /* What this library was compiled for and the processor lacks, or NULL. */
 static const char *lacking(void) {
