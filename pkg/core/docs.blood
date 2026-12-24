@@ -1,0 +1,95 @@
+namespace artery.core
+
+/// The documents a search may return. Graph traversal and WAND call `contains` in their inner
+/// loops, so implementations must be O(1) and must not allocate.
+pub trait DocSet {
+    fn contains(s: Self, doc: u32) -> bool;
+    /// How many documents the set holds: planners use it to choose brute force over the graph.
+    fn count(s: Self) -> u32;
+}
+
+/// Every document in `0..n`: no filter and no deletes.
+@derive(Copy)
+pub struct AllDocs { pub n: u32 }
+
+impl DocSet for AllDocs {
+    @inline fn contains(s: Self, doc: u32) -> bool { doc < s.n }
+    fn count(s: Self) -> u32 { s.n }
+}
+
+/// A flat bitmap over `0..len`. Filters evaluate to one of these whatever they store on disk,
+/// so traversal always tests a single bit.
+pub struct DocBits { priv words: Vec<u64>, priv n: u32, priv ones: u32 }
+
+pub fn DocBits.none(n: u32) -> DocBits {
+    DocBits { words: Vec.filled((n.to_u64() + 63) / 64, 0), n, ones: 0 }
+}
+
+pub fn DocBits.all(n: u32) -> DocBits {
+    let b = DocBits.none(n)
+    b.invert()
+    b
+}
+
+/// The number of documents covered, set or not.
+pub fn DocBits.len(b: DocBits) -> u32 { b.n }
+
+/// Traps unless `doc < len()`.
+pub fn DocBits.insert(mut b: DocBits, doc: u32) {
+    assert doc < b.n
+    let w = (doc / 64).to_u64()
+    let bit = 1u64 << (doc % 64)
+    if b.words[w] & bit == 0 { b.ones += 1 }
+    b.words[w] |= bit
+}
+
+/// Traps unless `doc < len()`.
+pub fn DocBits.remove(mut b: DocBits, doc: u32) {
+    assert doc < b.n
+    let w = (doc / 64).to_u64()
+    let bit = 1u64 << (doc % 64)
+    if b.words[w] & bit != 0 { b.ones -= 1 }
+    b.words[w] &= ~bit
+}
+
+pub fn DocBits.invert(mut b: DocBits) {
+    for w in mut b.words { w = ~w }
+    let tail = b.n % 64
+    if tail != 0 {
+        let last = b.words.len() - 1
+        b.words[last] &= (1u64 << tail) - 1
+    }
+    b.ones = b.n - b.ones
+}
+
+/// Keeps documents in both. Traps unless the lengths match.
+pub fn DocBits.intersect(mut b: DocBits, other: DocBits) {
+    assert b.n == other.n
+    let ones: u32 = 0
+    for i in 0..b.words.len() {
+        b.words[i] &= other.words[i]
+        ones += b.words[i].popcount().to_u32()
+    }
+    b.ones = ones
+}
+
+/// Keeps documents in either. Traps unless the lengths match.
+pub fn DocBits.union(mut b: DocBits, other: DocBits) {
+    assert b.n == other.n
+    let ones: u32 = 0
+    for i in 0..b.words.len() {
+        b.words[i] |= other.words[i]
+        ones += b.words[i].popcount().to_u32()
+    }
+    b.ones = ones
+}
+
+/// The raw words, low bit first: document `d` is bit `d % 64` of word `d / 64`.
+pub fn DocBits.words(b: DocBits) -> [u64] { b.words.view_of() }
+
+impl DocSet for DocBits {
+    @inline fn contains(s: Self, doc: u32) -> bool {
+        doc < s.n && (s.words[(doc / 64).to_u64()] >> (doc % 64)) & 1 == 1
+    }
+    fn count(s: Self) -> u32 { s.ones }
+}

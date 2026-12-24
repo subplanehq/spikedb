@@ -1,0 +1,203 @@
+namespace artery.format
+
+/// The first eight bytes of every segment file.
+pub const SEGMENT_MAGIC: [u8; 8] = b"ARTERY1\0"
+pub const SEGMENT_VERSION: u32 = 1
+/// Sections start on this boundary. A mapped file is page-aligned, so mapped sections are too.
+pub const SECTION_ALIGN: u64 = 64
+
+priv const HEADER: u64 = 64
+priv const ENTRY: u64 = 40
+priv const MAX_SECTIONS: u32 = 65_536
+
+/// What a section holds. The number is the on-disk tag: never renumber, only add.
+@derive(Copy, Eq, Show)
+pub enum SectionKind {
+    /// The table schema.
+    Schema
+    /// A [[VectorHeader]], then one row per document.
+    Vectors
+    /// Per-row `(scale: f32, norm2: f32)` for a vector column.
+    VectorSide
+    Graph
+    TextTerms
+    TextPostings
+    TextNorms
+    ColumnData
+    ColumnValid
+    /// Per-value bitmaps that let a predicate skip the column.
+    ColumnIndex
+}
+
+pub fn SectionKind.tag(k: SectionKind) -> u32 {
+    match k {
+        .Schema => 1
+        .Vectors => 2
+        .VectorSide => 3
+        .Graph => 4
+        .TextTerms => 5
+        .TextPostings => 6
+        .TextNorms => 7
+        .ColumnData => 8
+        .ColumnValid => 9
+        .ColumnIndex => 10
+    }
+}
+
+pub fn SectionKind.from_tag(tag: u32) -> Option<SectionKind> {
+    match tag {
+        1 => .Some(.Schema)
+        2 => .Some(.Vectors)
+        3 => .Some(.VectorSide)
+        4 => .Some(.Graph)
+        5 => .Some(.TextTerms)
+        6 => .Some(.TextPostings)
+        7 => .Some(.TextNorms)
+        8 => .Some(.ColumnData)
+        9 => .Some(.ColumnValid)
+        10 => .Some(.ColumnIndex)
+        _ => .None
+    }
+}
+
+/// One entry of the section table. `field` is the column's position in the schema.
+@derive(Copy, Eq, Show)
+pub struct Section {
+    pub kind: SectionKind
+    pub field: u32
+    pub offset: u64
+    pub len: u64
+    /// XXH64 of the section's bytes.
+    pub checksum: u64
+}
+
+/// A section to be written: its place in the file is not decided yet.
+@derive(Copy)
+pub struct SectionSpec { pub kind: SectionKind, pub field: u32, pub len: u64 }
+
+/// A segment file's header and section table, decoded. Segments are immutable once published.
+@derive(Eq, Show)
+pub struct Segment { pub docs: u32, pub file_len: u64, pub sections: Vec<Section> }
+
+pub fn align_up(n: u64, to: u64) -> u64 { (n + to - 1) / to * to }
+
+/// Lays out a segment before its bytes exist, so large sections can be streamed: write each at its
+/// `offset`, set its `checksum`, and write `encode_head()` at 0 last.
+pub fn Segment.plan(docs: u32, specs: [SectionSpec]) -> Segment {
+    let at = HEADER + specs.len() * ENTRY
+    let sections: Vec<Section> = Vec.with_capacity(specs.len())
+    for spec in specs {
+        at = align_up(at, SECTION_ALIGN)
+        sections.push(Section { kind: spec.kind, field: spec.field, offset: at, len: spec.len, checksum: 0 })
+        at += spec.len
+    }
+    Segment { docs, file_len: at, sections }
+}
+
+/// The header and section table: the first bytes of the file.
+pub fn Segment.encode_head(s: Segment) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(HEADER + s.sections.len() * ENTRY)
+    out.push_bytes(SEGMENT_MAGIC)
+    out.push_u32_le(SEGMENT_VERSION)
+    out.push_u32_le(s.sections.len().to_u32())
+    out.push_u32_le(s.docs)
+    out.push_u32_le(0)
+    out.push_u64_le(s.file_len)
+    out.resize(HEADER, 0)
+    for section in s.sections {
+        out.push_u32_le(section.kind.tag())
+        out.push_u32_le(section.field)
+        out.push_u64_le(section.offset)
+        out.push_u64_le(section.len)
+        out.push_u64_le(section.checksum)
+        out.push_u64_le(0)
+    }
+    let sum = head_checksum(out)
+    out.put_u64_le(32, sum)
+    out
+}
+
+/// Covers the header and section table, skipping the checksum field itself.
+priv fn head_checksum(head: [u8]) -> u64 {
+    let h = std.hash.Xxh64.new(0)
+    h.update(head[0..32])
+    h.update(head[40..head.len()])
+    h.finish()
+}
+
+/// Decodes and checks the header and section table: every section lies inside the file, past the
+/// table. Reads nothing else, so opening is O(sections) however large the file is; call `verify`
+/// to check the sections themselves. Sections of an unknown kind are skipped.
+pub fn Segment.open(file: [u8]) -> Segment fails { artery.core.Error } {
+    if file.len() < HEADER { fail .Corrupt { what: "segment shorter than its header", at: file.len() } }
+    if file[0..8] != SEGMENT_MAGIC[..] { fail .Corrupt { what: "not an ArteryDB segment", at: 0 } }
+    let version = std.bytes.load_u32_le(file, 8)
+    if version != SEGMENT_VERSION { fail .Version { found: version, supported: SEGMENT_VERSION } }
+    let count = std.bytes.load_u32_le(file, 12)
+    let head = HEADER + count.to_u64() * ENTRY
+    if count > MAX_SECTIONS || head > file.len() { fail .Corrupt { what: "section table past the end", at: 12 } }
+    if head_checksum(file[0..head]) != std.bytes.load_u64_le(file, 32) {
+        fail .Corrupt { what: "segment header checksum", at: 32 }
+    }
+    let file_len = std.bytes.load_u64_le(file, 24)
+    if file_len != file.len() { fail .Corrupt { what: "segment is ${file.len()} bytes, expected $file_len", at: 24 } }
+    let sections: Vec<Section> = []
+    for i in 0..count.to_u64() {
+        let at = HEADER + i * ENTRY
+        let offset = std.bytes.load_u64_le(file, at + 8)
+        let len = std.bytes.load_u64_le(file, at + 16)
+        if offset < head || offset % SECTION_ALIGN != 0 || offset > file_len || len > file_len - offset {
+            fail .Corrupt { what: "section $i is out of place", at }
+        }
+        if SectionKind.from_tag(std.bytes.load_u32_le(file, at)) is .Some(kind) {
+            sections.push(Section {
+                kind
+                field: std.bytes.load_u32_le(file, at + 4)
+                offset
+                len
+                checksum: std.bytes.load_u64_le(file, at + 24)
+            })
+        }
+    }
+    Segment { docs: std.bytes.load_u32_le(file, 16), file_len, sections }
+}
+
+pub fn Segment.find(s: Segment, kind: SectionKind, field: u32) -> Option<Section> {
+    for section in s.sections {
+        if section.kind == kind && section.field == field { return .Some(section) }
+    }
+    .None
+}
+
+/// The section's bytes, borrowed from `file`: the one `s` was opened from.
+pub fn Segment.bytes(s: Segment, file: [u8], kind: SectionKind, field: u32) -> [u8] from { file } fails { artery.core.Error } {
+    let .Some(section) = s.find(kind, field) else {
+        fail .NotFound { what: "$kind section for field $field" }
+    }
+    file[section.offset..section.offset + section.len]
+}
+
+/// Checks every section's checksum. Reads the whole file.
+pub fn Segment.verify(s: Segment, file: [u8]) fails { artery.core.Error } {
+    for section in s.sections {
+        if std.hash.xxh64(file[section.offset..section.offset + section.len], 0) != section.checksum {
+            fail .Corrupt { what: "${section.kind} section checksum", at: section.offset }
+        }
+    }
+}
+
+/// A section held in memory.
+pub struct Part { pub kind: SectionKind, pub field: u32, pub bytes: std.bytes.Bytes }
+
+/// A whole segment file, for segments small enough to build in memory.
+pub fn encode_segment(docs: u32, parts: [Part]) -> std.bytes.Bytes {
+    let s = Segment.plan(docs, [SectionSpec { kind: p.kind, field: p.field, len: p.bytes.len() } for p in parts])
+    for i in 0..parts.len() { s.sections[i].checksum = std.hash.xxh64(parts[i].bytes, 0) }
+    let out = s.encode_head()
+    out.reserve(s.file_len - out.len())
+    for i in 0..parts.len() {
+        out.resize(s.sections[i].offset, 0)
+        out.push_bytes(parts[i].bytes)
+    }
+    out
+}

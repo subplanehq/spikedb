@@ -1,0 +1,40 @@
+namespace artery.graph
+
+@derive(Copy)
+pub struct BuildOptions {
+    /// Most neighbors per document; the bottom layer allows twice as many.
+    pub m: u32 = 16
+    /// Candidates kept while inserting: higher builds a better graph, slower.
+    pub ef: u32 = 200
+    /// Vamana's pruning slack: above 1 keeps some longer edges, so searches take fewer hops.
+    pub alpha: f32 = 1.2
+    pub seed: u64 = 0
+}
+
+/// Builds an index over every point and returns the bytes of its `Graph` section. The same points
+/// and options always give the same bytes.
+pub fn build<P: artery.core.Points>(_points: P, _options: BuildOptions) -> std.bytes.Bytes fails { artery.core.Error } {
+    fail .Unsupported { what: "graph build" }
+}
+
+/// A graph borrowed from its section. Opening copies nothing.
+@derive(Copy)
+pub struct Graph { priv bytes: [u8], priv docs: u32 }
+
+/// Checks everything `search` relies on that O(1) work can check; every neighbor id read later
+/// must still be bounds-checked, because section checksums are verified lazily.
+pub fn Graph.open(_section: [u8], _docs: u32) -> Graph fails { artery.core.Error } {
+    fail .Unsupported { what: "graph index" }
+}
+
+/// Working memory for `search`, reused between queries so a warm search does not allocate.
+pub struct Scratch { priv visited: Vec<u64>, priv ids: Vec<u32>, priv dists: Vec<f32> }
+
+pub fn Scratch.new() -> Scratch { Scratch { visited: [], ids: [], dists: [] } }
+
+/// Up to `k` of the nearest documents in `docs`, best first, keeping `ef` candidates (at least
+/// `k`). Documents outside `docs` are still walked through, just never returned, so a selective
+/// filter does not cut the graph apart. The caller picks `flat_search` when `docs` is tiny.
+pub fn search<S: artery.core.Scorer, D: artery.core.DocSet>(_g: Graph, _scorer: S, _docs: D, _k: u32, _ef: u32, mut _scratch: Scratch) -> Vec<artery.core.Near> fails { artery.core.Error } {
+    fail .Unsupported { what: "graph search" }
+}

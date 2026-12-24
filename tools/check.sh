@@ -1,0 +1,10 @@
+#!/bin/sh
+# Everything CI runs. Needs blood, clang 16+, wasm-ld and python3 with pytest.
+set -eu
+cd "$(dirname "$0")/.."
+blood check
+blood lint pkg/
+blood test
+blood test --release
+tools/build.sh
+python3 -m pytest -q bindings/python

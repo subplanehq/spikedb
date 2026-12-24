@@ -1,0 +1,26 @@
+/// Distance kernels. Stored rows are little-endian bytes, because a mapped file is `[u8]` and Blood
+/// has no safe cast to `[f32]`; `std.simd.*.load` reads lanes straight from them. Queries stay `f32`
+/// except for `dot_i8` and `hamming`, where both sides are encoded.
+///
+/// Every kernel traps if `row` is too short, and must agree with `artery.kernel.scalar`: exactly
+/// for the integer kernels, within rounding for the float ones.
+namespace artery.kernel
+
+/// `sum(q[i] * row[i])` over `f32` rows.
+pub fn dot_f32(q: [f32], row: [u8]) -> f32 { artery.kernel.scalar.dot_f32(q, row) }
+
+/// `sum((q[i] - row[i])^2)` over `f32` rows.
+pub fn l2_f32(q: [f32], row: [u8]) -> f32 { artery.kernel.scalar.l2_f32(q, row) }
+
+/// `sum(q[i] * row[i])` over `f16` rows.
+pub fn dot_f16(q: [f32], row: [u8]) -> f32 { artery.kernel.scalar.dot_f16(q, row) }
+
+/// `sum((q[i] - row[i])^2)` over `f16` rows.
+pub fn l2_f16(q: [f32], row: [u8]) -> f32 { artery.kernel.scalar.l2_f16(q, row) }
+
+/// `sum(a[i] * b[i])` over signed bytes. Exact: 65,535 elements cannot overflow an `i32`. L2 and
+/// cosine over `i8` come from this and the stored norms.
+pub fn dot_i8(a: [u8], b: [u8]) -> i32 { artery.kernel.scalar.dot_i8(a, b) }
+
+/// Bits that differ.
+pub fn hamming(a: [u8], b: [u8]) -> u32 { artery.kernel.scalar.hamming(a, b) }

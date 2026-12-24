@@ -1,0 +1,77 @@
+# On-disk format, version 1
+
+Pre-alpha: this may still change without a migration. All integers and floats are little-endian.
+`pkg/format` implements the parts marked *built*; the rest is the plan for the package named.
+
+## Directory
+
+```text
+<database>/<table>.artery/
+  CURRENT             name of the live manifest, replaced atomically
+  MANIFEST-<n>        schema, live segments, deleted-row bitmaps, first live log sequence
+  wal-<n>.log         log frames
+  seg-<id>.art        segments, immutable
+  LOCK                held by the writer
+```
+
+`artery.storage` owns the manifest encoding. It must carry its own version and checksum.
+
+## Segment file (*built*)
+
+| Bytes | Field |
+|---|---|
+| 0..8 | `ARTERY1\0` |
+| 8..12 | version, 1 |
+| 12..16 | number of sections |
+| 16..20 | number of documents |
+| 20..24 | zero |
+| 24..32 | file length |
+| 32..40 | XXH64 of bytes 0..32, then 40 to the end of the section table |
+| 40..64 | zero |
+
+The section table follows, 40 bytes an entry: kind `u32`, field `u32`, offset `u64`, length `u64`,
+XXH64 of the section `u64`, zero `u64`. Sections start on 64-byte boundaries. Opening reads only the
+header and table. Section checksums are checked on request, so readers bounds-check what they follow.
+
+| Kind | Section | Owner |
+|---|---|---|
+| 1 | Schema | storage |
+| 2 | Vectors | vector |
+| 3 | Vector side data | vector |
+| 4 | Graph | graph |
+| 5, 6, 7 | Text terms, postings, norms | text |
+| 8 | Column data | storage |
+| 9 | Column validity | storage |
+| 10 | Column value index | filter |
+
+`field` is the column's position in the schema, 0 for the schema itself.
+
+## Vectors (*header and `F32` built*)
+
+A 64-byte header (encoding, metric, dimension and stride as `u32`, then zeros), then one row per
+document. The stride rounds the row up to 64 bytes when that adds at most an eighth, otherwise to 4.
+Side data is 8 bytes a row: `scale: f32`, `norm2: f32`. `norm2` is the squared length of the original
+`f32` vector.
+
+| Tag | Encoding | Row |
+|---|---|---|
+| 0 | `F32` | values; scale is 1 |
+| 1 | `F16` | values; scale is 1 |
+| 2 | `I8` | `round(x / scale)`, where `scale = max(abs(x)) / 127`, or 1 for a zero vector |
+| 3 | `Bit` | bit `i % 8` of byte `i / 8` is set when `x[i] >= 0`; scale is 1 |
+
+For `I8`, `dot(a, b)` is about `scale_a * scale_b * dot_i8(a, b)`, and L2 is
+`norm2_a + norm2_b - 2 * dot(a, b)`, clamped at 0. `Bit` distances only rank candidates.
+
+## Scalar columns
+
+- `Bool`: one byte a row, 0 or 1.
+- `I64`, `F64`: eight bytes a row.
+- `Str`: a `u32` end offset a row, then the UTF-8 bytes.
+- Validity: a bit a row in `u64` words, low bit first, as in `DocBits`. No section means no nulls.
+
+## Log frame (*built*)
+
+Payload length `u32`, kind `u32`, sequence `u64`, XXH64 `u64` over the first 16 bytes and the payload,
+then the payload, zero-padded to 8 bytes. `artery.storage` owns the kinds and payloads, and decides
+whether a bad frame is a torn tail or damage.

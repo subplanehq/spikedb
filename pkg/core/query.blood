@@ -1,0 +1,30 @@
+namespace artery.core
+
+/// How a hybrid query merges its vector and text rankings.
+@derive(Copy, Eq, Show)
+pub enum Fusion {
+    /// Reciprocal rank fusion: each list adds `1 / (k + rank)`, ranks counting from 1.
+    Rrf { k: f32 }
+    /// `weight * vector + (1 - weight) * text`, each list first scaled to `0..=1`.
+    Linear { weight: f32 }
+}
+
+/// One search. `vector` alone is a vector search, `text` alone is BM25, both together are hybrid,
+/// and neither scans the rows `filter` keeps.
+pub struct Query {
+    pub vector: Option<Vec<f32>> = .None
+    /// Which vector column to search; needed only when the table has several.
+    pub vector_column: Option<str> = .None
+    pub text: Option<str> = .None
+    pub text_column: Option<str> = .None
+    /// A SQL `where` expression, applied before ranking.
+    pub filter: Option<str> = .None
+    pub limit: u32 = 10
+    /// `.None` uses the metric the index was built with.
+    pub metric: Option<Metric> = .None
+    /// Candidates graph search keeps: higher finds more of the true neighbors, slower.
+    pub ef: u32 = 64
+    pub fusion: Fusion = .Rrf { k: 60.0 }
+    /// Columns to return; `.None` returns all.
+    pub select: Option<Vec<str>> = .None
+}

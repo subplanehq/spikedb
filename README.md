@@ -127,6 +127,18 @@ Writing ArteryDB in **Blood** instead of Rust or C++ isn't a novelty—it unlock
 
 ---
 
+## Building
+
+```sh
+tools/install-blood.sh                 # the pinned Blood compiler, into ~/.blood
+export PATH="$HOME/.blood/bin:$PATH"
+tools/check.sh                         # check, lint, test, and build the C library and Wasm module
+```
+
+You also need Clang 16+, `wasm-ld`, and Python 3.10+ with pytest. [docs/architecture.md](docs/architecture.md) maps the code, [docs/format.md](docs/format.md) defines the files on disk, and [docs/abi.md](docs/abi.md) the C ABI.
+
+---
+
 ## Project Status
 
 ArteryDB is currently **pre-alpha**, tracking the Blood compiler's evolution. The immediate focus is locking down the on-disk format, SIMD distance kernels, and deterministic storage engine before opening the Python/TS bindings.

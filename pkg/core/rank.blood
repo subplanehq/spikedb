@@ -1,0 +1,104 @@
+namespace artery.core
+
+/// A vector hit: smaller `dist` is better.
+@derive(Copy, Eq, Show)
+pub struct Near { pub doc: u32, pub dist: f32 }
+
+/// A text hit: larger `score` is better.
+@derive(Copy, Eq, Show)
+pub struct Match { pub doc: u32, pub score: f32 }
+
+/// A scored row across segments, as fusion returns it: larger `score` is better.
+@derive(Copy, Eq, Show)
+pub struct Scored { pub row: RowId, pub score: f32 }
+
+/// Best first in all three orders below. Ties go to the lower document, so results are
+/// deterministic, and NaN sorts after every number, so a bad value can never win.
+priv fn asc(a: f32, b: f32) -> Ordering {
+    if a < b { return .Less }
+    if a > b { return .Greater }
+    match (a.is_nan(), b.is_nan()) {
+        (true, false) => .Greater
+        (false, true) => .Less
+        _ => .Equal
+    }
+}
+
+priv fn desc(a: f32, b: f32) -> Ordering {
+    if a.is_nan() || b.is_nan() { asc(a, b) } else { asc(b, a) }
+}
+
+impl std.Ord for Near {
+    fn unordered(_a: Self) -> bool { false }
+    fn cmp(a: Self, b: Self) -> Ordering {
+        let by = asc(a.dist, b.dist)
+        if by is .Equal { a.doc.cmp(b.doc) } else { by }
+    }
+}
+
+impl std.Ord for Match {
+    fn unordered(_a: Self) -> bool { false }
+    fn cmp(a: Self, b: Self) -> Ordering {
+        let by = desc(a.score, b.score)
+        if by is .Equal { a.doc.cmp(b.doc) } else { by }
+    }
+}
+
+impl std.Ord for Scored {
+    fn unordered(_a: Self) -> bool { false }
+    fn cmp(a: Self, b: Self) -> Ordering {
+        let by = desc(a.score, b.score)
+        if by is .Equal { a.row.cmp(b.row) } else { by }
+    }
+}
+
+/// Keeps the `k` best values pushed, where best means least by `Ord`. A max-heap: `worst` is at
+/// the root, so a full heap rejects most candidates with one comparison.
+pub struct TopK<T> { priv k: u64, priv heap: Vec<T> }
+
+pub fn TopK.new<T>(k: u64) -> TopK<T> { TopK { k, heap: Vec.new() } }
+
+pub fn TopK.len<T>(t: TopK<T>) -> u64 { t.heap.len() }
+
+pub fn TopK.is_full<T>(t: TopK<T>) -> bool { t.heap.len() >= t.k }
+
+/// The value the next `push` has to beat once the heap is full.
+pub fn TopK.worst<T: std.Copy>(t: TopK<T>) -> Option<T> {
+    if t.heap.is_empty() { .None } else { .Some(t.heap[0]) }
+}
+
+/// Whether `x` was kept.
+pub fn TopK.push<T: std.Copy + std.Ord>(mut t: TopK<T>, move x: T) -> bool {
+    if t.heap.len() < t.k {
+        t.heap.push(move x)
+        let i = t.heap.len() - 1
+        while i > 0 {
+            let up = (i - 1) / 2
+            if t.heap[i] <= t.heap[up] { break }
+            t.heap.swap(i, up)
+            i = up
+        }
+        return true
+    }
+    if t.k == 0 || x >= t.heap[0] { return false }
+    t.heap[0] = move x
+    let i: u64 = 0
+    let n = t.heap.len()
+    loop {
+        let big = i
+        let l = 2 * i + 1
+        if l < n && t.heap[l] > t.heap[big] { big = l }
+        if l + 1 < n && t.heap[l + 1] > t.heap[big] { big = l + 1 }
+        if big == i { break }
+        t.heap.swap(i, big)
+        i = big
+    }
+    true
+}
+
+/// The kept values, best first.
+pub fn TopK.finish<T: std.Copy + std.Ord>(move t: TopK<T>) -> Vec<T> {
+    let TopK { heap, .. } = move t
+    heap.sort()
+    heap
+}

@@ -1,0 +1,59 @@
+namespace artery.format
+
+/// Bytes before a log frame's payload.
+pub const FRAME_HEADER: u64 = 24
+
+/// One log record found by [[read_frame]]. The payload is `log[start..end]`; `next` is where the
+/// following frame begins.
+@derive(Copy, Eq, Show)
+pub struct Frame { pub seq: u64, pub kind: u32, pub start: u64, pub end: u64, pub next: u64 }
+
+@derive(Copy, Eq, Show)
+pub enum FrameRead {
+    Frame(Frame)
+    /// The log ends cleanly here.
+    End
+    /// These bytes are not a whole frame: a write cut short by a crash, or damage. Only recovery,
+    /// which can see what follows, can tell which.
+    Bad
+}
+
+/// Appends a frame, padded to eight bytes. The log must start on an eight-byte boundary.
+pub fn push_frame(mut out: std.bytes.Bytes, seq: u64, kind: u32, payload: [u8]) {
+    assert payload.len() <= 0xffff_ffff
+    let at = out.len()
+    out.push_u32_le(payload.len().to_u32())
+    out.push_u32_le(kind)
+    out.push_u64_le(seq)
+    out.push_u64_le(0)
+    out.push_bytes(payload)
+    let sum = frame_checksum(out.view_of()[at..], payload.len())
+    out.put_u64_le(at + 16, sum)
+    out.resize(align_up(out.len(), 8), 0)
+}
+
+/// Covers length, kind, sequence and payload.
+priv fn frame_checksum(frame: [u8], len: u64) -> u64 {
+    let h = std.hash.Xxh64.new(0)
+    h.update(frame[0..16])
+    h.update(frame[FRAME_HEADER..FRAME_HEADER + len])
+    h.finish()
+}
+
+/// Reads the frame at `at`. Never traps, whatever the bytes are.
+pub fn read_frame(log: [u8], at: u64) -> FrameRead {
+    if at == log.len() { return .End }
+    if at > log.len() || log.len() - at < FRAME_HEADER { return .Bad }
+    let len = std.bytes.load_u32_le(log, at).to_u64()
+    let whole = align_up(FRAME_HEADER + len, 8)
+    if log.len() - at < whole { return .Bad }
+    if frame_checksum(log[at..], len) != std.bytes.load_u64_le(log, at + 16) { return .Bad }
+    let start = at + FRAME_HEADER
+    .Frame(Frame {
+        seq: std.bytes.load_u64_le(log, at + 8)
+        kind: std.bytes.load_u32_le(log, at + 4)
+        start
+        end: start + len
+        next: at + whole
+    })
+}

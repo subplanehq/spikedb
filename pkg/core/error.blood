@@ -1,0 +1,43 @@
+namespace artery.core
+
+/// Every recoverable failure ArteryDB reports. All packages fail with this one type, so errors
+/// cross package boundaries (and the C ABI, through [[Error.code]]) without translation.
+@derive(Eq, Show)
+pub enum Error {
+    /// The caller passed something unusable: a bad option, name or batch.
+    Invalid { what: str }
+    /// A vector's length does not match the column's.
+    Dimension { want: u32, got: u32 }
+    /// A `where` expression does not parse or type-check. `at` is a byte offset into it.
+    Parse { what: str, at: u64 }
+    NotFound { what: str }
+    Exists { what: str }
+    /// Stored bytes fail validation. `at` is a byte offset into the file or section.
+    Corrupt { what: str, at: u64 }
+    /// The file was written by a newer format version.
+    Version { found: u32, supported: u32 }
+    Io { path: str, what: str }
+    /// Another process has the database open for writing.
+    Locked { path: str }
+    /// An earlier write failed in a way that leaves memory and disk possibly out of step: reopen.
+    Poisoned
+    /// Declared, but not built yet.
+    Unsupported { what: str }
+}
+
+/// The stable C ABI status for this error. Never renumber: bindings compile these in.
+pub fn Error.code(e: Error) -> i32 {
+    match e {
+        .Invalid { .. } => 1
+        .Dimension { .. } => 2
+        .Parse { .. } => 3
+        .NotFound { .. } => 4
+        .Exists { .. } => 5
+        .Corrupt { .. } => 6
+        .Version { .. } => 7
+        .Io { .. } => 8
+        .Locked { .. } => 9
+        .Poisoned => 10
+        .Unsupported { .. } => 11
+    }
+}

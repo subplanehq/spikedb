@@ -1,0 +1,39 @@
+namespace artery.kernel.tests
+
+priv fn near(a: f32, b: f32) -> bool { (a - b).abs() <= 0.0001 * (1.0 + a.abs()) }
+
+test "scalar kernels compute small cases by hand" {
+    let row = std.bytes.Bytes.new()
+    for x in [1.0f32, -2.0, 0.5] { row.push_u32_le(x.to_bits()) }
+    let half = std.bytes.Bytes.new()
+    for x in [1.0f32, -2.0, 0.5] { half.push_u16_le(x.to_f16().to_bits()) }
+    let q = [2.0f32, 1.0, 4.0]
+    assert artery.kernel.scalar.dot_f32(q, row) == 2.0 && artery.kernel.scalar.dot_f16(q, half) == 2.0
+    assert artery.kernel.scalar.l2_f32(q, row) == 22.25 && artery.kernel.scalar.l2_f16(q, half) == 22.25
+    assert artery.kernel.scalar.dot_i8(b"\xff\x80\x02", b"\x03\x80\x05") == 16391
+    assert artery.kernel.scalar.hamming(b"\xff\x01", b"\x0f\x03") == 5
+}
+
+/// Lengths cross every vector width and leave every tail.
+test "tuned kernels agree with the scalar ones at every length" (seed: u64) {
+    let rng = std.tape.fresh(seed)
+    for n in 0..200u64 {
+        let q: Vec<f32> = []
+        let (full, half) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
+        let (a, b): (Vec<u8>, Vec<u8>) = ([], [])
+        for _ in 0..n {
+            q.push(rng.pick(2001).to_f32() / 1000.0 - 1.0)
+            let x = rng.pick(2001).to_f32() / 1000.0 - 1.0
+            full.push_u32_le(x.to_bits())
+            half.push_u16_le(x.to_f16().to_bits())
+            a.push(rng.pick(256).to_u8())
+            b.push(rng.pick(256).to_u8())
+        }
+        assert near(artery.kernel.dot_f32(q, full), artery.kernel.scalar.dot_f32(q, full))
+        assert near(artery.kernel.l2_f32(q, full), artery.kernel.scalar.l2_f32(q, full))
+        assert near(artery.kernel.dot_f16(q, half), artery.kernel.scalar.dot_f16(q, half))
+        assert near(artery.kernel.l2_f16(q, half), artery.kernel.scalar.l2_f16(q, half))
+        assert artery.kernel.dot_i8(a, b) == artery.kernel.scalar.dot_i8(a, b)
+        assert artery.kernel.hamming(a, b) == artery.kernel.scalar.hamming(a, b)
+    }
+}

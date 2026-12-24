@@ -1,0 +1,81 @@
+namespace artery.vector
+
+/// A vector column ready to store: the bytes of its `Vectors` and `VectorSide` sections.
+pub struct Encoded { pub rows: std.bytes.Bytes, pub side: std.bytes.Bytes }
+
+/// Encodes `values`, `dim` per row. Traps unless `values` holds whole rows.
+///
+/// Only `F32` is built. `F16`, `I8` and `Bit` fail `Unsupported`; `docs/format.md` defines them.
+pub fn encode(values: [f32], dim: u32, encoding: artery.core.Encoding, metric: artery.core.Metric) -> Encoded fails { artery.core.Error } {
+    if !(encoding is .F32) { fail .Unsupported { what: "$encoding vectors" } }
+    let n = dim.to_u64()
+    assert n > 0 && values.len() % n == 0
+    let header = artery.format.VectorHeader.new(encoding, metric, dim)
+    let (rows, side) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
+    header.push(mut rows)
+    for r in 0..values.len() / n {
+        let start = rows.len()
+        let norm2: f32 = 0.0
+        for x in values[r * n..(r + 1) * n] {
+            rows.push_u32_le(x.to_bits())
+            norm2 += x * x
+        }
+        rows.resize(start + header.stride.to_u64(), 0)
+        side.push_u32_le((1.0f32).to_bits())
+        side.push_u32_le(norm2.to_bits())
+    }
+    Encoded { rows, side }
+}
+
+/// A stored vector column, borrowed from its two sections. Opening copies nothing.
+@derive(Copy)
+pub struct Vectors { pub header: artery.format.VectorHeader, priv docs: u32, priv rows: [u8], priv side: [u8] }
+
+pub fn Vectors.open(rows: [u8], side: [u8], docs: u32) -> Vectors fails { artery.core.Error } {
+    let header = artery.format.VectorHeader.open(rows, docs)?
+    if side.len() != docs.to_u64() * 8 { fail .Corrupt { what: "vector side data does not hold $docs rows", at: 0 } }
+    if !(header.encoding is .F32) { fail .Unsupported { what: "${header.encoding} vectors" } }
+    Vectors { header, docs, rows, side }
+}
+
+/// Document `doc`'s encoded bytes, with stride padding. Traps unless `doc < len()`.
+pub fn Vectors.row(v: Vectors, doc: u32) -> [u8] {
+    assert doc < v.docs
+    let stride = v.header.stride.to_u64()
+    let at = artery.format.VECTOR_HEADER_BYTES + doc.to_u64() * stride
+    v.rows[at..at + stride]
+}
+
+priv fn Vectors.norm2(v: Vectors, doc: u32) -> f32 {
+    std.f32.from_bits(std.bytes.load_u32_le(v.side, doc.to_u64() * 8 + 4))
+}
+
+/// A query prepared against one column.
+pub struct QueryScorer { priv vectors: Vectors, priv query: Vec<f32>, priv norm2: f32, priv metric: artery.core.Metric }
+
+/// `metric` may differ from the one the column was indexed with: scoring is always exact to it.
+pub fn Vectors.query(v: Vectors, query: [f32], metric: artery.core.Metric) -> QueryScorer fails { artery.core.Error } {
+    if query.len() != v.header.dim.to_u64() {
+        fail .Dimension { want: v.header.dim, got: query.len().to_u32() }
+    }
+    let norm2: f32 = 0.0
+    for x in query { norm2 += x * x }
+    QueryScorer { vectors: v, query: query.to_vec(), norm2, metric }
+}
+
+priv fn cosine(dot: f32, a2: f32, b2: f32) -> f32 {
+    let scale = (a2 * b2).sqrt()
+    if scale > 0.0 { 1.0 - dot / scale } else { 1.0 }
+}
+
+impl artery.core.Scorer for QueryScorer {
+    fn len(s: Self) -> u32 { s.vectors.docs }
+    fn dist(s: Self, doc: u32) -> f32 {
+        let row = s.vectors.row(doc)
+        match s.metric {
+            .L2 => artery.kernel.l2_f32(s.query, row)
+            .Dot => 1.0 - artery.kernel.dot_f32(s.query, row)
+            .Cosine => cosine(artery.kernel.dot_f32(s.query, row), s.norm2, s.vectors.norm2(doc))
+        }
+    }
+}

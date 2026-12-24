@@ -1,0 +1,31 @@
+namespace artery.core
+
+/// Distances from one prepared query to stored vectors: the seam between vector storage, which
+/// implements it, and the graph, which only sees document numbers.
+pub trait Scorer {
+    fn len(s: Self) -> u32;
+    /// Traps unless `doc < len()`.
+    fn dist(s: Self, doc: u32) -> f32;
+    /// `out[i] = dist(docs[i])`. Traps unless `out` is at least as long as `docs`. Graph search
+    /// scores a whole neighbor list at a time through this, so override it to prefetch or batch.
+    fn dist_many(s: Self, docs: [u32], mut out: [f32]) {
+        for i in 0..docs.len() { out[i] = Self.dist(s, docs[i]) }
+    }
+}
+
+/// Distances between stored vectors, which building a graph needs.
+pub trait Points {
+    fn len(s: Self) -> u32;
+    /// Traps unless both are below `len()`.
+    fn dist_between(s: Self, a: u32, b: u32) -> f32;
+}
+
+/// Exact search: scores every document in `docs`. The oracle recall is measured against, and the
+/// right plan for small segments and very selective filters.
+pub fn flat_search<S: Scorer, D: DocSet>(scorer: S, docs: D, k: u64) -> Vec<Near> {
+    let top = TopK.new<Near>(k)
+    for doc in 0..scorer.len() {
+        if docs.contains(doc) { let _ = top.push(Near { doc, dist: scorer.dist(doc) }) }
+    }
+    top.finish()
+}

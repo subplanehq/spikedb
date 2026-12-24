@@ -1,0 +1,92 @@
+/// One table's directory: `<database>/<table>.artery/`. Everything goes through `std.sys.Fs`, so
+/// tests swap in `std.sys.SimFs` and cut the power at every write; see `docs/format.md`.
+namespace artery.storage
+
+/// When a write counts as done.
+@derive(Copy, Eq, Show)
+pub enum Durability {
+    /// On stable storage before the call returns.
+    Commit
+    /// Ordered but not flushed: a power loss may drop the newest writes, never reorder them.
+    Lazy
+}
+
+@derive(Copy)
+pub struct Options { pub durability: Durability = .Commit, pub read_only: bool = false }
+
+/// One replayable change.
+pub enum Op {
+    Insert(artery.core.Batch)
+    Delete(Vec<artery.core.RowId>)
+}
+
+/// A published segment, mapped. `bytes()` lives as long as the table is open.
+pub linear struct Mapped {
+    pub id: u32
+    pub head: artery.format.Segment
+    /// Rows deleted since the segment was written.
+    pub deleted: Option<artery.core.DocBits>
+    priv map: std.ReadMap
+}
+
+pub fn Mapped.bytes(m: Mapped) -> [u8] { m.map.view_of() }
+
+/// An open table directory. Linear, so forgetting to `close` it does not compile. One writer at a
+/// time, held by a file lock; readers see the last published manifest.
+pub linear struct Table {
+    priv dir: str
+    priv schema: artery.core.Schema
+    priv segments: Vec<Mapped>
+    priv next_seq: u64
+}
+
+/// Creates the directory with an empty manifest. Fails `Exists` if there is a table already.
+pub fn Table.create(_dir: str, _schema: artery.core.Schema, _options: Options) -> Table needs { std.sys.Fs } fails { artery.core.Error } {
+    fail .Unsupported { what: "storage" }
+}
+
+/// Opens the last published state. Operations logged after it are not applied here: `replay` hands
+/// them over.
+pub fn Table.open(_dir: str, _options: Options) -> Table needs { std.sys.Fs } fails { artery.core.Error } {
+    fail .Unsupported { what: "storage" }
+}
+
+pub fn Table.schema(t: Table) -> view artery.core.Schema { t.schema }
+
+pub fn Table.segments(t: Table) -> [Mapped] { t.segments.view_of() }
+
+/// Every operation logged since the last publish, oldest first. A torn last write is dropped;
+/// damage anywhere else fails `Corrupt`.
+pub fn Table.replay(_t: Table) -> Vec<Op> needs { std.sys.Fs } fails { artery.core.Error } {
+    fail .Unsupported { what: "storage" }
+}
+
+/// Logs one operation and returns its sequence number. If this fails, the operation will not
+/// reappear after a crash, or the table is `Poisoned`.
+pub fn Table.append(mut _t: Table, _op: Op) -> u64 needs { std.sys.Fs } fails { artery.core.Error } {
+    fail .Unsupported { what: "storage" }
+}
+
+/// Atomically adds `add` (whole segment files) and drops the segments in `drop`, replaces the
+/// deleted-row bitmaps, and trims the log up to and including `through`. After a crash the table
+/// has all of this or none of it.
+pub fn Table.publish(
+    mut _t: Table,
+    _add: [std.bytes.Bytes],
+    _drop: [u32],
+    _deleted: [(u32, artery.core.DocBits)],
+    _through: u64,
+) needs { std.sys.Fs } fails { artery.core.Error } {
+    fail .Unsupported { what: "storage" }
+}
+
+/// Unmaps, unlocks and closes. Everything is released even if this fails.
+pub fn Table.close(move t: Table) needs { std.sys.Fs } fails { artery.core.Error } {
+    let Table { dir, segments, .. } = move t
+    let failed = false
+    segments.drain_with { move m =>
+        let Mapped { map, .. } = move m
+        try { std.ReadMap.close(move map)? } catch { std.os.Errno { .. } => failed = true }
+    }
+    if failed { fail .Io { path: dir, what: "unmap" } }
+}
