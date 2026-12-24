@@ -41,10 +41,11 @@ priv fn code_stride(dim: u32, bits: u32) -> u64 {
     if lines - row <= row / 4 { lines } else { row }
 }
 
-/// Whether codes of a column are enough smaller than its rows to be worth having. A `Bit` column is
-/// its own code.
+/// Whether a column should have codes: when they add at most a tenth to its rows, which leaves room for
+/// a graph within 1.2 times the size of the rows. That is `F32` from about 192 elements and `F16` from
+/// about 512, and never `I8`: codes would speed it up by a third, but add a sixth at 768 elements.
 pub fn codes_help(encoding: artery.core.Encoding, dim: u32) -> bool {
-    !(encoding is .Bit) && code_stride(dim, code_bits(dim)) * 3 <= artery.format.row_stride(encoding, dim)
+    !(encoding is .Bit) && code_stride(dim, code_bits(dim)) * 10 <= artery.format.row_stride(encoding, dim)
 }
 
 /// The step between levels of a code of `bits` bits, in standard deviations: the best for a normal
