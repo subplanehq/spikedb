@@ -21,7 +21,7 @@
 | `artery.kernel` | Distance loops over raw bytes; `scalar` is the reference | none |
 | `artery.vector` | Quantization, and scoring a query against stored rows | none |
 | `artery.graph` | HNSW / Vamana build and search | none |
-| `artery.text` | Tokenizer, BM25 index, Block-Max WAND | none |
+| `artery.text` | Tokenizer, BM25 index, block-max search | none |
 | `artery.filter` | `where` parser and evaluator | none |
 | `artery.fusion` | RRF and weighted fusion | none |
 | `artery.storage` | Log, manifest, segment files, mapping, locks, recovery | `std.sys.Fs` |

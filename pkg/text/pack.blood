@@ -1,0 +1,83 @@
+/// Bit packing for posting lists. A full block is 128 values in four interleaved lanes, so 128-bit
+/// SIMD (SSE, NEON, WebAssembly) unpacks four at once; a list's last, shorter part is one plain bit
+/// stream. Callers check that the bytes are there.
+namespace artery.text
+
+priv const BLOCK: u64 = 128
+
+/// Bits needed for `x`: 0 for 0.
+@inline
+fn bits_for(x: u32) -> u32 { 32 - x.leading_zeros() }
+
+/// Bytes a full block takes at `width` bits a value.
+@inline
+fn block_bytes(width: u32) -> u64 { width.to_u64() * 16 }
+
+/// Bytes `n` values take as a plain bit stream.
+@inline
+fn stream_bytes(n: u64, width: u32) -> u64 { (n * width.to_u64() + 7) / 8 }
+
+/// Appends `xs[..128]`, value `i` in lane `i % 4`.
+fn pack_block(xs: [u32], width: u32, mut out: std.bytes.Bytes) {
+    let words: [u32; 128] = [0; 128]
+    for i in 0..BLOCK {
+        let bit = (i / 4) * width.to_u64()
+        let at = bit / 32 * 4 + i % 4
+        let wide = xs[i].to_u64() << (bit % 32)
+        if width > 0 { words[at] |= wide.to_u32() }
+        if bit % 32 + width.to_u64() > 32 { words[at + 4] |= (wide >> 32).to_u32() }
+    }
+    for i in 0..width.to_u64() * 4 { out.push_u32_le(words[i]) }
+}
+
+/// Reads what `pack_block` wrote. `width` is at most 32.
+@overflow(wrap)
+fn unpack_block(src: [u8], width: u32, mut out: [u32; 128]) {
+    if width == 0 {
+        for i in 0..BLOCK { out[i] = 0 }
+        return
+    }
+    let mask = std.simd.u32x4.splat(0xffff_ffffu32 >> (32 - width))
+    let bit: u32 = 0
+    let at: u64 = 0
+    let word: simd<u32, 4> = std.simd.u32x4.load(src, 0)
+    for row in 0..32u64 {
+        let v: simd<u32, 4> = word >> std.simd.u32x4.splat(bit)
+        bit += width
+        if bit >= 32 {
+            bit -= 32
+            at += 16
+            if row < 31 { word = std.simd.u32x4.load(src, at) }
+            if bit > 0 { v = v | (word << std.simd.u32x4.splat(width - bit)) }
+        }
+        std.simd.u32x4.store_slice(v & mask, mut out, row * 4)
+    }
+}
+
+/// Appends `xs`, low bits first.
+fn pack_stream(xs: [u32], width: u32, mut out: std.bytes.Bytes) {
+    let held: u64 = 0
+    let bits: u32 = 0
+    for x in xs {
+        held |= x.to_u64() << bits
+        bits += width
+        while bits >= 8 {
+            out.push_byte((held & 0xff).to_u8())
+            held = held >> 8
+            bits -= 8
+        }
+    }
+    if bits > 0 { out.push_byte(held.to_u8()) }
+}
+
+/// Reads the `n` values `pack_stream` wrote into `out[..n]`. `width` is at most 32, and `src` runs
+/// at least 8 bytes past the stream.
+@overflow(wrap)
+fn unpack_stream(src: [u8], n: u64, width: u32, mut out: [u32; 128]) {
+    let mask = (1u64 << width) - 1
+    let bit: u64 = 0
+    for i in 0..n {
+        out[i] = ((std.bytes.load_u64_le(src, bit / 8) >> (bit % 8)) & mask).to_u32()
+        bit += width.to_u64()
+    }
+}
