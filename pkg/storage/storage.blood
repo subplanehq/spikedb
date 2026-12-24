@@ -30,11 +30,62 @@ pub linear struct Mapped {
     /// Rows deleted since the segment was written.
     pub deleted: Option<artery.core.DocBits>
     priv map: std.ReadMap
+    /// The mapped file, to read ahead in.
+    priv file: std.os.Fd
     /// Where each column is. `.None` if that could not be made out: [[Mapped.columns]] says why.
     priv layout: Option<Vec<ColumnPlace>>
 }
 
 pub fn Mapped.bytes(m: Mapped) -> [u8] { m.map.view_of() }
+
+/// Linux reads no more than this for one request, unless the disk is set up for more.
+priv const READ_AHEAD: u64 = 131_072
+
+/// Asks the system to start reading bytes `at..at + len` of the file, without waiting for them. A
+/// mapped page that is not in memory stops the reader until the disk has answered, so asking for
+/// many at once turns that many waits into about one. Only a hint: it cannot fail, and does nothing
+/// for bytes in memory, which takes a fraction of a microsecond.
+pub fn Mapped.read_ahead(m: Mapped, at: u64, len: u64) needs { std.sys.Fs } {
+    let size = m.map.len()
+    if at >= size || len == 0 { return }
+    let end = at + std.num.min(len, size - at)
+    let from = at
+    while from < end {
+        let some = std.num.min(end - from, READ_AHEAD)
+        // A file system that takes no hints is no worse off.
+        let _ = try std.sys.advise_file(m.file.borrow(), from, some, .WillNeed)
+        from += some
+    }
+}
+
+/// [[Mapped.read_ahead]] for the values of `docs` in column `field`. Text takes two rounds, since its
+/// offsets say where it is. Vector columns are not storage's to find.
+pub fn Mapped.read_values_ahead(m: Mapped, field: u32, docs: [u32]) needs { std.sys.Fs } {
+    let .Some(places) = m.layout else { return }
+    if field.to_u64() >= places.len() { return }
+    let p = places[field.to_u64()]
+    if p.valid.1 > p.valid.0 { for doc in docs { m.read_ahead(p.valid.0 + (doc / 64).to_u64() * 8, 8) } }
+    match p.kind {
+        .Vector { .. } => ()
+        .Bool => for doc in docs { m.read_ahead(p.data.0 + doc.to_u64(), 1) }
+        .I64 | .F64 => for doc in docs { m.read_ahead(p.data.0 + doc.to_u64() * 8, 8) }
+        .Str => {
+            for doc in docs {
+                let before = std.num.min(doc, 1)
+                m.read_ahead(p.data.0 + (doc - before).to_u64() * 4, 4 + before.to_u64() * 4)
+            }
+            let data = m.bytes()[p.data.0..p.data.1]
+            let ends = m.head.docs.to_u64() * 4
+            if data.len() < ends { return }
+            for doc in docs {
+                if doc >= m.head.docs { continue }
+                let from = if doc == 0 { 0 } else { std.bytes.load_u32_le(data, doc.to_u64() * 4 - 4) }
+                let to = std.bytes.load_u32_le(data, doc.to_u64() * 4)
+                if from < to { m.read_ahead(p.data.0 + ends + from.to_u64(), (to - from).to_u64()) }
+            }
+        }
+    }
+}
 
 /// The segment's scalar columns, read in place. Cheap enough to call for every search.
 pub fn Mapped.columns(m: Mapped) -> SegmentColumns fails { artery.core.Error } {
@@ -185,11 +236,14 @@ priv fn map_segments(dir: str, m: Manifest) -> Vec<Mapped> needs { std.sys.Fs } 
 }
 
 priv fn map_segment(dir: str, entry: Entry) -> Mapped needs { std.sys.Fs } fails { artery.core.Error } {
-    let map = map_file(segment_path(dir, entry.id))?
+    let path = segment_path(dir, entry.id)
+    let file = open_file(path, .Read)?
+    errdefer std.sys.Fs.close_quiet(move file)
+    let map = map_file(path)?
     errdefer { let _ = unmap(move map) }
     let head = check_segment(map.view_of(), entry)?
     let layout: Option<Vec<ColumnPlace>> = match (try find_columns(head, map.view_of())) { .Ok(places) => .Some(places.clone()), .Err(_) => .None }
-    Mapped { id: entry.id, head, deleted: entry.deleted.clone(), map, layout }
+    Mapped { id: entry.id, head, deleted: entry.deleted.clone(), map, file, layout }
 }
 
 priv fn check_segment(file: [u8], entry: Entry) -> artery.format.Segment fails { artery.core.Error } {
@@ -203,10 +257,11 @@ priv fn check_segment(file: [u8], entry: Entry) -> artery.format.Segment fails {
 /// The checksum in a segment's header. It covers the section table, and so every section's checksum.
 priv fn segment_checksum(file: [u8]) -> u64 { std.bytes.load_u64_le(file, 32) }
 
-priv fn unmap_all(move segments: Vec<Mapped>) -> bool {
+priv fn unmap_all(move segments: Vec<Mapped>) -> bool needs { std.sys.Fs } {
     let ok = true
     segments.drain_with { move m =>
-        let Mapped { map, .. } = move m
+        let Mapped { map, file, .. } = move m
+        std.sys.Fs.close_quiet(move file)
         if !unmap(move map) { ok = false }
     }
     ok
@@ -505,7 +560,8 @@ priv fn Table.keep_segment(mut t: Table, m: Manifest, move s: Mapped) needs { st
         t.segments.push_linear(move s)
         return
     }
-    let Mapped { id, map, .. } = move s
+    let Mapped { id, map, file, .. } = move s
+    std.sys.Fs.close_quiet(move file)
     let _ = unmap(move map)
     discard_file(segment_path(t.dir, id))
 }

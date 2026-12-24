@@ -334,3 +334,21 @@ test "the log is handed over one operation at a time, and again from the file" {
         assert log_of(mut t)? == [2]
     }
 }
+
+test "reading ahead is only a hint, whatever is asked for" {
+    provide { std.sys.Host } {
+        let root = std.r#test.TempDir.with_prefix("artery")?
+        defer std.r#test.TempDir.close_quiet(move root)
+        let t = artery.storage.Table.create(root.join("docs.artery"), schema(), .{})?
+        defer t.close()?
+        t.publish([segment(0, 200)?], [], [], 0)?
+        for m in t.segments() {
+            let size = m.bytes().len()
+            for at in [0u64, 1, size - 1, size, std.u64.MAX] {
+                for len in [0u64, 1, 4096, size, std.u64.MAX] { m.read_ahead(at, len) }
+            }
+            for field in 0..7u32 { m.read_values_ahead(field, [0u32, 7, 199, 200, std.u32.MAX]) }
+            assert same(m.columns()?, rows(0, 200))
+        }
+    }
+}
