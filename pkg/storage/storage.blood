@@ -122,25 +122,115 @@ pub linear struct Table {
     priv lock: Option<std.os.Fd>
 }
 
-/// Creates the directory with an empty manifest. Fails `Exists` if there is a table already.
+/// Creates an empty table. Fails `Exists` if there is one already.
 pub fn Table.create(dir: str, schema: artery.core.Schema, options: Options) -> Table needs { std.sys.Fs } fails { artery.core.Error } {
+    Table.create_with(dir, schema, .None, options)?
+}
+
+/// Creates a table whose first logged operation is `first`, which is on stable storage when this
+/// returns. A crash leaves the table with that operation or no table, and so does failing, unless it
+/// fails `Poisoned`: then there may be either.
+pub fn Table.create_with(dir: str, schema: artery.core.Schema, first: Option<Op>, options: Options) -> Table needs { std.sys.Fs } fails { artery.core.Error } {
     if options.read_only { fail .Invalid { what: "a new table cannot be read-only" } }
     check_schema(schema)?
     if exists(current_path(dir))? { fail .Exists { what: "table $dir" } }
     make_dirs(dir)?
-    {
-        let lock = take_lock(dir)?
-        defer std.sys.Fs.close_quiet(move lock)
-        if exists(current_path(dir))? { fail .Exists { what: "table $dir" } }
-        // Without `CURRENT` this is no table yet, only what an interrupted create or drop left.
+    let lock = take_lock(dir)?
+    match (try exists(current_path(dir))) {
+        .Ok(false) => ()
+        .Ok(true) => {
+            std.sys.Fs.close_quiet(move lock)
+            fail .Exists { what: "table $dir" }
+        }
+        .Err(e) => {
+            std.sys.Fs.close_quiet(move lock)
+            fail e.clone()
+        }
+    }
+    let staged = try stage_new(dir, schema, first, options, .Some(move lock))
+    match move staged {
+        .Err(e) => fail e
+        .Ok(t) => {
+            let created = try { replace_file(current_path(dir), "MANIFEST-1")? }
+            if created is .Err(e) {
+                // The new name may be there all the same, only not flushed.
+                let undone = try {
+                    if exists(current_path(dir))? {
+                        try { std.sys.Fs.remove(current_path(dir))? } catch { e => fail io_error(e, dir) }
+                        sync_dir(dir)?
+                    }
+                }
+                if undone is .Ok(_) { let _ = try std.sys.Fs.remove_tree(dir) }
+                let _ = release_all(move t)
+                if undone is .Err(_) { fail .Poisoned }
+                fail e.clone()
+            }
+            t
+        }
+    }
+}
+
+/// Everything of a new table but `CURRENT`, on stable storage. Until that is there this is no table,
+/// only what the next attempt to create one clears away.
+priv fn stage_new(dir: str, schema: artery.core.Schema, first: Option<Op>, options: Options, move lock: Option<std.os.Fd>) -> Table needs { std.sys.Fs } fails { artery.core.Error } {
+    let opened = try {
         sweep(dir, [], true)?
+        // One that stayed would speak of a log that is gone.
+        if exists(seal_path(dir, 1))? { fail .Io { path: seal_path(dir, 1), what: "cannot be removed" } }
         write_new(log_path(dir, 1), log_header(0, 0))?
         let m = Manifest { number: 1, log: 1, published: 0, next_segment: 0, schema: schema.clone(), segments: [] }
         write_new(manifest_path(dir, 1), encode_manifest(m))?
-        sync_dir(dir)?
-        replace_file(current_path(dir), "MANIFEST-1")?
+        open_file(log_path(dir, 1), .ReadWrite)?
     }
-    Table.open(dir, options)?
+    let log = match move opened {
+        .Ok(fd) => fd
+        .Err(e) => {
+            let _ = try std.sys.Fs.remove_tree(dir)
+            close_some(move lock)
+            fail e
+        }
+    }
+    let t = Table {
+        dir: dir.clone()
+        options
+        segments: Vec.new_linear()
+        manifest: 1
+        log_number: 1
+        published: 0
+        next_segment: 0
+        log
+        log_end: LOG_HEADER
+        next_seq: 1
+        durable: 0
+        poisoned: false
+        opened: .None
+        frame: std.bytes.Bytes.new()
+        lock
+        schema: schema.clone()
+    }
+    let filled = try {
+        if first is .Some(op) {
+            let _ = t.append(op)?
+            t.flush()?
+        }
+        // The names must be durable before `CURRENT` can lead to them.
+        sync_dir(dir)?
+    }
+    if filled is .Err(e) {
+        let _ = try std.sys.Fs.remove_tree(dir)
+        let _ = release_all(move t)
+        fail e.clone()
+    }
+    t
+}
+
+/// Closes everything without writing anything.
+priv fn release_all(move t: Table) -> bool needs { std.sys.Fs } {
+    let Table { segments, log, lock, .. } = move t
+    let unmapped = unmap_all(move segments)
+    std.sys.Fs.close_quiet(move log)
+    close_some(move lock)
+    unmapped
 }
 
 /// Opens the last published state. Operations logged after it are not applied here: `replay` hands
@@ -162,7 +252,7 @@ priv fn open_files(dir: str, options: Options, move lock: Option<std.os.Fd>) -> 
     let log = open_file(log_path(dir, m.log), if options.read_only { .Read } else { .ReadWrite })?
     errdefer std.sys.Fs.close_quiet(move log)
     let bytes = std.bytes.Bytes.new()
-    let scan = recover_log(log, m, log_path(dir, m.log), options.read_only, mut bytes)?
+    let scan = recover_log(log, m, log_path(dir, m.log), seal_path(dir, m.log), options.read_only, mut bytes)?
     bytes.truncate(scan.end)
     if !options.read_only { sweep(dir, live_files(m), m.number == 1)? }
     Table {
@@ -209,7 +299,7 @@ priv fn open_reader(dir: str, options: Options) -> Table needs { std.sys.Fs } fa
 
 /// Reads the log into `bytes` and finds its end. For a writer, an unfinished write is cut off for
 /// good and the rest is flushed: later frames will claim that what came before them is durable.
-priv fn recover_log(fd: std.os.Fd, m: Manifest, path: str, read_only: bool, mut bytes: std.bytes.Bytes) -> LogScan needs { std.sys.Fs } fails { artery.core.Error } {
+priv fn recover_log(fd: std.os.Fd, m: Manifest, path: str, seal: str, read_only: bool, mut bytes: std.bytes.Bytes) -> LogScan needs { std.sys.Fs } fails { artery.core.Error } {
     try {
         let size = std.sys.Fs.size(fd)?
         // Read by position, so a file cut short meanwhile gives fewer bytes and not an error.
@@ -220,12 +310,23 @@ priv fn recover_log(fd: std.os.Fd, m: Manifest, path: str, read_only: bool, mut 
     } catch { e => fail io_error(e, path) }
     let scan = scan_log(bytes)?
     if scan.base != m.published { fail corrupt("log starts after operation ${scan.base}, expected ${m.published}") }
+    let sealed = read_seal(seal)
+    if scan.last < sealed { fail .Corrupt { what: "log ends at operation ${scan.last}, but it was closed with $sealed", at: scan.end } }
     if !read_only {
         if scan.end != bytes.len() { truncate_file(fd, scan.end, path)? }
         // Even if nothing is left: a process that died may have cut the log without flushing that.
         sync_file(fd, path)?
+        note_durable(fd, scan.end, scan.last, path)
     }
     scan
+}
+
+/// Notes after the log's end, at `end`, that the operations up to `durable` have been flushed: then
+/// damage to the last of them cannot pass for a write that never finished. Not flushed itself, since
+/// it is true whenever it lands, and without it the log is no worse off. The next operation goes over
+/// it.
+priv fn note_durable(fd: std.os.Fd, end: u64, durable: u64, path: str) needs { std.sys.Fs } {
+    if end > LOG_HEADER { let _ = try write_file_at(fd, end, durable_note(durable), path) }
 }
 
 priv fn map_segments(dir: str, m: Manifest) -> Vec<Mapped> needs { std.sys.Fs } fails { artery.core.Error } {
@@ -252,6 +353,14 @@ priv fn check_segment(file: [u8], entry: Entry) -> artery.format.Segment fails {
         fail corrupt("segment ${entry.id} is not the file that was published")
     }
     head
+}
+
+/// Checks the checksums of everything the rows are made of. Indexes are left out: they can be made
+/// again from the rows. Reads all it checks.
+pub fn Mapped.verify_rows(m: Mapped) fails { artery.core.Error } {
+    for s in m.head.sections {
+        if s.kind is .ColumnData | .ColumnValid | .Vectors | .VectorSide { s.verify(m.bytes())? }
+    }
 }
 
 /// The checksum in a segment's header. It covers the section table, and so every section's checksum.
@@ -352,6 +461,7 @@ pub fn Table.append(mut t: Table, op: Op) -> u64 needs { std.sys.Fs } fails { ar
     }
     t.log_end += size
     t.next_seq = seq + 1
+    if commit { note_durable(t.log, t.log_end, seq, path) }
     seq
 }
 
@@ -379,6 +489,7 @@ pub fn Table.flush(mut t: Table) needs { std.sys.Fs } fails { artery.core.Error 
         fail .Poisoned
     }
     t.durable = t.next_seq - 1
+    note_durable(t.log, t.log_end, t.durable, log_path(t.dir, t.log_number))
 }
 
 /// Atomically adds `add` (whole segment files) and drops the segments in `drop`, replaces the
@@ -544,6 +655,7 @@ priv fn Table.adopt(mut t: Table, m: Manifest, move staged: Staged) needs { std.
     if move log is .Some(fd) {
         std.sys.Fs.close_quiet(std.mem.replace(mut t.log, move fd))
         discard_file(log_path(t.dir, t.log_number))
+        discard_file(seal_path(t.dir, t.log_number))
         t.log_number = m.log
         t.log_end = log_end
         t.durable = t.next_seq - 1
@@ -575,13 +687,32 @@ pub fn Table.verify(t: Table) needs { std.sys.Fs } fails { artery.core.Error } {
     while r.next()? is .Some(_) { }
 }
 
+/// Leaves a file beside the log that says how many operations it holds, all of them flushed, so that
+/// opening it notices if the end is missing. Like [[note_durable]] it need not be flushed itself: if
+/// it is lost or cut short, it says nothing.
+priv fn Table.seal(t: Table) needs { std.sys.Fs } {
+    if std.os.target() is .Wasm { return }
+    if t.poisoned || t.options.read_only || t.durable == t.published || t.durable + 1 != t.next_seq { return }
+    let path = seal_path(t.dir, t.log_number)
+    let _ = try {
+        let fd = open_file(path, .Truncate)?
+        defer std.sys.Fs.close_quiet(move fd)
+        write_file_at(fd, 0, durable_note(t.durable), path)?
+    }
+}
+
+/// What [[Table.seal]] left for a log, or 0.
+priv fn read_seal(path: str) -> u64 needs { std.sys.Fs } {
+    if std.os.target() is .Wasm { return 0 }
+    match (try read_file(path)) { .Ok(bytes) => read_note(bytes, 0), .Err(_) => 0 }
+}
+
 /// Flushes, unmaps, unlocks and closes. Everything is released even if this fails.
 pub fn Table.close(move t: Table) needs { std.sys.Fs } fails { artery.core.Error } {
     let flushed: Result<(), artery.core.Error> = if t.poisoned || t.options.read_only { .Ok(()) } else { try t.flush() }
-    let Table { dir, segments, log, lock, .. } = move t
-    let unmapped = unmap_all(move segments)
-    std.sys.Fs.close_quiet(move log)
-    close_some(move lock)
+    if flushed is .Ok(_) { t.seal() }
+    let dir = t.dir.clone()
+    let unmapped = release_all(move t)
     flushed?
     if !unmapped { fail .Io { path: dir, what: "unmap" } }
 }

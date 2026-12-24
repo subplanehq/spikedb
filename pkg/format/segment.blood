@@ -183,10 +183,13 @@ pub fn Segment.bytes(s: Segment, file: [u8], kind: SectionKind, field: u32) -> [
 
 /// Checks every section's checksum. Reads the whole file.
 pub fn Segment.verify(s: Segment, file: [u8]) fails { artery.core.Error } {
-    for section in s.sections {
-        if std.hash.xxh64(file[section.offset..section.offset + section.len], 0) != section.checksum {
-            fail .Corrupt { what: "${section.kind} section checksum", at: section.offset }
-        }
+    for section in s.sections { section.verify(file)? }
+}
+
+/// Checks one section's checksum. `file` is the one it was opened from.
+pub fn Section.verify(s: Section, file: [u8]) fails { artery.core.Error } {
+    if std.hash.xxh64(file[s.offset..s.offset + s.len], 0) != s.checksum {
+        fail .Corrupt { what: "${s.kind} section checksum", at: s.offset }
     }
 }
 
