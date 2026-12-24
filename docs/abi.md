@@ -61,6 +61,17 @@ int32_t artery_table_change_columns(uint64_t table, const uint8_t *options, size
 int32_t artery_table_count(uint64_t table, const uint8_t *where, size_t where_len, uint64_t *rows);
 int32_t artery_table_optimize(uint64_t table);
 int32_t artery_table_verify(uint64_t table);
+
+/* Versions. See below. */
+int32_t artery_table_version(uint64_t table, uint64_t *version);
+uint64_t artery_last_version(void);
+int32_t artery_table_versions(uint64_t table, uint64_t *result);      /* JSON */
+int32_t artery_table_open_version(uint64_t table, uint64_t version, uint64_t *old);
+int32_t artery_table_restore(uint64_t table, uint64_t version);
+int32_t artery_table_tag(uint64_t table, const uint8_t *options, size_t options_len);
+int32_t artery_table_clean(uint64_t table, uint64_t age, uint64_t *result);                 /* JSON */
+int32_t artery_table_optimize_only(uint64_t table);
+
 int32_t artery_table_create_index(uint64_t table, const uint8_t *options, size_t options_len);
 int32_t artery_table_search(uint64_t table, const uint8_t *query, size_t query_len,
                             uint64_t *result);                        /* Arrow */
@@ -152,6 +163,33 @@ number too large or a timestamp with a time of day that is to become a date, fai
 Stored rows are not written again: only a new column is, in a file of its own. The space of dropped columns
 comes back when they are a fifth of a segment and `optimize` runs.
 
+## Versions
+
+A new table has version 1, and each call that changes it makes the next: `add`, `delete`, `update`, `merge`,
+`change_columns`, `create_index`, `restore`, replacing the table, and `optimize` if it had something to do. Calls
+that find nothing to change make none. `artery_last_version` is the version this thread's last successful call on
+a table left it at, and so the one a write made.
+
+- `artery_table_versions` answers `{"versions": [[1, 1766590000000000]], "tags": {"before-import": 1}}`: every
+  version that can still be read, oldest first, with its time in microseconds since 1970, and the tags.
+- `artery_table_open_version` opens an old version as a table of its own, to be closed like any other. It
+  answers every question as the table did then, and calls that would change it fail `1`. It fails `4` if there is no
+  such version. Once open it stays readable, whatever happens to the table.
+- `artery_table_restore` makes the table what it was at a version, columns and indexes too, as a new version. It
+  copies no segments.
+- `artery_table_tag` takes `{"tag": "before-import", "version": 3}`. A name has letters, digits, `_`, `-` and `.`, and
+  one that is taken fails `5` unless `"move": true`. Without `version` the tag goes. Tags make no version.
+- `artery_table_clean` removes the versions older than `age` microseconds, and the files that only they use. The
+  newest stays, and so do those with a tag. It answers `{"versions": 5, "bytes": 1048576}`. The versions made
+  between two calls that publish, such as `optimize`, share a log, and go together once the last is that old.
+
+**Old versions take space.** Deleted, changed and rewritten rows stay on disk until the versions that have them
+are cleaned up. `artery_table_optimize` begins by removing those older than 7 days;
+`artery_table_optimize_only` does not. For no history at all, call `artery_table_clean` with an age of 0 before
+and after it.
+
+In the WebAssembly module only the newest version is kept, and its number can be asked. The rest fails `Unsupported`.
+
 ## Index options
 
 `{"column": "vector", "metric": "cosine", "encoding": "i8"}`. `column` may be left out when there is
@@ -204,11 +242,12 @@ damaged indexes; damaged rows have to come from a copy.
 
 A call that runs out of space fails `8` and changes nothing. To make room, delete rows:
 
-- Dropping a table needs no space. Deleting every row, or every row of a segment, needs about 16 KB and
-  frees theirs at once, if at least 1,024 rows go. Rows added since the last `artery_table_optimize` are
-  then written again, so it needs room for those that stay.
-- Other deletes need 8 bytes a row and free nothing until `artery_table_optimize`, which needs room for
-  the rows it writes again: at most those that are left.
+- Dropping a table needs no space.
+- `artery_table_clean` needs a few KB, and frees what only old versions use. Deletes free nothing without it.
+- Deleting every row, or every row of a segment, needs about 16 KB if at least 1,024 rows go. Rows added since
+  the last `artery_table_optimize` are then written again, so it needs room for those that stay.
+- Other deletes need 8 bytes a row, and then `artery_table_optimize`, which needs room for the rows it writes
+  again: at most those that are left.
 
 ## Query JSON
 

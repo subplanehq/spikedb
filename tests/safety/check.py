@@ -1,6 +1,7 @@
 """Whether what a session left behind is something its caller was promised."""
 
 import sys
+from datetime import timedelta
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parents[2] / "bindings/python"))
@@ -19,6 +20,8 @@ def after(state: State, step: list) -> State:
         return frozenset(range(*arguments))
     if what == "drop" or state is None:
         return None
+    if what == "restore":
+        return frozenset(range(*arguments))
     if what in ("add", "merge"):
         return state | frozenset(range(*arguments))
     if what == "delete":
@@ -82,6 +85,21 @@ def check_all_reads(table) -> None:
         table.search(f"word{i} common", query_type="fts").to_arrow()
 
 
+def check_versions(table) -> list[str]:
+    """Reads every version there is. All rows there ever were have the values that their ids say."""
+    old, bad = table._db.open_table("t"), []
+    versions = [v["version"] for v in table.list_versions()]
+    if versions != list(range(versions[0], table.version + 1)):
+        bad.append(f"has versions {versions}, and is at {table.version}")
+    for version in versions:
+        old.checkout(version)
+        old.verify()
+        ids = frozenset(map(int, old.to_arrow()["id"].to_pylist()))  # Node stores them as floats
+        bad += [f"version {version}: {b}" for b in answers(old, ids)]
+    old.checkout_latest()
+    return bad
+
+
 def near_enough(found, want) -> bool:
     """Whether the vectors agree to within what storing them in 8 bits an element loses."""
     pairs = zip(found["vector"].combine_chunks().values.to_pylist(), want["vector"].combine_chunks().values.to_pylist())
@@ -118,6 +136,9 @@ def check(root: Path, states: set[State], use: bool = True) -> list[str]:
             table.close()
             table = db.open_table("t")
             bad = [f"after going on: {b}" for b in answers(table, now)]
+            bad += check_versions(table)
+            table.optimize(cleanup_older_than=timedelta(0))
+            bad += [f"after cleaning up: {b}" for b in answers(table, now)]
             files = sorted(p.name.rstrip("0123456789") for p in (root / "t.artery").iterdir() if p.suffix not in (".art", ".end"))
             if [f.split("-")[0] for f in files] != ["CURRENT", "LOCK", "MANIFEST", "wal"]:
                 bad.append(f"files left over: {files}")

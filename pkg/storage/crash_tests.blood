@@ -425,8 +425,15 @@ priv fn cut_everywhere(durability: artery.storage.Durability, keep: bool, part: 
 
 test "a power loss at any write leaves exactly what was promised" (seed: u64) {
     provide { std.sim.SimDisk, std.sys.SimFs } {
-        let (edges, bad) = cut_everywhere(.Commit, seed % 16 < 8, seed % 8, 8)?
-        assert edges > 50 && (if bad.is_empty() { "" } else { bad[0].clone() }) == ""
+        let (edges, bad) = cut_everywhere(.Commit, seed % 16 < 8, seed % 8 * 2, 16)?
+        assert edges > 25 && (if bad.is_empty() { "" } else { bad[0].clone() }) == ""
+    }
+}
+
+test "a power loss at any other write leaves exactly what was promised" (seed: u64) {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let (edges, bad) = cut_everywhere(.Commit, seed % 16 < 8, seed % 8 * 2 + 1, 16)?
+        assert edges > 25 && (if bad.is_empty() { "" } else { bad[0].clone() }) == ""
     }
 }
 

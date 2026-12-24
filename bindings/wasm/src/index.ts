@@ -18,37 +18,58 @@ export interface ConnectOptions {
   storage?: MemoryStorage | BrowserStorage;
 }
 
-/** `arterydb.wasm`: where to fetch it, a response holding it, its bytes, or the compiled module. */
+/** A `.wasm` file: where to fetch it, a response holding it, its bytes, or the compiled module. */
 export type ModuleSource = string | URL | Response | Promise<Response> | BufferSource | WebAssembly.Module;
 
-let module: Promise<WebAssembly.Module> | undefined;
+/** A module that is compiled when first asked for, and asked for again if that failed. */
+class Loaded {
+  private module: Promise<WebAssembly.Module> | undefined;
+  constructor(private source: () => ModuleSource) {}
+  readonly get = async (): Promise<WebAssembly.Module> => {
+    this.module ??= compile(this.source());
+    try {
+      return await this.module;
+    } catch (error) {
+      this.module = undefined;
+      throw error;
+    }
+  };
+  from(source: ModuleSource): void {
+    this.source = () => source;
+    this.module = undefined;
+  }
+}
+
+const core = new Loaded(() => new URL("./arterydb.wasm", import.meta.url));
+const extras = new Loaded(() => new URL("./arterydb-extras.wasm", import.meta.url));
 const engines = new WeakMap<Store, Engine>();
 const shared = new MemoryStorage();
 
 /**
  * Loads the engine from somewhere other than beside this script. Call it before the first `connect`.
- * Edge runtimes, which compile modules when you deploy, pass the module they import.
+ * Edge runtimes, which compile modules when you deploy, pass the modules they import.
+ *
+ * `more` is `arterydb-extras.wasm`, which is only loaded when a call needs it. Without `more` it is
+ * looked for beside this script.
  */
-export async function init(source: ModuleSource): Promise<void> {
-  const loading = compile(source);
-  module = loading;
-  await loading;
+export async function init(source: ModuleSource, more?: ModuleSource): Promise<void> {
+  core.from(source);
+  if (more !== undefined) extras.from(more);
+  await core.get();
+}
+
+/** Loads both files of the engine now, so that no later call needs the network. */
+export async function preload(): Promise<void> {
+  await Promise.all([core.get(), extras.get()]);
 }
 
 /** Opens a directory of tables, creating it if it is missing. */
 export async function connect(uri: string | ConnectOptions, options?: Omit<ConnectOptions, "uri">): Promise<Connection> {
   const { uri: path, storage = shared } = typeof uri === "string" ? { uri, ...options } : uri;
-  module ??= compile(new URL("./arterydb.wasm", import.meta.url));
-  let compiled: WebAssembly.Module;
-  try {
-    compiled = await module;
-  } catch (error) {
-    module = undefined; // So that connecting again tries again.
-    throw error;
-  }
+  const compiled = await core.get();
   let engine = engines.get(storage);
   if (!engine?.running) {
-    engine = new Engine(compiled, storage);
+    engine = new Engine(compiled, storage, extras.get);
     engines.set(storage, engine);
   }
   return connectWith(engine, path);
@@ -64,7 +85,7 @@ async function compile(source: ModuleSource): Promise<WebAssembly.Module> {
   }
   if (source instanceof Promise || source instanceof Response) {
     const response = await source;
-    if (!response.ok) throw new Error(`Could not load arterydb.wasm: ${response.status} from ${response.url}`);
+    if (!response.ok) throw new Error(`Could not load the engine: ${response.status} from ${response.url}`);
     const streams = response.headers.get("content-type") === "application/wasm";
     return streams ? WebAssembly.compileStreaming(response) : WebAssembly.compile(await response.arrayBuffer());
   }

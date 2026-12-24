@@ -40,6 +40,8 @@ interface Exports {
   ): Num;
   artery_result_data(result: Handle, length: Num): Num;
   artery_result_free(result: Handle): Num;
+  /** Says whether the extras are there, and returns whether a call has missed them since the last time. */
+  artery_extras(there: Num): Num;
 }
 
 const noVersions = (): ArteryError => new ArteryError("Unsupported", "In a browser a table has only its newest version");
@@ -48,13 +50,21 @@ const noVersions = (): ArteryError => new ArteryError("Unsupported", "In a brows
 export class Engine implements Driver {
   private readonly fs: FileSystem;
   private readonly wasm: Exports;
+  private readonly env: WebAssembly.ModuleImports;
   private stopped: ArteryError | null = null;
+  /** The extras on their way, which later calls wait for so that calls keep their order. */
+  private coming: Promise<void> | null = null;
 
-  constructor(module: WebAssembly.Module, private readonly store: Store) {
+  /** `extras` loads the module's other file, which has what most pages never use. */
+  constructor(
+    module: WebAssembly.Module,
+    private readonly store: Store,
+    private readonly extras: () => Promise<WebAssembly.Module>,
+  ) {
     this.fs = new FileSystem(store);
     let memory: WebAssembly.Memory;
-    const env = imports(this.fs, () => memory);
-    this.wasm = new WebAssembly.Instance(module, { env }).exports as unknown as Exports;
+    this.env = imports(this.fs, () => memory);
+    this.wasm = new WebAssembly.Instance(module, { env: this.env }).exports as unknown as Exports;
     memory = this.wasm.memory;
     this.wasm.__wasm_call_ctors?.();
     const version = this.wasm.artery_abi_version();
@@ -68,7 +78,7 @@ export class Engine implements Driver {
 
   /**
    * Copies `inputs` into the module's memory and makes one call with their positions and that of
-   * eight bytes for its output, which this returns.
+   * eight bytes for its output, which this returns. Eight more after them are free for `run` to use.
    */
   private async call(
     inputs: (string | Uint8Array)[],
@@ -76,6 +86,7 @@ export class Engine implements Driver {
   ): Promise<bigint> {
     if (this.stopped) throw this.stopped;
     await this.store.prepare();
+    while (this.coming) await this.coming.catch(() => {});
     if (this.stopped) throw this.stopped;
     const bytes = inputs.map((input) => (typeof input === "string" ? new TextEncoder().encode(input) : input));
     const held: [at: number, size: number][] = [];
@@ -86,12 +97,19 @@ export class Engine implements Driver {
       return at;
     };
     try {
-      const out = reserve(8);
+      const out = reserve(16);
       const at = bytes.map((part) => (part.length === 0 ? 0 : reserve(part.length)));
       const memory = new Uint8Array(this.wasm.memory.buffer);
-      memory.fill(0, out, out + 8);
+      memory.fill(0, out, out + 16);
       bytes.forEach((part, i) => memory.set(part, at[i]));
-      const status = run(at, bytes.map((part) => part.length), out);
+      const lengths = bytes.map((part) => part.length);
+      let status = run(at, lengths, out);
+      // A call that misses the extras has done nothing yet, so it can be made again.
+      if (status !== 0 && this.wasm.artery_extras(0)) {
+        this.coming = this.addExtras().finally(() => (this.coming = null));
+        await this.coming;
+        status = run(at, lengths, out);
+      }
       if (status !== 0) throw errorOf(status, this.lastError(reserve));
       return new DataView(this.wasm.memory.buffer).getBigUint64(out, true);
     } catch (error) {
@@ -103,6 +121,22 @@ export class Engine implements Driver {
     } finally {
       if (this.running) for (const [at, size] of held) this.wasm.blood_free(at, size);
     }
+  }
+
+  private async addExtras(): Promise<void> {
+    try {
+      const module = await this.extras();
+      if (!WebAssembly.Module.imports(module).some((wanted) => wanted.module === "core")) throw new Error("this is another file");
+      await WebAssembly.instantiate(module, { env: this.env, core: this.wasm as unknown as WebAssembly.ModuleImports });
+    } catch (error) {
+      // Not being there and being of another version than the core both end here.
+      throw new ArteryError(
+        "Io",
+        `This call needs arterydb-extras.wasm, which could not be loaded (${String(error)}). ` +
+          "It belongs beside arterydb.wasm, from the same version; pass it to init() if it is elsewhere",
+      );
+    }
+    this.wasm.artery_extras(1);
   }
 
   private lastError(reserve: (size: number) => number): string {
@@ -129,6 +163,21 @@ export class Engine implements Driver {
       return this.wasm.artery_result_free(result);
     });
     return copy;
+  }
+
+  /** Makes a call that changes `table`, and answers the version that it made as well. */
+  private async change<T>(
+    table: bigint,
+    make: (then: (status: number, out: number) => number) => Promise<T>,
+  ): Promise<{ answer: T; version: number }> {
+    let version = 0;
+    // Before any other call, which could change the table again.
+    const answer = await make((status, out) => {
+      if (status !== 0 || (status = this.wasm.artery_table_version(table, out + 8)) !== 0) return status;
+      version = Number(new DataView(this.wasm.memory.buffer).getBigUint64(out + 8, true));
+      return 0;
+    });
+    return { answer, version };
   }
 
   resolve(uri: string): string {
@@ -168,26 +217,30 @@ export class Engine implements Driver {
     return this.bytes([], (_at, _n, out) => this.wasm.artery_table_schema(table, out));
   }
   async add(table: bigint, arrow: Uint8Array): Promise<number> {
-    await this.call([arrow], ([p], [n]) => this.wasm.artery_table_add(table, p!, n!));
-    return this.version(table);
+    return (await this.change(table, (then) =>
+      this.call([arrow], ([p], [n], out) => then(this.wasm.artery_table_add(table, p!, n!), out)))).version;
   }
   async delete(table: bigint, where: string): Promise<{ deleted: number; version: number }> {
-    const deleted = Number(await this.call([where], ([p], [n], out) => this.wasm.artery_table_delete(table, p!, n!, out)));
-    return { deleted, version: await this.version(table) };
+    const { answer, version } = await this.change(table, (then) =>
+      this.call([where], ([p], [n], out) => then(this.wasm.artery_table_delete(table, p!, n!, out), out)));
+    return { deleted: Number(answer), version };
   }
   async update(table: bigint, options: string, arrow: Uint8Array): Promise<Changes> {
-    const json = await this.bytes([options, arrow], (at, n, out) =>
-      this.wasm.artery_table_update(table, at[0]!, n[0]!, at[1]!, n[1]!, out));
-    return { ...JSON.parse(new TextDecoder().decode(json)), version: await this.version(table) };
+    const { answer, version } = await this.change(table, (then) =>
+      this.bytes([options, arrow], (at, n, out) =>
+        then(this.wasm.artery_table_update(table, at[0]!, n[0]!, at[1]!, n[1]!, out), out)));
+    return { ...JSON.parse(new TextDecoder().decode(answer)), version };
   }
   async merge(table: bigint, options: string, arrow: Uint8Array): Promise<Changes> {
-    const json = await this.bytes([options, arrow], (at, n, out) =>
-      this.wasm.artery_table_merge(table, at[0]!, n[0]!, at[1]!, n[1]!, out));
-    return { ...JSON.parse(new TextDecoder().decode(json)), version: await this.version(table) };
+    const { answer, version } = await this.change(table, (then) =>
+      this.bytes([options, arrow], (at, n, out) =>
+        then(this.wasm.artery_table_merge(table, at[0]!, n[0]!, at[1]!, n[1]!, out), out)));
+    return { ...JSON.parse(new TextDecoder().decode(answer)), version };
   }
   async changeColumns(table: bigint, options: string, arrow: Uint8Array): Promise<number> {
-    await this.call([options, arrow], (at, n) => this.wasm.artery_table_change_columns(table, at[0]!, n[0]!, at[1]!, n[1]!));
-    return this.version(table);
+    return (await this.change(table, (then) =>
+      this.call([options, arrow], (at, n, out) =>
+        then(this.wasm.artery_table_change_columns(table, at[0]!, n[0]!, at[1]!, n[1]!), out)))).version;
   }
   async count(table: bigint, where: string): Promise<number> {
     return Number(await this.call([where], ([p], [n], out) => this.wasm.artery_table_count(table, p!, n!, out)));

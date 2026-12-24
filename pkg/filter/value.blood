@@ -261,21 +261,27 @@ priv fn call(f: Func, move args: Vec<Value>, holds: Kind, at: u64) -> Value fail
         _ => {}
     }
     if fixed {
-        let of = if args.is_empty() { holds } else { args[0].holds }
-        let blocks: Vec<Block> = []
-        for arg in args { if arg.node is .Const(c) { blocks.push(block_of(c)) } }
-        let out = try apply(f, of, holds, blocks, 1, mut Patterns {})
-        match move out {
-            .Ok(block) => {
-                let v = constant(literal_in(block, holds), at)
-                v.holds = holds
-                return v
-            }
-            .Err(.Invalid { what }) => fail bad(what, at)
-            .Err(e) => fail e
-        }
+        artery.core.need_extras()?
+        return result_of(f, args, holds, at)?
     }
     Value { node: .Call { f, args: move args }, holds, nullable, at, depth, meaning: .None }
+}
+
+/// What `f` gives for constants.
+@inline(never) priv fn result_of(f: Func, args: [Value], holds: Kind, at: u64) -> Value fails { artery.core.Error } {
+    let of = if args.is_empty() { holds } else { args[0].holds }
+    let blocks: Vec<Block> = []
+    for arg in args { if arg.node is .Const(c) { blocks.push(block_of(c)) } }
+    let out = try apply(f, of, holds, blocks, 1, mut Patterns {})
+    match move out {
+        .Ok(block) => {
+            let v = constant(literal_in(block, holds), at)
+            v.holds = holds
+            v
+        }
+        .Err(.Invalid { what }) => fail bad(what, at)
+        .Err(e) => fail e
+    }
 }
 
 priv fn literal_in(b: Block, holds: Kind) -> Option<Literal> {
@@ -316,6 +322,11 @@ priv fn widen(move v: Value, kind: Kind) -> Value fails { artery.core.Error } {
     if v.holds is .Null {
         v.holds = kind
         return v
+    }
+    if is_float(kind) && v.node is .Const(.Some(value)) && to_kind(value, kind) is .Some(.F64(x)) {
+        let out = constant(.Some(.F64(x)), at)
+        out.holds = kind
+        return out
     }
     if v.holds is .I64 | .F32 | .F64 && is_float(kind) { return call(.ToFloat, [move v], kind, at)? }
     let wanted = match kind { .Bool => "a condition", .I64 => "a whole number", .F32 | .F64 => "a number", .Str => "text", _ => "another type" }
@@ -630,4 +641,17 @@ priv fn to_expr(v: Value) -> Expr {
         }
     }
     .Test(Box.new(v.clone()))
+}
+
+/// Whether any of it has to be worked out row by row.
+priv fn has_test(expr: Expr) -> bool {
+    match expr {
+        .Test(_) => true
+        .Not(inner) => has_test(inner.view())
+        .And(parts) | .Or(parts) => {
+            for part in parts { if has_test(part) { return true } }
+            false
+        }
+        _ => false
+    }
 }

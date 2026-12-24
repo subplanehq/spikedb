@@ -1,0 +1,196 @@
+/** The engine's second file: that calls fetch it when they need it, and what happens when it is not there. */
+import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
+import { test } from "node:test";
+import * as arterydb from "arterydb-wasm";
+import { suite } from "../../node/test/suite.ts";
+
+const file = (name: string) => readFile(new URL(`../dist/${name}`, import.meta.url));
+const core = await WebAssembly.compile(await file("arterydb.wasm"));
+const extras = await WebAssembly.compile(await file("arterydb-extras.wasm"));
+await arterydb.init(core, extras);
+
+/** The extras, but asking the core for its memory under another version's name. */
+const renamed = await file("arterydb-extras.wasm");
+const version = WebAssembly.Module.imports(extras).find(({ kind }) => kind === "memory")!.name;
+renamed.write("0".repeat(version.length), renamed.indexOf(version));
+
+// Every storage has an engine of its own, so each of these tests starts without the extras.
+const storages = new Map<string, arterydb.MemoryStorage>();
+suite(arterydb as never, (name) => {
+  if (!storages.has(name)) storages.set(name, new arterydb.MemoryStorage());
+  return arterydb.connect(name, { storage: storages.get(name)! }) as never;
+});
+
+const DOCS = [
+  { id: 1, text: "memory mapped graph", vector: [1, 0], tag: "systems" },
+  { id: 2, text: "crash recovery memory", vector: [0, 1], tag: "storage" },
+  { id: 3, text: "other words", vector: [1, 1], tag: "systems" },
+];
+const HARD = [{ id: 1, tags: ["a", "b"], at: new Date(5000) }, { id: 2, tags: [], at: new Date(6000) }];
+
+/** A copy of a database with three tables, which no engine has opened. */
+async function copy(): Promise<arterydb.MemoryStorage> {
+  const to = new arterydb.MemoryStorage();
+  for (const [path, bytes] of made.entries()) to.write(path, bytes);
+  return to;
+}
+const made = new arterydb.MemoryStorage();
+{
+  const db = await arterydb.connect("db", { storage: made });
+  await (await db.createTable("docs", DOCS)).close();
+  await (await db.createTable("hard", HARD)).close();
+  const indexed = await db.createTable("indexed", DOCS);
+  await indexed.optimize();
+  await indexed.close();
+}
+
+type Step = (db: arterydb.Connection) => Promise<unknown>;
+const rows = async (table: arterydb.Table) => JSON.stringify(await table.query().toArray(), (_, v) => (typeof v === "bigint" ? `${v}n` : v));
+const on = (name: string, step: (table: arterydb.Table) => Promise<unknown>): Step => async (db) => step(await db.openTable(name));
+
+/** Calls that need only the core. */
+const PLAIN: Record<string, Step> = {
+  "a new table": async (db) => rows(await db.createTable("more", DOCS)),
+  "adding rows": on("docs", async (t) => { await t.add([DOCS[0]!]); return rows(t); }),
+  "deleting rows": on("docs", async (t) => { await t.delete("id = 2"); return rows(t); }),
+  "adding and deleting until the log is written anew": on("indexed", async (t) => {
+    const many = Array.from({ length: 6000 }, (_, i) => ({ ...DOCS[i % 3]!, id: i }));
+    for (let round = 0; round < 3; round++) {
+      await t.add(many);
+      await t.delete("id >= 4");
+    }
+    return rows(t);
+  }),
+  "deleting indexed rows": on("indexed", async (t) => { await t.delete("tag = 'systems'"); return rows(t); }),
+  "counting": on("indexed", (t) => t.countRows("tag = 'systems' AND id > 1")),
+  "filters without functions": on("indexed", async (t) => {
+    const wheres = [
+      "id = 2", "id != 2.5", "id > -1 AND NOT id >= 3", "tag LIKE 'sys%'", "tag IS NOT NULL", "text NOT LIKE '%memory%' OR id BETWEEN 1 AND 2",
+      "id NOT IN (1, 5)", "(tag = 'systems' OR tag = 'x') AND `id` < 1e3", "true",
+    ];
+    return Promise.all(wheres.map((where) => t.countRows(where)));
+  }),
+  "vector search": on("indexed", async (t) => (await t.search([1, 0]).where("tag IN ('systems')").select(["id"]).toArray()).map((r) => r.id)),
+  "text search": on("indexed", async (t) => (await t.search("memories").select(["id"]).toArray()).map((r) => r.id).sort()),
+  "hybrid search": on("indexed", async (t) => (await t.query().nearestTo([1, 0]).fullTextSearch("memory").select(["id"]).toArray()).map((r) => r.id)),
+  "verifying": on("indexed", (t) => t.verify()),
+  "dropping": async (db) => { await db.dropTable("docs"); return db.tableNames(); },
+};
+/** Calls that need the extras. */
+const RARE: Record<string, Step> = {
+  "adding a column": on("indexed", async (t) => { await t.addColumns([{ name: "twice", valueSql: "id * 2" }]); return rows(t); }),
+  "renaming a column": on("docs", async (t) => { await t.alterColumns([{ path: "tag", rename: "label" }]); return rows(t); }),
+  "dropping a column": on("indexed", async (t) => { await t.dropColumns(["tag"]); return rows(t); }),
+  "updating by an expression": on("docs", async (t) => { await t.update({ valuesSql: { id: "id + 1" } }); return rows(t); }),
+  "arithmetic in a filter": on("indexed", (t) => t.countRows("id % 2 = 1")),
+  "a function in a filter": on("indexed", (t) => t.countRows("NOT upper(tag) = 'SYSTEMS'")),
+  "a cast in a filter": on("docs", (t) => t.countRows("id::string IN ('2', '3')")),
+  "ILIKE": on("docs", (t) => t.countRows("tag ILIKE 'SYS%'")),
+  "comparing columns": on("docs", (t) => t.countRows("tag = text OR id = 1")),
+  "IS TRUE": on("docs", (t) => t.countRows("(id > 1) IS NOT TRUE")),
+  "IS DISTINCT FROM": on("docs", (t) => t.countRows("tag IS DISTINCT FROM 'systems'")),
+  "constants": on("docs", (t) => t.countRows("1 = 1 AND id = 2")),
+  "a date in a filter": on("hard", (t) => t.countRows("at > timestamp '1970-01-01 00:00:05'")),
+  "a list in a filter": on("hard", (t) => t.countRows("array_has(tags, 'a')")),
+  "deleting by an expression": on("indexed", async (t) => { await t.delete("id + 1 = 3"); return rows(t); }),
+  "optimizing": on("docs", async (t) => { await t.optimize(); return rows(t); }),
+  "optimizing again": on("indexed", async (t) => { await t.add(DOCS); await t.optimize(); return rows(t); }),
+  "an index": on("docs", async (t) => { await t.createIndex("vector", { config: arterydb.Index.graph() }); return rows(t); }),
+  "updating": on("indexed", async (t) => [await t.update({ values: { tag: "new" }, where: "id = 2" }), await rows(t)]),
+  "merging": on("docs", async (t) => [
+    await t.mergeInsert("id").whenMatchedUpdateAll().whenNotMatchedInsertAll().execute([{ ...DOCS[0]!, tag: "x" }, { ...DOCS[1]!, id: 9 }]), await rows(t),
+  ]),
+  "computed columns": on("indexed", (t) => t.query().select({ twice: "id * 2" }).toArray()),
+  "replacing a table": async (db) => rows(await db.createTable("docs", [DOCS[2]!], { mode: "overwrite" })),
+  "a table with lists": async (db) => rows(await db.createTable("lists", HARD)),
+  "opening a table with lists": on("hard", rows),
+  "adding dates": async (db) => rows(await db.createTable("dates", [{ at: new Date(7) }])),
+};
+
+const started = async () => arterydb.connect("db", { storage: await copy() });
+const ready = async () => {
+  const db = await started();
+  await (await db.openTable("docs")).query().select({ x: "id + 1" }).toArray();
+  return db;
+};
+
+for (const [name, step] of Object.entries({ ...PLAIN, ...RARE })) {
+  test(`${name}: the same whether the extras are there or not`, async () => {
+    assert.deepEqual(await step(await started()), await step(await ready()));
+  });
+}
+
+test("without the extras, what needs them says so and changes nothing, and the rest works", async () => {
+  const bad: [arterydb.ModuleSource, RegExp][] = [
+    [new URL("file:///nowhere/arterydb-extras.wasm"), /arterydb-extras\.wasm.*nowhere/],
+    [new Uint8Array([1, 2, 3]), /arterydb-extras\.wasm.*CompileError/],
+    [core, /arterydb-extras\.wasm.*another file/],
+    [renamed, /arterydb-extras\.wasm.*LinkError/], // As if from another version.
+  ];
+  try {
+    for (const [source, why] of bad) {
+      await arterydb.init(core, source);
+      for (const step of Object.values(PLAIN)) assert.deepEqual(await step(await started()), await step(await started()));
+      for (const [name, step] of Object.entries(RARE)) {
+        const storage = await copy();
+        const before = storage.entries();
+        const db = await arterydb.connect("db", { storage });
+        // "optimizing again" adds rows first, which works without the extras.
+        await assert.rejects(step(db), (error: arterydb.ArteryError) => error.kind === "Io" && why.test(error.message), name);
+        if (name !== "optimizing again") assert.deepEqual(storage.entries(), before, name);
+        assert.deepEqual(await db.tableNames(), ["docs", "hard", "indexed"], name);
+      }
+    }
+    // Once they can be loaded, the same engine goes on with them.
+    const db = await started();
+    const table = await db.openTable("docs");
+    await assert.rejects(table.optimize(), { kind: "Io" });
+    await arterydb.init(core, extras);
+    await table.optimize();
+    assert.equal(await table.countRows(), 3);
+  } finally {
+    await arterydb.init(core, extras);
+  }
+});
+
+test("calls keep their order while the extras are on their way", async () => {
+  let arrive!: () => void;
+  const arrived = new Promise<void>((resolve) => (arrive = resolve));
+  const slow = arrived.then(async () => new Response(await file("arterydb-extras.wasm")));
+  await arterydb.init(core, slow);
+  try {
+    const table = await (await started()).openTable("docs");
+    const calls = [
+      table.countRows(),
+      table.update({ values: { tag: "new" } }),
+      table.countRows("tag = 'new'"),
+      table.add(DOCS),
+      table.update({ values: { tag: "newer" }, where: "id = 1" }),
+      table.countRows("tag = 'newer'"),
+      table.delete("id > 0"),
+      table.countRows(),
+    ];
+    let done = 0;
+    for (const call of calls) void call.then(() => done++);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.equal(done, 1, "only the first did not need them");
+    arrive();
+    const answers = await Promise.all(calls);
+    assert.deepEqual([0, 1, 2, 4, 5, 7].map((i) => answers[i]), [3, { version: 2, rowsUpdated: 3 }, 3, { version: 4, rowsUpdated: 2 }, 2, 0]);
+  } finally {
+    await arterydb.init(core, extras);
+  }
+});
+
+test("preload gets both files", async () => {
+  let asked = 0;
+  const source = Promise.resolve().then(async () => (asked++, new Response(await file("arterydb-extras.wasm"))));
+  await arterydb.init(core, source);
+  await arterydb.preload();
+  assert.equal(asked, 1);
+  assert.equal((await RARE["computed columns"]!(await started()) as unknown[]).length, 3);
+  await arterydb.init(core, new URL("file:///nowhere"));
+  await assert.rejects(arterydb.preload(), /nowhere/);
+  await arterydb.init(core, extras);
+});

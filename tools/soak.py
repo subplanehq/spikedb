@@ -19,6 +19,7 @@ answer stops the workload and ends its file with a `failed` line.
 
 import argparse
 import dataclasses
+import datetime
 import gc
 import json
 import os
@@ -40,6 +41,8 @@ SAMPLE_SECONDS = 10
 WORDS = 3000
 TAGS = 20
 RECALL_QUERIES = 40
+# How long old versions stay. By default it is 7 days, and disk use would grow until then.
+KEEP = datetime.timedelta(seconds=30)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -202,7 +205,7 @@ def help_out(root: str, inbox) -> None:
                 inbox.send(table.delete(value))
                 continue
             elif kind == "optimize":
-                table.optimize()
+                table.optimize(cleanup_older_than=KEEP)
             elif kind == "reopen":
                 table.close()
                 table = arterydb.connect(root).open_table("t")
@@ -359,7 +362,9 @@ class Soak:
                 if self.helpers:
                     self.helpers.optimize()
                 else:
-                    self.timed("optimize", self.table.optimize)
+                    self.timed("optimize", lambda: self.table.optimize(cleanup_older_than=KEEP))
+            elif not w.optimize_every and self.steps % 500 == 0:
+                self.timed("clean", lambda: self.table.cleanup_old_versions(KEEP))
             if self.helpers and (took := self.helpers.optimized()):
                 self.times.setdefault("optimize", []).append(took)
             if w.index_every and self.steps % w.index_every == 0:

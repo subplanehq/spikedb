@@ -197,6 +197,7 @@ priv fn library_dir() -> str needs { Shim } {
 
 priv fn perform(call: Call) -> u64 needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, Shim } fails { artery.core.Error, BadHandle } {
     let h = call.handle
+    if call.op is .ReplaceTable | .Update | .Merge | .Optimize | .OptimizeOnly | .CreateIndex | .Columns { artery.core.need_extras()? }
     match call.op {
         .Connect => {
             let opened = artery.engine.connect(text(call.a, "path")?)?.with_data(library_dir())
@@ -237,7 +238,7 @@ priv fn perform(call: Call) -> u64 needs { std.sys.Fs, std.sys.Clock, std.tasks.
         .OptimizeOnly => with_table(h, .Build, .OptimizeOnly)?
         .Version => with_table(h, .Read, .Version)?
         // In a browser no old versions are kept, and the module stays small without them.
-        _ if ONE_THREAD => fail .Unsupported { what: "old versions of a table in WebAssembly" }
+        .Versions | .OpenVersion | .Restore | .Tag | .Clean if ONE_THREAD => fail .Unsupported { what: "old versions of a table in WebAssembly" }
         .Versions => with_table(h, .Read, .Versions)?
         .OpenVersion => {
             let (db, name) = with_table_name(h)?
@@ -320,7 +321,7 @@ priv enum TableCall {
 /// What `artery_table_change_columns` is asked for.
 priv enum ColumnsCall { Add(Vec<artery.core.Expression>), AddNulls(Vec<artery.core.Field>), Drop(Vec<str>), Alter(Vec<artery.engine.ColumnChange>) }
 
-priv fn read_columns(options: [u8], arrow: [u8]) -> ColumnsCall fails { artery.core.Error } {
+@inline(never) priv fn read_columns(options: [u8], arrow: [u8]) -> ColumnsCall fails { artery.core.Error } {
     let given = if arrow.len() == 0 { artery.core.Schema { fields: [] } } else { read_arrow(arrow)?.schema.clone() }
     if options.len() > 0 { return read_column_options(options, given)? }
     if given.fields.is_empty() { fail .Invalid { what: "there are no columns to add" } }
@@ -331,6 +332,15 @@ priv fn read_update(options: [u8], arrow: [u8]) -> TableCall fails { artery.core
     let (filter, sets) = read_update_options(options)?
     let values = if arrow.len() == 0 { artery.core.Batch { schema: artery.core.Schema { fields: [] }, rows: 0, columns: [] } } else { read_arrow(arrow)? }
     .Update { filter, values, sets }
+}
+
+@inline(never) priv fn change_columns(mut t: artery.engine.Table, change: ColumnsCall) needs { std.sys.Fs, std.tasks.Tasks } fails { artery.core.Error } {
+    match change {
+        .Add(sets) => t.add_columns(sets)?
+        .AddNulls(fields) => t.add_null_columns(fields)?
+        .Drop(names) => t.drop_columns(names)?
+        .Alter(changes) => t.alter_columns(changes)?
+    }
 }
 
 /// Answers a number of rows, or the handle of a result. Whatever reads catches up with other writers
@@ -352,12 +362,7 @@ priv fn run_on(mut t: artery.engine.Table, move call: TableCall) -> u64 needs { 
             new_result(bytes_of("{\"updated\":${done.updated},\"inserted\":${done.inserted},\"deleted\":${done.deleted}}"))?
         }
         .Columns(change) => {
-            match change {
-                .Add(sets) => t.add_columns(sets)?
-                .AddNulls(fields) => t.add_null_columns(fields)?
-                .Drop(names) => t.drop_columns(names)?
-                .Alter(changes) => t.alter_columns(changes)?
-            }
+            change_columns(mut t, change)?
             0
         }
         .Version => {
