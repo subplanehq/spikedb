@@ -95,12 +95,12 @@ priv fn close_quiet(move t: Table) needs { std.sys.Fs } {
 
 priv fn Table.load(move store: artery.storage.Table) -> Table needs { std.sys.Fs } fails { artery.core.Error } {
     errdefer close_store(move store)
-    let ops = store.replay()?
     let schema = indexed_schema(store)?
     let logged = new_logged(schema)?
     let live = live_rows(store)
     let present = present_rows(store, schema)?
-    for op in ops {
+    let log = store.read_log()?
+    while log.next()? is .Some(op) {
         match op {
             .Insert(rows) => {
                 check_room(logged.rows, rows)?
