@@ -334,6 +334,11 @@ priv fn check_typed(mut t: Table) needs { std.sys.Fs, std.tasks.Tasks } fails { 
     for f in want.schema.fields {
         if f.nullable { assert t.count_rows(.Some("${f.name} IS NULL"))? == (if f.name == "nothing" { 59 } else { 12 }) }
     }
+    // Tags are a letter and a null. One of the rows with "d" is deleted and one is null.
+    for (text, n) in [
+        ("array_has(tags, 'b')", 3u64), ("array_has(tags, 'z')", 1), ("array_has(tags, 'bb')", 0), ("not array_has(tags, 'b')", 44)
+        ("array_has_any(tags, ['b', 'd'])", 4), ("array_has_all(tags, ['b', null])", 3), ("array_has_all(tags, ['b', 'd'])", 0)
+    ] { assert t.count_rows(.Some(text.clone()))? == n }
     assert t.count_rows(.Some("who.age >= 50"))? == 8 && t.count_rows(.Some("small = 7 AND half = 1.75"))? == 1
 
     // A struct comes whole, however its parts were asked for, and a part by itself under its path.
@@ -369,6 +374,7 @@ test "saved tables of every type still pass" {
             defer t.close()?
             check_typed(mut t)?
             t.create_index(.None, .None, .None, .None)?
+            assert t.store.segments()[0].has(.ListIndex, 14)
             check_typed(mut t)?
         }
         assert seen >= 1

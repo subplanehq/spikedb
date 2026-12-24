@@ -51,7 +51,7 @@ This writes a `<name>.artery` beside each `<name>.lance`, keeps the metric of ea
 - `update(values_sql={"n": "1 / 0"})` is an error even if no row matches; LanceDB only fails when it computes a row.
 - `alter_columns` cannot change the precision of a decimal, the items of a list, or a time to or from a named time zone other than UTC. `add_columns` takes no Python functions, and refuses names that searches use, such as `_distance`.
 - There are no embedding functions: pass vectors, not strings, to a vector or hybrid search.
-- Every column but bytes, lists and structs is indexed, so `create_scalar_index` only indexes the newest rows, and `list_indices` lists every such column.
+- Every column but bytes, decimals and structs is indexed. In lists of texts, whole numbers, dates or times that is for `array_has`, `array_has_any` and `array_has_all`; other lists are read for every filter. So `create_scalar_index` only indexes the newest rows, and `list_indices` lists every such column. A table made by a version without the index for lists gets it from `create_index()`.
 - Text search works before `create_fts_index`, in every string column. After it, only the columns you called it for are searched unless `fts_columns` names another.
 - `create_fts_index` has all 18 of LanceDB's languages, and its tokenizers `simple`, `whitespace`, `raw`, `ngram`, `code`, `icu` and `icu/split`. Asking for another, such as `jieba/default`, warns. There are no custom stop words. It takes several columns at once, and calling it again replaces the settings without `replace=True`.
 - In English, accents are removed before stemming, so "resume" also finds "résumé", which it does not in LanceDB.
