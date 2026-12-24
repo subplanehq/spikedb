@@ -644,6 +644,27 @@ pub fn Table.end(mut t: Table) needs { std.sys.Fs } {
     t.held = false
 }
 
+/// Tells whoever else has a shared table open that segments are being built from the state `t` shows,
+/// which publishing another would make useless. Until [[Table.end_build]], or until this process ends.
+/// It is a lock on the log, which every published state has a new one of. Only advice, so nothing fails
+/// where it cannot be had.
+pub fn Table.begin_build(t: Table) needs { std.sys.Fs } {
+    if t.options.can_share() { let _ = try std.sys.Fs.lock(t.log, .Shared) }
+}
+
+pub fn Table.end_build(t: Table) needs { std.sys.Fs } {
+    if t.options.can_share() { let _ = try std.sys.Fs.lock(t.log, .Unlock) }
+}
+
+/// Whether someone else is between [[Table.begin_build]] and [[Table.end_build]].
+pub fn Table.is_building(t: Table) -> bool needs { std.sys.Fs } {
+    if !t.options.can_share() { return false }
+    match (try std.sys.Fs.lock(t.log, .ExclusiveNonBlocking)) {
+        .Ok(_) => { t.end_build(); false }
+        .Err(e) => e.kind is .WouldBlock
+    }
+}
+
 /// [[Table.refresh]] for whoever holds the lock, which also repairs what a writer that died left.
 priv fn Table.catch_up(mut t: Table) -> Change needs { std.sys.Fs } fails { artery.core.Error } {
     let change = t.refresh()?
