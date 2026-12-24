@@ -97,7 +97,7 @@ pub fn Value.renumbered(v: Value, to: [u32]) -> Value {
 pub fn Value.cast(move v: Value, to: artery.core.Field) -> Value fails { artery.core.Error } {
     if to.meaning is .Some(m) {
         if sort_of(m) is .Some(_) { return retyped(to_time(v.clone(), m, false)?, v)? }
-        if !SMALL && m is .List { size, items } {
+        if m is .List { size, items } {
             if v.holds is .Null {
                 v.holds = .List
                 v.meaning = .Some(m.clone())
@@ -134,7 +134,7 @@ pub fn Value.eval<C: artery.core.Columns>(v: Value, columns: C, docs: [u32]) -> 
         for i in 0..n { if !block.valid[i] { bits.remove(i.to_u32()) } }
         valid = .Some(move bits)
     }
-    if !SMALL && v.holds is .List && v.meaning is .Some(m) {
+    if v.holds is .List && v.meaning is .Some(m) {
         let (ends, bytes) = cells(block, m)?
         return artery.core.Column { data: .Str { ends, bytes }, valid: move valid }
     }
@@ -388,9 +388,10 @@ priv fn call_named(name: str, move args: Vec<Value>, at: u64) -> Value fails { a
     if time_call(name, mut args, at)? is .Some(v) { return v }
     if same_word(name, "pi") && args.is_empty() { return constant(.Some(.F64(std.f64.PI)), at) }
     let found: Option<Rule> = find_rule(name, RULES)
-    if found is .None && !SMALL { found = find_rule(name, RARE) }
-    let .Some(rule) = found else { fail bad("there is no function '$name'${if SMALL { " in the browser" } else { "" }}", at) }
+    if found is .None { found = find_rule(name, RARE) }
+    let .Some(rule) = found else { fail bad("there is no function '$name'", at) }
     let Rule { f, takes, gives, .. } = move rule
+    if f is .RegexpGroups | .RegexpLike | .RegexpReplace | .RegexpCount | .RegexpInstr { artery.core.need_regex()? }
     let kinds: Vec<u8> = []
     let least: Option<u64> = .None
     let any = false

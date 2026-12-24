@@ -7,7 +7,7 @@ import type { IndexOptions } from "./indices.js";
 import { type ColumnField, decode, encode } from "./ipc.js";
 import { MergeInsertBuilder } from "./merge.js";
 import { type IntoVector, Query, type VectorQuery } from "./query.js";
-import { MICROS, type OptimizeOptions, Tags, type Version, versionNamed, type WriteResult } from "./versions.js";
+import type { History, OptimizeOptions, Tags, Version, WriteResult } from "./versions.js";
 
 /**
  * An open table, shared by every `Table` for it. The engine lets one writer open a table, while
@@ -36,9 +36,8 @@ export class Shared {
     return this.closing === null;
   }
 
-  /** Opens an old version, for the one `Table` that checks it out. */
-  async at(version: number): Promise<Shared> {
-    const handle = await this.driver.openVersion(this.handle, version);
+  /** Takes the handle of an old version, for the one `Table` that checks it out. */
+  async withOld(handle: bigint): Promise<Shared> {
     const shared: Shared = new Shared(this.driver, handle, () => this.old.delete(shared));
     this.old.add(shared);
     return shared.load();
@@ -279,9 +278,7 @@ export class Table implements AsyncDisposable {
 
   /** Every version there still is, oldest first. */
   async listVersions(): Promise<Version[]> {
-    this.live();
-    const { versions } = await this.driver.versions(this.shared.handle);
-    return versions.map(([version, time]) => ({ version, timestamp: Math.floor(time / MICROS), metadata: {} }));
+    return this.history().list(this.shared.handle);
   }
 
   /**
@@ -289,8 +286,7 @@ export class Table implements AsyncDisposable {
    * about this `Table` alone, and `checkoutLatest` goes back to the present.
    */
   async checkout(version: number | string): Promise<void> {
-    this.live();
-    const old = await this.shared.at(await versionNamed(this.driver, this.shared.handle, version));
+    const old = await this.shared.withOld(await this.history().open(this.shared.handle, version));
     if (this.isClosed) return old.close();
     const before = this.old;
     this.old = old;
@@ -308,17 +304,20 @@ export class Table implements AsyncDisposable {
 
   /** Makes the table what it was at `version`, or at the version checked out, as a new version. */
   async restore(version?: number | string): Promise<void> {
-    this.live();
-    if (version === undefined && !this.old) throw new ArteryError("Invalid", "Check out a version before restore, or name one");
-    const number = version === undefined ? await this.version() : await versionNamed(this.driver, this.shared.handle, version);
-    await this.driver.restore(this.shared.handle, number);
+    await this.history().restore(this.shared.handle, version, this.live().handle);
     await this.checkoutLatest();
     await this.reload();
   }
 
   /** Names for versions: `await (await table.tags()).create("before-import")`. */
   async tags(): Promise<Tags> {
-    return new Tags(this.driver, () => ({ shown: this.live().handle, latest: this.shared.handle }));
+    return this.history().tags(() => ({ shown: this.live().handle, latest: this.shared.handle }));
+  }
+
+  private history(): History {
+    this.live();
+    if (!this.driver.history) throw new ArteryError("Unsupported", "Only the newest version of a table is kept here");
+    return this.driver.history;
   }
 
   /** Every row, until you narrow it. */
@@ -371,13 +370,8 @@ export class Table implements AsyncDisposable {
   async optimize(options: Partial<OptimizeOptions> = {}): Promise<void> {
     const { handle } = this.live();
     const { cleanupOlderThan } = options;
-    if (!cleanupOlderThan) return this.driver.optimize(handle);
-    const clean = () => this.driver.clean(handle, Math.max(Date.now() - cleanupOlderThan.getTime(), 0) * MICROS);
-    if (Number.isNaN(cleanupOlderThan.getTime())) throw new ArteryError("Invalid", "cleanupOlderThan is not a valid date");
-    // First, so that it frees space before the rest needs any.
-    await clean();
-    await this.driver.optimizeOnly(handle);
-    await clean();
+    const { history } = this.driver;
+    return cleanupOlderThan && history ? history.optimize(handle, cleanupOlderThan) : this.driver.optimize(handle);
   }
 
   /**

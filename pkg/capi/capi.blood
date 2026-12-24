@@ -22,7 +22,7 @@ priv shareable extern service Shim {
 
 /// The status for a handle that is zero, closed, of another kind, or in use on another thread.
 priv const BAD_HANDLE: i32 = 100
-/// `artery.core.Error.Unsupported`'s code, for when the processor may be unable to make one.
+/// `artery.core.Error.Unsupported`'s code, for when the processor may be unable to make one, or to save the space.
 priv const UNSUPPORTED: i32 = 11
 @derive(Copy)
 priv struct BadHandle {}
@@ -197,7 +197,7 @@ priv fn library_dir() -> str needs { Shim } {
 
 priv fn perform(call: Call) -> u64 needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, Shim } fails { artery.core.Error, BadHandle } {
     let h = call.handle
-    if call.op is .ReplaceTable | .Update | .Merge | .Optimize | .OptimizeOnly | .CreateIndex | .Columns { artery.core.need_extras()? }
+    if call.op is .ReplaceTable | .Update | .Merge | .Optimize | .OptimizeOnly | .CreateIndex | .Columns | .DropTable { artery.core.need_extras()? }
     match call.op {
         .Connect => {
             let opened = artery.engine.connect(text(call.a, "path")?)?.with_data(library_dir())
@@ -235,10 +235,10 @@ priv fn perform(call: Call) -> u64 needs { std.sys.Fs, std.sys.Clock, std.tasks.
         .Merge => with_table(h, .Write, .Merge { how: read_merge_options(call.a)?, rows: read_arrow(call.b)? })?
         .Columns => with_table(h, .Write, .Columns(read_columns(call.a, call.b)?))?
         .Optimize => with_table(h, .Build, .Optimize)?
-        .OptimizeOnly => with_table(h, .Build, .OptimizeOnly)?
         .Version => with_table(h, .Read, .Version)?
-        // In a browser no old versions are kept, and the module stays small without them.
-        .Versions | .OpenVersion | .Restore | .Tag | .Clean if ONE_THREAD => fail .Unsupported { what: "old versions of a table in WebAssembly" }
+        // In a browser no old versions are kept, and the exports for them say so themselves.
+        .Versions | .OpenVersion | .Restore | .Tag | .Clean | .OptimizeOnly if ONE_THREAD => fail .Unsupported { what: "" }
+        .OptimizeOnly => with_table(h, .Build, .OptimizeOnly)?
         .Versions => with_table(h, .Read, .Versions)?
         .OpenVersion => {
             let (db, name) = with_table_name(h)?
@@ -473,6 +473,7 @@ pub fn table_optimize(table: u64) -> i32 {
 /// [[table_optimize]], but it leaves old versions alone.
 @export("artery_table_optimize_only")
 pub fn table_optimize_only(table: u64) -> i32 {
+    if ONE_THREAD { return UNSUPPORTED }
     let none: u64 = 0
     provide { std.tasks.PoolTasks, Shim } { guarded(.OptimizeOnly, table, [], [], [], mut none) }
 }
@@ -481,6 +482,7 @@ pub fn table_optimize_only(table: u64) -> i32 {
 /// JSON with how many went and the bytes freed.
 @export("artery_table_clean")
 pub fn table_clean(table: u64, age: u64, mut result: u64) -> i32 {
+    if ONE_THREAD { return UNSUPPORTED }
     provide { std.tasks.PoolTasks, Shim } { guarded(.Clean, table, eight(age), [], [], mut result) }
 }
 
@@ -492,24 +494,28 @@ pub fn table_version(table: u64, mut version: u64) -> i32 {
 /// The versions there are and the tags, as JSON.
 @export("artery_table_versions")
 pub fn table_versions(table: u64, mut result: u64) -> i32 {
+    if ONE_THREAD { return UNSUPPORTED }
     provide { std.tasks.PoolTasks, Shim } { guarded(.Versions, table, [], [], [], mut result) }
 }
 
 /// Opens an old version of the table, which can only be read. Close it like any table.
 @export("artery_table_open_version")
 pub fn table_open_version(table: u64, version: u64, mut old: u64) -> i32 {
+    if ONE_THREAD { return UNSUPPORTED }
     provide { std.tasks.PoolTasks, Shim } { guarded(.OpenVersion, table, eight(version), [], [], mut old) }
 }
 
 /// Makes a new version that is like `version`.
 @export("artery_table_restore")
 pub fn table_restore(table: u64, version: u64) -> i32 {
+    if ONE_THREAD { return UNSUPPORTED }
     let none: u64 = 0
     provide { std.tasks.PoolTasks, Shim } { guarded(.Restore, table, eight(version), [], [], mut none) }
 }
 
 @export("artery_table_tag")
 pub fn table_tag(table: u64, options: [u8]) -> i32 {
+    if ONE_THREAD { return UNSUPPORTED }
     let none: u64 = 0
     provide { std.tasks.PoolTasks, Shim } { guarded(.Tag, table, options, [], [], mut none) }
 }

@@ -1,15 +1,11 @@
+import type { History } from "./versions.js";
+
 /** How many rows a call changed, and the version it made. `update` answers only the first count. */
 export interface Changes {
   version: number;
   updated: number;
   inserted: number;
   deleted: number;
-}
-
-export interface Versions {
-  /** Oldest first, with the time each was made in microseconds. */
-  versions: [version: number, time: number][];
-  tags: Record<string, number>;
 }
 
 /** The C ABI in `docs/abi.md`, one method a function. Node and WebAssembly each implement it. */
@@ -36,17 +32,9 @@ export interface Driver {
   changeColumns(table: bigint, options: string, arrow: Uint8Array): Promise<number>;
   count(table: bigint, where: string): Promise<number>;
   optimize(table: bigint): Promise<void>;
-  /** `optimize`, but it leaves old versions alone. */
-  optimizeOnly(table: bigint): Promise<void>;
-  /** Removes the versions older than `age` microseconds. */
-  clean(table: bigint, age: number): Promise<void>;
   version(table: bigint): Promise<number>;
-  versions(table: bigint): Promise<Versions>;
-  /** Opens an old version, which can only be read. */
-  openVersion(table: bigint, version: number): Promise<bigint>;
-  restore(table: bigint, version: number): Promise<void>;
-  /** `options` is the JSON from `docs/abi.md`. */
-  tag(table: bigint, options: string): Promise<void>;
+  /** Where old versions are kept. A browser has none, and leaves the code for them out. */
+  readonly history?: History;
   verify(table: bigint): Promise<void>;
   createIndex(table: bigint, options: string): Promise<void>;
   /** `query` is the JSON from `docs/abi.md`, without its vector. */

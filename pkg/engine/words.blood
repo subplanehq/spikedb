@@ -16,11 +16,11 @@ struct TextSearch {
     allowed: view Vec<Option<artery.core.DocBits>>
 }
 
-/// Whether this looks for any of some words as they are, which is all that the browser package's core can do.
+/// Whether this looks for any of some words as they are, which is all that the browser package does without its extras.
 priv fn is_plain(words: artery.core.Words) -> bool { words is .Match { all, fuzzy, .. } && !all && fuzzy.edits == 0 }
 
 /// Adds the columns that `words` are looked for in to `out`, each once.
-fn add_text_fields(schema: artery.core.Schema, words: artery.core.Words, column: Option<str>, mut out: Vec<u64>) fails { artery.core.Error } {
+@inline(never) fn add_text_fields(schema: artery.core.Schema, words: artery.core.Words, column: Option<str>, mut out: Vec<u64>) fails { artery.core.Error } {
     if !is_plain(words) {
         artery.core.need_extras()?
         return add_rare_fields(schema, words, column, mut out)?
@@ -67,7 +67,7 @@ priv fn open_text(m: artery.storage.Mapped, field: u32) -> artery.text.Index fro
 }
 
 /// Every text index of `fields`, field by field.
-fn text_parts(t: Table, fields: [u64]) -> Vec<TextPart> from { t } fails { artery.core.Error } {
+@inline(never) fn text_parts(t: Table, fields: [u64]) -> Vec<TextPart> from { t } fails { artery.core.Error } {
     let segments = t.store.segments()
     let out: Vec<TextPart> = []
     for field in fields {
@@ -84,7 +84,7 @@ fn text_parts(t: Table, fields: [u64]) -> Vec<TextPart> from { t } fails { arter
 }
 
 /// The best `k` rows, best first.
-fn TextSearch.run(s: TextSearch, words: artery.core.Words, k: u32) -> Vec<(artery.core.RowId, f32)> fails { artery.core.Error } {
+@inline(never) fn TextSearch.run(s: TextSearch, words: artery.core.Words, k: u32) -> Vec<(artery.core.RowId, f32)> fails { artery.core.Error } {
     if k == 0 { return [] }
     let hits: Vec<artery.core.Scored> = if words is .Match { .. } | .Phrase { .. } { s.find(words, .Some(k))? } else { s.combine(words)? }
     let top: artery.core.TopK<artery.core.Scored> = artery.core.TopK.new(k.to_u64())

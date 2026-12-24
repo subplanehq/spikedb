@@ -287,7 +287,10 @@ priv fn Table.take_in(mut t: Table, move change: artery.storage.Change) -> Optio
 priv fn begin_write(mut t: Table) -> Option<Vec<Vec<artery.core.RowId>>> needs { std.sys.Fs } fails { artery.core.Error } {
     if t.store.is_read_only() { fail old_version() }
     let change = t.store.begin()?
-    let deletes = try t.take_in(move change)
+    let deletes = try {
+        if t.store.has_old_log() { artery.core.need_extras()? }
+        t.take_in(move change)?
+    }
     if deletes is .Err(_) { t.store.end() }
     deletes?
 }
@@ -467,6 +470,7 @@ pub fn Table.delete(mut t: Table, filter: str) -> u64 needs { std.sys.Fs } fails
         let ids = matching_rows(t, .Some(filter.clone()))?
         let n = ids.len()
         if n > 0 {
+            if t.logged.gone.len() + n >= TIDY_MIN_ROWS { artery.core.need_extras()? }
             t.stale = true
             mark_deleted(t.store, t.logged.rows.len, ids, mut t.live, mut t.logged.gone)?
             // Logging a delete takes 8 bytes a row, which a full disk may not have.
@@ -515,7 +519,7 @@ priv fn Table.frees_space(t: Table) -> bool {
 ///
 /// `counts` is whether some of those deletes are news to others, which makes this a version of the table.
 /// False, and nothing has changed, if the rows cannot be written.
-priv fn Table.tidy(mut t: Table, counts: bool) -> bool needs { std.sys.Fs } fails { artery.core.Error } {
+@inline(never) priv fn Table.tidy(mut t: Table, counts: bool) -> bool needs { std.sys.Fs } fails { artery.core.Error } {
     let dead = dead_segments(t)
     // The segments know how vectors are indexed. When none is left the table's schema has to.
     let empty = dead.len() == t.live.len()

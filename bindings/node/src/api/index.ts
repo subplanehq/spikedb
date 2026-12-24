@@ -8,5 +8,5 @@ export { type Encoding, type FtsOptions, Index, type IndexOptions, type VectorIn
 export { MergeInsertBuilder, type MergeResult } from "./merge.js";
 export { type DistanceType, type IntoVector, Query, type Reranker, VectorQuery } from "./query.js";
 export { type AddColumnsSql, type ColumnAlteration, Table, type UpdateOptions, type UpdateResult } from "./table.js";
-export { type OptimizeOptions, Tags, type Version, type WriteResult } from "./versions.js";
+export type { OptimizeOptions, Tags, Version, WriteResult } from "./versions.js";
 export * as rerankers from "./rerankers.js";

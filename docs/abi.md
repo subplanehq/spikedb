@@ -189,6 +189,7 @@ are cleaned up. `artery_table_optimize` begins by removing those older than 7 da
 and after it.
 
 In the WebAssembly module only the newest version is kept, and its number can be asked. The rest fails `Unsupported`.
+The history of a table that was copied there from elsewhere goes with the next publish.
 
 ## Index options
 
@@ -321,13 +322,10 @@ column to give it another one, and may use what the search adds. With only `comp
 - `lower`, `upper`, `length`, `octet_length`, `btrim`, `trim`, `ltrim`, `rtrim`, `substr`, `left`, `right`,
   `replace`, `starts_with`, `ends_with`, `contains`, `strpos`, `concat`, `concat_ws`, `split_part`, `coalesce`,
   `nvl`, `nullif`, `nvl2`, `greatest`, `least`, `abs`, `ceil`, `floor`, `round`, `trunc`, `sqrt`, `signum`,
-  `isnan`, `iszero`, `nanvl`, `pi`.
-- Not in the WebAssembly module, which would grow by a fifth: regular expressions (`regexp_like`,
-  `regexp_match`, `regexp_replace`, `regexp_count`, `regexp_instr` and the operators), powers, logarithms and
-  trigonometry, and `initcap`, `lpad`, `rpad`, `repeat`, `reverse`, `translate`, `ascii`, `chr`, `to_hex`,
-  `levenshtein`, `find_in_set`, `substr_index`, `bit_length`, `factorial`, `gcd`, `lcm`, the functions on times
-  except `to_date`, sums with dates and times, casts of them to text, and on lists
-  all but `array_has` of a column and a constant, `array_length` and `empty`.
+  `isnan`, `iszero`, `nanvl`, `pi`, `initcap`, `lpad`, `rpad`, `repeat`, `reverse`, `translate`, `ascii`, `chr`,
+  `to_hex`, `levenshtein`, `find_in_set`, `substr_index`, `bit_length`, `factorial`, `gcd`, `lcm`, powers,
+  logarithms and trigonometry.
+- `regexp_like`, `regexp_match`, `regexp_replace`, `regexp_count` and `regexp_instr`.
 
 Text takes single quotes and names that are not plain words take backticks. Double quotes hold a column name in
 `filter` and text in `compute`, as in LanceDB. `CASE` is not supported.

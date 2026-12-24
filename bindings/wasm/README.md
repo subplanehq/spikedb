@@ -34,30 +34,36 @@ const db = await arterydb.connect("my_db", { storage });
 
 ## Loading the module
 
-The engine comes in two files. `connect` fetches `arterydb.wasm`, which stores, searches, filters and
-deletes rows. `arterydb-extras.wasm` is fetched the first time a call needs it: `optimize`, `createIndex`,
-`update`, `mergeInsert`, replacing a table, changing its columns, computed columns, text
-searches for phrases, near misses, all words or combinations, columns with positions, lists, storing columns of
-dates and other less common types, and filters with functions, arithmetic, casts, dates, `ILIKE` or `IS TRUE`. That call takes longer once, and calls made after it wait their turn. If the file cannot
-be loaded, the call fails with `error.kind === "Io"`, having changed nothing, and the next one tries again.
+The engine comes in four files. `connect` fetches `arterydb.wasm`, which stores, filters and deletes rows
+and searches vectors. `arterydb-text.wasm` is fetched by the first text or hybrid search, and
+`arterydb-extras.wasm`, along with the text file, the first time a call needs it: `optimize`,
+`createIndex`, `update`, `mergeInsert`, replacing or dropping a table, changing its columns, deletes once
+they add up to 1,024 rows that were not optimized yet, computed columns, text searches for phrases, near misses, all words or combinations, columns with the positions of
+words, lists, storing columns of dates and other less common types, and filters with functions,
+arithmetic, casts, dates, `ILIKE` or `IS TRUE`. The first regular expression in a filter or a computed
+column fetches `arterydb-regex.wasm` and the rest. That call takes longer once, and calls made after it wait
+their turn. If a file cannot be loaded, the call fails with `error.kind === "Io"`, having changed nothing,
+and the next one tries again.
 
-A page that has to work offline gets both at the start, or adds both to what its service worker keeps:
+A page that has to work offline gets all four at the start, or adds them to what its service worker keeps:
 
 ```typescript
 await arterydb.preload();
 ```
 
-Both are fetched from beside the script, which bundlers that understand `new URL("…", import.meta.url)`
+They are fetched from beside the script, which bundlers that understand `new URL("…", import.meta.url)`
 handle for you. Otherwise tell `init` where they are before connecting. Edge runtimes that compile modules
 when you deploy pass the modules themselves:
 
 ```typescript
 import module from "arterydb-wasm/arterydb.wasm";
+import text from "arterydb-wasm/arterydb-text.wasm";
 import extras from "arterydb-wasm/arterydb-extras.wasm";
-await arterydb.init(module, extras);
+import regex from "arterydb-wasm/arterydb-regex.wasm";
+await arterydb.init(module, { text, extras, regex });
 ```
 
-The two have to be from the same version of the package, which is checked.
+They have to be from the same version of the package, which is checked.
 
 Everything runs on the calling thread, so use a worker if building an index would hold up the page.
 A segment being searched is held in the module's memory, which cannot exceed 4 GB.

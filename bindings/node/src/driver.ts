@@ -3,8 +3,9 @@ import { createRequire } from "node:module";
 import { availableParallelism } from "node:os";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import type { Changes, Driver, Versions } from "./api/driver.js";
+import type { Changes, Driver } from "./api/driver.js";
 import { ArteryError, errorOf } from "./api/errors.js";
+import { History, type HistoryDriver } from "./api/versions.js";
 
 const ABI_VERSION = 1;
 /** So that a few slow calls, such as `optimize`, leave room for searches on a small machine. */
@@ -62,7 +63,8 @@ const FREE: ReadonlySet<number> = new Set([
  * Calls the engine on the threads of `native/addon.c`. A call sees every change made before it, awaited or not,
  * and closing waits for everything. Otherwise calls run side by side, also with `optimize`.
  */
-export class NativeDriver implements Driver {
+export class NativeDriver implements Driver, HistoryDriver {
+  readonly history = new History(this);
   private readonly addon: Addon;
   /** For each handle with calls that have not ended. */
   private readonly busy = new Map<bigint, Queue>();
@@ -179,7 +181,7 @@ export class NativeDriver implements Driver {
   async version(table: bigint): Promise<number> {
     return Number(await this.number(Op.version, table));
   }
-  async versions(table: bigint): Promise<Versions> {
+  async versions(table: bigint): ReturnType<HistoryDriver["versions"]> {
     return json(await this.bytes(Op.versions, table));
   }
   openVersion(table: bigint, version: number): Promise<bigint> {

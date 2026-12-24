@@ -17,6 +17,8 @@ priv struct Line {
     kept: Vec<u32> = []
     /// Versions with a name, which [[Table.forget]] keeps. Sorted.
     tags: Vec<(str, u64)> = []
+    /// There is a history, of a table from elsewhere, and none can be kept here. The next publish drops it.
+    unread: bool = false
 }
 
 /// Versions `first..=last` of the table: those of manifest `manifest`, whose log is `log`. The last was made
@@ -26,10 +28,14 @@ priv struct OldVersions { manifest: u64, log: u64, first: u64, last: u64, time: 
 
 priv fn push_line(mut out: std.bytes.Bytes, l: Line) {
     for n in [l.version, l.head, l.time] { out.push_u64_le(n) }
+    if !CAN_KEEP {
+        push_numbers(mut out, [0, 0, 0])
+        return
+    }
     out.push_u32_le(l.old.len().to_u32())
     for o in l.old { for n in [o.manifest, o.log, o.first, o.last, o.time] { out.push_u64_le(n) } }
     out.push_u32_le(l.kept.len().to_u32())
-    for id in l.kept { out.push_u32_le(id) }
+    push_numbers(mut out, l.kept)
     out.push_u32_le(l.tags.len().to_u32())
     for tag in l.tags {
         out.push_u64_le(tag.1)
@@ -39,18 +45,24 @@ priv fn push_line(mut out: std.bytes.Bytes, l: Line) {
 }
 
 priv fn read_line(mut r: std.bytes.Reader) -> Line fails { artery.core.Error } {
-    let l = Line { version: need_u64(mut r, "manifest")?, head: need_u64(mut r, "manifest")?, time: need_u64(mut r, "manifest")? }
-    for _ in 0..need_u32(mut r, "manifest")? {
-        l.old.push(OldVersions {
-            manifest: need_u64(mut r, "manifest")?, log: need_u64(mut r, "manifest")?, first: need_u64(mut r, "manifest")?
-            last: need_u64(mut r, "manifest")?, time: need_u64(mut r, "manifest")?
-        })
+    let head = need_bytes(mut r, 28, "manifest")?
+    let l = Line { version: std.bytes.load_u64_le(head, 0), head: std.bytes.load_u64_le(head, 8), time: std.bytes.load_u64_le(head, 16) }
+    if !CAN_KEEP {
+        l.unread = r.remaining() > 8
+        let _ = r.take(r.remaining())
+        return l
     }
-    for _ in 0..need_u32(mut r, "manifest")? { l.kept.push(need_u32(mut r, "manifest")?) }
+    let runs = need_bytes(mut r, std.bytes.load_u32_le(head, 24).to_u64() * 40, "manifest")?
+    for i in 0..runs.len() / 40 {
+        let n = [std.bytes.load_u64_le(runs, i * 40 + j * 8) for j in 0..5u64]
+        l.old.push(OldVersions { manifest: n[0], log: n[1], first: n[2], last: n[3], time: n[4] })
+    }
+    let kept = need_bytes(mut r, need_u32(mut r, "manifest")?.to_u64() * 4, "manifest")?
+    for i in 0..kept.len() / 4 { l.kept.push(std.bytes.load_u32_le(kept, i * 4)) }
     for _ in 0..need_u32(mut r, "manifest")? {
         let version = need_u64(mut r, "manifest")?
-        let len = need_u32(mut r, "manifest")?
-        let .Ok(name) = (try std.bytes.to_str(need_bytes(mut r, len.to_u64(), "manifest")?)) else { fail corrupt("the name of a version is not UTF-8") }
+        let name = need_bytes(mut r, need_u32(mut r, "manifest")?.to_u64(), "manifest")?
+        let .Ok(name) = (try std.bytes.to_str(name)) else { fail corrupt("the name of a version is not UTF-8") }
         l.tags.push((name, version))
     }
     l
@@ -75,7 +87,7 @@ priv fn next_line(t: Table, m: Manifest, ops: u64, turn: Turn) -> (Line, bool) n
         head: t.last_seq() + ops
         time: if turn.counts { t.options.now } else { t.time }
     }
-    if !t.options.keep_old { return (next, true) }
+    if !keeps(t.options) { return (next, true) }
     next.tags = match turn.tags { .Some(tags) => tags.clone(), .None => t.line.tags.clone() }
     next.old = t.line.old.clone()
     next.kept = t.line.kept.clone()
@@ -264,7 +276,7 @@ pub fn Table.restore(mut t: Table, v: u64) needs { std.sys.Fs } fails { artery.c
 /// name, unless `move_it`.
 pub fn Table.set_tag(mut t: Table, name: str, v: Option<u64>, move_it: bool) needs { std.sys.Fs } fails { artery.core.Error } {
     check_writable(t)?
-    if !t.options.keep_old { fail .Unsupported { what: "old versions are not kept here" } }
+    if !keeps(t.options) { fail .Unsupported { what: "old versions are not kept here" } }
     let at = t.line.tags.find_index({ x => x.0 == name })
     if at is .None && (move_it || v is .None) { fail .NotFound { what: "there is no version named '$name'" } }
     if at is .Some(_) && !move_it && v is .Some(_) { fail .Exists { what: "a version named '$name'" } }

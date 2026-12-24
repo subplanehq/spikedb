@@ -35,7 +35,7 @@ test("counts versions but keeps only the newest", async () => {
   assert.equal((await table.delete("id = 1")).version, 3);
   await table.optimize({ cleanupOlderThan: new Date() });
   assert.equal(await table.version(), 4);
-  for (const call of [table.checkout(1), table.restore(1), table.listVersions(), (await table.tags()).create("a")]) {
+  for (const call of [table.checkout(1), table.restore(1), table.listVersions(), table.tags()]) {
     await assert.rejects(call, { kind: "Unsupported" });
   }
   assert.equal(await table.countRows(), 1);

@@ -32,6 +32,11 @@ pub const CAN_SHARE: bool = !(std.os.target() is .Wasm | .Windows)
 
 priv fn Options.can_share(o: Options) -> bool { CAN_SHARE && o.shared }
 
+/// Whether old versions can be kept here. A browser has little room, for the files and for this code.
+priv const CAN_KEEP: bool = !(std.os.target() is .Wasm)
+
+priv fn keeps(o: Options) -> bool { CAN_KEEP && o.keep_old }
+
 /// One replayable change.
 pub enum Op {
     Insert(artery.core.Batch)
@@ -405,7 +410,8 @@ priv fn open_files(dir: str, options: Options, move lock: Option<std.os.Fd>, ver
     let scan = recover_log(log, m, log_path(dir, m.log), seal_path(dir, m.log), !repair, mut bytes)?
     bytes.truncate(scan.end)
     if version is .Some(v) { scan = cut_at(mut bytes, scan, m.line, v)? }
-    if repair { sweep(dir, live_files(m), m.number == 1)? }
+    // Files of a history that was not read are not known to be old.
+    if m.line.unread { sync_dir(dir)? } else if repair { sweep(dir, live_files(m), m.number == 1)? }
     let tail: Option<(u64, u64)> = if repair || scan.last == scan.base { .None } else { .Some((scan.tail, std.bytes.load_u64_le(bytes, scan.tail + 16))) }
     Table {
         dir: dir.clone()
@@ -760,10 +766,7 @@ pub fn Table.append(mut t: Table, op: Op) -> u64 needs { std.sys.Fs } fails { ar
     check_writable(t)?
     check_op(t.schema, op)?
     // An earlier version may not read the new frame, so it goes into a log that such a version refuses.
-    if t.log_version != LOG_VERSION {
-        let m = plan(t, [], [], [], t.published, t.schema, true)?
-        let _ = commit(mut t, m, [], [], [], Turn { counts: false })?
-    }
+    if t.has_old_log() { renew_log(mut t)? }
     let seq = t.next_seq
     t.opened = .None
     if (try encode_op(mut t.frame, seq, t.durable, t.options.now, op)) is .Err(e) {
@@ -798,6 +801,14 @@ pub fn Table.append(mut t: Table, op: Op) -> u64 needs { std.sys.Fs } fails { ar
     t.tail = .None
     if commit { note_durable(t.log, t.log_end, seq, path) }
     seq
+}
+
+/// Whether the next [[Table.append]] has to write the log anew first, for which a browser needs the extras.
+pub fn Table.has_old_log(t: Table) -> bool { t.log_version != LOG_VERSION }
+
+@inline(never) priv fn renew_log(mut t: Table) needs { std.sys.Fs } fails { artery.core.Error } {
+    let m = plan(t, [], [], [], t.published, t.schema, true)?
+    let _ = commit(mut t, m, [], [], [], Turn { counts: false })?
 }
 
 /// Logs several operations, of which a crash leaves all or none, and other processes see all or none.
@@ -990,22 +1001,28 @@ priv fn commit(
     t.opened = .None
     t.flush()?
     let (line, cut) = next_line(t, m, ops.len(), turn)?
-    let m = Manifest { line, ..m.clone() }
+    swap_in(mut t, Manifest { line, ..m.clone() }, cut, add, ops, moved)?
+}
+
+/// The rest of [[commit]], for a manifest that is complete. `cut` is whether its history leaves out some of `t`'s.
+priv fn swap_in(mut t: Table, m: Manifest, cut: bool, add: [std.bytes.Bytes], ops: [Op], moved: [(u64, Vec<artery.core.RowId>)]) -> u64 needs { std.sys.Fs } fails { artery.core.Error } {
     let staged = try t.stage(m, add, ops, moved)
     match move staged {
         .Ok(staged) => {
             let committed = try {
                 // Where old files stay, nothing else would tell [[sweep]] of a publish that stopped halfway.
-                if t.options.keep_old { std.sys.Fs.close_quiet(open_file(mark_path(t.dir), .Truncate)?) }
+                if keeps(t.options) { std.sys.Fs.close_quiet(open_file(mark_path(t.dir), .Truncate)?) }
                 replace_file(current_path(t.dir), "MANIFEST-${m.number}")?
             }
             match committed {
                 .Ok(_) => {
                     t.next_seq += ops.len()
-                    if t.options.keep_old { discard_file(mark_path(t.dir)) }
-                    let old = if cut { t.line.clone() } else { Line {} }
+                    if keeps(t.options) { discard_file(mark_path(t.dir)) }
+                    // Where none are kept there are only those that came with a table from elsewhere, and
+                    // opening it again sweeps those up.
+                    let old = if CAN_KEEP && cut { t.line.clone() } else { Line {} }
                     t.adopt(m, move staged)
-                    if cut { remove_forgotten(t.dir, old, m) } else { 0 }
+                    if CAN_KEEP && cut { remove_forgotten(t.dir, old, m) } else { 0 }
                 }
                 .Err(e) => {
                     release(move staged)
@@ -1019,7 +1036,7 @@ priv fn commit(
                         t.poisoned = true
                         fail .Poisoned
                     }
-                    if t.options.keep_old { discard_file(mark_path(t.dir)) }
+                    if keeps(t.options) { discard_file(mark_path(t.dir)) }
                     t.discard_staged(m)
                     fail e
                 }
@@ -1185,7 +1202,7 @@ priv fn Table.adopt(mut t: Table, m: Manifest, move staged: Staged) needs { std.
     all.drain_with { move s => t.keep_segment(m, move s) }
     fresh.drain_with { move s => t.keep_segment(m, move s) }
     // In the manifest's order, which going back to an old version need not keep.
-    for i in 0..m.segments.len() {
+    for i in 0..(if CAN_KEEP { m.segments.len() } else { 0 }) {
         for j in i + 1..t.segments.len() {
             if is_mapped_as(t.segments.view_linear()[i], m.segments[i]) { break }
             t.segments.swap(i, j)
@@ -1193,14 +1210,14 @@ priv fn Table.adopt(mut t: Table, m: Manifest, move staged: Staged) needs { std.
     }
     if move log is .Some(fd) {
         std.sys.Fs.close_quiet(std.mem.replace(mut t.log, move fd))
-        if !(m.line.old.any { o => o.log == t.log_number }) { discard_file(log_path(t.dir, t.log_number)) }
+        if !CAN_KEEP || !(m.line.old.any { o => o.log == t.log_number }) { discard_file(log_path(t.dir, t.log_number)) }
         discard_file(seal_path(t.dir, t.log_number))
         t.log_number = m.log
         t.log_end = log_end
         t.log_version = LOG_VERSION
         t.durable = t.next_seq - 1
     }
-    if !(m.line.old.any { o => o.manifest == t.manifest }) { discard_file(manifest_path(t.dir, t.manifest)) }
+    if !CAN_KEEP || !(m.line.old.any { o => o.manifest == t.manifest }) { discard_file(manifest_path(t.dir, t.manifest)) }
     t.manifest = m.number
     t.schema = m.schema.clone()
     if t.options.can_share() {
@@ -1223,7 +1240,7 @@ priv fn Table.keep_segment(mut t: Table, m: Manifest, move s: Mapped) needs { st
     let ids: Vec<u32> = [s.id]
     for x in s.extras.view_linear() { ids.push(x.id) }
     let _ = unmap_segment(move s)
-    for id in ids { if !uses_file(m, id) && !m.line.kept.contains(id) { discard_file(segment_path(t.dir, id)) } }
+    for id in ids { if !uses_file(m, id) && !(CAN_KEEP && m.line.kept.contains(id)) { discard_file(segment_path(t.dir, id)) } }
 }
 
 /// Whether `s` is made up of the files that `e` names, in the same way.
