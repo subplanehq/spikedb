@@ -98,13 +98,13 @@ test "both layouts find over 95% of the true neighbors, filtered or not" {
     }
 }
 
-/// Distances up to a tenth off, always by the same amount for the same document.
-priv struct Rough { cloud: view Cloud, query: Vec<f32> }
+/// Distances up to a tenth off, always by the same amount for the same document, times `times`.
+priv struct Rough { cloud: view Cloud, query: Vec<f32>, times: f32 = 1.0 }
 
 impl artery.core.Scorer for Rough {
     fn len(s: Self) -> u32 { s.cloud.count() }
     fn dist(s: Self, doc: u32) -> f32 {
-        squared(s.query, s.cloud.row(doc)) * (0.9 + 0.2 * (std.rand.splitmix_word(3, doc.to_u64()) % 1000).to_f32() / 1000.0)
+        s.times * squared(s.query, s.cloud.row(doc)) * (0.9 + 0.2 * (std.rand.splitmix_word(3, doc.to_u64()) % 1000).to_f32() / 1000.0)
     }
 }
 
@@ -150,6 +150,35 @@ test "rough distances find the candidates and exact ones rank them" {
         assert artery.graph.search_coarse(g, q, exact, artery.core.AllDocs { n: 3000 }, 0, 10, mut scratch)?.is_empty()
         assert artery.graph.search_coarse(g, q, exact, artery.core.DocBits.none(3000), 5, 10, mut scratch)?.is_empty()
     }
+}
+
+/// Recall@10 of queries far from every point, as captions are from pictures, so that all points are
+/// about equally far from them. With rough distances that are all `rough` times too large, or without.
+priv fn far_recall(cloud: Cloud, g: artery.graph.Graph, rough: Option<f32>) -> f64 fails { artery.core.Error } {
+    let lent: view Cloud = cloud
+    let every = artery.core.AllDocs { n: cloud.count() }
+    let scratch = artery.graph.Scratch.new()
+    let rng = std.rand.seeded(7)
+    let hit: u64 = 0
+    for _ in 0..50 {
+        let query = [if i == 0 { 40.0 } else { rng.normal_f32() } for i in 0..cloud.dim]
+        let exact = FromPoint { cloud: lent, query: query.clone() }
+        let want = artery.core.flat_search(exact, every, 10)
+        let got = if rough is .Some(times) { artery.graph.search_coarse(g, Rough { cloud: lent, query: move query, times }, exact, every, 10, 32, mut scratch)? } else { artery.graph.search(g, exact, every, 10, 32, mut scratch)? }
+        for near in got { if want.contains(near) { hit += 1 } }
+    }
+    hit.to_f64() / 500.0
+}
+
+test "queries far from every point find over 95% of their true neighbors too" {
+    let cloud = clustered(5, 5000, 32, 50)
+    let section = provide { std.tasks.PoolTasks } { artery.graph.build(cloud, artery.graph.BuildOptions { m: 8, ef: 64 })? }
+    let g = artery.graph.Graph.open(section, 5000)?
+    // As it goes when nothing says that distances are in proportion.
+    assert far_recall(cloud, g, .None)? < 0.9
+    assert far_recall(cloud, g.with_proportional(), .None)? > 0.95
+    // Estimates that are too small claim more than is true, and those too large promise too little.
+    for times in [1.0f32, 1.5] { assert far_recall(cloud, g.with_proportional(), .Some(times))? > 0.95 }
 }
 
 /// Neighbor `i` of the row at byte `at`, read bit by bit, or `.None` at its end.

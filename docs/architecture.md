@@ -86,6 +86,10 @@ changes them: it rewrites the whole table. The header also names the filter colu
 one. `artery.graph.build_grouped` then adds links between rows with equal values in it, and a search
 whose filter keeps one value of it follows those (`fixed_fields`, `Graph.in_one_group`).
 
+A query unlike anything stored, such as a caption searched against pictures, misleads the vector codes
+and is about equally far from every row. `artery.graph` sees both in what a search found, and only then
+searches again: with exact distances (`rescore`), or keeping 256 candidates (`is_crowded`).
+
 What earlier versions stored differently is found when a table opens and handled in `upgrade.blood`, which
 the next `optimize` makes unnecessary by rewriting those segments.
 
