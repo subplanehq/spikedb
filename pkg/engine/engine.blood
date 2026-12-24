@@ -83,6 +83,8 @@ pub linear struct Table {
     /// For each segment and field, the rows whose vector is not null. `.None` when that is all of
     /// them, or the field is not a vector.
     priv present: Vec<Vec<Option<artery.core.DocBits>>>
+    /// For each segment, what an earlier version wrote differently.
+    priv upgrades: Vec<Upgrade>
     priv scratch: artery.graph.Scratch
     /// [[SPLIT_MIN_ROWS]], unless a test wants the threads sooner.
     split_min_rows: u64
@@ -106,6 +108,7 @@ priv fn Table.load(move store: artery.storage.Table) -> Table needs { std.sys.Fs
     let logged = new_logged(schema)?
     let live = live_rows(store)
     let present = present_rows(store, schema)?
+    let upgrades = find_upgrades(store, schema)?
     let log = store.read_log()?
     while log.next()? is .Some(op) {
         match op {
@@ -122,6 +125,7 @@ priv fn Table.load(move store: artery.storage.Table) -> Table needs { std.sys.Fs
         logged
         live
         present
+        upgrades
         scratch: artery.graph.Scratch.new()
         split_min_rows: SPLIT_MIN_ROWS
         most_text: MOST_TEXT
@@ -137,7 +141,7 @@ priv fn indexed_schema(store: artery.storage.Table) -> artery.core.Schema fails 
     if segments.is_empty() { return schema }
     for i in 0..schema.fields.len() {
         if schema.fields[i].kind is .Vector { .. } {
-            let head = open_vectors(segments[segments.len() - 1], i.to_u32())?.header
+            let head = stored_vectors(segments[segments.len() - 1], i.to_u32())?.header
             schema.fields[i].kind = .Vector { dim: head.dim, encoding: head.encoding, metric: head.metric }
         }
     }
@@ -285,7 +289,8 @@ pub fn Table.delete(mut t: Table, filter: str) -> u64 needs { std.sys.Fs } fails
     n
 }
 
-/// Writes logged rows out as an indexed segment and merges small ones.
+/// Writes logged rows out as an indexed segment and merges small ones. Segments whose indexes an earlier
+/// version wrote in a way this one cannot use are rebuilt from their rows.
 pub fn Table.optimize(mut t: Table) needs { std.sys.Fs, std.tasks.Tasks } fails { artery.core.Error } {
     let sizes = segment_sizes(t)
     let merge = choose_merge(t.logged.rows.len.to_u64() - t.logged.gone.len(), logged_text(t.logged), sizes)
@@ -298,6 +303,9 @@ pub fn Table.optimize(mut t: Table) needs { std.sys.Fs, std.tasks.Tasks } fails 
 /// the column has. Fails `Invalid` on a table without rows, which has nowhere to record the choice:
 /// give the column its settings when creating the table instead.
 ///
+/// With nothing but `.None` it rebuilds every index of the table from the stored rows, vector column or
+/// not, without reading the old indexes: that repairs one that is damaged.
+///
 /// Turning a smaller encoding back into a larger one does not recover the lost precision.
 pub fn Table.create_index(
     mut t: Table,
@@ -305,13 +313,15 @@ pub fn Table.create_index(
     metric: Option<artery.core.Metric>,
     encoding: Option<artery.core.Encoding>,
 ) needs { std.sys.Fs, std.tasks.Tasks } fails { artery.core.Error } {
-    let field = vector_field(t.schema, column)?
     let schema = t.schema.clone()
-    let .Vector { dim, encoding: old_encoding, metric: old_metric } = schema.fields[field].kind else { return }
-    schema.fields[field].kind = .Vector {
-        dim
-        encoding: encoding.unwrap_or(old_encoding)
-        metric: metric.unwrap_or(old_metric)
+    if column is .Some(_) || metric is .Some(_) || encoding is .Some(_) {
+        let field = vector_field(schema, column)?
+        let .Vector { dim, encoding: old_encoding, metric: old_metric } = schema.fields[field].kind else { return }
+        schema.fields[field].kind = .Vector {
+            dim
+            encoding: encoding.unwrap_or(old_encoding)
+            metric: metric.unwrap_or(old_metric)
+        }
     }
     if t.count_rows(.None)? == 0 {
         fail .Invalid { what: "the table has no rows to index; set the column's metric and encoding when creating it" }
@@ -345,6 +355,7 @@ priv fn rewrite(mut t: Table, move groups: Vec<Vec<u64>>, move schema: artery.co
     t.store.publish(add, drop, deleted, through)?
     t.live = live_rows(t.store)
     t.present = present_rows(t.store, schema)?
+    t.upgrades = find_upgrades(t.store, schema)?
     t.logged = new_logged(schema)?
     t.schema = move schema
 }

@@ -27,6 +27,8 @@ still fails `Unsupported` goes away when you build it.
 - Only `artery.storage` does I/O, through `std.sys.Fs`, and every durable operation has a power-loss
   sweep like the ones in `pkg/storage/storage_tests.blood`.
 - Status codes, section kinds, encoding tags and metric tags are permanent. Add, never renumber.
+- Changing a stored byte, or what it means, follows "Changing the format" in `docs/format.md`. Never edit
+  or delete a table in `pkg/engine/samples`.
 - Tuned kernels are tested against `artery.kernel.scalar`, and graph search against
   `artery.core.flat_search`.
 - `package.lock` is generated: after changing a dependency run `blood pkg lock`.

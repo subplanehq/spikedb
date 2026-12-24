@@ -3,8 +3,9 @@ namespace artery.engine
 /// Segments smaller than this get no graph: scanning them is as fast.
 priv const GRAPH_MIN_DOCS: u32 = 1024
 
-/// The `Vectors` a segment stores for column `field`.
-priv fn open_vectors(m: artery.storage.Mapped, field: u32) -> artery.vector.Vectors from { m } fails { artery.core.Error } {
+/// The `Vectors` a segment stores for column `field`, as they are in the file. Use [[column_vectors]]
+/// for anything that reads a row.
+priv fn stored_vectors(m: artery.storage.Mapped, field: u32) -> artery.vector.Vectors from { m } fails { artery.core.Error } {
     let file = m.bytes()
     let rows = m.head.bytes(file, .Vectors, field)?
     let side = m.head.bytes(file, .VectorSide, field)?
@@ -13,7 +14,7 @@ priv fn open_vectors(m: artery.storage.Mapped, field: u32) -> artery.vector.Vect
 
 /// `text` is the most bytes any string column takes.
 @derive(Copy)
-priv struct SegmentSize { docs: u32, live: u32, text: u64 = 0 }
+priv struct SegmentSize { docs: u32, live: u32, text: u64 = 0, outdated: bool = false }
 
 priv fn stored_text(m: artery.storage.Mapped, schema: artery.core.Schema) -> u64 {
     let most: u64 = 0
@@ -34,6 +35,7 @@ priv fn segment_sizes(t: Table) -> Vec<SegmentSize> {
         sizes.push(SegmentSize {
             docs
             live: match t.live[i] { .Some(bits) => artery.core.DocBits.count(bits), .None => docs }
+            outdated: is_outdated(t.upgrades[i])
             text: stored_text(t.store.segments()[i], t.schema)
         })
     }
@@ -72,7 +74,7 @@ priv fn group_all(sizes: [SegmentSize], fresh_text: u64, most: u64) -> Vec<Vec<u
 /// A segment joins when it is at most twice what has been gathered so far, smallest first. Segment
 /// sizes then grow geometrically, so there are only ever a few to search and each row is rewritten
 /// a logarithmic number of times. One that is a fifth deleted is always rewritten, since searches
-/// still walk through its deleted rows.
+/// still walk through its deleted rows, and so is one whose indexes an earlier version left unusable.
 ///
 /// None joins that could take a string column past the 4 GB one segment can hold.
 priv fn choose_merge(fresh: u64, fresh_text: u64, sizes: [SegmentSize]) -> Vec<u64> {
@@ -85,7 +87,7 @@ priv fn choose_merge(fresh: u64, fresh_text: u64, sizes: [SegmentSize]) -> Vec<u
     for x in order {
         let i = x & 0xffff_ffff
         let live = x >> 32
-        let worn = (sizes[i].docs - sizes[i].live).to_u64() * 5 >= sizes[i].docs.to_u64()
+        let worn = sizes[i].outdated || (sizes[i].docs - sizes[i].live).to_u64() * 5 >= sizes[i].docs.to_u64()
         let small = live <= gathered * 2
         // By itself a segment always fits, even if its offsets take `text` over the limit.
         let fits = gathered == 0 || text + sizes[i].text < MOST_TEXT
@@ -157,7 +159,7 @@ priv fn build_segment(t: Table, merge: [u64], with_logged: bool, schema: artery.
             push_column(mut rows, f, .Stored { columns }, f.to_u32(), docs)?
         }
         for v in 0..vectors.len() {
-            push_stored(mut vectors[v], open_vectors(segments[i], vectors[v].field)?, docs)?
+            push_stored(mut vectors[v], column_vectors(t, i, vectors[v].field)?, docs)?
         }
         rows.len += docs.len().to_u32()
     }
