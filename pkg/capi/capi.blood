@@ -12,6 +12,7 @@ priv extern service Shim {
 
 /// The status for a handle that is zero, closed, of another kind, or in use on another thread.
 priv const BAD_HANDLE: i32 = 100
+@derive(Copy)
 priv struct BadHandle {}
 
 priv struct ResultBytes { bytes: std.bytes.Bytes }
@@ -94,6 +95,7 @@ pub fn last_error(mut out: [u8]) -> std.ffi.CSize {
 }
 
 /// A call that uses files. Each answers with one number: a handle, a count, or 0.
+@derive(Copy)
 priv enum Call {
     Connect { path: [u8] }
     TableNames { db: u64 }
@@ -107,10 +109,10 @@ priv enum Call {
     CreateIndex { table: u64, options: [u8] }
 }
 
-/// Where each target keeps its files. WebAssembly has nowhere yet. Only an export may choose a file
-/// system, so each export below that needs one picks between these two.
+/// Where each target keeps its files: WebAssembly asks JavaScript for them. Only an export may choose
+/// a file system, so each export below that needs one picks between these two.
 priv bundle NativeFiles = { std.sys.SystemFs }
-priv bundle WebFiles = { std.sys.Fs.Empty }
+priv bundle WebFiles = { artery.webfs.Host, artery.webfs.WebFs }
 
 priv fn run(call: Call, mut out: u64) -> i32 needs { std.sys.Fs, Shim } {
     try {
