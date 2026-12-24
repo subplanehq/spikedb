@@ -17,7 +17,7 @@ if TYPE_CHECKING:
 
 _DEFAULT_LIMIT = 10
 _MAX_LIMIT = 2**32 - 1
-METRICS = ("l2", "cosine", "dot")
+METRICS = ("l2", "cosine", "dot", "hamming")
 _QUERY_TYPES = ("auto", "vector", "fts", "hybrid")
 _ROW_ID = "_rowid"
 _COMPUTED = (_ROW_ID, "_distance", "_score", "_relevance_score")
@@ -68,7 +68,7 @@ class QueryBuilder:
         self._offset = 0
         self._filters: list[str] = []
         self._select: list[str] | None = None
-        self._renames: dict[str, str] = {}
+        self._compute: dict[str, str] = {}
         self._row_id = False
         if vector_column is not None:
             self._options["vector_column"] = vector_column
@@ -128,19 +128,21 @@ class QueryBuilder:
         return self
 
     def select(self, columns: list[str] | dict[str, str]) -> "QueryBuilder":
-        """The columns to return, or new names for them: `{"new": "old"}`. Scores always come along."""
+        """The columns to return, or SQL expressions by name: `{"days": "hours / 24", "closeness": "1 - _distance"}`.
+        Scores always come along."""
         if isinstance(columns, dict):
-            known = self._table.schema.names
             for source in columns.values():
-                if source not in known:
-                    raise NotImplementedError(f"select takes column names, not expressions like {source!r}")
-            if taken := columns.keys() & set(_COMPUTED):
+                if not isinstance(source, str):
+                    raise TypeError(f"an expression must be a string, not {source!r}")
+            # A result has these anyway.
+            self._compute = {name: source for name, source in columns.items() if name != source or name not in _COMPUTED}
+            if taken := self._compute.keys() & set(_COMPUTED):
                 raise ValueError(f"select cannot name a column {min(taken)}")
-            self._renames, columns = dict(columns), list(dict.fromkeys(columns.values()))
+            columns = [name for name in columns if name in _COMPUTED]
         elif isinstance(columns, list):
-            self._renames = {}
+            self._compute = {}
         else:
-            raise ValueError("columns must be a list or a dictionary of column names")
+            raise ValueError("columns must be a list of names or a dictionary of names and expressions")
         self._row_id = self._row_id or _ROW_ID in columns
         self._select = [name for name in columns if name not in _COMPUTED]
         return self
@@ -204,6 +206,8 @@ class QueryBuilder:
         query["limit"] = _MAX_LIMIT if self._limit is None else min(self._limit + self._offset, _MAX_LIMIT)
         if self._select is not None:
             query["select"] = self._select
+        if self._compute:
+            query["compute"] = self._compute
         return query
 
     def to_arrow(self) -> pa.Table:
@@ -221,13 +225,7 @@ class QueryBuilder:
             rows = self._in_range(query, vector)
         # LanceDB's order: the table's columns, the score, and the row id if it was asked for.
         names = [name for name in rows.column_names if name != _ROW_ID]
-        if self._renames:
-            columns = self._renames | {name: name for name in names if name in _COMPUTED}
-            if self._row_id:
-                columns[_ROW_ID] = _ROW_ID
-            rows = pa.table({new: rows.column(old) for new, old in columns.items()})
-        else:
-            rows = rows.select([*names, _ROW_ID] if self._row_id else names)
+        rows = rows.select([*names, _ROW_ID] if self._row_id else names)
         return rows.slice(self._offset, self._limit) if self._offset else rows
 
     def _in_range(self, query: dict[str, Any], vector: array | None) -> pa.Table:

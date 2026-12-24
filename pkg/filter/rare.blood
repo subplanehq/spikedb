@@ -1,0 +1,253 @@
+/// Functions that the WebAssembly module goes without, to stay small. The parser does not know them there.
+namespace artery.filter
+
+const SMALL: bool = std.os.target() is .Wasm
+
+priv const RARE: [Rule; 46] = [
+    Rule { name: "bit_length", f: .BitLength, takes: "t", gives: 'i' }
+    Rule { name: "lpad", f: .PadStart, takes: "ti|t", gives: 't' }
+    Rule { name: "rpad", f: .PadEnd, takes: "ti|t", gives: 't' }
+    Rule { name: "reverse", f: .Reverse, takes: "t", gives: 't' }
+    Rule { name: "repeat", f: .Repeat, takes: "ti", gives: 't' }
+    Rule { name: "initcap", f: .InitCap, takes: "t", gives: 't' }
+    Rule { name: "ascii", f: .Ascii, takes: "t", gives: 'i' }
+    Rule { name: "chr", f: .Chr, takes: "i", gives: 't' }
+    Rule { name: "translate", f: .Translate, takes: "ttt", gives: 't' }
+    Rule { name: "to_hex", f: .ToHex, takes: "i", gives: 't' }
+    Rule { name: "levenshtein", f: .Levenshtein, takes: "tt", gives: 'i' }
+    Rule { name: "find_in_set", f: .FindInSet, takes: "tt", gives: 'i' }
+    Rule { name: "substr_index", f: .SubstrIndex, takes: "tti", gives: 't' }
+    Rule { name: "substring_index", f: .SubstrIndex, takes: "tti", gives: 't' }
+    Rule { name: "regexp_match", f: .Matches, takes: "tt|t", gives: 'b' }
+    Rule { name: "regexp_like", f: .RegexpLike, takes: "tt|t", gives: 'b' }
+    Rule { name: "regexp_replace", f: .RegexpReplace, takes: "ttt|t", gives: 't' }
+    Rule { name: "regexp_count", f: .RegexpCount, takes: "tt|it", gives: 'i' }
+    Rule { name: "regexp_instr", f: .RegexpInstr, takes: "tt|iit", gives: 'i' }
+    Rule { name: "power", f: .Power, takes: "ff", gives: 'f' }
+    Rule { name: "pow", f: .Power, takes: "ff", gives: 'f' }
+    Rule { name: "exp", f: .Exp, takes: "f", gives: 'f' }
+    Rule { name: "ln", f: .Ln, takes: "f", gives: 'f' }
+    Rule { name: "log", f: .Log, takes: "f|f", gives: 'f' }
+    Rule { name: "log2", f: .Log2, takes: "f", gives: 'f' }
+    Rule { name: "log10", f: .Log10, takes: "f", gives: 'f' }
+    Rule { name: "sin", f: .Sin, takes: "f", gives: 'f' }
+    Rule { name: "cos", f: .Cos, takes: "f", gives: 'f' }
+    Rule { name: "tan", f: .Tan, takes: "f", gives: 'f' }
+    Rule { name: "cot", f: .Cot, takes: "f", gives: 'f' }
+    Rule { name: "asin", f: .Asin, takes: "f", gives: 'f' }
+    Rule { name: "acos", f: .Acos, takes: "f", gives: 'f' }
+    Rule { name: "atan", f: .Atan, takes: "f", gives: 'f' }
+    Rule { name: "atan2", f: .Atan2, takes: "ff", gives: 'f' }
+    Rule { name: "sinh", f: .Sinh, takes: "f", gives: 'f' }
+    Rule { name: "cosh", f: .Cosh, takes: "f", gives: 'f' }
+    Rule { name: "tanh", f: .Tanh, takes: "f", gives: 'f' }
+    Rule { name: "asinh", f: .Asinh, takes: "f", gives: 'f' }
+    Rule { name: "acosh", f: .Acosh, takes: "f", gives: 'f' }
+    Rule { name: "atanh", f: .Atanh, takes: "f", gives: 'f' }
+    Rule { name: "degrees", f: .Degrees, takes: "f", gives: 'f' }
+    Rule { name: "radians", f: .Radians, takes: "f", gives: 'f' }
+    Rule { name: "cbrt", f: .Cbrt, takes: "f", gives: 'f' }
+    Rule { name: "factorial", f: .Factorial, takes: "i", gives: 'i' }
+    Rule { name: "gcd", f: .Gcd, takes: "ii", gives: 'i' }
+    Rule { name: "lcm", f: .Lcm, takes: "ii", gives: 'i' }
+]
+
+priv fn rare_whole(f: Func, n: i64, args: [Block], i: u64, mut out: Block) -> bool fails { artery.core.Error } {
+    match f {
+        .Factorial => {
+            if n < 0 || n > 20 { fail failed("factorial takes a number from 0 to 20") }
+            let product: i64 = 1
+            for k in 2..=n { product *= k }
+            out.ints.push(product)
+        }
+        .Gcd | .Lcm => {
+            let (a, b) = (size(n), size(args[1].int(i)))
+            let (x, y) = (a, b)
+            while y != 0 {
+                let rest = x % y
+                x = y
+                y = rest
+            }
+            if f is .Lcm {
+                if x != 0 && a / x != 0 && b > std.i64.MAX.to_u64() / (a / x) { fail failed("a whole number out of range") }
+                x = if x == 0 { 0 } else { a / x * b }
+            }
+            if x > std.i64.MAX.to_u64() { fail failed("a whole number out of range") }
+            out.ints.push(x.to_i64())
+        }
+        _ => return false
+    }
+    true
+}
+
+priv fn rare_fraction(f: Func, x: f64, args: [Block], i: u64, mut out: Block) -> bool fails { artery.core.Error } {
+    out.floats.push(match f {
+        .Power => {
+            let y = args[1].float(i)
+            if x == 0.0 && y < 0.0 { fail failed("zero to a negative power") }
+            std.f64.pow(x, y)
+        }
+        .Exp => x.exp()
+        .Ln => x.ln()
+        .Log => if args.len() == 1 { x.log10() } else { args[1].float(i).ln() / x.ln() }
+        .Log2 => x.log2()
+        .Log10 => x.log10()
+        .Sin => x.sin()
+        .Cos => x.cos()
+        .Tan => x.tan()
+        .Cot => 1.0 / x.tan()
+        .Asin => x.asin()
+        .Acos => x.acos()
+        .Atan => x.atan()
+        .Atan2 => std.f64.atan2(x, args[1].float(i))
+        .Sinh => x.sinh()
+        .Cosh => x.cosh()
+        .Tanh => x.tanh()
+        .Asinh => {
+            let a = x.abs()
+            let r = 1.0 / a
+            if a == 0.0 { x } else { std.f64.copysign(std.f64.log1p(a + a / (std.f64.hypot(1.0, r) + r)), x) }
+        }
+        .Acosh => if x < 1.0 { std.f64.NAN } else { (x + (x - 1.0).sqrt() * (x + 1.0).sqrt()).ln() }
+        .Atanh => 0.5 * std.f64.log1p(2.0 * x / (1.0 - x))
+        .Degrees => x * (180.0 / std.f64.PI)
+        .Radians => x * (std.f64.PI / 180.0)
+        .Cbrt => x.cbrt()
+        _ => return false
+    })
+    true
+}
+
+priv fn rare_text(f: Func, args: [Block], i: u64, mut out: Block, mut patterns: Patterns) -> bool fails { artery.core.Error } {
+    if f is .Matches {
+        // For a condition: whether there is a match, which null is not.
+        let known = true
+        for arg in args { known = known && arg.has(i) }
+        out.ints.push(if known && patterns.matches(args[0].text(i), args[1].text(i), flags(args, 2, i))? { 1 } else { 0 })
+        return true
+    }
+    if f is .Chr | .ToHex {
+        let n = args[0].int(i)
+        if f is .Chr {
+            if n < 0 || n > 0x10ffff || std.text.Char.check(n.to_u32()) is .None { fail failed("chr takes the number of a character") }
+            push_char(mut out.bytes, n.to_u32())
+        } else {
+            let digits = std.num.max((67 - n.to_u64().leading_zeros()) / 4, 1)
+            for d in 0..digits { out.bytes.push(std.enc.hex_digit_lower((n.to_u64() >> ((digits - 1 - d) * 4)) & 15)) }
+        }
+        return true
+    }
+    let text = args[0].text(i)
+    match f {
+        .InitCap => {
+            let inside = false
+            let at: u64 = 0
+            while at < text.len() {
+                let end = next_char(text, at)
+                if inside { push_lower(text[at..end], mut out.bytes) } else { change_case(text[at..end], false, mut out.bytes) { c => upper(c) } }
+                inside = is_letter(char_code(text, at))
+                at = end
+            }
+        }
+        .BitLength => out.ints.push(text.len().to_i64() * 8)
+        .Ascii => out.ints.push(if text.len() == 0 { 0 } else { char_code(text, 0).to_i64() })
+        .PadStart | .PadEnd => {
+            let (n, chars) = (at_least_0(args[1].int(i)), count_chars(text))
+            if n > MOST_TEXT { fail too_long() }
+            let space: Vec<u8> = [' ']
+            let fill = if args.len() > 2 { args[2].text(i) } else { space.view_of() }
+            if f is .PadEnd { push_chars(mut out.bytes, text, 0, n) }
+            if fill.len() > 0 && n > chars {
+                let round = count_chars(fill)
+                for _ in 0..(n - chars) / round { append(mut out.bytes, fill) }
+                push_chars(mut out.bytes, fill, 0, (n - chars) % round)
+            }
+            if f is .PadStart { push_chars(mut out.bytes, text, 0, n) }
+        }
+        .Repeat => {
+            let n = at_least_0(args[1].int(i))
+            if text.len() > 0 && n > MOST_TEXT / text.len() { fail too_long() }
+            for _ in 0..(if text.len() == 0 { 0 } else { n }) { append(mut out.bytes, text) }
+        }
+        .Reverse => {
+            let end = text.len()
+            while end > 0 {
+                let at = end - 1
+                while at > 0 && text[at] & 0xc0 == 0x80 { at -= 1 }
+                append(mut out.bytes, text[at..end])
+                end = at
+            }
+        }
+        .Translate => {
+            let (from, to) = (args[1].text(i), args[2].text(i))
+            let at: u64 = 0
+            while at < text.len() {
+                let end = next_char(text, at)
+                match place_of(from, text[at..end]) {
+                    .Some(n) => push_chars(mut out.bytes, to, n, n + 1)
+                    .None => append(mut out.bytes, text[at..end])
+                }
+                at = end
+            }
+        }
+        .FindInSet => {
+            let (place, at) = (0i64, 1i64)
+            for part in pieces(args[1].text(i), std.bytes.of_str(",")) {
+                if place == 0 && args[1].text(i)[part.0..part.1] == text { place = at }
+                at += 1
+            }
+            out.ints.push(place)
+        }
+        .SubstrIndex => {
+            let parts = pieces(text, args[1].text(i))
+            let n = args[2].int(i)
+            if n != 0 && args[1].text(i).len() > 0 {
+                let few = std.num.min(size(n), parts.len())
+                append(mut out.bytes, if n > 0 { text[0..parts[few - 1].1] } else { text[parts[parts.len() - few].0..text.len()] })
+            }
+        }
+        .Levenshtein => out.ints.push(levenshtein(text, args[1].text(i)).to_i64())
+        .RegexpLike => out.ints.push(if patterns.matches(text, args[1].text(i), flags(args, 2, i))? { 1 } else { 0 })
+        .RegexpReplace => patterns.replace(text, args[1].text(i), args[2].text(i), flags(args, 3, i), mut out.bytes)?
+        .RegexpCount | .RegexpInstr => {
+            let start = if args.len() > 2 { args[2].int(i) } else { 1 }
+            let nth = if f is .RegexpInstr && args.len() > 3 { args[3].int(i) } else { 1 }
+            if start < 1 || nth < 1 { fail failed("regexp_count and regexp_instr count from 1") }
+            let more = flags(args, if f is .RegexpInstr { 4 } else { 3 }, i)
+            let skipped = char_at(text, start.to_u64() - 1)
+            let found = patterns.find_all(text[skipped..text.len()], args[1].text(i), more)?
+            out.ints.push(if f is .RegexpCount { found.len().to_i64() } else if size(nth) > found.len() { 0 } else { count_chars(text[0..skipped + found[size(nth) - 1]]).to_i64() + 1 })
+        }
+        _ => {
+            assert false
+            return false
+        }
+    }
+    true
+}
+
+/// The flags of a regular expression function, if it is given any.
+priv fn flags(args: [Block], at: u64, i: u64) -> Vec<u8> { if args.len() > at && args[at].has(i) { args[at].text(i).to_vec() } else { [] } }
+
+/// How many characters to add, drop or change to get from one text to the other.
+priv fn levenshtein(a: [u8], b: [u8]) -> u64 {
+    let row = [n for n in 0..count_chars(b) + 1]
+    let (i, line) = (0u64, 0u64)
+    while i < a.len() {
+        let end = next_char(a, i)
+        let (j, n) = (0u64, 0u64)
+        let corner = line
+        line += 1
+        row[0] = line
+        while j < b.len() {
+            let to = next_char(b, j)
+            let changed = corner + (if a[i..end] == b[j..to] { 0 } else { 1 })
+            corner = row[n + 1]
+            row[n + 1] = std.num.min(changed, std.num.min(corner, row[n]) + 1)
+            n += 1
+            j = to
+        }
+        i = end
+    }
+    row[row.len() - 1]
+}

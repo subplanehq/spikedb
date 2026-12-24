@@ -399,3 +399,116 @@ test "only values of a column's type, or numbers that fit it, go in" {
     assert !goes_into(ints(5, .Some(.Timestamp { unit: .Milli, zone: "" })), .I64, .Some(.Timestamp { unit: .Micro, zone: "" }))
     assert !goes_into(ints(5, .None), .Bool, .None)
 }
+
+priv const HASHED_ROWS: u32 = 1500
+
+/// Eight bytes, of which any two rows differ in some bits.
+priv fn hashed_vector(i: u32) -> Vec<f32> { [((i * 40_503 + j * 7919) * (2 * j + 1) / 7 % 256).to_f32() for j in 0..8u32] }
+
+priv fn hashed_rows(from: u32, to: u32) -> artery.core.Batch {
+    let values: Vec<f32> = []
+    for i in from..to { values.append_copy(hashed_vector(i)) }
+    artery.core.Batch {
+        schema: artery.core.Schema {
+            fields: [
+                artery.core.Field { name: "id", kind: .I64 }
+                artery.core.Field { name: "hash", kind: .Vector { dim: 8, encoding: .U8, metric: .Hamming } }
+            ]
+        }
+        rows: to - from
+        columns: [
+            artery.core.Column { data: .I64([i.to_i64() for i in from..to]) }
+            artery.core.Column { data: .Vector { dim: 8, values } }
+        ]
+    }
+}
+
+/// A segment with a graph, and a log.
+priv fn write_hashed(db: Database) needs { std.sys.Fs, std.tasks.Tasks } fails { artery.core.Error } {
+    let t = db.create_table("hashed", hashed_rows(0, HASHED_ROWS - 100))?
+    defer t.close()?
+    t.optimize()?
+    t.add(hashed_rows(HASHED_ROWS - 100, HASHED_ROWS))?
+}
+
+/// Every row as it went in, and distances that count the bits that differ, in the order of a full scan.
+priv fn check_hashed(mut t: Table) needs { std.sys.Fs, std.tasks.Tasks } fails { artery.core.Error } {
+    assert t.schema() == hashed_rows(0, 1).schema
+    let all = t.search(artery.core.Query { limit: 10_000 })?
+    assert all.rows == HASHED_ROWS
+    for row in 0..all.rows { assert sample_vector(all, 1, row) == hashed_vector(artery.core.Columns.int_at(all, 0, row).to_u32()) }
+    let (right, asked): (u64, u64) = (0, 0)
+    for at in [0u32, 77, 640, 1390, 1450] {
+        let query = hashed_vector(at)
+        query[0] = (query[0].to_u8() ^ 5).to_f32()
+        let exact = [bits_apart(query, hashed_vector(i)) for i in 0..HASHED_ROWS]
+        exact.sort()
+        let got = t.search(artery.core.Query { vector: .Some(query.clone()), limit: 10, ef: 200 })?
+        assert got.rows == 10
+        for row in 0..10u32 {
+            let far = artery.core.Columns.float_at(got, 3, row)
+            assert far == bits_apart(query, sample_vector(got, 1, row)).to_f64()
+            asked += 1
+            if far == exact[row.to_u64()].to_f64() { right += 1 }
+        }
+    }
+    assert right * 100 >= asked * 95
+}
+
+priv fn bits_apart(a: [f32], b: [f32]) -> u32 {
+    let n: u32 = 0
+    for i in 0..a.len() { n += (a[i].to_u8() ^ b[i].to_u8()).popcount().to_u32() }
+    n
+}
+
+/// Set `ARTERY_HASHED_SAMPLE` to a new directory to have this leave a sample there.
+test "a table with vectors of bytes passes the check that saved ones have to" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("artery")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let db = connect(std.sys.Env.var_non_empty("ARTERY_HASHED_SAMPLE") ?? dir.join("db")?)?
+        write_hashed(db)?
+        let t = db.open_table("hashed")?
+        defer t.close()?
+        check_hashed(mut t)?
+    }
+}
+
+test "only bytes go into a vector of bytes, and only hamming distance compares them" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("artery")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let db = connect(dir.path())?
+        write_hashed(db)?
+        let t = db.open_table("hashed")?
+        defer t.close()?
+        let bad = hashed_rows(0, 1)
+        bad.columns[1].data = .Vector { dim: 8, values: Vec.filled(8, 256.0f32) }
+        assert (try t.add(move bad)) is .Err(.Invalid { .. })
+        assert (try t.search(artery.core.Query { vector: .Some(hashed_vector(0)), metric: .Some(.L2) })) is .Err(.Invalid { .. })
+        assert (try t.search(artery.core.Query { vector: .Some(Vec.filled(8, 0.5f32)) })) is .Err(.Invalid { .. })
+        assert (try t.create_index(.None, .Some(.Cosine), .None, .None)) is .Err(.Invalid { .. })
+        assert (try t.create_index(.None, .None, .Some(.I8), .None)) is .Err(.Invalid { .. })
+        t.create_index(.None, .Some(.Hamming), .Some(.U8), .None)?
+        check_hashed(mut t)?
+    }
+}
+
+test "saved tables with vectors of bytes still pass" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let seen: u32 = 0
+        for writer in std.sys.Fs.list(SAMPLES)? {
+            if !writer.name.starts_with("bytes-") { continue }
+            seen += 1
+            let dir = std.r#test.TempDir.with_prefix("artery")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            copy_table("$SAMPLES/${writer.name}/hashed.artery", dir.join("hashed.artery")?)?
+            let t = connect(dir.path())?.open_table("hashed")?
+            defer t.close()?
+            check_hashed(mut t)?
+            t.create_index(.None, .None, .None, .None)?
+            check_hashed(mut t)?
+        }
+        assert seen >= 1
+    }
+}

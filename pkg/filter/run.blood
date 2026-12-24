@@ -1,0 +1,520 @@
+/// Runs a [[Value]] for many rows at once, one operation after another over whole columns.
+namespace artery.filter
+
+/// The values of one step, in the vector that fits its [[Kind]]: conditions are 0 or 1 in `ints`. With `one`
+/// there is a single value, which stands for every row.
+struct Block {
+    one: bool = false
+    /// Which are not null. Empty when all are.
+    valid: Vec<bool> = []
+    ints: Vec<i64> = []
+    floats: Vec<f64> = []
+    /// Text `i` is `bytes[ends[i - 1]..ends[i]]`.
+    ends: Vec<u32> = []
+    bytes: Vec<u8> = []
+}
+
+/// The most bytes of text one step may give, as in LanceDB.
+priv const MOST_TEXT: u64 = 0x7fff_ffff
+
+@inline fn Block.at(b: Block, i: u64) -> u64 { if b.one { 0 } else { i } }
+@inline fn Block.has(b: Block, i: u64) -> bool { b.valid.is_empty() || b.valid[b.at(i)] }
+@inline fn Block.int(b: Block, i: u64) -> i64 { b.ints[b.at(i)] }
+@inline fn Block.float(b: Block, i: u64) -> f64 { b.floats[b.at(i)] }
+fn Block.text(b: Block, i: u64) -> [u8] from { b } {
+    let at = b.at(i)
+    let start = if at == 0 { 0 } else { b.ends[at - 1].to_u64() }
+    b.bytes.view_of()[start..b.ends[at].to_u64()]
+}
+
+/// Adds `more` at the end.
+priv fn append(mut to: Vec<u8>, more: [u8]) {
+    let at = to.len()
+    to.resize_u8(at + more.len(), 0)
+    to.copy_from_slice(at, more, 0, more.len())
+}
+
+/// Ends the text whose bytes were just added.
+fn Block.end_text(mut b: Block) fails { artery.core.Error } {
+    if b.bytes.len() > MOST_TEXT { fail too_long() }
+    b.ends.push(b.bytes.len().to_u32())
+}
+
+priv fn too_long() -> artery.core.Error { .Invalid { what: "an expression gives more than 2 GB of text" } }
+
+/// Adds what stands in for a null.
+fn Block.push_nothing(mut b: Block, kind: Kind) {
+    match kind {
+        .F32 | .F64 => b.floats.push(0.0)
+        .Str => b.ends.push(b.bytes.len().to_u32())
+        _ => b.ints.push(0)
+    }
+}
+
+/// Adds value `i` of `from`, which is not null.
+fn Block.push_from(mut b: Block, kind: Kind, from: Block, i: u64) fails { artery.core.Error } {
+    match kind {
+        .F32 | .F64 => b.floats.push(from.float(i))
+        .Str => {
+            append(mut b.bytes, from.text(i))
+            b.end_text()?
+        }
+        _ => b.ints.push(from.int(i))
+    }
+}
+
+priv fn block_of(value: Option<Literal>) -> Block {
+    let b = Block { one: true }
+    match value {
+        .Some(.Bool(x)) => b.ints.push(if x { 1 } else { 0 })
+        .Some(.I64(n)) => b.ints.push(n)
+        .Some(.F64(x)) => b.floats.push(x)
+        .Some(.Str(s)) => {
+            b.bytes.push_str(s)
+            b.ends.push(b.bytes.len().to_u32())
+        }
+        .None => {
+            // It may be asked for as any type.
+            b.ints.push(0)
+            b.floats.push(0.0)
+            b.ends.push(0)
+            b.valid.push(false)
+        }
+    }
+    b
+}
+
+/// The single value of `b`, written out for `n` rows.
+priv fn repeated(b: Block, kind: Kind, n: u64) -> Block fails { artery.core.Error } {
+    let out = Block {}
+    for _ in 0..n { if b.has(0) { out.push_from(kind, b, 0)? } else { out.push_nothing(kind) } }
+    if !b.has(0) { out.valid = Vec.filled(n, false) }
+    out
+}
+
+/// The values of `v` for `docs`, of which there is at least one.
+priv fn run<C: artery.core.Columns>(v: Value, columns: C, docs: [u32], mut patterns: Patterns) -> Block fails { artery.core.Error } {
+    match v.node {
+        .Column(field) => load(columns, v.holds, field, docs)
+        .Const(value) => block_of(value)
+        .Call { f, args } => {
+            let blocks: Vec<Block> = []
+            for arg in args { blocks.push(run(arg, columns, docs, mut patterns)?) }
+            let of = if args.is_empty() { v.holds } else { args[0].holds }
+            apply(f, of, v.holds, blocks, docs.len(), mut patterns)?
+        }
+    }
+}
+
+priv fn load<C: artery.core.Columns>(columns: C, kind: Kind, field: u32, docs: [u32]) -> Block {
+    let b = Block {}
+    let n = docs.len()
+    // The nulls, a word of 64 at a time.
+    let (word, nulls) = (std.u32.MAX, 0u64)
+    for i in 0..n {
+        if docs[i] / 64 != word {
+            word = docs[i] / 64
+            nulls = columns.null_word(field, word)
+        }
+        if nulls == 0 { continue }
+        if (nulls >> (docs[i] % 64).to_u64()) & 1 == 1 {
+            if b.valid.is_empty() { b.valid = Vec.filled(n, true) }
+            b.valid[i] = false
+        }
+    }
+    let first = docs[0]
+    let whole = (docs[n - 1] - std.num.min(first, docs[n - 1])).to_u64() + 1 == n && ascending(docs)
+    match kind {
+        .I64 => if whole {
+            b.ints = Vec.filled(n, 0)
+            let out = b.ints.view_of_mut()
+            columns.read_ints(field, first, mut out)
+        } else { for doc in docs { b.ints.push(columns.int_at(field, doc)) } }
+        .F32 | .F64 => if whole {
+            b.floats = Vec.filled(n, 0.0)
+            let out = b.floats.view_of_mut()
+            columns.read_floats(field, first, mut out)
+        } else { for doc in docs { b.floats.push(columns.float_at(field, doc)) } }
+        .Bool => for doc in docs { b.ints.push(if columns.bool_at(field, doc) { 1 } else { 0 }) }
+        .Str => for i in 0..n {
+            if b.has(i) { append(mut b.bytes, columns.bytes_at(field, docs[i])) }
+            b.ends.push(b.bytes.len().to_u32())
+        }
+        // Only its nulls are asked for.
+        .Other | .Null => {}
+    }
+    b
+}
+
+priv fn ascending(docs: [u32]) -> bool {
+    for i in 1..docs.len() { if docs[i] <= docs[i - 1] { return false } }
+    true
+}
+
+/// Applies `f` to `args`, the first of which holds `of`, giving `holds`.
+priv fn apply(f: Func, of: Kind, holds: Kind, args: [Block], docs: u64, mut patterns: Patterns) -> Block fails { artery.core.Error } {
+    let out = Block { one: true }
+    for arg in args { out.one = out.one && arg.one }
+    let n = if out.one { 1 } else { docs }
+    match f {
+        .IsNull => {
+            for i in 0..n { out.ints.push(if args[0].has(i) { 0 } else { 1 }) }
+            return out
+        }
+        .And | .Or => {
+            combine(args, n, f is .Or, mut out)
+            return out
+        }
+        _ => {}
+    }
+    if !takes_nulls(f) {
+        for arg in args {
+            if arg.valid.is_empty() { continue }
+            if out.valid.is_empty() { out.valid = Vec.filled(n, true) }
+            for i in 0..n { out.valid[i] = out.valid[i] && arg.valid[arg.at(i)] }
+        }
+    }
+    match f {
+        .Is(op) if is_float(of) => {
+            out.ints = Vec.filled(n, 0)
+            compare_floats(op, args[0], args[1], mut out.ints)
+        }
+        .Is(op) if !(of is .Str) => {
+            out.ints = Vec.filled(n, 0)
+            compare_ints(op, args[0], args[1], mut out.ints)
+        }
+        .Add | .Sub | .Mul | .ShiftLeft | .ShiftRight if holds is .I64 => {
+            out.ints = Vec.filled(n, 0)
+            whole_numbers(f, args[0], args[1], mut out.ints)
+        }
+        .Add | .Sub | .Mul | .Div | .Rem if is_float(holds) => {
+            out.floats = Vec.filled(n, 0.0)
+            fractions(f, args[0], args[1], mut out.floats)
+        }
+        .ToFloat => { for i in 0..n { out.floats.push(if of is .I64 { args[0].int(i).to_f64() } else { args[0].float(i) }) } }
+        _ => for i in 0..n {
+            let known = out.valid.is_empty() || out.valid[i]
+            let strict = !takes_nulls(f)
+            if strict && !known {
+                out.push_nothing(holds)
+                continue
+            }
+            if !one_row(f, of, holds, args, i, mut out, mut patterns)? {
+                if out.valid.is_empty() { out.valid = Vec.filled(n, true) }
+                out.valid[i] = false
+                out.push_nothing(holds)
+            } else if holds is .Str { out.end_text()? }
+        }
+    }
+    if holds is .F32 { for x in mut out.floats { x = as_held(x, .F32) } }
+    out
+}
+
+/// AND, or with `any` OR: decided by one argument that is false, or true, and otherwise unknown if any is.
+priv fn combine(args: [Block], n: u64, any: bool, mut out: Block) {
+    let decides: i64 = if any { 1 } else { 0 }
+    for i in 0..n {
+        let (decided, known) = (false, true)
+        for arg in args {
+            let has = arg.has(i)
+            known = known && has
+            decided = decided || has && arg.int(i) == decides
+        }
+        out.ints.push(if decided == any { 1 } else { 0 })
+        if !known && !decided {
+            if out.valid.is_empty() { out.valid = Vec.filled(n, true) }
+            out.valid[i] = false
+        }
+    }
+}
+
+/// A bit for each of less, equal and greater, set where the operator holds.
+priv fn outcomes(op: Compare) -> i64 {
+    match op { .Eq => 2, .Ne => 5, .Lt => 1, .Le => 3, .Gt => 4, .Ge => 6 }
+}
+
+@overflow(wrap)
+priv fn compare_ints(op: Compare, a: Block, b: Block, mut out: [i64]) {
+    let holds = outcomes(op)
+    let (x, y) = (a.ints.view_of(), b.ints.view_of())
+    let (sa, sb) = (if a.one { 0u64 } else { 1 }, if b.one { 0u64 } else { 1 })
+    for i in 0..out.len() {
+        let (p, q) = (x[i * sa], y[i * sb])
+        let order = 1 + (if p > q { 1i64 } else { 0 }) - (if p < q { 1i64 } else { 0 })
+        out[i] = (holds >> order) & 1
+    }
+}
+
+@overflow(wrap)
+priv fn compare_floats(op: Compare, a: Block, b: Block, mut out: [i64]) {
+    let holds = outcomes(op)
+    let (x, y) = (a.floats.view_of(), b.floats.view_of())
+    let (sa, sb) = (if a.one { 0u64 } else { 1 }, if b.one { 0u64 } else { 1 })
+    for i in 0..out.len() {
+        let (p, q) = (x[i * sa], y[i * sb])
+        let (np, nq) = (p != p, q != q)
+        // NaN is above every number and equals itself.
+        let above = p > q || np && !nq
+        let below = p < q || nq && !np
+        let order = 1 + (if above { 1i64 } else { 0 }) - (if below { 1i64 } else { 0 })
+        out[i] = (holds >> order) & 1
+    }
+}
+
+/// These wrap around, as in LanceDB.
+@overflow(wrap)
+priv fn whole_numbers(f: Func, a: Block, b: Block, mut out: [i64]) {
+    let (x, y) = (a.ints.view_of(), b.ints.view_of())
+    let (sa, sb) = (if a.one { 0u64 } else { 1 }, if b.one { 0u64 } else { 1 })
+    match f {
+        .Add => for i in 0..out.len() { out[i] = x[i * sa] + y[i * sb] }
+        .Sub => for i in 0..out.len() { out[i] = x[i * sa] - y[i * sb] }
+        .Mul => for i in 0..out.len() { out[i] = x[i * sa] * y[i * sb] }
+        .ShiftLeft => for i in 0..out.len() { out[i] = x[i * sa] << (y[i * sb] & 63) }
+        _ => for i in 0..out.len() { out[i] = x[i * sa] >> (y[i * sb] & 63) }
+    }
+}
+
+@overflow(wrap)
+priv fn fractions(f: Func, a: Block, b: Block, mut out: [f64]) {
+    let (x, y) = (a.floats.view_of(), b.floats.view_of())
+    let (sa, sb) = (if a.one { 0u64 } else { 1 }, if b.one { 0u64 } else { 1 })
+    match f {
+        .Add => for i in 0..out.len() { out[i] = x[i * sa] + y[i * sb] }
+        .Sub => for i in 0..out.len() { out[i] = x[i * sa] - y[i * sb] }
+        .Mul => for i in 0..out.len() { out[i] = x[i * sa] * y[i * sb] }
+        .Div => for i in 0..out.len() { out[i] = x[i * sa] / y[i * sb] }
+        _ => for i in 0..out.len() { out[i] = remainder(x[i * sa], y[i * sb]) }
+    }
+}
+
+/// `x % y` for fractions, exactly, with the sign of `x`.
+priv fn remainder(x: f64, y: f64) -> f64 {
+    let (a, b) = (x.abs(), y.abs())
+    if !(a < std.f64.INFINITY) || b == 0.0 || b.is_nan() { return std.f64.NAN }
+    if !(b < std.f64.INFINITY) || a < b { return x }
+    // Long division in base 2: take off the largest `b * 2^k` that fits until none does.
+    while a >= b {
+        let part = b
+        let step = (a.to_bits() >> 52) - std.num.min(b.to_bits() >> 52, a.to_bits() >> 52)
+        while step > 0 {
+            let by = std.num.min(step, 1000)
+            part = part * std.f64.from_bits((1023 + by) << 52)
+            step -= by
+        }
+        if part > a { part = part / 2.0 }
+        a -= part
+    }
+    std.f64.copysign(a, x)
+}
+
+/// How value `i` of `a` compares with value `j` of `b`, neither being null.
+priv fn order(kind: Kind, a: Block, i: u64, b: Block, j: u64) -> std.Ordering {
+    match kind {
+        .F32 | .F64 => float_key(a.float(i)).cmp(float_key(b.float(j)))
+        .Str => std.bytes.cmp(a.text(i), b.text(j))
+        _ => a.int(i).cmp(b.int(j))
+    }
+}
+
+/// As functions compare in LanceDB, unlike operators: -0 is less than 0.
+priv fn strict_order(kind: Kind, a: Block, i: u64, b: Block, j: u64) -> std.Ordering {
+    let by = order(kind, a, i, b, j)
+    if !(by is .Equal && is_float(kind)) { return by }
+    let (x, y) = (a.float(i), b.float(j))
+    if x != 0.0 { .Equal } else { (y.to_bits() >> 63).cmp(x.to_bits() >> 63) }
+}
+
+priv fn failed(what: str) -> artery.core.Error { .Invalid { what: what.clone() } }
+
+/// Works out row `i` and adds it to `out`, except that a text is left for the caller to end. False, having
+/// added nothing, if it is null.
+priv fn one_row(f: Func, of: Kind, holds: Kind, args: [Block], i: u64, mut out: Block, mut patterns: Patterns) -> bool fails { artery.core.Error } {
+    match f {
+        .Not => out.ints.push(1 - args[0].int(i))
+        .Is(op) => {
+            let at: i64 = match order(of, args[0], i, args[1], i) { .Less => 0, .Equal => 1, .Greater => 2 }
+            out.ints.push((outcomes(op) >> at) & 1)
+        }
+        .Distinct => {
+            let (a, b) = (args[0].has(i), args[1].has(i))
+            let same = a == b && (!a || order(of, args[0], i, args[1], i) is .Equal)
+            out.ints.push(if same { 0 } else { 1 })
+        }
+        .In => {
+            let (lo, hi) = (1u64, args.len())
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2
+                if order(of, args[mid], 0, args[0], i) is .Less { lo = mid + 1 } else { hi = mid }
+            }
+            let found = lo < args.len() && order(of, args[lo], 0, args[0], i) is .Equal
+            out.ints.push(if found { 1 } else { 0 })
+        }
+        .Coalesce | .Greatest | .Least => {
+            let best: Option<u64> = .None
+            for a in 0..args.len() {
+                if !args[a].has(i) { continue }
+                if f is .Coalesce {
+                    best = .Some(a)
+                    break
+                }
+                let better = match best {
+                    .None => true
+                    .Some(b) => match strict_order(of, args[a], i, args[b], i) { .Less => f is .Least, .Equal => false, .Greater => f is .Greatest }
+                }
+                if better { best = .Some(a) }
+            }
+            let .Some(a) = best else { return false }
+            push_value(of, args[a], i, mut out)
+        }
+        .NullIf => {
+            if !args[0].has(i) || args[1].has(i) && strict_order(of, args[0], i, args[1], i) is .Equal { return false }
+            push_value(of, args[0], i, mut out)
+        }
+        .Nvl2 => {
+            let from = if args[0].has(i) { 1u64 } else { 2 }
+            if !args[from].has(i) { return false }
+            push_value(holds, args[from], i, mut out)
+        }
+        .Div | .Rem => {
+            let (a, b) = (args[0].int(i), args[1].int(i))
+            if b == 0 { fail failed("division by zero") }
+            if b == -1 {
+                if f is .Div && a == std.i64.MIN { fail failed("a whole number out of range") }
+                out.ints.push(if f is .Div { -a } else { 0 })
+            } else { out.ints.push(if f is .Div { a / b } else { a % b }) }
+        }
+        .Negate | .Abs => {
+            if is_float(of) {
+                let x = args[0].float(i)
+                out.floats.push(if f is .Abs { x.abs() } else { -x })
+            } else {
+                let n = args[0].int(i)
+                if n == std.i64.MIN { fail failed("a whole number out of range") }
+                out.ints.push(if f is .Negate || n < 0 { -n } else { n })
+            }
+        }
+        .Cast { to, soft } => {
+            let done = try cast_row(of, to, args[0], i, mut out)
+            match move done {
+                .Ok(_) => {}
+                .Err(e) => {
+                    if soft { return false }
+                    fail e
+                }
+            }
+        }
+        _ => {
+            if number_row(f, of, args, i, mut out)? { return true }
+            return text_row(f, args, i, mut out, mut patterns)?
+        }
+    }
+    true
+}
+
+/// Adds value `i` of `from`, leaving a text for the caller to end.
+priv fn push_value(kind: Kind, from: Block, i: u64, mut out: Block) {
+    match kind {
+        .F32 | .F64 => out.floats.push(from.float(i))
+        .Str => append(mut out.bytes, from.text(i))
+        _ => out.ints.push(from.int(i))
+    }
+}
+
+/// A text as an error quotes it.
+priv fn quote(text: [u8]) -> str {
+    let end = char_at(text, 40)
+    let more = if end < text.len() { "..." } else { "" }
+    "'${std.text.from_utf8_lossy(text[0..end])}$more'"
+}
+
+/// Adds nothing if it fails.
+priv fn cast_row(of: Kind, to: Target, from: Block, i: u64, mut out: Block) fails { artery.core.Error } {
+    match to {
+        .Str => push_shown(of, from, i, mut out.bytes)
+        .Bool => out.ints.push(match of {
+            .F32 | .F64 => if from.float(i) != 0.0 { 1 } else { 0 }
+            .Str => match read_bool(from.text(i)) {
+                .Some(x) => if x { 1 } else { 0 }
+                .None => fail failed("cannot cast ${quote(from.text(i))} to a boolean")
+            }
+            _ => if from.int(i) != 0 { 1 } else { 0 }
+        })
+        .Int { bits, signed } => {
+            let n: Option<i64> = match of {
+                .F32 | .F64 => {
+                    let x = from.float(i).trunc()
+                    if x >= -TWO_63 && x < TWO_63 { .Some(x.to_i64()) } else { .None }
+                }
+                .Str => read_int(from.text(i))
+                _ => .Some(from.int(i))
+            }
+            // The largest 64-bit unsigned numbers do not fit in a column.
+            let room = if signed { bits - 1 } else { std.num.min(bits, 63) }
+            let most = std.i64.MAX >> (63 - room).to_i64()
+            if n is .Some(n) && n <= most && n >= (if signed { -most - 1 } else { 0 }) {
+                out.ints.push(n)
+                return
+            }
+            let shown: Vec<u8> = []
+            push_shown(of, from, i, mut shown)
+            fail failed("cannot cast ${quote(shown)} to a ${if signed { "" } else { "positive " }}whole number of $bits bits")
+        }
+        .F32 | .F64 => {
+            let x: f64 = match of {
+                .F32 | .F64 => from.float(i)
+                .Str => match read_float(from.text(i)) { .Some(x) => x, .None => fail failed("cannot cast ${quote(from.text(i))} to a number") }
+                _ => from.int(i).to_f64()
+            }
+            out.floats.push(x)
+        }
+    }
+}
+
+/// Adds value `i` of `from` as text.
+priv fn push_shown(of: Kind, from: Block, i: u64, mut out: Vec<u8>) {
+    match of {
+        .Str => append(mut out, from.text(i))
+        .Bool => out.push_str(if from.int(i) != 0 { "true" } else { "false" })
+        .F32 | .F64 => push_float(mut out, from.float(i), of is .F32)
+        _ => out.push_str("${from.int(i)}")
+    }
+}
+
+priv fn trimmed(text: [u8]) -> [u8] from { text } {
+    let (from, to) = (0u64, text.len())
+    while from < to && text[from] <= ' ' { from += 1 }
+    while to > from && text[to - 1] <= ' ' { to -= 1 }
+    text[from..to]
+}
+
+/// Any beginning of these that belongs to only one of the two, as in LanceDB.
+priv fn read_bool(text: [u8]) -> Option<bool> {
+    let word = std.text.from_utf8_lossy(trimmed(text))
+    for w in ["t", "tr", "tru", "true", "y", "ye", "yes", "on", "1"] { if same_word(word, w) { return .Some(true) } }
+    for w in ["f", "fa", "fal", "fals", "false", "n", "no", "of", "off", "0"] { if same_word(word, w) { return .Some(false) } }
+    .None
+}
+
+priv fn read_int(text: [u8]) -> Option<i64> {
+    let t = trimmed(text)
+    let minus = t.len() > 0 && t[0] == '-'
+    let digits = if minus || t.len() > 0 && t[0] == '+' { t[1..t.len()] } else { t }
+    let .Some(n) = artery.core.parse_u64(digits) else { return .None }
+    if minus && n == 1u64 << 63 { return .Some(std.i64.MIN) }
+    if n > std.i64.MAX.to_u64() { return .None }
+    .Some(if minus { -n.to_i64() } else { n.to_i64() })
+}
+
+priv fn read_float(text: [u8]) -> Option<f64> {
+    let t = trimmed(text)
+    let minus = t.len() > 0 && t[0] == '-'
+    let rest = std.text.from_utf8_lossy(if minus || t.len() > 0 && t[0] == '+' { t[1..t.len()] } else { t })
+    let digits = std.bytes.of_str(rest)
+    let end = number_end(digits, 0)
+    let x: f64 = if same_word(rest, "inf") || same_word(rest, "infinity") { std.f64.INFINITY } else if same_word(rest, "nan") { std.f64.NAN } else {
+        if end != digits.len() || !(end > 0 && is_digit(digits[0]) || end > 1 && is_digit(digits[1])) { return .None }
+        artery.core.parse_f64(rest) ?? { return .None }
+    }
+    .Some(if minus { -x } else { x })
+}

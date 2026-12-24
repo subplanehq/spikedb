@@ -105,8 +105,8 @@ def test_refuses_what_it_would_get_wrong(table):
         table.search([[1.0, 1.0], [2.0, 1.0]], query_type="hybrid")
     with pytest.raises(ValueError, match="one dimension"):
         table.search(pytest.importorskip("numpy").zeros((1, 1, 2)))
-    with pytest.raises(NotImplementedError, match="expressions"):
-        table.search().select({"double": "id * 2"})
+    with pytest.raises(TypeError, match="string"):
+        table.search().select({"double": 2})
     with pytest.raises(ValueError, match="_distance"):
         table.search([1.0, 1.0]).select({"_distance": "id"})
     with pytest.raises(ValueError, match="neither a column nor a metric"):
@@ -215,3 +215,11 @@ def test_verify_finds_damage(db, tmp_path):
     assert segment.read_bytes() != data
     with pytest.raises(CorruptError):
         db.open_table("t").verify()
+
+
+@pytest.mark.parametrize("how, vectors", [("fill", [[1, 2], [1, 0], [0, 0]]), ("drop", [[1, 2]]), ("null", [[1, 2], None, None])])
+def test_bad_vectors_of_bytes(tmp_path, how, vectors):
+    rows = [{"vector": [1, 2]}, {"vector": [1]}, {"vector": None}]
+    table = arterydb.connect(tmp_path / "db").create_table("t", data=rows, on_bad_vectors=how)
+    assert table.schema.field("vector").type == pa.list_(pa.uint8(), 2)
+    assert [row["vector"] for row in table.to_arrow().to_pylist()] == vectors

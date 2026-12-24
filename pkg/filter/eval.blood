@@ -3,19 +3,22 @@ namespace artery.filter
 /// The rows `expr` keeps, by scanning columns.
 pub fn eval<C: artery.core.Columns>(expr: Expr, columns: C) -> artery.core.DocBits fails { artery.core.Error } {
     let none: Vec<Index> = []
-    eval_indexed(expr, columns, none)?
+    eval_indexed(expr, columns, none, .None)?
 }
 
 /// The rows `expr` keeps. Columns that have an index in `indexes` are read only where it cannot
 /// decide; the rest are scanned, and only over rows that indexed terms joined by `AND` have kept.
 ///
-/// Fails `Corrupt` if an index is damaged or belongs to other columns.
-pub fn eval_indexed<C: artery.core.Columns>(expr: Expr, columns: C, indexes: [Index]) -> artery.core.DocBits fails { artery.core.Error } {
+/// With `live`, only those rows are looked at: an expression must not fail on a row that was deleted.
+///
+/// Fails `Corrupt` if an index is damaged or belongs to other columns, and `Invalid` where an expression
+/// cannot be worked out.
+pub fn eval_indexed<C: artery.core.Columns>(expr: Expr, columns: C, indexes: [Index], live: Option<artery.core.DocBits>) -> artery.core.DocBits fails { artery.core.Error } {
     let docs = columns.len()
     for index in indexes {
         if index.docs != docs { fail .Corrupt { what: "column index covers ${index.docs} rows, expected $docs", at: 8 } }
     }
-    let rows: Vec<u64> = Vec.filled(words_for(docs), ~0u64)
+    let rows: Vec<u64> = match live { .Some(bits) => bits.words().to_vec(), .None => Vec.filled(words_for(docs), ~0u64) }
     clear_tail(mut rows, docs)
     narrow(expr, true, columns, indexes, mut rows)?
     artery.core.DocBits.from_words(move rows, docs)
@@ -32,7 +35,7 @@ priv fn narrow<C: artery.core.Columns>(expr: Expr, want: bool, columns: C, index
     match expr {
         .Compare { op, field, value } => narrow_leaf(compare_leaf(op, field, value, want), columns, indexes, mut rows)?
         .In { field, values } => narrow_leaf(in_leaf(field, values, want)?, columns, indexes, mut rows)?
-        .Like { field, pattern } => narrow_leaf(Leaf { field, check: .Like(like_pattern(pattern)), want }, columns, indexes, mut rows)?
+        .Like { field, pattern } => narrow_leaf(Leaf { field, check: .Like(like_pattern(std.bytes.of_str(pattern))), want }, columns, indexes, mut rows)?
         .IsNull { field } => {
             if find_index(indexes, field) is .Some(index) {
                 let nulls: Vec<u64> = Vec.filled(whole_containers(rows.len()), 0)
@@ -46,8 +49,35 @@ priv fn narrow<C: artery.core.Columns>(expr: Expr, want: bool, columns: C, index
             }
         }
         .Not(inner) => narrow(inner.view(), !want, columns, indexes, mut rows)?
+        .Test(value) => narrow_test(value.view(), want, columns, mut rows)?
         .And(parts) => if want { narrow_all(parts, true, columns, indexes, mut rows)? } else { narrow_any(parts, false, columns, indexes, mut rows)? }
         .Or(parts) => if want { narrow_any(parts, true, columns, indexes, mut rows)? } else { narrow_all(parts, false, columns, indexes, mut rows)? }
+    }
+}
+
+/// Words of rows that an expression is worked out for at a time: enough to outweigh what a round costs, few
+/// enough that the values stay in the cache.
+priv const TEST_WORDS: u64 = 16
+
+priv fn narrow_test<C: artery.core.Columns>(value: Value, want: bool, columns: C, mut rows: Vec<u64>) fails { artery.core.Error } {
+    let patterns = Patterns {}
+    let docs: Vec<u32> = []
+    for part in 0..(rows.len() + TEST_WORDS - 1) / TEST_WORDS {
+        let words = part * TEST_WORDS..std.num.min((part + 1) * TEST_WORDS, rows.len())
+        docs.clear()
+        for w in words {
+            let left = rows[w]
+            while left != 0 {
+                docs.push((w * 64 + left.trailing_zeros()).to_u32())
+                left &= left - 1
+            }
+            rows[w] = 0
+        }
+        if docs.is_empty() { continue }
+        let block = run(value, columns, docs, mut patterns)?
+        for i in 0..docs.len() {
+            if block.has(i) && (block.int(i) != 0) == want { rows[(docs[i] / 64).to_u64()] |= 1u64 << (docs[i] % 64).to_u64() }
+        }
     }
 }
 
@@ -106,6 +136,7 @@ priv fn is_indexed(expr: Expr, indexes: [Index]) -> bool {
         .Like { field, .. } => find_index(indexes, field).is_some()
         .IsNull { field } => find_index(indexes, field).is_some()
         .Not(inner) => is_indexed(inner.view(), indexes)
+        .Test(_) => false
         .And(parts) | .Or(parts) => {
             for part in parts { if !is_indexed(part, indexes) { return false } }
             true

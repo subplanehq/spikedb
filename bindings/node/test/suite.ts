@@ -4,7 +4,7 @@ import { test } from "node:test";
 import {
   type DataType, DateDay, DateMillisecond, Decimal, DurationMillisecond, Field, FixedSizeBinary, FixedSizeList, Float16, Float32,
   Int32, Int64, Int8, makeData, Null, RecordBatch, Schema, Struct, Table, tableFromArrays, TimeMicrosecond, TimeSecond,
-  TimestampMicrosecond, TimestampNanosecond, TimestampSecond, Uint32, Utf8,
+  TimestampMicrosecond, TimestampNanosecond, TimestampSecond, Uint32, Uint8, Utf8,
 } from "apache-arrow";
 import type * as arterydb from "arterydb";
 
@@ -118,6 +118,13 @@ export function suite({ Index, rerankers, Vector }: Package, connect: (name: str
   test("selects, renames, limits and skips", async () => {
     const { table } = await withDocs();
     assert.deepEqual(await table.query().select({ x: "id" }).limit(1).toArray(), [{ x: 1 }]);
+    assert.deepEqual(await table.query().where("id + 1 = 2 AND upper(tag) IS NOT NULL").select({ b: "id * 2", id: "id + 1", l: "'text'" }).toArray(), [{ b: 2, id: 2, l: "text" }]);
+    const [near] = await table.search([1, 0]).select({ closeness: "1 - _distance", vector: "vector" }).limit(1).toArray();
+    assert.deepEqual(Object.keys(near), ["closeness", "vector", "_distance"]);
+    assert.equal(near.closeness, 1);
+    await assert.rejects(table.query().select({ x: "id +" }).toArray(), { kind: "Parse" });
+    assert.throws(() => table.query().select({ x: 1 } as never), { kind: "Invalid" });
+    assert.throws(() => table.query().select({ _distance: "id" }), { kind: "Invalid" });
     assert.deepEqual(await table.query().select(["id"]).limit(1).offset(1).toArray(), [{ id: 2 }]);
     assert.deepEqual(await table.query().select(["id"]).limit(0).toArray(), []);
     assert.deepEqual((await table.search([1, 0]).offset(1).limit(1).toArray()).map((row) => row.id), [3]);
@@ -376,6 +383,30 @@ export function suite({ Index, rerankers, Vector }: Package, connect: (name: str
     await assert.rejects(db.createTable("docs", [{ _rowid: 1 }], { mode: "overwrite" }), { kind: "Invalid" });
     await assert.rejects(db.createTable("docs", DOCS.slice(1), { mode: "append" as never }), /mode must be/);
     assert.equal(await (await db.openTable("docs")).countRows(), 3);
+  });
+
+  test("vectors of bytes compare by how many bits differ", async () => {
+    const db = await fresh();
+    const table = await db.createTable("t", [
+      { id: 1, vector: new Uint8Array([0, 0]) }, { id: 2, vector: new Uint8Array([255, 0]) }, { id: 3, vector: new Uint8Array([1, 0]) },
+    ]);
+    const kind = (await table.schema()).fields[1]!.type as DataType;
+    assert.equal(String(kind), "FixedSizeList[2]<Uint8>");
+    for (const query of [table.search([0, 0]), table.vectorSearch(new Uint8Array(2)).distanceType("hamming")]) {
+      const rows = await query.limit(3).toArray();
+      assert.deepEqual(rows.map((row) => [row.id, Array.from(row.vector), row._distance]), [[1, [0, 0], 0], [3, [1, 0], 1], [2, [255, 0], 8]]);
+    }
+    await table.add([{ id: 4, vector: [7, 0] }]);
+    for (const bad of [256, -1, 0.5]) await assert.rejects(table.add([{ id: 5, vector: [bad, 0] }]), /0 to 255/);
+    await assert.rejects(table.search([0.5, 0]).toArray(), /0 to 255/);
+    await assert.rejects(table.search([0, 0]).distanceType("l2").toArray(), /hamming/);
+    await table.createIndex("vector", { config: Index.ivfFlat({ distanceType: "hamming" }) });
+    assert.equal((await table.search([7, 0]).limit(1).toArray())[0]!.id, 4);
+
+    const type = new FixedSizeList(2, new Field("item", new Uint8(), true));
+    const empty = await db.createEmptyTable("u", new Schema([new Field("hash", type, true)]));
+    await empty.add([{ hash: [9, 8] }]);
+    assert.deepEqual(Array.from((await empty.query().toArray())[0]!.hash), [9, 8]);
   });
 
   test("a table can be replaced by one with other columns, more than once at a time", async () => {

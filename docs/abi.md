@@ -75,7 +75,7 @@ int32_t artery_result_free(uint64_t result);
 | `Decimal` of 128 or 256 bits, `FixedSizeBinary`, `Null` | the same |
 | `Utf8`, `LargeUtf8` | `Utf8` |
 | `Binary`, `LargeBinary` | `Binary` |
-| `FixedSizeList<Float32>` | a vector: the same, child field `item` |
+| `FixedSizeList<Float32>`, `FixedSizeList<UInt8>` | a vector: the same, child field `item` |
 | `Struct` | the same; its fields are nullable if it is |
 | `List`, `LargeList` of any of these | `List` |
 | `FixedSizeList` of any other of these | the same |
@@ -83,7 +83,7 @@ int32_t artery_result_free(uint64_t result);
 `artery_table_add` also takes integers and floats of another width than the column's, if the values fit,
 and `Null` for any nullable column. A struct may leave out nullable fields. Filters and `select` name a
 field of a struct by its path, `address.city`. Filters can compare numbers, text and booleans; on other
-columns they can only ask `IS NULL`. A `FixedSizeList<Float32>` inside a list is a list, not a vector.
+columns they can only ask `IS NULL`. Either kind of vector inside a list is a list, not a vector.
 
 NaN and infinities are refused in vectors, as are values over 65,504 in an `f16` column. One text may
 have up to 1 GB, one call 4 GB, and a string column 4 GB between two calls of `optimize`.
@@ -92,8 +92,9 @@ A table can hold more than that: `create_index` and `optimize` divide it over se
 Anything else fails `Unsupported`, and so do compressed and dictionary-encoded streams. A vector
 field's metadata sets how it is stored, and `artery_table_schema` returns the same keys:
 
-- `artery.encoding`: `f32` (default), `f16`, `i8` or `bit`
-- `artery.metric`: `l2` (default), `cosine` or `dot`
+- `artery.encoding`: `f32` (default), `f16`, `i8` or `bit`; always `u8` for vectors of `UInt8`
+- `artery.metric`: `l2` (default), `cosine` or `dot`; always `hamming`, the number of bits that
+  differ, for vectors of `UInt8`
 
 A search result's `_rowid` is `UInt64` and its score column `Float32`. A `_rowid` holds until the next
 `optimize`, `create_index` or `delete`.
@@ -159,11 +160,39 @@ The fields of `artery.core.Query`, all optional:
   "metric": "l2",
   "ef": 64,
   "fusion": {"rrf": {"k": 60}},
-  "select": ["id", "text"]
+  "select": ["id", "text"],
+  "compute": {"days": "hours / 24", "closeness": "1 - _distance"}
 }
 ```
 
-`metric` is `l2`, `cosine` or `dot`. `fusion` is `{"rrf": {"k": 60}}` or `{"linear": {"weight": 0.7}}`.
+`metric` is `l2`, `cosine` or `dot`, or `hamming` for a vector of `UInt8`, whose query is whole numbers
+from 0 to 255. `fusion` is `{"rrf": {"k": 60}}` or `{"linear": {"weight": 0.7}}`.
 Without `text_column` the string columns picked by a `text` index are searched, or all when none is, and a row gets its best column's score.
 `"select": []` returns no table columns, and a query with neither `vector` nor `text` returns rows in
-storage order. Results carry the selected columns, then `_rowid`, then `_distance`, `_score` or `_relevance_score`.
+storage order. Results carry the selected columns, then the computed ones in the order given, then `_rowid`,
+then `_distance`, `_score` or `_relevance_score`. A computed column is an expression, or the exact name of a
+column to give it another one, and may use what the search adds. With only `compute` wanted, pass `"select": []`.
+
+## Expressions
+
+`filter` and `compute` take the SQL that LanceDB 0.42 takes, and give the same results:
+
+- `+ - * / %`, `<< >>`, `||`, comparisons between any two values, `AND`, `OR`, `NOT`, `[NOT] IN`,
+  `[NOT] BETWEEN`, `[NOT] LIKE`, `[NOT] ILIKE`, `IS [NOT] NULL`, `IS [NOT] TRUE`, `IS [NOT] DISTINCT FROM`, and
+  `~`, `~*`, `!~`, `!~*` for regular expressions. Whole numbers wrap around, and dividing them by zero fails.
+- `CAST(x AS type)`, `TRY_CAST` and `x::type`, to `boolean`, `tinyint`, `smallint`, `int`, `bigint`, `float`,
+  `double` or `string`.
+- `lower`, `upper`, `length`, `octet_length`, `btrim`, `trim`, `ltrim`, `rtrim`, `substr`, `left`, `right`,
+  `replace`, `starts_with`, `ends_with`, `contains`, `strpos`, `concat`, `concat_ws`, `split_part`, `coalesce`,
+  `nvl`, `nullif`, `nvl2`, `greatest`, `least`, `abs`, `ceil`, `floor`, `round`, `trunc`, `sqrt`, `signum`,
+  `isnan`, `iszero`, `nanvl`, `pi`.
+- Not in the WebAssembly module, which would grow by a fifth: regular expressions (`regexp_like`,
+  `regexp_match`, `regexp_replace`, `regexp_count`, `regexp_instr` and the operators), powers, logarithms and
+  trigonometry, and `initcap`, `lpad`, `rpad`, `repeat`, `reverse`, `translate`, `ascii`, `chr`, `to_hex`,
+  `levenshtein`, `find_in_set`, `substr_index`, `bit_length`, `factorial`, `gcd`, `lcm`.
+
+Text takes single quotes and names that are not plain words take backticks. Double quotes hold a column name in
+`filter` and text in `compute`, as in LanceDB. `CASE` is not supported, nor is the list that `regexp_match` gives, except as a condition.
+
+An expression that fails for a row, as a division by zero does, fails the search with `1`, but only for rows
+that are not deleted and that the other conditions joined by `AND` keep.

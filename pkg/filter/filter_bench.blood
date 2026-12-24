@@ -8,7 +8,7 @@ priv fn batch() -> artery.core.Batch {
     let ends: Vec<u32> = []
     let bytes: Vec<u8> = []
     for i in 0..ROWS.to_u64() {
-        bytes.append_copy(std.bytes.of_str("name-${i * 7919 % 5000 + 10_000}"))
+        bytes.push_str("name-${i * 7919 % 5000 + 10_000}")
         ends.push(bytes.len().to_u32())
     }
     artery.core.Batch {
@@ -35,7 +35,7 @@ priv fn run(mut b: std.perf.Bencher, text: str, indexed: bool) -> u64 {
         let sections = [artery.filter.build_index(rows, f, rows.schema.fields[f.to_u64()].kind)? for f in 0..3u32]
         let indexes: Vec<artery.filter.Index> = []
         if indexed { for f in 0..3u32 { indexes.push(artery.filter.Index.open(sections[f.to_u64()], f, ROWS)?) } }
-        while b.step() { let _ = artery.core.DocSet.count(artery.filter.eval_indexed(expr, rows, indexes)?).black_box() }
+        while b.step() { let _ = artery.core.DocSet.count(artery.filter.eval_indexed(expr, rows, indexes, .None)?).black_box() }
     } catch { _ => assert false }
     1
 }
