@@ -48,6 +48,9 @@ test "rows added and deleted while a segment is built are neither lost nor doubl
         defer a.close()?
         let b = db.open_table("docs")?
         defer b.close()?
+        // So that deletes write the log anew, too.
+        a.tidy_at = 20
+        b.tidy_at = 20
         let (want, next) = (span(0, 40), 40u32)
         for round in 0..12u32 {
             let n = rng.pick(30).to_u32() + 1
@@ -60,6 +63,8 @@ test "rows added and deleted while a segment is built are neither lost nor doubl
             if round % 4 == 1 { groups = group_all(segment_sizes(a), logged_text(a.logged), 900) }
             let schema = a.schema.clone()
             let plan = plan_rewrite(a, move groups, schema, a.filter_fields)?
+            b.refresh()?
+            let before = b.generation()
             for _ in 0..rng.pick(4) {
                 if rng.pick(2) == 0 {
                     b.add(sample(next, next + 5))?
@@ -76,10 +81,9 @@ test "rows added and deleted while a segment is built are neither lost nor doubl
                 }
             }
             if !mine { b.optimize()? }
-            let logged = b.logged.rows.len
             let published = try { publish_rewrite(mut a, move plan)? }
             a.store.end()
-            assert published? || (!mine && logged == 0)
+            assert published? == (b.generation() == before)
             assert all_ids(mut a)? == want && all_ids(mut b)? == want
             let c = db.open_table("docs")?
             defer c.close()?

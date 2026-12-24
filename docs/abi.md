@@ -78,7 +78,7 @@ field's metadata sets how it is stored, and `artery_table_schema` returns the sa
 - `artery.metric`: `l2` (default), `cosine` or `dot`
 
 A search result's `_rowid` is `UInt64` and its score column `Float32`. A `_rowid` holds until the next
-`optimize` or `create_index`.
+`optimize`, `create_index` or `delete`.
 
 ## Index options
 
