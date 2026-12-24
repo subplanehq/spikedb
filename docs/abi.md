@@ -83,6 +83,9 @@ before it returns, so the table must have rows; for an empty one, set the field 
 rows with equal values there, which makes those searches faster, takes about 60 bytes a row and slows
 the build. It is off by default, stays on through later calls, and `""` turns it off.
 
+`{}` rebuilds every index from the stored rows, also in a table without a vector column. It does not
+read the old indexes, so it repairs a damaged one.
+
 ## Query JSON
 
 The fields of `artery.core.Query`, all optional:
