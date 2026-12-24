@@ -303,11 +303,22 @@ impl artery.core.Points for Vectors {
 
     fn dist_from(s: Self, a: u32, docs: [u32], mut out: [f32]) {
         let batch = s.batch()
+        // Widening pays for itself by the second row.
+        let wide: Vec<i16> = if s.header.encoding is .I8 { [x.to_i8().to_i16() for x in s.packed(a)] } else { [] }
+        let own = s.side_of(a)
         let at: u64 = 0
         while at < docs.len() {
             let end = std.num.min(at + batch, docs.len())
             s.warm(docs[at..end])
-            for i in at..end { out[i] = s.dist_between(a, docs[i]) }
+            for i in at..end {
+                out[i] = if s.header.encoding is .I8 {
+                    let side = s.side_of(docs[i])
+                    let dot = artery.kernel.dot_i8_wide(wide, s.row(docs[i])).to_f32() * (own.scale * side.scale)
+                    from_dot(s.header.metric, dot, own, side)
+                } else {
+                    s.dist_between(a, docs[i])
+                }
+            }
             at = end
         }
     }
