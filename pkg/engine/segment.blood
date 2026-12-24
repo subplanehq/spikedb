@@ -70,7 +70,7 @@ priv fn build_segment(t: Table, merge: [u64], schema: artery.core.Schema) -> Opt
     let vectors: Vec<VectorColumn> = []
     for f in 0..schema.fields.len() {
         if schema.fields[f].kind is .Vector { dim, encoding, metric } {
-            vectors.push(VectorColumn { field: f.to_u32(), encoding, data: artery.vector.Encoded.new(dim, encoding, metric) })
+            vectors.push(VectorColumn { field: f.to_u32(), encoding, data: artery.vector.Encoded.new(dim, encoding, metric)? })
         }
     }
     for i in merge {
@@ -129,13 +129,12 @@ priv fn encode_rows(move rows: Rows, move vectors: Vec<VectorColumn>) -> std.byt
     }
     for column in move vectors {
         let VectorColumn { field, data, .. } = move column
-        let artery.vector.Encoded { rows, side, .. } = move data
         if docs >= GRAPH_MIN_DOCS {
-            let graph = artery.graph.build(artery.vector.Vectors.open(rows, side, docs)?, artery.graph.BuildOptions {})?
+            let graph = artery.graph.build(artery.vector.Vectors.open(data.rows, data.side, docs)?, artery.graph.BuildOptions {})?
             parts.push(artery.format.Part { kind: .Graph, field, bytes: graph })
         }
-        parts.push(artery.format.Part { kind: .Vectors, field, bytes: rows })
-        parts.push(artery.format.Part { kind: .VectorSide, field, bytes: side })
+        parts.push(artery.format.Part { kind: .Vectors, field, bytes: move data.rows })
+        parts.push(artery.format.Part { kind: .VectorSide, field, bytes: move data.side })
     }
     artery.format.encode_segment(docs, parts)
 }
