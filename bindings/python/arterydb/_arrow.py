@@ -2,15 +2,16 @@
 
 The library stores bool, int64, float64, utf8 and fixed-size float32 vectors. Narrower numbers are
 widened. Anything that would lose information is refused, by column name.
+
+`pyarrow.compute` is imported where rows come in, because it is a quarter of the package's import
+time and searching does not need it.
 """
 
 from array import array
 from collections.abc import Iterable, Mapping
-from math import isfinite
 from typing import Any
 
 import pyarrow as pa
-import pyarrow.compute as pc
 
 from .exceptions import DimensionError, InvalidInputError
 
@@ -129,6 +130,8 @@ def _from_dicts(items: list) -> pa.Table:
 
 
 def _infer(table: pa.Table) -> pa.Table:
+    import pyarrow.compute as pc
+
     fields, columns = [], []
     for field, column in zip(table.schema, table.columns):
         if pa.types.is_null(field.type):
@@ -149,6 +152,8 @@ def _infer(table: pa.Table) -> pa.Table:
 
 
 def _convert(column: pa.ChunkedArray, field: pa.Field) -> pa.ChunkedArray:
+    if column.type == field.type and field.nullable and not is_vector(field.type):
+        return column
     if is_vector(field.type) and _is_list(column.type):
         _check_vectors(column, field)
     try:
@@ -161,6 +166,8 @@ def _convert(column: pa.ChunkedArray, field: pa.Field) -> pa.ChunkedArray:
 
 
 def _check_vectors(column: pa.ChunkedArray, field: pa.Field) -> None:
+    import pyarrow.compute as pc
+
     lengths = pc.list_value_length(column)
     longest = pc.min_max(lengths)
     for length in (longest["min"].as_py(), longest["max"].as_py()):
@@ -169,26 +176,30 @@ def _check_vectors(column: pa.ChunkedArray, field: pa.Field) -> None:
                 f"Vector column '{field.name}' has {field.type.list_size} dimensions, "
                 f"but a row has {length}"
             )
-    values = pc.list_flatten(column)
-    if values.null_count or (
-        pa.types.is_floating(values.type) and not pc.all(pc.is_finite(values)).as_py() and len(values)
-    ):
-        raise InvalidInputError(f"Vector column '{field.name}' has null, NaN or infinite values")
+    if pc.list_flatten(column).null_count:
+        raise InvalidInputError(f"Vector column '{field.name}' has null values")
 
 
 def query_vector(value: Any) -> array:
-    """One query vector as 32-bit floats, from a list, tuple, NumPy or Arrow array."""
+    """One query vector as 32-bit floats, from a list, tuple, NumPy or Arrow array.
+
+    The library refuses NaN and infinities, here and in rows, so nothing is checked twice.
+    """
     if isinstance(value, (pa.Array, pa.ChunkedArray)):
         value = value.to_pylist()
-    elif hasattr(value, "tolist"):
-        value = value.tolist()
+    if hasattr(value, "astype"):  # NumPy: copy the memory, not the numbers one by one
+        if value.ndim != 1:
+            raise _one_at_a_time()
+        vector = array("f")
+        vector.frombytes(value.astype("float32").tobytes())
+        return vector
     try:
-        vector = array("f", value)
+        return array("f", value)
     except TypeError as error:
         if value and all(isinstance(x, (list, tuple)) or hasattr(x, "tolist") for x in value):
-            raise NotImplementedError("searching several vectors at once is not supported; search one at a time") from error
+            raise _one_at_a_time() from error
         raise TypeError(f"Unsupported query type: {type(value)}") from error
-    # NaN and infinity both survive a sum, so this checks every element at C speed.
-    if not isfinite(sum(vector)):
-        raise InvalidInputError("the query vector has NaN or infinite values")
-    return vector
+
+
+def _one_at_a_time() -> NotImplementedError:
+    return NotImplementedError("searching several vectors at once is not supported; search one at a time")
