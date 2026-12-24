@@ -55,6 +55,9 @@ int32_t artery_table_update(uint64_t table, const uint8_t *options, size_t optio
                             const uint8_t *arrow, size_t arrow_len, uint64_t *result);
 int32_t artery_table_merge(uint64_t table, const uint8_t *options, size_t options_len,
                            const uint8_t *arrow, size_t arrow_len, uint64_t *result);
+/* `arrow` has no rows, only fields, or is empty. */
+int32_t artery_table_change_columns(uint64_t table, const uint8_t *options, size_t options_len,
+                                    const uint8_t *arrow, size_t arrow_len);
 int32_t artery_table_count(uint64_t table, const uint8_t *where, size_t where_len, uint64_t *rows);
 int32_t artery_table_optimize(uint64_t table);
 int32_t artery_table_verify(uint64_t table);
@@ -130,6 +133,24 @@ them that `delete_where` keeps. All three are off when left out, and one has to 
 It answers `{"updated": 2, "inserted": 1, "deleted": 0}`.
 
 Each call happens completely or not at all, also in a crash. A changed row gets another `_rowid`.
+
+## Changing columns
+
+`artery_table_change_columns` takes one of these, and leaves the rows, their order and their `_rowid` as they are:
+
+- `{"add": {"total": "price * amount"}}` adds columns worked out by SQL expressions, which see the columns
+  from before the call. An existing name fails `1`.
+- Empty options and an Arrow schema add its fields, null in every row, so they must be nullable.
+- `{"drop": ["tag", "address.city"]}` drops columns, or parts of a struct.
+- `{"alter": [{"path": "id", "rename": "key", "nullable": false, "type": "0"}]}` changes columns. All but `path` may
+  be left out, though not all three. `type` is the name of the field in the Arrow schema that has the new type.
+
+A type can change to another width of integer or of float, a vector to another `artery.encoding`, and a time to
+another unit, or between date and timestamp. Floats are rounded. Anything else that does not fit, such as a
+number too large or a timestamp with a time of day that is to become a date, fails `1` and changes nothing.
+
+Stored rows are not written again: only a new column is, in a file of its own. The space of dropped columns
+comes back when they are a fifth of a segment and `optimize` runs.
 
 ## Index options
 

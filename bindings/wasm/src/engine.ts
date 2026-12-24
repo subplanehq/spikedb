@@ -28,6 +28,7 @@ interface Exports {
   artery_table_delete(table: Handle, where: Num, whereLength: Num, deleted: Num): Num;
   artery_table_update(table: Handle, options: Num, optionsLength: Num, arrow: Num, arrowLength: Num, result: Num): Num;
   artery_table_merge(table: Handle, options: Num, optionsLength: Num, arrow: Num, arrowLength: Num, result: Num): Num;
+  artery_table_change_columns(table: Handle, options: Num, optionsLength: Num, arrow: Num, arrowLength: Num): Num;
   artery_table_count(table: Handle, where: Num, whereLength: Num, rows: Num): Num;
   artery_table_optimize(table: Handle): Num;
   artery_table_verify(table: Handle): Num;
@@ -178,6 +179,9 @@ export class Engine implements Driver {
     const json = await this.bytes([options, arrow], (at, n, out) =>
       this.wasm.artery_table_merge(table, at[0]!, n[0]!, at[1]!, n[1]!, out));
     return JSON.parse(new TextDecoder().decode(json));
+  }
+  async changeColumns(table: bigint, options: string, arrow: Uint8Array): Promise<void> {
+    await this.call([options, arrow], (at, n) => this.wasm.artery_table_change_columns(table, at[0]!, n[0]!, at[1]!, n[1]!));
   }
   async count(table: bigint, where: string): Promise<number> {
     return Number(await this.call([where], ([p], [n], out) => this.wasm.artery_table_count(table, p!, n!, out)));

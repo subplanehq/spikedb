@@ -182,7 +182,6 @@ def test_a_discount_of_a_fifth(small):
     assert small.count_rows("price * 1.2 <= list_price") > 0
 
 
-@pytest.mark.gap("columns cannot be added")
 def test_a_new_column_for_every_product(small):
     small.add_columns({"rating": "cast(0 as float)"})
     assert small.schema.names[-1] == "rating"

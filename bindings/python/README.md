@@ -34,7 +34,7 @@ This writes a `<name>.artery` beside each `<name>.lance`, keeps the metric of ea
 
 ## What is the same
 
-- **Tables:** `connect`, `create_table`, `open_table`, `drop_table`, `table_names`, `add`, `update`, `merge_insert`, `delete`, `count_rows`, `optimize`, `to_arrow` and `to_pandas`, with `on_bad_vectors` where rows come in.
+- **Tables:** `connect`, `create_table`, `open_table`, `drop_table`, `table_names`, `add`, `update`, `merge_insert`, `delete`, `add_columns`, `alter_columns`, `drop_columns`, `count_rows`, `optimize`, `to_arrow` and `to_pandas`, with `on_bad_vectors` where rows come in.
 - **Indexes:** `create_index` in its older and its newer (`config=`) form, `create_scalar_index`, `create_fts_index` and `list_indices`.
 - **Searches:** `search` with one vector, several vectors or text, then `where`, `limit`, `offset`, `select`, `metric`, `distance_range`, `ef`, `with_row_id`, `rerank`, and `to_list`, `to_arrow`, `to_batches`, `to_pandas`, `to_polars` or `to_pydantic`.
 - **Models:** `arterydb.pydantic` has `LanceModel` and `Vector`.
@@ -49,6 +49,7 @@ This writes a `<name>.artery` beside each `<name>.lance`, keeps the metric of ea
 - Filters and `select` take the functions listed under "Expressions" in `docs/abi.md`. A timestamp column in a named time zone other than UTC only compares with a `timestamp` that gives its offset, such as `timestamp '2024-01-31T10:00:00+01:00'`. On bytes, decimals and vectors filters can only ask `IS NULL`.
 - Vectors of bytes (`uint8`) are compared by `hamming` distance only, as in LanceDB, which also makes one of a list of whole numbers from 0 to 255 in a column named like a vector. A query of such a column must hold whole numbers from 0 to 255; LanceDB drops fractions.
 - `update(values_sql={"n": "1 / 0"})` is an error even if no row matches; LanceDB only fails when it computes a row.
+- `alter_columns` cannot change the precision of a decimal, the items of a list, or a time to or from a named time zone other than UTC. `add_columns` takes no Python functions, and refuses names that searches use, such as `_distance`.
 - There are no embedding functions: pass vectors, not strings, to a vector or hybrid search.
 - Every column but bytes, lists and structs is indexed, so `create_scalar_index` only indexes the newest rows, and `list_indices` lists every such column.
 - Text search works before `create_fts_index`, in every string column. After it, only the columns you called it for are searched unless `fts_columns` names another.
@@ -60,7 +61,7 @@ This writes a `<name>.artery` beside each `<name>.lance`, keeps the metric of ea
 - `create_index(filter_column="tag")` makes vector searches that filter on `tag = '...'` faster, for about 60 bytes a row and a slower `optimize`. It is off by default.
 - `nprobes`, `refine_factor`, and the settings of LanceDB's index types, such as `num_partitions`, are accepted and do nothing. ArteryDB does not have those index types; `ef` is the setting that trades speed for recall.
 - Filters always run before ranking.
-- Not here yet: versions and `checkout`, schema changes, and remote databases. No result has a version number, `add` returns nothing, and there are no `index_stats`.
+- Not here yet: versions and `checkout`, and remote databases. No result has a version number, `add` returns nothing, and there are no `index_stats`.
 - `add(mode="overwrite")` and `create_table(mode="overwrite")` replace the table in one step: a crash leaves the old one or the new one. Until it is done the disk holds both.
 - Searches do not check the rows and indexes they read, so after damage on disk they can return wrong rows without an error. `table.verify()` reads the whole table and raises `CorruptError` if anything is damaged. A damaged index is repaired by `create_index()`; damaged rows have to come from a copy.
 - When the disk is completely full, `delete` and `optimize` fail too, because both write before they free anything.

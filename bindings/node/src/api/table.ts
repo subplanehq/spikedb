@@ -1,5 +1,5 @@
-import type { Schema, Table as ArrowTable } from "apache-arrow";
-import { type Data, moreRows, someRows, toArrow } from "./data.js";
+import type { DataType, Field, Schema, Table as ArrowTable } from "apache-arrow";
+import { type Data, moreRows, noRows, someRows, toArrow } from "./data.js";
 import type { Driver } from "./driver.js";
 import { ArteryError } from "./errors.js";
 import type { IndexOptions } from "./indices.js";
@@ -62,6 +62,21 @@ export type UpdateOptions = { where?: string } & (
 
 export interface UpdateResult {
   rowsUpdated: number;
+}
+
+/** A column for `addColumns`, worked out from the others by a SQL expression. */
+export interface AddColumnsSql {
+  name: string;
+  valueSql: string;
+}
+
+/** A change to one column for `alterColumns`. `path` names it, with dots for a field of a struct. */
+export interface ColumnAlteration {
+  path: string;
+  rename?: string;
+  nullable?: boolean;
+  /** Another type of the same kind, such as `Int32` for an `Int64`, or `Float16` items for a vector. */
+  dataType?: DataType;
 }
 
 /** Closes a table whose last `Table` was dropped without `close`. */
@@ -192,6 +207,46 @@ export class Table implements AsyncDisposable {
       const { handle } = this.live();
       return this.withFields((fields) => this.driver.merge(handle, options, encode(someRows(data, fields))));
     });
+  }
+
+  /**
+   * Adds columns: made by expressions from the ones there are, or as Arrow fields, which start out null in
+   * every row. Stored rows are not written again.
+   */
+  async addColumns(columns: AddColumnsSql[] | Field | Field[] | Schema): Promise<void> {
+    const given = Array.isArray(columns) ? columns : "fields" in columns ? columns.fields : [columns];
+    const sql = given.filter((c): c is AddColumnsSql => "valueSql" in c);
+    if (sql.length === 0) return this.changeColumns("", { fields: given } as Schema);
+    if (sql.length < given.length) throw new ArteryError("Invalid", "addColumns takes expressions or fields, not both");
+    const add = Object.fromEntries(sql.map((c) => [c.name, c.valueSql]));
+    if (Object.keys(add).length < sql.length) throw new ArteryError("Invalid", "Two of the new columns have the same name");
+    return this.changeColumns({ add });
+  }
+
+  /** Renames columns, changes their type to another of the same kind, or whether they may hold nulls. */
+  async alterColumns(alterations: ColumnAlteration[]): Promise<void> {
+    const types: { name: string; type: DataType; nullable: boolean; metadata: Map<string, string> }[] = [];
+    const alter = alterations.map(({ path, rename, nullable, dataType }, i) => {
+      if (!dataType) return { path, rename, nullable };
+      if (typeof dataType !== "object") throw new ArteryError("Unsupported", "dataType has to be an Arrow type, not its name");
+      const [items] = (dataType.children ?? []) as { type: { typeId: number; precision?: number } }[];
+      const half = items?.type.typeId === 3 && items.type.precision === 0;
+      types.push({ name: String(i), type: dataType, nullable: true, metadata: new Map(half ? [["artery.encoding", "f16"]] : []) });
+      return { path, rename, nullable, type: String(i) };
+    });
+    return this.changeColumns({ alter }, types.length > 0 ? ({ fields: types } as unknown as Schema) : undefined);
+  }
+
+  /** Drops columns. `struct.field` drops a part of a struct. `optimize` frees their space once it is worth it. */
+  async dropColumns(columnNames: string[]): Promise<void> {
+    return this.changeColumns({ drop: columnNames });
+  }
+
+  private async changeColumns(options: object | "", schema?: Schema): Promise<void> {
+    const { handle } = this.live();
+    const arrow = schema ? encode(noRows(schema)) : new Uint8Array(0);
+    await this.driver.changeColumns(handle, options && JSON.stringify(options), arrow);
+    await this.reload();
   }
 
   /** Every row, until you narrow it. */

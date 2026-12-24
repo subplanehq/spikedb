@@ -35,8 +35,8 @@ priv fn allowed_rows(t: Table, filter: Option<str>) -> Vec<Option<artery.core.Do
 priv fn filter_segment(m: artery.storage.Mapped, schema: artery.core.Schema, expr: artery.filter.Expr, live: Option<artery.core.DocBits>) -> artery.core.DocBits fails { artery.core.Error } {
     let indexes: Vec<artery.filter.Index> = []
     for f in 0..schema.fields.len().to_u32() {
-        if m.head.find(.ColumnIndex, f) is .Some(_) {
-            indexes.push(artery.filter.Index.open(m.head.bytes(m.bytes(), .ColumnIndex, f)?, f, m.head.docs)?)
+        if m.has(.ColumnIndex, f) {
+            indexes.push(artery.filter.Index.open(m.part(.ColumnIndex, f)?, f, m.head.docs)?)
         }
     }
     let columns = m.columns()?
@@ -226,14 +226,15 @@ priv fn search_vectors(
     let n = segments.len()
     for i in 0..n {
         let vectors = column_vectors(t, i, f)?
+        if is_hollow(vectors) { continue }
         let scorer = vectors.query(query, by)?
         let graph: Option<artery.graph.Graph> = .None
         let codes: Option<artery.vector.CodeScorer> = .None
         let place: Option<artery.vector.Codes> = .None
-        if by == vectors.header.metric && !skips_graph(t.upgrades[i], f) && segments[i].head.find(.Graph, f) is .Some(_) {
-            graph = .Some(artery.graph.Graph.open(segments[i].head.bytes(segments[i].bytes(), .Graph, f)?, segments[i].head.docs)?)
-            if segments[i].head.find(.VectorCodes, f) is .Some(_) {
-                let stored = artery.vector.Codes.open(segments[i].head.bytes(segments[i].bytes(), .VectorCodes, f)?, dim, segments[i].head.docs)?
+        if by == vectors.header.metric && !skips_graph(t.upgrades[i], f) && segments[i].has(.Graph, f) {
+            graph = .Some(artery.graph.Graph.open(segments[i].part(.Graph, f)?, segments[i].head.docs)?)
+            if segments[i].has(.VectorCodes, f) {
+                let stored = artery.vector.Codes.open(segments[i].part(.VectorCodes, f)?, dim, segments[i].head.docs)?
                 codes = .Some(stored.query(query)?)
                 place = .Some(stored)
             }
@@ -242,7 +243,7 @@ priv fn search_vectors(
         }
         if !(by is .Dot) && graph is .Some(g) { graph = .Some(g.with_proportional()) }
         if vectors.header.filter_field is .Some(by_field) && graph is .Some(g) {
-            if fixed.find_index({ x => x == by_field }) is .Some(_) { graph = .Some(g.in_one_group()) }
+            if segments[i].beside(f, by_field) is .Some(mine) && fixed.any({ x => x == mine }) { graph = .Some(g.in_one_group()) }
         }
         let found = match (allowed[i], t.present[i][field]) {
             (.Some(a), .Some(b)) => {
@@ -327,11 +328,10 @@ priv fn best_matches(index: artery.text.Index, terms: [str], stats: artery.text.
 }
 
 priv fn open_text(m: artery.storage.Mapped, field: u32) -> artery.text.Index from { m } fails { artery.core.Error } {
-    let file = m.bytes()
     artery.text.Index.open(
-        m.head.bytes(file, .TextTerms, field)?,
-        m.head.bytes(file, .TextPostings, field)?,
-        m.head.bytes(file, .TextNorms, field)?,
+        m.part(.TextTerms, field)?,
+        m.part(.TextPostings, field)?,
+        m.part(.TextNorms, field)?,
         m.head.docs,
     )?
 }
@@ -463,7 +463,7 @@ priv fn gather_rows(t: Table, picked: [u64], ids: [artery.core.RowId], mut rows:
                 push_column(mut rows, c, .Stored { columns }, picked[c].to_u32(), docs)?
                 if t.schema.fields[picked[c]].kind is .Vector { .. } {
                     let vectors = column_vectors(t, i, picked[c].to_u32())?
-                    for doc in docs { vectors.decode(doc, mut rows.columns[c].values) }
+                    decode_rows(vectors, docs, mut rows.columns[c].values)
                 }
             }
         }

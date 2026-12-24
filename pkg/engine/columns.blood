@@ -1,0 +1,414 @@
+/// Adding, changing and dropping columns. Segments keep their files: a new column goes into a file of
+/// its own beside each, and storage notes which of the table's columns is where.
+namespace artery.engine
+
+/// Where a column of the changed table comes from.
+priv enum Source {
+    /// Column `.0` of the table as it was, stored as it is.
+    Column(u32)
+    /// The same, rounded or checked to fit the new type.
+    Fitted(u32)
+    /// Column `field`, whose times count `from` nanoseconds, in steps of `to`.
+    Rescaled { field: u32, from: i64, to: i64 }
+    /// A vector column to store in another encoding.
+    Encoded(u32)
+    Value(artery.filter.Value)
+    Nulls
+}
+
+/// A change to one column, or to a struct with all that is in it. `path` is its name before any change.
+pub struct ColumnChange {
+    pub path: str
+    pub rename: Option<str> = .None
+    pub nullable: Option<bool> = .None
+    /// The type it is to have. The name and what else the field says do not matter.
+    pub to: Option<artery.core.Field> = .None
+}
+
+/// Adds columns worked out from the ones there are, in order. The expressions cannot use each other.
+pub fn Table.add_columns(mut t: Table, new: [artery.core.Expression]) needs { std.sys.Fs, std.tasks.Tasks } fails { artery.core.Error } {
+    let _ = begin_write(mut t)?
+    let done = try { add_values(mut t, new)? }
+    t.store.end()
+    done?
+}
+
+priv fn add_values(mut t: Table, new: [artery.core.Expression]) needs { std.sys.Fs, std.tasks.Tasks } fails { artery.core.Error } {
+    let (schema, from) = kept_columns(t)
+    let old = t.store.schema().to_owned()
+    for set in new {
+        check_column_name(set.name)?
+        let value = value_of(set, old)?
+        if value.column() is .Some(c) {
+            let was = old.fields[c.to_u64()].name.len()
+            for i in c..c + artery.core.field_span(old.fields, c.to_u64()).to_u32() {
+                let field = old.fields[i.to_u64()].clone()
+                field.name = "${set.name}${field.name[was..field.name.len()]}"
+                field.text.picked = false
+                schema.fields.push(move field)
+                from.push(.Column(i))
+            }
+        } else {
+            let field = value.field(set.name)
+            from.push(if field.meaning is .Some(.Null) { .Nulls } else { .Value(move value) })
+            schema.fields.push(move field)
+        }
+    }
+    reshape(mut t, move schema, from)?
+}
+
+/// Adds columns that are null in every row there is.
+pub fn Table.add_null_columns(mut t: Table, new: [artery.core.Field]) needs { std.sys.Fs, std.tasks.Tasks } fails { artery.core.Error } {
+    let _ = begin_write(mut t)?
+    let done = try {
+        let (schema, from) = kept_columns(t)
+        let i: u64 = 0
+        while i < new.len() {
+            check_column_name(new[i].name)?
+            if !new[i].nullable { fail .Invalid { what: "'${new[i].name}' cannot be added without values unless it is nullable" } }
+            for j in i..i + artery.core.field_span(new, i) {
+                schema.fields.push(new[j].clone())
+                from.push(.Nulls)
+            }
+            i += artery.core.field_span(new, i)
+        }
+        reshape(mut t, move schema, from)?
+    }
+    t.store.end()
+    done?
+}
+
+/// Drops columns. A name like `struct.field` drops that part of a struct, and the last part takes the
+/// struct with it. Their space is free again once `optimize` writes the segment anew, which it
+/// does when it is a fifth of the segment.
+pub fn Table.drop_columns(mut t: Table, names: [str]) needs { std.sys.Fs, std.tasks.Tasks } fails { artery.core.Error } {
+    let _ = begin_write(mut t)?
+    let done = try {
+        let old = t.store.schema().to_owned()
+        let gone = Vec.filled(old.fields.len(), false)
+        for name in names {
+            let f = field_named(old, name)?
+            for i in f..f + artery.core.field_span(old.fields, f) { gone[i] = true }
+        }
+        // Inner structs come after the ones they are in.
+        for back in 0..old.fields.len() {
+            let i = old.fields.len() - 1 - back
+            if gone[i] || !(old.fields[i].meaning is .Some(.Struct { .. })) { continue }
+            let (end, left) = (i + artery.core.field_span(t.store.schema().fields, i), 0u32)
+            for j in i + 1..end { if !gone[j] { left += 1 } }
+            if left == 0 && end > i + 1 { gone[i] = true }
+            old.fields[i].meaning = .Some(.Struct { fields: left })
+        }
+        if !gone.contains(false) { fail .Invalid { what: "a table needs at least one column" } }
+        let kept = [i for i in 0..gone.len() if !gone[i]]
+        reshape(mut t, artery.core.Schema { fields: [old.fields[i].clone() for i in kept] }, [.Column(i.to_u32()) for i in kept])?
+    }
+    t.store.end()
+    done?
+}
+
+/// Renames columns, changes their types to others of the same kind, and whether they may hold nulls.
+pub fn Table.alter_columns(mut t: Table, changes: [ColumnChange]) needs { std.sys.Fs, std.tasks.Tasks } fails { artery.core.Error } {
+    let _ = begin_write(mut t)?
+    let done = try {
+        let (schema, from) = kept_columns(t)
+        for change in changes {
+            let f = field_named(t.store.schema(), change.path)?
+            if change.to is .Some(to) { from[f] = retype(t, f, mut schema.fields[f], to)? }
+            if change.nullable is .Some(nullable) {
+                if !nullable && has_nulls(t, f)? { fail .Invalid { what: "'${change.path}' has nulls, so it has to stay nullable" } }
+                schema.fields[f].nullable = nullable
+            }
+            if change.rename is .Some(name) {
+                check_column_name(name)?
+                // The names of a struct's fields start with its own.
+                let inside = enclosing(schema.fields, f)
+                let place = match inside { .Some(s) => "${schema.fields[s].name}.", .None => "" }
+                let was = schema.fields[f].name.len()
+                for i in f..f + artery.core.field_span(schema.fields, f) {
+                    let old = schema.fields[i].name.clone()
+                    schema.fields[i].name = "$place$name${old[was..old.len()]}"
+                }
+            }
+        }
+        reshape(mut t, move schema, from)?
+    }
+    t.store.end()
+    done?
+}
+
+/// The table's columns as they are, and where each comes from if nothing is done to it.
+priv fn kept_columns(t: Table) -> (artery.core.Schema, Vec<Source>) {
+    let schema = t.store.schema().to_owned()
+    let from: Vec<Source> = [.Column(f.to_u32()) for f in 0..schema.fields.len()]
+    (move schema, move from)
+}
+
+/// The innermost struct that field `f` is in.
+priv fn enclosing(fields: [artery.core.Field], f: u64) -> Option<u64> {
+    let found: Option<u64> = .None
+    for i in 0..f { if fields[i].meaning is .Some(.Struct { .. }) && i + artery.core.field_span(fields, i) > f { found = .Some(i) } }
+    found
+}
+
+/// Names that are taken are found when the schema is checked.
+priv fn check_column_name(name: str) fails { artery.core.Error } {
+    if name.is_empty() { fail .Invalid { what: "a column needs a name" } }
+    if is_reserved(name) { fail .Invalid { what: "'$name' is a name search results use" } }
+    for i in 0..name.len() { if name.byte(i) == '.' { fail .Invalid { what: "'$name' has a '.' in it, which leads to a field of a struct" } } }
+}
+
+/// Whether a row that is left has no value in column `f`.
+priv fn has_nulls(t: Table, f: u64) -> bool fails { artery.core.Error } {
+    let live = docs_of(t.logged.live())
+    for doc in live { if is_missing(t.logged.rows.columns[f], doc) { return true } }
+    for i in 0..t.live.len() {
+        let m = t.store.segments()[i]
+        if stored_present(m, f.to_u32())? is .Some(there) {
+            there.invert()
+            if t.live[i] is .Some(bits) { there.intersect(bits) }
+            if there.count() > 0 { return true }
+        }
+    }
+    false
+}
+
+/// Changes `field`, column `f` of the table, to the type of `to`.
+priv fn retype(t: Table, f: u64, mut field: artery.core.Field, to: artery.core.Field) -> Source fails { artery.core.Error } {
+    let (from, source) = (field.clone(), Source.Column(f.to_u32()))
+    if from.kind == to.kind && from.meaning == to.meaning { return source }
+    if from.kind is .Vector { dim, encoding, metric } && to.kind is .Vector { dim: new_dim, encoding: new, .. } {
+        if dim == new_dim && (encoding is .U8) == (new is .U8) {
+            // What it is stored as now is in the segments, and so in the engine's schema.
+            let .Vector { encoding: now, metric: by, .. } = t.schema.fields[f].kind else { return source }
+            let _ = metric
+            field.kind = .Vector { dim, encoding: new, metric: by }
+            return if now == new { source } else { .Encoded(f.to_u32()) }
+        }
+    }
+    if tick(from) is .Some(old) && tick(to) is .Some(new) && same_clock(from, to) {
+        field.meaning = to.meaning.clone()
+        return if old == new { source } else { .Rescaled { field: f.to_u32(), from: old, to: new } }
+    }
+    let same = is_number(from) && is_number(to) && ((from.kind is .I64 && to.kind is .I64) || (from.kind is .F64 && to.kind is .F64))
+    if !same { fail .Invalid { what: "'${from.name}' is ${describe(from)}, which cannot become ${describe(to)}" } }
+    field.meaning = to.meaning.clone()
+    if to.meaning is .None { source } else { .Fitted(f.to_u32()) }
+}
+
+/// The nanoseconds that one step of a time stands for. None for anything else.
+priv fn tick(f: artery.core.Field) -> Option<i64> {
+    match f.meaning {
+        .Some(.Date { bits }) => .Some(if bits == 32 { 86_400_000_000_000 } else { 1_000_000 })
+        .Some(.Time { unit } | .Timestamp { unit, .. } | .Duration { unit }) => .Some(match unit { .Second => 1_000_000_000, .Milli => 1_000_000, .Micro => 1000, .Nano => 1 })
+        _ => .None
+    }
+}
+
+/// Whether a number of one is a number of the other but for its unit. What time it is on the clock of
+/// another zone takes that zone's rules, which are not here.
+priv fn same_clock(from: artery.core.Field, to: artery.core.Field) -> bool {
+    match from.meaning {
+        .Some(.Time { .. }) => to.meaning is .Some(.Time { .. })
+        .Some(.Duration { .. }) => to.meaning is .Some(.Duration { .. })
+        _ => {
+            if to.meaning is .Some(.Time { .. } | .Duration { .. }) { return false }
+            let (a, b) = (zone_of(from), zone_of(to))
+            (a != "" && b != "") || ((a == "" || a == "UTC") && (b == "" || b == "UTC"))
+        }
+    }
+}
+
+priv fn zone_of(f: artery.core.Field) -> str { if f.meaning is .Some(.Timestamp { zone, .. }) { zone.clone() } else { "" } }
+
+/// Fails rather than lose a part of a time.
+priv fn rescale(move c: artery.core.Column, name: str, from: i64, to: i64) -> artery.core.Column fails { artery.core.Error } {
+    let .I64(old) = c.data else { return c }
+    let v = old.clone()
+    for i in 0..v.len() {
+        if to > from {
+            let steps = to / from
+            if v[i] % steps != 0 { fail .Invalid { what: "'$name' has a time that is no whole number of the new unit" } }
+            v[i] = v[i] / steps
+        } else {
+            v[i] = v[i].checked_mul(from / to) ?? { fail .Invalid { what: "'$name' has a time out of range of the new unit" } }
+        }
+    }
+    c.data = .I64(move v)
+    c
+}
+
+/// Gives the table the columns of `schema`, each made from the one of `from` at its place. The rows and
+/// their order stay as they are. Nobody else may write meanwhile, so what others add is never without them.
+priv fn reshape(mut t: Table, move schema: artery.core.Schema, from: [Source]) needs { std.sys.Fs, std.tasks.Tasks } fails { artery.core.Error } {
+    schema.validate()?
+    let dead = dead_segments(t)
+    if dead.len() == t.live.len() {
+        // The segments know how vectors are indexed. When none is left the table's schema has to.
+        for i in 0..from.len() { if from[i] is .Column(f) && schema.fields[i].kind is .Vector { .. } { schema.fields[i].kind = t.schema.fields[f.to_u64()].kind } }
+    }
+    let ops = logged_rows(t, schema, from)?
+    let fresh = [i for i in 0..from.len() if !(from[i] is .Column(_)) && !(from[i] is .Fitted(_) && schema.fields[i].kind is .I64)]
+    for c in fresh { if schema.fields[c].kind is .Str { t.need_data(schema.fields[c].text)? } }
+    let add: Vec<std.bytes.Bytes> = []
+    for i in 0..t.live.len() {
+        if dead.contains(i) { continue }
+        // Whole numbers are stored alike whatever their type, so they only have to be in its range.
+        for c in 0..from.len() {
+            if from[c] is .Fitted(f) && !fresh.contains(c) { let _ = made_column(t, i, schema.fields[c], from[c], live_docs(t.live[i], t.store.segments()[i].head.docs))? }
+        }
+        if !fresh.is_empty() { add.push(build_piece(t, i, schema, from, fresh)?) }
+    }
+    let kept: Vec<Option<u32>> = [if fresh.contains(i) { .None } else { match from[i] { .Column(f) | .Fitted(f) => .Some(f), _ => .None } } for i in 0..from.len()]
+    let drop = [t.store.segments()[i].id for i in dead]
+    let deleted = deleted_rows(t, dead)
+    t.stale = true
+    t.store.change_columns(artery.storage.NewColumns { schema, from: kept, add }, ops, drop, deleted)?
+    // The change is stored by now, so failing here would mislead. If this does, the next call tries it
+    // again and says so.
+    let _ = try reload(mut t, ops)
+}
+
+/// The logged rows that are left, as inserts into a table of `schema`, whose columns come from those of
+/// `from`.
+priv fn logged_rows(t: Table, schema: artery.core.Schema, from: [Source]) -> Vec<artery.storage.Op> fails { artery.core.Error } {
+    let docs = docs_of(t.logged.live())
+    let ops: Vec<artery.storage.Op> = []
+    let at: u64 = 0
+    while at < docs.len() {
+        let some = docs.view_of()[at..std.num.min(at + TIDY_BATCH, docs.len())]
+        let rows = new_rows(schema.clone())
+        rows.len = some.len().to_u32()
+        let batch = into_batch(move rows)
+        for i in 0..from.len() {
+            batch.columns[i] = match from[i] {
+                .Value(v) => if SINGLE { v.eval(in_memory(t.logged.rows), some)? } else { v.eval(t.logged.rows, some)? }
+                .Nulls => null_column(schema.fields[i].kind, batch.rows)
+                .Column(f) | .Encoded(f) => logged_column(t, f, some)?
+                .Fitted(f) => fit_type(logged_column(t, f, some)?, schema.fields[i])?
+                .Rescaled { field, from: old, to } => rescale(logged_column(t, field, some)?, schema.fields[i].name, old, to)?
+            }
+        }
+        batch.validate()?
+        check_vectors(batch, schema)?
+        ops.push(.Insert(move batch))
+        at += some.len()
+    }
+    ops
+}
+
+/// Column `f` of the logged rows `docs`, with its vectors.
+priv fn logged_column(t: Table, f: u32, docs: [u32]) -> artery.core.Column fails { artery.core.Error } {
+    let rows = new_rows(artery.core.Schema { fields: [t.schema.fields[f.to_u64()].clone()] })
+    push_column(mut rows, 0, in_memory(t.logged.rows), f, docs)?
+    if t.schema.fields[f.to_u64()].kind is .Vector { .. } { decode_rows(t.logged.vectors[f.to_u64()].open()?, docs, mut rows.columns[0].values) }
+    rows.len = docs.len().to_u32()
+    let batch = into_batch(move rows)
+    taken(mut batch.columns[0])
+}
+
+/// [[fit]] for a column that changes its type, where a number may not become infinite.
+priv fn fit_type(move c: artery.core.Column, field: artery.core.Field) -> artery.core.Column fails { artery.core.Error } {
+    let before: Vec<f64> = match c.data { .F64(v) => v.clone(), _ => [] }
+    let out = fit(move c, field)?
+    if out.data is .F64(after) {
+        for i in 0..after.len() {
+            if after[i].abs() > std.f64.MAX && before[i].abs() <= std.f64.MAX { fail .Invalid { what: "'${field.name}' has a value too large for ${describe(field)}" } }
+        }
+    }
+    out
+}
+
+/// Column `field` for the documents `docs` of segment `i`. Not for one of vectors.
+priv fn made_column(t: Table, i: u64, field: artery.core.Field, from: Source, docs: [u32]) -> artery.core.Column fails { artery.core.Error } {
+    let m = t.store.segments()[i]
+    let columns = m.columns()?
+    match from {
+        .Value(v) => {
+            // What is made of damaged rows would have checksums that hide the damage.
+            let used: Vec<u32> = []
+            v.add_columns(mut used)
+            for f in used { m.verify_column(f)? }
+            if SINGLE { v.eval(AnyColumns.Stored { columns }, docs)? } else { v.eval(columns, docs)? }
+        }
+        .Column(f) | .Encoded(f) | .Fitted(f) | .Rescaled { field: f, .. } => {
+            m.verify_column(f)?
+            let rows = new_rows(artery.core.Schema { fields: [t.schema.fields[f.to_u64()].clone()] })
+            push_column(mut rows, 0, .Stored { columns }, f, docs)?
+            rows.len = docs.len().to_u32()
+            let batch = into_batch(move rows)
+            let c = taken(mut batch.columns[0])
+            if from is .Rescaled { from: old, to: new, .. } { rescale(move c, field.name, old, new)? } else { fit_type(move c, field)? }
+        }
+        .Nulls => null_column(field.kind, docs.len().to_u32())
+    }
+}
+
+/// A file for the columns `fresh` of `schema`, with the documents of segment `i`.
+priv fn build_piece(t: Table, i: u64, schema: artery.core.Schema, from: [Source], fresh: [u64]) -> std.bytes.Bytes needs { std.tasks.Tasks } fails { artery.core.Error } {
+    let n = t.store.segments()[i].head.docs
+    let live = live_docs(t.live[i], n)
+    let own = artery.core.Schema { fields: [schema.fields[c].clone() for c in fresh] }
+    let columns: Vec<artery.core.Column> = []
+    let vectors: Vec<VectorColumn> = []
+    for at in 0..fresh.len() {
+        let field = own.fields[at]
+        let source = from[fresh[at]]
+        if field.kind is .Vector { dim, encoding, metric } {
+            let to = VectorColumn { field: at.to_u32(), encoding, data: artery.vector.Encoded.new(dim, encoding, metric)? }
+            let valid: Option<artery.core.DocBits> = .Some(artery.core.DocBits.none(n))
+            if source is .Encoded(f) {
+                let old = column_vectors(t, i, f)?
+                if !is_hollow(old) {
+                    t.store.segments()[i].verify_column(f)?
+                    valid = t.present[i][f.to_u64()].clone()
+                    let zeros: Vec<f32> = Vec.filled(dim.to_u64(), 0.0)
+                    let values: Vec<f32> = []
+                    // Deleted rows may hold what the new encoding cannot.
+                    let gone: Option<artery.core.DocBits> = t.live[i].clone()
+                    for doc in 0..n {
+                        values.clear()
+                        let there = match gone { .Some(bits) => bits.contains(doc), .None => true }
+                        if there { decode_rows(old, [doc], mut values) }
+                        to.data.push(if there { values.view_of() } else { zeros.view_of() })?
+                    }
+                }
+            }
+            columns.push(artery.core.Column { data: .Vector { dim, values: [] }, valid: move valid })
+            vectors.push(move to)
+        } else {
+            columns.push(spread(made_column(t, i, field, source, live)?, field, live, n)?)
+        }
+    }
+    let batch = artery.core.Batch { schema: own, rows: n, columns }
+    encode_batch(move batch, move vectors, t.text_data())?
+}
+
+/// The column of `n` documents that has the values of `c` at `docs`, of which there is at least one. The
+/// others are deleted, so what they get only has to be valid.
+priv fn spread(move c: artery.core.Column, field: artery.core.Field, docs: [u32], n: u32) -> artery.core.Column fails { artery.core.Error } {
+    if docs.len() == n.to_u64() { return c }
+    let given = artery.core.Batch { schema: artery.core.Schema { fields: [field.clone()] }, rows: docs.len().to_u32(), columns: [move c] }
+    let rows = new_rows(given.schema.clone())
+    let at: u64 = 0
+    for doc in 0..n {
+        rows.len = doc
+        if at < docs.len() && docs[at] == doc {
+            push_column(mut rows, 0, .Given { batch: given }, 0, [at.to_u32()])?
+            at += 1
+            continue
+        }
+        if field.nullable { set_missing(mut rows.columns[0], doc) }
+        match field.kind {
+            .Bool => rows.columns[0].bools.push(false)
+            .I64 => rows.columns[0].ints.push(0)
+            .F64 => rows.columns[0].floats.push(0.0)
+            // No bytes at all are not a list.
+            .Bytes => if field.nullable { rows.columns[0].ends.push(rows.columns[0].bytes.len().to_u32()) } else { push_column(mut rows, 0, .Given { batch: given }, 0, [0])? }
+            _ => rows.columns[0].ends.push(rows.columns[0].bytes.len().to_u32())
+        }
+    }
+    rows.len = n
+    let batch = into_batch(move rows)
+    taken(mut batch.columns[0])
+}

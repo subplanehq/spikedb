@@ -45,7 +45,7 @@ Change the import. What is here behaves as in `@lancedb/lancedb`, except:
   before stems, so "resume" also finds "résumé".
 - `apache-arrow` is needed only for `toArrow`, `schema` and `for await`.
 
-Not here: versions and tags, changing columns, embedding functions, reranking
+Not here: versions and tags, embedding functions, reranking
 with your own code, `distanceRange`, `orderBy`, remote databases, and columns of unsigned 64-bit
 integers, maps and unions. Filters can only ask `IS NULL` of bytes, decimals and vectors. `nprobes` and `refineFactor` are accepted
 and do nothing; use `ef` to trade speed for recall.

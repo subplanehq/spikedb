@@ -109,6 +109,59 @@ class Table:
         done = _native.take_json(result)
         return MergeResult(done["updated"], done["inserted"], done["deleted"])
 
+    def add_columns(self, transforms: dict[str, str] | pa.Field | list[pa.Field] | pa.Schema) -> None:
+        """Adds columns, without writing the stored rows again.
+
+        `{"total": "price * amount"}` works a column out from the ones there are. Fields or a schema add
+        columns that are null in every row.
+        """
+        if isinstance(transforms, dict):
+            for name, expression in transforms.items():
+                if not isinstance(expression, str):
+                    raise TypeError(f"the expression for '{name}' is not a string")
+            self._change_columns({"add": transforms})
+            return
+        fields = [transforms] if isinstance(transforms, pa.Field) else list(transforms)
+        if fields:
+            self._change_columns({}, _arrow.stored_schema(pa.schema(fields)))
+
+    def alter_columns(self, *alterations: dict[str, Any]) -> None:
+        """Changes columns, each given as `{"path": "price", ...}` with one or more of these.
+
+        `rename`: the new name. `nullable`: whether it may hold nulls. `data_type`: another Arrow type of
+        the same kind, such as `pa.int32()` for an `int64` or `pa.date32()` for a timestamp. A vector
+        cast to `float16` is stored in half the space and still reads as `float32`.
+        """
+        changes, types, now = [], [], self.schema
+        for i, given in enumerate(alterations):
+            unknown = set(given) - {"path", "rename", "nullable", "data_type"}
+            if unknown or "path" not in given:
+                raise ValueError(f"an alteration has a path and rename, nullable or data_type, not {sorted(unknown)}")
+            change = {key: value for key, value in given.items() if key != "data_type"}
+            if (kind := given.get("data_type")) is not None:
+                field = _arrow.altered(now, given["path"], pa.field(str(i), kind))
+                change["type"] = field.name
+                types.append(field)
+            changes.append(change)
+        if changes:
+            self._change_columns({"alter": changes}, pa.schema(types))
+
+    def drop_columns(self, columns: list[str]) -> None:
+        """Drops columns. `struct.field` drops a part of a struct.
+
+        Their space is freed by the `optimize` that finds a fifth of a file to be dropped columns.
+        """
+        if isinstance(columns, str):
+            raise TypeError("drop_columns takes a list of names")
+        self._change_columns({"drop": list(columns)})
+
+    def _change_columns(self, options: dict[str, Any], schema: pa.Schema | None = None) -> None:
+        raw = json.dumps(options).encode() if options else b""
+        buffer, arguments = _native.rows(schema.empty_table()) if schema else (None, (None, 0))
+        with self._shared.use() as table:
+            _native.call("artery_table_change_columns", table, raw, len(raw), *arguments)
+        del buffer
+
     def optimize(
         self, *, cleanup_older_than: timedelta | None = None, delete_unverified: bool = False, retrain: bool = False
     ) -> None:

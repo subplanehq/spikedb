@@ -95,6 +95,12 @@ changes them: it rewrites the whole table. The header also names the filter colu
 one. `artery.graph.build_grouped` then adds links between rows with equal values in it, and a search
 whose filter keeps one value of it follows those (`fixed_fields`, `Graph.in_one_group`).
 
+Changing columns (`pkg/engine/columns.blood`) writes no segment again. The manifest says for each column of
+the table which file and field of a segment has it, so a renamed, dropped or copied column costs a
+manifest, and a computed one a further file for each segment (`Mapped.part`). The logged rows move to a new
+log in the new layout. All of it is published in one step (`artery.storage.Table.change_columns`), under the
+write lock. `optimize` rewrites a segment once a fifth of its bytes belong to dropped columns.
+
 How a string column's text is split into words is part of the schema (`Field.text`), since a query has to
 be split the same way. `Table.create_text_index` changes it: it writes every segment again with new text
 indexes, copies the other sections as they are, and publishes both with one manifest. Stemmers for languages

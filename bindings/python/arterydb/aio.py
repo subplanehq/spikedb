@@ -84,6 +84,17 @@ class AsyncTable:
         """Takes what `Table.merge_insert` takes. Only `execute` is to be awaited."""
         return AsyncMergeInsertBuilder(self._table, on)
 
+    async def add_columns(self, transforms: Any) -> None:
+        """Takes what `Table.add_columns` takes."""
+        await asyncio.to_thread(self._table.add_columns, transforms)
+
+    async def alter_columns(self, *alterations: dict[str, Any]) -> None:
+        """Takes what `Table.alter_columns` takes."""
+        await asyncio.to_thread(self._table.alter_columns, *alterations)
+
+    async def drop_columns(self, columns: list[str]) -> None:
+        await asyncio.to_thread(self._table.drop_columns, columns)
+
     async def create_index(self, column: str, *, config: Any = None, **options: Any) -> None:
         """Indexes one column, with a configuration from `arterydb.index` if given."""
         await asyncio.to_thread(self._table.create_index, column, config=config, **options)

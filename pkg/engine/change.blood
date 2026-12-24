@@ -55,11 +55,7 @@ priv fn plan_set(schema: artery.core.Schema, set: artery.core.Expression) -> Set
         if end > f.to_u64() { fail .Unsupported { what: "setting '$name', which is part of the struct '${schema.fields[i].name}'" } }
         i = end
     }
-    let value = match (try expression(set.sql, schema)) {
-        .Ok(v) => v
-        .Err(.Parse { what, at }) => fail .Parse { what: "in the value of '$name': $what", at }
-        .Err(e) => fail e
-    }
+    let value = value_of(set, schema)?
     if value.column() is .Some(c) {
         let given = schema.fields[c.to_u64()]
         let span = artery.core.field_span(schema.fields, c.to_u64())
@@ -69,6 +65,14 @@ priv fn plan_set(schema: artery.core.Schema, set: artery.core.Expression) -> Set
     }
     let from: SetFrom = if value.field(name).meaning is .Some(.Null) { .Nulls } else { .Value(value.cast(field)?) }
     Set { field: f.to_u64(), from }
+}
+
+priv fn value_of(set: artery.core.Expression, schema: artery.core.Schema) -> artery.filter.Value fails { artery.core.Error } {
+    match (try expression(set.sql, schema)) {
+        .Ok(v) => v
+        .Err(.Parse { what, at }) => fail .Parse { what: "in the value of '${set.name}': $what", at }
+        .Err(e) => fail e
+    }
 }
 
 /// The columns of `sets` for the rows `ids`.

@@ -194,6 +194,31 @@ export function suite({ Index, rerankers, Vector }: Package, connect: (name: str
     assert.equal(await table.countRows(), 2);
   });
 
+  test("adds, alters and drops columns", async () => {
+    const { table } = await withDocs();
+    const before = await table.query().toArray();
+    await table.addColumns([{ name: "twice", valueSql: "id * 2" }, { name: "kind", valueSql: "'doc'" }]);
+    await table.addColumns(new Field("later", new Int32(), true));
+    await table.addColumns(new Schema([new Field("more", new Utf8(), true)]));
+    const rows = await table.query().toArray();
+    assert.deepEqual(rows.map((r) => r.twice), before.map((r) => r.id * 2));
+    assert.deepEqual(rows.map((r) => [r.kind, r.later, r.more]), before.map(() => ["doc", null, null]));
+    await table.alterColumns([{ path: "twice", rename: "double", dataType: new Int32() }, { path: "later", rename: "soon" }]);
+    await table.alterColumns([{ path: "vector", dataType: new FixedSizeList(2, new Field("item", new Float16(), true)) }]);
+    await table.dropColumns(["kind", "more"]);
+    const names = (await table.schema()).fields.map((f) => f.name);
+    assert.deepEqual(names.slice(-2), ["double", "soon"]);
+    assert.equal((await table.schema()).fields.find((f) => f.name === "double")!.type.toString(), "Int32");
+    const vectors = async () => (await table.query().toArray()).map((r) => r.vector && [...r.vector]);
+    assert.deepEqual(await vectors(), before.map((r) => r.vector && [...r.vector]));
+    await table.add([{ id: 9, double: 1 }]);
+    assert.equal(await table.countRows("double = 1"), 1);
+    await assert.rejects(table.addColumns([{ name: "id", valueSql: "1" }]), { kind: "Invalid" });
+    await assert.rejects(table.alterColumns([{ path: "id" }]), { kind: "Invalid" });
+    await assert.rejects(table.alterColumns([{ path: "id", dataType: new Utf8() }]), { kind: "Invalid" });
+    await assert.rejects(table.dropColumns(["nope"]), /nope/);
+  });
+
   test("keeps answers the same once indexed", async () => {
     const db = await fresh();
     let seed = 7;
