@@ -28,7 +28,7 @@ pip install 'arterydb[migrate]'
 arterydb-migrate ./my_local_db
 ```
 
-This writes a `<name>.artery` beside each `<name>.lance`, keeps the metric of each vector index, and compares the copied values with the originals. The LanceDB files are not touched. Then change the import. From a checkout, the command is `tools/migrate ./my_local_db`.
+This writes a `<name>.artery` beside each `<name>.lance`, keeps the metric of each vector index and the settings of each text index, and compares the copied values with the originals. The LanceDB files are not touched. Then change the import. From a checkout, the command is `tools/migrate ./my_local_db`.
 
 `--encoding i8` stores vectors in a quarter of the space at some cost in recall, and `--to DIR` writes elsewhere. `arterydb-migrate --help` lists the rest.
 
@@ -48,8 +48,11 @@ This writes a `<name>.artery` beside each `<name>.lance`, keeps the metric of ea
 - Columns keep their Arrow types, with four exceptions: vectors are always `float32`, unsigned 64-bit integers become signed, the large and view layouts of strings, bytes and lists become the plain ones, and dictionaries become their values. Maps and unions are refused by name.
 - Filters compare numbers, strings and booleans, also inside a struct (`metadata.page = 3`). On dates, bytes and lists they can only ask `IS NULL` so far.
 - There are no embedding functions: pass vectors, not strings, to a vector or hybrid search.
-- Every column but bytes, lists and structs is indexed, so `create_fts_index` and `create_scalar_index` only index the newest rows, and `list_indices` lists every such column.
-- There is one tokenizer. It lower-cases and does not stem; asking `create_fts_index` for another one warns.
+- Every column but bytes, lists and structs is indexed, so `create_scalar_index` only indexes the newest rows, and `list_indices` lists every such column.
+- Text search works before `create_fts_index`, in every string column. After it, only the columns you called it for are searched unless `fts_columns` names another.
+- `create_fts_index` knows English stems and stop words only, and the `simple`, `whitespace` and `raw` tokenizers. Asking for others warns. It takes several columns at once, and calling it again replaces the settings without `replace=True`.
+- Accents are removed before stemming, so "resume" also finds "résumé", which it does not in LanceDB.
+- A table made by a version of ArteryDB without these rules keeps matching exact words until you call `create_fts_index`.
 - `select` picks and renames columns. It does not compute new ones.
 - Rows added since the last `optimize()` are found by scanning, so call it after a large `add`.
 - `create_index(filter_column="tag")` makes vector searches that filter on `tag = '...'` faster, for about 60 bytes a row and a slower `optimize`. It is off by default.

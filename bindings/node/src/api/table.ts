@@ -179,7 +179,9 @@ export class Table implements AsyncDisposable {
       await this.driver.createIndex(handle, JSON.stringify({ column, metric, encoding, filter_column: filterColumn }));
       await this.shared.load();
     } else if (field.kind.type === "text") {
-      await this.driver.optimize(handle);
+      const text = options?.config?.text;
+      if (text) await this.driver.createIndex(handle, JSON.stringify({ column, text }));
+      else await this.driver.optimize(handle);
     }
   }
 

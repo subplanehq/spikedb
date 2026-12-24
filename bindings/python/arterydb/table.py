@@ -18,6 +18,10 @@ if TYPE_CHECKING:
     from .db import DBConnection
 
 
+# LanceDB's tokenizers, as the engine names them.
+WORDS = {"simple": "letters", "whitespace": "spaces", "raw": "whole"}
+
+
 @dataclass(frozen=True)
 class DeleteResult:
     num_deleted_rows: int
@@ -142,7 +146,10 @@ class Table:
             "encoding": encoding,
             "filter_column": filter_column,
         }
-        raw = json.dumps({k: v for k, v in options.items() if v is not None}).encode()
+        self._build_index({k: v for k, v in options.items() if v is not None})
+
+    def _build_index(self, options: dict[str, Any]) -> None:
+        raw = json.dumps(options).encode()
         with self._shared.use() as table:
             _native.call("artery_table_create_index", table, raw, len(raw))
 
@@ -177,22 +184,40 @@ class Table:
         wait_timeout: timedelta | None = None,
         name: str | None = None,
     ) -> None:
-        """Indexes new rows for text search. Every string column is indexed, so this only checks the names.
+        """Picks a string column for text search and says how to split its text.
 
-        ArteryDB has one tokenizer, which splits words, lower-cases them and does not stem. Asking
-        for another warns, because searches will find different rows than in LanceDB.
+        Text searches that name no column search the picked ones, or every string column while none is.
+        Words are lower-cased, reduced to their English stem and stripped of accents, and common ones
+        like "the" are left out, unless you turn that off. Calling this again replaces the settings.
+
+        Warns about settings ArteryDB does not have, because searches will find other rows than in
+        LanceDB: languages other than English, and tokenizers other than `simple`, `whitespace` and `raw`.
         """
-        for column in [field_names] if isinstance(field_names, str) else field_names:
+        columns = [field_names] if isinstance(field_names, str) else field_names
+        for column in columns:
             if not pa.types.is_string(self._field(column).type):
                 raise InvalidInputError(f"'{column}' is not a string column")
-        if (
-            tokenizer_name not in (None, "default")
-            or (base_tokenizer, language, lower_case) != ("simple", "English", True)
-            or stem
-            or remove_stop_words
-        ):
-            warnings.warn("ArteryDB has one tokenizer, so tokenizer settings do nothing", stacklevel=2)
-        self.optimize()
+        words = WORDS.get(base_tokenizer)
+        if words is None or tokenizer_name not in (None, "default"):
+            missing = tokenizer_name if words else base_tokenizer
+            warnings.warn(f"ArteryDB has no {missing!r} tokenizer, so it splits text into words", stacklevel=2)
+        english = language.lower() == "english"
+        if not english and (stem is not False or remove_stop_words is not False):
+            warnings.warn(
+                f"ArteryDB knows no {language} stems or stop words, so it indexes words as they are", stacklevel=2
+            )
+        # The engine's 0 means any length. LanceDB keeps words shorter than the limit, so with 0 none.
+        max_len = 0 if max_token_length is None or max_token_length > 65535 else max(max_token_length, 1)
+        rules = {
+            "words": words or "letters",
+            "lower_case": lower_case,
+            "stem": english and stem is not False,
+            "drop_stop_words": english and remove_stop_words is not False,
+            "fold_accents": ascii_folding,
+            "max_len": max_len,
+        }
+        for column in columns:
+            self._build_index({"column": column, "text": rules})
 
     def list_indices(self) -> list[IndexConfig]:
         """One index for each column but bytes and nested ones: a column is indexed whether asked for or not."""

@@ -29,30 +29,32 @@ priv const TYPE_BYTES: u32 = 5
 /// Added to a type when [[push_details]] follows the field's name.
 priv const DETAILED: u32 = 256
 
-/// Whether an earlier version, which knows five types and nothing more of a field, can read a schema.
-priv fn is_basic(schema: artery.core.Schema) -> bool {
+/// The lowest version of a manifest that can hold a schema, so that earlier builds can read what they know.
+priv fn version_for(schema: artery.core.Schema) -> u32 {
+    let out: u32 = 1
     for field in schema.fields {
-        if field.kind is .Bytes || !(field.meaning is .None) || !field.notes.is_empty() { return false }
+        if field.kind is .Str && field.text.tag() != 0 { return 3 }
+        if field.kind is .Bytes || !(field.meaning is .None) || !field.notes.is_empty() { out = 2 }
     }
-    true
-}
-
-/// Field count, then for each field: type, nullable, dimension, encoding, metric and name length as
-/// `u32`, the name, and [[push_details]] if there are any.
-priv fn encode_schema(schema: artery.core.Schema) -> std.bytes.Bytes {
-    let out = std.bytes.Bytes.new()
-    push_fields(mut out, schema.fields)
     out
 }
 
-priv fn push_fields(mut out: std.bytes.Bytes, fields: [artery.core.Field]) {
+/// Field count, then for each field: type, nullable, dimension, encoding, metric and name length as
+/// `u32`, the name, and [[push_details]] if there are any. For text, the dimension is the tag of its rules.
+priv fn encode_schema(schema: artery.core.Schema) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    push_fields(mut out, schema.fields, false)
+    out
+}
+
+priv fn push_fields(mut out: std.bytes.Bytes, fields: [artery.core.Field], in_list: bool) {
     out.push_u32_le(fields.len().to_u32())
     for field in fields {
         let (tag, dim, encoding, metric) = match field.kind {
             .Bool => (TYPE_BOOL, 0u32, 0u32, 0u32)
             .I64 => (TYPE_I64, 0u32, 0u32, 0u32)
             .F64 => (TYPE_F64, 0u32, 0u32, 0u32)
-            .Str => (TYPE_STR, 0u32, 0u32, 0u32)
+            .Str => (TYPE_STR, if in_list { 0 } else { field.text.tag() }, 0u32, 0u32)
             .Bytes => (TYPE_BYTES, 0u32, 0u32, 0u32)
             .Vector { dim, encoding, metric } => (TYPE_VECTOR, dim, encoding.tag(), metric.tag())
         }
@@ -87,7 +89,7 @@ priv fn push_details(mut out: std.bytes.Bytes, field: artery.core.Field) {
         .Some(.Struct { fields }) => push_numbers(mut out, [9, fields])
         .Some(.List { size, items }) => {
             push_numbers(mut out, [10, size])
-            push_fields(mut out, items)
+            push_fields(mut out, items, true)
         }
         .Some(.Null) => out.push_u32_le(11)
     }
@@ -171,6 +173,10 @@ priv fn read_fields(mut r: std.bytes.Reader, depth: u32) -> Vec<artery.core.Fiel
             _ => fail corrupt("unknown column type $tag")
         }
         let field = artery.core.Field { name, kind, nullable }
+        // What is in a list is not indexed, so it has no rules.
+        if kind is .Str && depth == 0 {
+            field.text = artery.core.TextRules.from_tag(dim) ?? fail corrupt("unknown text rules $dim")
+        }
         if tag & DETAILED != 0 {
             field.meaning = read_meaning(mut r, depth)?
             for _ in 0..need_u32(mut r, "schema")? { field.notes.push((need_name(mut r)?, need_name(mut r)?)) }
