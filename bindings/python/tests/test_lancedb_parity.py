@@ -514,3 +514,51 @@ def test_a_model_with_dates_lists_and_another_model(module, db):
     )
     table.add([post])
     assert table.search([1.0, 2.0]).limit(1).to_pydantic(Post) == [post]
+
+
+def test_vectors_of_bytes_compare_by_hamming_distance(db):
+    kind = pa.list_(pa.uint8(), 2)
+    table = db.create_table("t", data=pa.table({"id": [0, 1, 2], "hash": pa.array([[0, 0], [255, 0], [1, 0]], kind)}))
+    assert table.schema.field("hash").type == kind
+    for query in (table.search([0, 0]), table.search([0, 0]).metric("hamming")):
+        rows = query.limit(3).to_list()
+        assert [(row["id"], row["hash"], row["_distance"]) for row in rows] == [(0, [0, 0], 0.0), (2, [1, 0], 1.0), (1, [255, 0], 8.0)]
+    table.add([{"id": 3, "hash": [3, 0]}])
+    assert ids(table.search([3, 0]).limit(1)) == [3]
+    for refused in (
+        lambda: table.add([{"id": 4, "hash": [256, 0]}]),
+        lambda: table.add([{"id": 4, "hash": [-1, 0]}]),
+        lambda: table.search([300, 0]).to_list(),
+        lambda: table.search([0, 0, 0]).to_list(),
+        lambda: table.search([0, 0]).metric("l2").to_list(),
+        lambda: table.search([0, 0]).metric("cosine").to_list(),
+    ):
+        with pytest.raises(Exception):
+            refused()
+    assert table.count_rows() == 4
+
+
+def test_floats_do_not_compare_by_hamming_distance(table):
+    with pytest.raises(Exception):
+        table.search([0.0, 0.0]).metric("hamming").to_list()
+
+
+@pytest.mark.parametrize("vector, stored", [([0, 255], pa.uint8()), ([0, 256], pa.float32()), ([-1, 0], pa.float32()), ([0.0, 1.0], pa.float32())])
+def test_whole_numbers_that_fit_a_byte_are_a_vector_of_bytes(db, vector, stored):
+    table = db.create_table("t", data=[{"vector": vector}])
+    assert table.schema.field("vector").type == pa.list_(stored, 2)
+    assert table.to_arrow().to_pylist() == [{"vector": vector}]
+
+
+def test_a_model_with_a_vector_of_bytes(module, db):
+    pytest.importorskip("pydantic")
+    models = importlib.import_module(f"{module.__name__}.pydantic")
+
+    class Picture(models.LanceModel):
+        id: int
+        hash: models.Vector(2, value_type=pa.uint8())
+
+    table = db.create_table("t", schema=Picture)
+    table.add([Picture(id=1, hash=[7, 0]), Picture(id=2, hash=[0, 0])])
+    assert table.schema.field("hash").type == pa.list_(pa.uint8(), 2)
+    assert table.search([0, 0]).limit(1).to_pydantic(Picture)[0].id == 2

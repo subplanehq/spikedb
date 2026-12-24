@@ -55,7 +55,7 @@ priv fn exact(metric: artery.core.Metric, a: [f32], b: [f32]) -> f32 {
     }
     match metric {
         .L2 => l2.to_f32()
-        .Dot => (1.0 - dot).to_f32()
+        .Dot | .Hamming => (1.0 - dot).to_f32()
         .Cosine => if a2 * b2 > 0.0 { (1.0 - dot / (a2 * b2).sqrt()).to_f32() } else { 1.0 }
     }
 }
@@ -63,7 +63,7 @@ priv fn exact(metric: artery.core.Metric, a: [f32], b: [f32]) -> f32 {
 /// How far each encoding may stray per element, for values in -1..1. `F16` rounds by up to 2^-12 and
 /// `I8` by 1/254 on each side, and L2 doubles both. `Bit` is statistical: five standard deviations.
 priv fn slack(encoding: artery.core.Encoding) -> f32 {
-    match encoding { .F32 => 0.00001, .F16 => 0.002, .I8 => 0.02, .Bit => 0.5 }
+    match encoding { .F32 => 0.00001, .F16 => 0.002, .I8 => 0.02, .Bit | .U8 => 0.5 }
 }
 
 test "every encoding scores near the exact distance, on one scale" (seed: u64) {
@@ -341,4 +341,27 @@ test "long vectors near each other keep their int8 distances" {
             }
         }
     }
+}
+
+test "bytes come back whole and compare by how many bits differ" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    for dim in [1u32, 7, 8, 9, 32, 100] {
+        let n = dim.to_u64()
+        let values = [rng.below(256).to_f32() for _ in 0..n * 20]
+        let e = artery.vector.encode(values, dim, .U8, .Hamming)?
+        let v = artery.vector.Vectors.open(e.rows, e.side, 20)?
+        let back: Vec<f32> = []
+        for doc in 0..20u32 { v.decode(doc, mut back) }
+        assert back == values
+        let scorer = v.query(values[0..n], .Hamming)?
+        for doc in 0..20u32 {
+            let differ: u32 = 0
+            for i in 0..n { differ += (values[i].to_u8() ^ values[doc.to_u64() * n + i].to_u8()).popcount().to_u32() }
+            assert scorer.dist(doc) == differ.to_f32() && v.dist_between(0, doc) == differ.to_f32()
+        }
+        assert (try v.query(values[0..n], .L2)) is .Err(.Invalid { .. })
+    }
+    for bad in [0.5f32, -1.0, 256.0, std.f32.NAN] { assert (try artery.vector.encode([bad], 1, .U8, .Hamming)) is .Err(.Invalid { .. }) }
+    let floats = artery.vector.encode([1.0], 1, .F32, .L2)?
+    assert (try artery.vector.Vectors.open(floats.rows, floats.side, 1)?.query([1.0], .Hamming)) is .Err(.Invalid { .. })
 }

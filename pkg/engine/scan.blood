@@ -22,10 +22,11 @@ priv struct Mark {
     length: f32
 }
 
-/// One column's vectors as `F32`, and codes for a prefix of them.
+/// One column's vectors as `F32`, and codes for a prefix of them. Bytes stay bytes, and get no codes.
 struct VectorLog { rows: artery.vector.Encoded, codes: std.bytes.Bytes, marks: Vec<Mark> }
 
-priv fn new_vector_log(dim: u32) -> VectorLog fails { artery.core.Error } {
+priv fn new_vector_log(dim: u32, encoding: artery.core.Encoding = .F32) -> VectorLog fails { artery.core.Error } {
+    if encoding is .U8 { return VectorLog { rows: artery.vector.Encoded.new(dim, .U8, .Hamming)?, codes: std.bytes.Bytes.new(), marks: [] } }
     // Queries say which metric they want, so the one named here is never used.
     VectorLog { rows: artery.vector.Encoded.new(dim, .F32, .L2)?, codes: std.bytes.Bytes.new(), marks: [] }
 }
@@ -40,6 +41,7 @@ priv fn code_stride(dim: u32) -> u64 { artery.format.align_up(dim.to_u64(), 32) 
 /// Makes codes for the rows added since the last call.
 fn VectorLog.encode(mut v: VectorLog) fails { artery.core.Error } {
     let vectors = artery.vector.Vectors.open(v.rows.rows, v.rows.side, v.rows.len().to_u32())?
+    if vectors.header.encoding is .U8 { return }
     let from = v.marks.len()
     for doc in from..v.rows.len() { v.marks.push(push_code(mut v.codes, vectors.row(doc.to_u32()), vectors.header.dim)) }
 }
@@ -174,6 +176,7 @@ priv fn Scan.run<D: artery.core.DocSet>(s: Scan, docs: D, from: u32, to: u32, k:
             }
             .Dot => 1.0 - dot - s.error(m) > limit + (1.0 + limit.abs()) * s.slack
             .Cosine => 1.0 - (dot + s.error(m)) / (q.length * m.length) > limit + 2.0 * s.slack
+            .Hamming => false
         }
         if beyond { continue }
         if best.push(artery.core.Near { doc, dist: s.exact.dist(doc) }) && best.is_full() {

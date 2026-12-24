@@ -1,6 +1,7 @@
 """Turns what callers pass as rows into the Arrow types the library stores.
 
-A list of numbers with a fixed length is a vector, at the top level of a row, and vectors are float32.
+A list of numbers with a fixed length is a vector, at the top level of a row. Vectors are float32,
+or uint8 for bytes that are compared bit by bit.
 Other types are stored as they are. Anything that would lose information is refused, by column name.
 
 `pyarrow.compute` is imported where rows come in, because it is a quarter of the package's import
@@ -19,7 +20,7 @@ from .exceptions import DimensionError, InvalidInputError
 
 
 def is_vector(kind: pa.DataType) -> bool:
-    return pa.types.is_fixed_size_list(kind) and pa.types.is_float32(kind.value_type)
+    return pa.types.is_fixed_size_list(kind) and (pa.types.is_float32(kind.value_type) or pa.types.is_uint8(kind.value_type))
 
 
 def is_unindexed(kind: pa.DataType) -> bool:
@@ -76,7 +77,7 @@ def stored_type(kind: pa.DataType, name: str) -> pa.DataType:
 
 def _stored_field(field: pa.Field) -> pa.Field:
     kind = stored_type(field.type, field.name)
-    if pa.types.is_fixed_size_list(kind) and _is_number(kind.value_type):
+    if pa.types.is_fixed_size_list(kind) and _is_number(kind.value_type) and not is_vector(kind):
         kind = pa.list_(pa.float32(), kind.list_size)
     return field.with_type(kind)
 
@@ -153,7 +154,13 @@ def _repair(table: pa.Table, schema: pa.Schema | None, how: str, fill_value: flo
             else:
                 rows[j] = None
                 keep[j] = keep[j] and how != "drop"
-        table = table.set_column(i, field.name, pa.array(rows, pa.list_(pa.float32(), dim)))
+        kind = target.type if is_vector(target.type) else pa.list_(pa.float32(), dim)
+        if at < 0 and pa.types.is_integer(field.type.value_type) and float(fill_value).is_integer() and _suggests_vector(field.name):
+            kind = pa.list_(pa.int64())  # Whole numbers may turn out to be bytes: see `_infer`.
+        try:
+            table = table.set_column(i, field.name, pa.array(rows, kind))
+        except (pa.ArrowInvalid, pa.ArrowTypeError, OverflowError) as error:
+            raise InvalidInputError(f"column '{field.name}' does not fit {kind}: {error}") from error
     return table if all(keep) else table.filter(pa.array(keep))
 
 
@@ -214,11 +221,21 @@ def _infer(table: pa.Table) -> pa.Table:
                     f"Vector column '{field.name}' has variable length vectors: "
                     f"found lengths {sorted(lengths)}"
                 )
-            field = field.with_type(pa.list_(pa.float32(), lengths[0]))
+            field = field.with_type(pa.list_(pa.uint8() if _are_bytes(column) else pa.float32(), lengths[0]))
         field = _stored_field(field)
         fields.append(field)
         columns.append(_convert(column, field))
     return pa.table(columns, schema=pa.schema(fields))
+
+
+def _are_bytes(column: pa.ChunkedArray) -> bool:
+    """Whether every element is a whole number from 0 to 255, which LanceDB takes for a vector of bytes."""
+    import pyarrow.compute as pc
+
+    if not pa.types.is_integer(column.type.value_type):
+        return False
+    ends = pc.min_max(pc.list_flatten(column))
+    return ends["min"].is_valid and ends["min"].as_py() >= 0 and ends["max"].as_py() <= 255
 
 
 def _convert(column: pa.ChunkedArray, field: pa.Field) -> pa.ChunkedArray:

@@ -1,7 +1,7 @@
 import { ArteryError } from "./errors.js";
 import type { DistanceType } from "./query.js";
 
-export type Encoding = "f32" | "f16" | "i8" | "bit";
+export type Encoding = "f32" | "f16" | "i8" | "bit" | "u8";
 
 /** LanceDB's options for its many index types. Only `distanceType` means anything to ArteryDB. */
 export interface VectorIndexOptions {
@@ -52,7 +52,8 @@ export class Index {
     return new Index(options.distanceType, options.encoding, options.filterColumn);
   }
   static ivfFlat(options: VectorIndexOptions = {}): Index {
-    return new Index(options.distanceType, "f32");
+    // `hamming` is for vectors of bytes, which are stored one way only.
+    return new Index(options.distanceType, options.distanceType === "hamming" ? "u8" : "f32");
   }
   static ivfPq(options: VectorIndexOptions = {}): Index {
     return new Index(options.distanceType, "i8");
