@@ -177,7 +177,7 @@ priv fn build_segment(t: Table, merge: [u64], with_logged: bool, schema: artery.
     }
     rows.len += docs.len().to_u32()
     if rows.len == 0 { return .None }
-    .Some(encode_rows(move rows, stored_schema(t, schema), move vectors)?)
+    .Some(encode_rows(move rows, stored_schema(t, schema), move vectors, t.text_data())?)
 }
 
 /// Appends stored vectors. Those already in the right encoding are copied as they are, so merging
@@ -196,15 +196,15 @@ priv fn push_stored(mut to: VectorColumn, from: artery.vector.Vectors, docs: [u3
 }
 
 /// The segment records `stored`, the schema the table was created with, whatever the vectors are now
-/// encoded as: their own headers say that.
-priv fn encode_rows(move rows: Rows, stored: artery.core.Schema, move vectors: Vec<VectorColumn>) -> std.bytes.Bytes needs { std.tasks.Tasks } fails { artery.core.Error } {
+/// encoded as: their own headers say that. `text_data` is what [[Table.text_data]] has.
+priv fn encode_rows(move rows: Rows, stored: artery.core.Schema, move vectors: Vec<VectorColumn>, text_data: [u8]) -> std.bytes.Bytes needs { std.tasks.Tasks } fails { artery.core.Error } {
     let docs = rows.len
     let batch = into_batch(move rows)
     batch.schema = stored.clone()
     let parts = artery.storage.encode_columns(batch)?
     let fields = [f.to_u32() for f in 0..batch.columns.len()]
-    let built = if std.os.target() is .Wasm { [try index_column(batch, f) for f in fields] } else {
-        std.tasks.par_map_dynamic(fields, 1, { f => try index_column(batch, f) })
+    let built = if std.os.target() is .Wasm { [try index_column(batch, f, text_data) for f in fields] } else {
+        std.tasks.par_map_dynamic(fields, 1, { f => try index_column(batch, f, text_data) })
     }
     for made in move built {
         match move made {
@@ -264,13 +264,13 @@ priv fn value_groups(c: artery.core.Column, docs: u32) -> Vec<u32> {
 }
 
 /// The index sections of column `field`. Vector columns have theirs made in [[encode_rows]].
-priv fn index_column(batch: artery.core.Batch, field: u32) -> Vec<artery.format.Part> fails { artery.core.Error } {
+priv fn index_column(batch: artery.core.Batch, field: u32, text_data: [u8]) -> Vec<artery.format.Part> fails { artery.core.Error } {
     let kind = batch.schema.fields[field.to_u64()].kind
     if kind is .Vector { .. } | .Bytes { return [] }
     let parts = [artery.format.Part { kind: .ColumnIndex, field, bytes: if SINGLE { artery.filter.build_index(AnyColumns.Given { batch }, field, kind)? } else { artery.filter.build_index(batch, field, kind)? } }]
     if kind is .Str {
         let rules = batch.schema.fields[field.to_u64()].text
-        push_text(mut parts, field, if SINGLE { artery.text.build(AnyColumns.Given { batch }, field, rules)? } else { artery.text.build(batch, field, rules)? })
+        push_text(mut parts, field, if SINGLE { artery.text.build(AnyColumns.Given { batch }, field, rules, text_data)? } else { artery.text.build(batch, field, rules, text_data)? })
     }
     parts
 }
@@ -283,12 +283,12 @@ priv fn push_text(mut parts: Vec<artery.format.Part>, field: u32, move index: ar
 }
 
 /// The file of segment `m` with its string column `field` split by the rules in `schema`.
-priv fn split_segment(m: artery.storage.Mapped, schema: artery.core.Schema, field: u32) -> std.bytes.Bytes fails { artery.core.Error } {
+priv fn split_segment(m: artery.storage.Mapped, schema: artery.core.Schema, field: u32, text_data: [u8]) -> std.bytes.Bytes fails { artery.core.Error } {
     // Before reading the text, whose damage would get into the index.
     m.verify_rows()?
     let columns = m.columns()?
     let rules = schema.fields[field.to_u64()].text
     let parts: Vec<artery.format.Part> = []
-    push_text(mut parts, field, if SINGLE { artery.text.build(AnyColumns.Stored { columns }, field, rules)? } else { artery.text.build(columns, field, rules)? })
+    push_text(mut parts, field, if SINGLE { artery.text.build(AnyColumns.Stored { columns }, field, rules, text_data)? } else { artery.text.build(columns, field, rules, text_data)? })
     m.with_parts(schema, move parts)?
 }

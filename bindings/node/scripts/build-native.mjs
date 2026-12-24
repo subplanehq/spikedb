@@ -1,4 +1,4 @@
-// Compiles the addon into lib/, and copies in the engine that tools/build.sh made.
+// Compiles the addon into lib/, and copies in the engine and its data, which tools/build.sh made.
 import { execFileSync } from "node:child_process";
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { createRequire } from "node:module";
@@ -35,5 +35,8 @@ if (process.platform === "win32") {
   run(process.env.CC ?? "cc", [...flags, ...unix, ...files, "-ldl"]);
 }
 
-const built = at(`../../../target/${engine}`);
-if (existsSync(built)) copyFileSync(built, at(`../lib/${engine}`));
+// The engine looks for the data next to itself.
+for (const name of [engine, "arterydb-icu-1.dat", "arterydb-icu-1.LICENSE.txt"]) {
+  const built = at(`../../../target/${name}`);
+  if (existsSync(built)) copyFileSync(built, at(`../lib/${name}`));
+}

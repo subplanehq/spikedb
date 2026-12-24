@@ -228,8 +228,19 @@ export function suite({ Index, rerankers, Vector }: Package, connect: (name: str
     assert.deepEqual(await find("the"), [1]);
     await table.createIndex("text", { config: Index.fts({ baseTokenizer: "raw", lowercase: false }) });
     assert.deepEqual(await find("HR hires"), [2]);
-    assert.throws(() => Index.fts({ language: "French" }), /French/);
-    assert.throws(() => Index.fts({ baseTokenizer: "icu" as "raw" }), /icu/);
+    await table.createIndex("text", { config: Index.fts({ baseTokenizer: "ngram" }) });
+    assert.deepEqual(await find("efun"), [1]);
+    await table.createIndex("text", { config: Index.fts({ baseTokenizer: "ngram", ngramMinLength: 1, ngramMaxLength: 2, prefixOnly: true }) });
+    assert.deepEqual(await find("he"), [2]);
+    await table.createIndex("text", { config: Index.fts({ language: "French", stem: false, removeStopWords: false }) });
+    assert.deepEqual(await find("the"), [1]);
+    await table.add([{ id: 3, file: "c.ts", text: "readFile2(x)" }]);
+    await table.createIndex("text", { config: Index.fts({ baseTokenizer: "code", splitIdentifiers: true, indexOperators: true }) });
+    assert.deepEqual(await find("file"), [3]);
+    assert.deepEqual(await find("READFILE2"), [3]);
+    await assert.rejects(table.createIndex("text", { config: Index.fts({ splitIdentifiers: true }) }), /code/);
+    await assert.rejects(table.createIndex("text", { config: Index.fts({ language: "Klingon" }) }), /klingon/);
+    assert.throws(() => Index.fts({ baseTokenizer: "jieba" as "raw" }), /jieba/);
   });
 
   test("infers types as LanceDB does, and says why it cannot", async () => {

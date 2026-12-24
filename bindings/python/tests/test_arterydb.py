@@ -113,10 +113,8 @@ def test_refuses_what_it_would_get_wrong(table):
         table.create_index("nope")
     with pytest.raises(NotImplementedError, match="relevance score"):
         RRFReranker(return_score="all")
-    with pytest.warns(UserWarning, match="no 'ngram' tokenizer"):
-        table.create_fts_index("text", base_tokenizer="ngram")
-    with pytest.warns(UserWarning, match="no French stems"):
-        table.create_fts_index("text", language="French")
+    with pytest.warns(UserWarning, match="no 'jieba/default' tokenizer"):
+        table.create_fts_index("text", base_tokenizer="jieba/default")
     with pytest.raises(InvalidInputError, match="'m' has type"):
         table._db.create_table("u", data=pa.table({"m": pa.array([[("k", 1)]], pa.map_(pa.string(), pa.int64()))}))
 

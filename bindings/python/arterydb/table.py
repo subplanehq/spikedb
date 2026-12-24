@@ -1,7 +1,6 @@
 """Tables: rows in, searches out."""
 
 import json
-import warnings
 from array import array
 from dataclasses import dataclass
 from datetime import timedelta
@@ -11,16 +10,12 @@ import pyarrow as pa
 
 from . import _arrow, _handles, _native
 from .exceptions import InvalidInputError
-from .index import FTS, IndexConfig
+from .index import FTS, IndexConfig, text_rules
 from .merge import MergeInsertBuilder, MergeResult
 from .query import METRICS, QueryBuilder
 
 if TYPE_CHECKING:
     from .db import DBConnection
-
-
-# LanceDB's tokenizers, as the engine names them.
-WORDS = {"simple": "letters", "whitespace": "spaces", "raw": "whole"}
 
 
 @dataclass(frozen=True)
@@ -228,41 +223,57 @@ class Table:
         stem: bool | None = None,
         remove_stop_words: bool | None = None,
         ascii_folding: bool = True,
+        ngram_min_length: int = 3,
+        ngram_max_length: int = 3,
+        prefix_only: bool = False,
+        analyzer: str | None = None,
+        split_identifiers: bool | None = None,
+        split_on_numerics: bool | None = None,
+        preserve_original: bool | None = None,
+        index_operators: bool | None = None,
         wait_timeout: timedelta | None = None,
         name: str | None = None,
     ) -> None:
         """Picks a string column for text search and says how to split its text.
 
         Text searches that name no column search the picked ones, or every string column while none is.
-        Words are lower-cased, reduced to their English stem and stripped of accents, and common ones
+        Words are lower-cased, reduced to their stem in `language` and stripped of accents, and common ones
         like "the" are left out, unless you turn that off. Calling this again replaces the settings.
 
-        Warns about settings ArteryDB does not have, because searches will find other rows than in
-        LanceDB: languages other than English, and tokenizers other than `simple`, `whitespace` and `raw`.
+        `base_tokenizer` says what a word is. `simple`: a run of letters and digits. `whitespace`: what is
+        between spaces. `raw`: the whole text. `ngram`: every `ngram_min_length` to `ngram_max_length`
+        characters, to find parts of words, or with `prefix_only` those the text starts with. `code`: a name
+        in a program. With `split_identifiers`, `parseHTTP2` is also `parse`, `HTTP` and, unless
+        `split_on_numerics` is off, `2`; `preserve_original=False` leaves the whole name out.
+        `index_operators` makes words of operators like `->`. `ngram` and `code` keep stems and stop words
+        out unless you turn them on. `icu`: words by Unicode's rules, and by dictionaries for Chinese,
+        Japanese, Thai, Lao, Khmer and Burmese, less the stop words of every language. `icu/split` cuts
+        those again at everything but letters and digits.
+
+        Warns about a tokenizer ArteryDB does not have, such as `jieba/default`, because searches will find other
+        rows than in LanceDB.
         """
         columns = [field_names] if isinstance(field_names, str) else field_names
         for column in columns:
             if not pa.types.is_string(self._field(column).type):
                 raise InvalidInputError(f"'{column}' is not a string column")
-        words = WORDS.get(base_tokenizer)
-        if words is None or tokenizer_name not in (None, "default"):
-            missing = tokenizer_name if words else base_tokenizer
-            warnings.warn(f"ArteryDB has no {missing!r} tokenizer, so it splits text into words", stacklevel=2)
-        english = language.lower() == "english"
-        if not english and (stem is not False or remove_stop_words is not False):
-            warnings.warn(
-                f"ArteryDB knows no {language} stems or stop words, so it indexes words as they are", stacklevel=2
-            )
-        # The engine's 0 means any length. LanceDB keeps words shorter than the limit, so with 0 none.
-        max_len = 0 if max_token_length is None or max_token_length > 65535 else max(max_token_length, 1)
-        rules = {
-            "words": words or "letters",
-            "lower_case": lower_case,
-            "stem": english and stem is not False,
-            "drop_stop_words": english and remove_stop_words is not False,
-            "fold_accents": ascii_folding,
-            "max_len": max_len,
-        }
+        rules = text_rules(
+            base_tokenizer if tokenizer_name in (None, "default") else tokenizer_name,
+            language,
+            max_token_length,
+            lower_case=lower_case,
+            stem=stem,
+            remove_stop_words=remove_stop_words,
+            ascii_folding=ascii_folding,
+            ngram_min_length=ngram_min_length,
+            ngram_max_length=ngram_max_length,
+            prefix_only=prefix_only,
+            analyzer=analyzer,
+            split_identifiers=split_identifiers,
+            split_on_numerics=split_on_numerics,
+            preserve_original=preserve_original,
+            index_operators=index_operators,
+        )
         for column in columns:
             self._build_index({"column": column, "text": rules})
 

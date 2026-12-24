@@ -1,0 +1,100 @@
+/// Text in other languages and split in other ways than into words.
+namespace artery.engine
+
+/// Where [[artery.text.ICU_DATA]] is.
+priv const DATA: str = "data"
+
+/// A French sentence, a file name, a line of code and some Chinese in each row.
+priv fn sources(from: u32, to: u32) -> artery.core.Batch {
+    let (notes, files, lines, places): (Vec<str>, Vec<str>, Vec<str>, Vec<str>) = ([], [], [], [])
+    for i in from..to {
+        notes.push("${["Les élèves", "une créativité", "des chevaux"][(i % 3).to_u64()]} et the numéro$i")
+        files.push("src/${["index", "Reindexer"][(i % 2).to_u64()]}$i.ts")
+        lines.push(if i % 2 == 0 { "self.parseHTTP${i}_reply()" } else { "a->reply$i" })
+        places.push("${["南京市长江大桥", "上海的大桥"][(i % 2).to_u64()]}$i")
+    }
+    let fields: Vec<artery.core.Field> = [artery.core.Field { name: "id", kind: .I64 }]
+    for name in ["note", "file", "line", "place"] { fields.push(artery.core.Field { name: name.clone(), kind: .Str }) }
+    artery.core.Batch {
+        schema: artery.core.Schema { fields }
+        rows: to - from
+        columns: [artery.core.Column { data: .I64([i.to_i64() for i in from..to]) }, strings(notes), strings(files), strings(lines), strings(places)]
+    }
+}
+
+/// Two segments and a log, with deleted rows in each.
+priv fn write_words(db: Database) needs { std.sys.Fs, std.tasks.Tasks } fails { artery.core.Error } {
+    let t = db.create_table("words", sources(0, 60))?
+    defer t.close()?
+    let plain = artery.core.TextRules { stem: false, drop_stop_words: false }
+    t.create_text_index("note", artery.core.TextRules { language: .French })?
+    t.create_text_index("file", artery.core.TextRules { words: .Grams { min: 2, max: 4, prefix: false }, ..plain })?
+    t.create_text_index("line", artery.core.TextRules { words: .Code { rules: artery.core.CodeRules { split: true, operators: true } }, ..plain })?
+    t.create_text_index("place", artery.core.TextRules { words: .Icu { split: false } })?
+    let _ = t.delete("id = 3")?
+    t.add(sources(60, 70))?
+    t.optimize()?
+    t.add(sources(70, 80))?
+    let _ = t.delete("id = 4 OR id = 61 OR id = 72")?
+}
+
+priv fn check_words(mut t: Table) needs { std.sys.Fs, std.tasks.Tasks } fails { artery.core.Error } {
+    let rows = [i for i in span(0, 80) if i != 3 && i != 4 && i != 61 && i != 72]
+    assert found(mut t, "élève", .Some("note"))? == every(rows, 3, 0) && found(mut t, "créativités cheval", .Some("note"))? == [i for i in rows if i % 3 != 0]
+    assert found(mut t, "les des et", .Some("note"))?.is_empty() && found(mut t, "the", .Some("note"))? == rows
+    assert found(mut t, "einde", .Some("file"))? == rows && found(mut t, "REI", .Some("file"))? == every(rows, 2, 1)
+    assert found(mut t, "zz", .Some("file"))?.is_empty() && found(mut t, "33.t", .Some("file"))?.contains(33)
+    assert found(mut t, "http", .Some("line"))? == every(rows, 2, 0) && found(mut t, "->", .Some("line"))? == every(rows, 2, 1)
+    assert found(mut t, "_reply", .Some("line"))?.is_empty() && found(mut t, "reply", .Some("line"))? == rows
+    assert found(mut t, "长江", .Some("place"))? == every(rows, 2, 0) && found(mut t, "上海", .Some("place"))? == every(rows, 2, 1)
+    assert found(mut t, "大桥", .Some("place"))? == rows && found(mut t, "江大", .Some("place"))? == rows && found(mut t, "南京", .Some("place"))?.is_empty() && found(mut t, "的", .Some("place"))?.is_empty()
+}
+
+/// Set `ARTERY_WORDS_SAMPLE` to a new directory to have this leave a sample there.
+test "a table with other words passes the check that saved ones have to" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("artery")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let db = connect(std.sys.Env.var_non_empty("ARTERY_WORDS_SAMPLE") ?? dir.join("db")?)?.with_data(DATA)
+        write_words(db)?
+        let t = db.open_table("words")?
+        defer t.close()?
+        check_words(mut t)?
+    }
+}
+
+test "saved tables with other words still pass" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let seen: u32 = 0
+        for writer in std.sys.Fs.list(SAMPLES)? {
+            if !writer.name.starts_with("words-") { continue }
+            seen += 1
+            let dir = std.r#test.TempDir.with_prefix("artery")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            copy_table("$SAMPLES/${writer.name}/words.artery", dir.join("words.artery")?)?
+            let t = connect(dir.path())?.with_data(DATA).open_table("words")?
+            defer t.close()?
+            check_words(mut t)?
+            t.create_index(.None, .None, .None, .None)?
+            check_words(mut t)?
+        }
+        assert seen >= 1
+    }
+}
+
+test "rules that say nothing or make no sense" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("artery")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let t = connect(dir.join("db"))?.create_table("words", sources(0, 3))?
+        defer t.close()?
+        t.create_text_index("note", artery.core.TextRules { language: .Tamil, stem: false, drop_stop_words: false })?
+        assert t.schema.fields[1].text.language == .English
+        for (min, max) in [(0u32, 3u32), (4, 3), (1, 256)] {
+            assert (try t.create_text_index("file", artery.core.TextRules { words: .Grams { min, max, prefix: false } })) is .Err(.Invalid { .. })
+        }
+        // Without its data, nothing changes.
+        assert (try t.create_text_index("place", artery.core.TextRules { words: .Icu { split: false } })) is .Err(.Unsupported { .. })
+        assert t.schema.fields[4].text == artery.core.TextRules {} && found(mut t, "南", .Some("place"))? == [0, 2]
+    }
+}
