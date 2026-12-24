@@ -119,13 +119,14 @@ def worker(step: str, name: str, data_directory: Path, path: Path, k: int) -> di
     """One step for one engine, alone in its process."""
     engine = ENGINES[name]()
     data = datasets.read(data_directory)
+    # Before anything is measured, so an engine's code counts as neither its open time nor its memory.
+    importlib.import_module(engine.module)
     if step == "build":
         start = time.perf_counter()
         engine.build(path, data)
         return {"build_seconds": time.perf_counter() - start, "disk_bytes": sum(p.stat().st_size for p in _files(path))}
     if step == "cold":
         first = _arguments(data, "vector", 0)
-        importlib.import_module(engine.module)
         start = time.perf_counter()
         engine.open(path)
         opened = time.perf_counter()
