@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Measures ArteryDB beside LanceDB, USearch and Qdrant Edge. See README.md.
 
-    python benchmarks/run.py                      # 100,000 rows, a few minutes per engine
-    python benchmarks/run.py --rows 1000000       # the size the README's targets are about
+    python benchmarks/run.py                      # 99,000 Wikipedia passages, a few minutes per engine
+    python benchmarks/run.py --data wiki-1m       # 999,000, the size the README's targets are about
 """
 
 import argparse
@@ -33,14 +33,15 @@ TARGETS = {
     "vector p50": 0.5,
     "vector p99": 1.0,
     "hybrid p99": 1.0,
-    "cold start": 2.0,
+    "cold open": 2.0,
+    "cold first result": 2.0,
     "memory": 1.2,
 }
 
 
 def _arguments(data, kind: str, i: int) -> dict:
     where = datasets.tag(data.query_tags[i]) if kind != "vector" else None
-    text = datasets.text(data.query_words[i]) if kind == "hybrid" else None
+    text = data.query_texts[i] if kind == "hybrid" else None
     return {"vector": data.queries[i], "where": where, "text": text}
 
 
@@ -190,7 +191,7 @@ def report(run: dict) -> str:
     raw = setup["rows"] * setup["dim"]
     good = [r for r in run["results"] if "error" not in r]
     lines = [
-        f"# {setup['rows']:,} rows, {setup['dim']} dimensions",
+        f"# {setup['data']}: {setup['rows']:,} rows, {setup['dim']} dimensions",
         "",
         f"{setup['date']}, {setup['cpu']}, {setup['cores']} cores, {setup['system']}, commit {setup['commit']}. "
         f"{setup['queries']} queries, one at a time, top {setup['k']}. Milliseconds unless noted.",
@@ -228,7 +229,8 @@ def report(run: dict) -> str:
             "vector p50": ours["queries"]["vector"]["p50"],
             "vector p99": ours["queries"]["vector"]["p99"],
             "hybrid p99": ours["queries"]["hybrid"]["p99"],
-            "cold start": ours["first_result_ms"],
+            "cold open": ours["open_ms"],
+            "cold first result": ours["first_result_ms"],
             "memory": ours["resident_bytes"] / raw,
         }
         rows = [
@@ -236,7 +238,7 @@ def report(run: dict) -> str:
             for name, target in TARGETS.items()
         ]
         lines += ["", "## ArteryDB against the README's targets", ""]
-        if setup["rows"] < 1_000_000 or setup["dim"] < 768:
+        if setup["rows"] < 990_000 or setup["dim"] < 768:
             lines += ["The targets are for 1,000,000 rows of 768 dimensions. This run is smaller, so a *met* here proves little.", ""]
         lines += _table(["Target", "Goal", "Measured", ""], rows)
     return "\n".join(lines) + "\n"
@@ -249,8 +251,9 @@ def _commit() -> str:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Benchmark ArteryDB against other embedded engines.")
-    parser.add_argument("--rows", type=int, default=100_000)
-    parser.add_argument("--dim", type=int, default=768)
+    parser.add_argument("--data", choices=datasets.SOURCES, default="wiki-100k")
+    parser.add_argument("--rows", type=int, default=100_000, help="for --data synthetic")
+    parser.add_argument("--dim", type=int, default=768, help="for --data synthetic")
     parser.add_argument("--queries", type=int, default=1000)
     parser.add_argument("--k", type=int, default=10)
     parser.add_argument("--seed", type=int, default=1)
@@ -269,7 +272,9 @@ def main() -> None:
         parser.error(f"unknown engines: {', '.join(sorted(unknown))}")
 
     print("preparing data", file=sys.stderr, flush=True)
-    directory, _ = datasets.load(options.work, options.rows, options.dim, options.queries, options.k, options.seed)
+    data = datasets.load(
+        options.work, options.data, options.rows, options.dim, options.queries, options.k, options.seed
+    )
     run = {
         "setup": {
             "date": datetime.date.today().isoformat(),
@@ -277,9 +282,11 @@ def main() -> None:
             "cpu": _cpu(),
             "cores": os.cpu_count(),
             "system": f"{platform.system()} {platform.machine()}, Python {platform.python_version()}",
-            **{key: getattr(options, key) for key in ("rows", "dim", "queries", "k", "seed")},
+            "rows": data.rows,
+            "dim": data.dim,
+            **{key: getattr(options, key) for key in ("data", "queries", "k", "seed")},
         },
-        "results": [bench(name, directory, options.work, options.k, options.cold_runs) for name in names],
+        "results": [bench(name, data.directory, options.work, options.k, options.cold_runs) for name in names],
     }
     text = report(run)
     if options.out:

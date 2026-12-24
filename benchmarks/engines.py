@@ -26,7 +26,7 @@ class ArteryDB:
         import pyarrow as pa
 
         vector = pa.field(
-            "vector", pa.list_(pa.float32(), data.dim), metadata={"artery.encoding": "i8", "artery.metric": "l2"}
+            "vector", pa.list_(pa.float32(), data.dim), metadata={"artery.encoding": "i8", "artery.metric": "cosine"}
         )
         schema = pa.schema([("id", pa.int64()), vector, ("tag", pa.string()), ("text", pa.string())])
         table = arterydb.connect(path).create_table("bench", schema=schema)
@@ -60,7 +60,7 @@ class LanceDB:
 
     def _create_vector_index(self, table, data: Data) -> None:
         table.create_index(
-            metric="l2",
+            metric="cosine",
             num_partitions=max(1, int(data.rows**0.5)),
             num_sub_vectors=data.dim // 8,
             vector_column_name="vector",
@@ -108,7 +108,7 @@ class LanceDBHnsw(LanceDB):
 
     def _create_vector_index(self, table, data: Data) -> None:
         table.create_index(
-            metric="l2",
+            metric="cosine",
             num_partitions=max(1, data.rows // 1_000_000),
             vector_column_name="vector",
             index_type="IVF_HNSW_SQ",
@@ -150,9 +150,11 @@ class USearch:
 class QdrantEdge:
     package = "qdrant-edge-py"
     module = "qdrant_edge"
-    index = "HNSW, int8"
+    index = "HNSW, int8, re-scored if needed"
     kinds = ("vector", "filtered", "hybrid")
-    efforts = (16, 32, 64, 128, 256, 512)
+    # (ef, whether to score the candidates again with the original vectors). Its int8 scores alone
+    # stop short of 95% recall on some data, whatever the ef.
+    efforts = ((16, False), (64, False), (16, True), (32, True), (64, True), (128, True), (256, True))
 
     def build(self, path: Path, data: Data) -> None:
         import qdrant_edge as q
@@ -197,7 +199,8 @@ class QdrantEdge:
         if where is not None:
             keep = q.Filter(must=[q.FieldCondition(key="tag", match=q.MatchValue(where))])
         dense = q.Query.Nearest(vector.tolist(), using="dense")
-        params = q.SearchParams(hnsw_ef=effort)
+        ef, rescore = effort
+        params = q.SearchParams(hnsw_ef=ef, quantization=q.QuantizationSearchParams(rescore=rescore))
         if text is None:
             request = q.QueryRequest(query=dense, limit=k, filter=keep, params=params)
         else:

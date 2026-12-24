@@ -8,7 +8,7 @@ from pathlib import Path
 
 def test_a_small_run_reports_every_measurement(tmp_path):
     out = tmp_path / "small"
-    sizes = ["--rows", "2000", "--dim", "32", "--queries", "50", "--cold-runs", "1"]
+    sizes = ["--data", "synthetic", "--rows", "2000", "--dim", "32", "--queries", "50", "--cold-runs", "1"]
     command = [sys.executable, str(Path(__file__).with_name("run.py")), *sizes, "--engines", "arterydb"]
     subprocess.run([*command, "--work", str(tmp_path / "work"), "--out", str(out)], check=True)
     [result] = json.loads(out.with_suffix(".json").read_text())["results"]
