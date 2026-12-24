@@ -1,0 +1,267 @@
+/// The index of a list column: which rows have an item in their list. It answers `array_has`, `array_has_any`
+/// and `array_has_all` without reading the lists. The layout is that of a column index, with items for
+/// values, so a row may be in several bins. The WebAssembly module has none and reads the lists.
+namespace artery.filter
+
+priv const LIST_INDEX_VERSION: u32 = 1
+/// What a list index has for a type, so that it cannot pass for the index of another column.
+priv const LIST_TAG: u32 = 4
+
+/// Neighboring items share a bin until that has this many rows: a bitmap each would mostly be headers, and
+/// finding the right rows among so few takes a few microseconds.
+priv const SHARED_ROWS: u64 = 128
+
+/// Past this many items, building an index would take several gigabytes of memory.
+priv const MOST_ITEMS: u64 = 1 << 27
+
+/// Whether items are whole numbers, dates, times, texts or `Bool`s, whose bytes are equal if they are. Fractions
+/// are left out: lists of them are long, and rarely searched for one.
+priv fn is_label(item: artery.core.Field) -> bool { kind_of(item) is .Bool | .I64 | .Str | .Time }
+
+/// Distinct items, numbered as they come.
+priv struct Labels {
+    /// The upper half of an item's hash, and its number plus one below. Zero is a free slot, and an item is in the
+    /// first slot from its hash on that was free. At most half are taken.
+    slots: Vec<u64>
+    ends: Vec<u32>
+    bytes: Vec<u8>
+    /// For each, the last row it was in, and in how many rows it is.
+    last: Vec<u32>
+    rows: Vec<u64>
+}
+
+priv fn Labels.text(d: Labels, id: u64) -> [u8] from { d } {
+    d.bytes.view_of()[(if id == 0 { 0 } else { d.ends[id - 1].to_u64() })..d.ends[id].to_u64()]
+}
+
+/// The number of `item`, which is added if it is new.
+priv fn Labels.id_of(mut d: Labels, item: [u8]) -> u64 {
+    let hash = std.hash.xxh64(item, 0)
+    let mask = d.slots.len() - 1
+    let at = (hash >> 32) & mask
+    while d.slots[at] != 0 {
+        let id = (d.slots[at] & 0xffff_ffff) - 1
+        if (d.slots[at] ^ hash) >> 32 == 0 && d.text(id) == item { return id }
+        at = (at + 1) & mask
+    }
+    let id = d.ends.len()
+    d.slots[at] = (hash >> 32 << 32) | (id + 1)
+    append(mut d.bytes, item)
+    d.ends.push(d.bytes.len().to_u32())
+    d.last.push(std.u32.MAX)
+    d.rows.push(0)
+    if (id + 1) * 2 > d.slots.len() { d.grow() }
+    id
+}
+
+/// Doubles the slots. Those there are hold all of the hash that placing them takes.
+priv fn Labels.grow(mut d: Labels) {
+    let slots: Vec<u64> = Vec.filled(d.slots.len() * 2, 0)
+    let mask = slots.len() - 1
+    for slot in d.slots {
+        if slot == 0 { continue }
+        let at = (slot >> 32) & mask
+        while slots[at] != 0 { at = (at + 1) & mask }
+        slots[at] = slot
+    }
+    d.slots = move slots
+}
+
+/// Builds the `ListIndex` section of column `at`, which holds `field`. `.None` if it is not a list of something that
+/// can be looked up, or has too many items: filters then read the lists.
+pub fn build_list_index<C: artery.core.Columns>(columns: C, at: u32, field: artery.core.Field) -> Option<std.bytes.Bytes> fails { artery.core.Error } {
+    if SMALL { return .None }
+    let .Some(.List { size, items }) = field.meaning else { return .None }
+    if !is_label(items[0]) { return .None }
+    let width = artery.core.cell_width(items[0])
+    let d = Labels { slots: Vec.filled(1024, 0), ends: [], bytes: [], last: [], rows: [] }
+    let (nulls, with_null): (Vec<u32>, Vec<u32>) = ([], [])
+    // Each item of each row, but for repeated ones.
+    let (ids, docs): (Vec<u32>, Vec<u32>) = ([], [])
+    for doc in 0..columns.len() {
+        if columns.is_null(at, doc) {
+            nulls.push(doc)
+            continue
+        }
+        let r = artery.core.CellReader.new(columns.bytes_at(at, doc))
+        let (n, optional) = r.list(size)?
+        let missing = false
+        for _ in 0..n {
+            if optional && !r.flag()? {
+                missing = true
+                continue
+            }
+            let id = d.id_of(if width is .Some(w) { r.take(w)? } else { r.text()? })
+            if d.last[id] == doc { continue }
+            d.last[id] = doc
+            d.rows[id] += 1
+            ids.push(id.to_u32())
+            docs.push(doc)
+        }
+        if missing { with_null.push(doc) }
+        if ids.len() > MOST_ITEMS { return .None }
+    }
+
+    let Labels { ends, bytes, rows: counts, .. } = move d
+    let distinct = ends.len().to_u32()
+    let order: Vec<u32> = [id for id in 0..distinct]
+    let values = artery.core.Batch {
+        schema: artery.core.Schema { fields: [artery.core.Field { name: "item", kind: .Str }] }
+        rows: distinct
+        columns: [artery.core.Column { data: .Str { ends, bytes } }]
+    }
+    let _ = sort_texts(values, 0, mut order)
+    // The rows by item, and for each item where its rows start, then the end.
+    let starts: Vec<u64> = Vec.with_capacity(order.len() + 1)
+    let next: Vec<u64> = Vec.filled(order.len(), 0)
+    let sum: u64 = 0
+    for id in order {
+        starts.push(sum)
+        next[id.to_u64()] = sum
+        sum += counts[id.to_u64()]
+    }
+    starts.push(sum)
+    let rows: Vec<u32> = Vec.filled(docs.len(), 0)
+    for i in 0..ids.len() {
+        let id = ids[i].to_u64()
+        rows[next[id]] = docs[i]
+        next[id] += 1
+    }
+
+    let bins = make_bins(starts, if order.len() <= BINS { 1 } else { SHARED_ROWS })
+    let count = bins.len().to_u32()
+    let w = IndexWriter {
+        entries: std.bytes.Bytes.new()
+        body: std.bytes.Bytes.new()
+        body_at: INDEX_HEADER + list_entries(count) * INDEX_ENTRY
+        sets: RoaringWriter.new()
+    }
+    w.push(nulls, (0, 0), (0, 0))
+    for b in bins {
+        let min = w.text(artery.core.Columns.bytes_at(values, 0, order[b.first]))
+        let max = if b.first == b.last { min } else { w.text(artery.core.Columns.bytes_at(values, 0, order[b.last])) }
+        if b.first == b.last {
+            w.push(rows.view_of()[starts[b.first]..starts[b.last + 1]], min, max)
+            continue
+        }
+        let shared = rows.view_of()[starts[b.first]..starts[b.last + 1]].to_vec()
+        artery.core.sort(mut shared)
+        shared.dedup()
+        w.push(shared, min, max)
+    }
+    w.push(with_null, (0, 0), (0, 0))
+    .Some(w.finish(LIST_INDEX_VERSION, LIST_TAG, columns.len(), count))
+}
+
+/// Table entries of a list index: the null rows, each bin, and the rows with a null in their list.
+priv fn list_entries(bins: u32) -> u64 { bins.to_u64() + 2 }
+
+/// [[Index.open]] for the index of a list column.
+pub fn Index.open_list(section: [u8], field: u32, docs: u32) -> Index fails { artery.core.Error } {
+    let (_, tag, bins) = index_header(section, docs, LIST_INDEX_VERSION)?
+    if tag != LIST_TAG { fail .Corrupt { what: "list index of unknown type $tag", at: 4 } }
+    if INDEX_HEADER + list_entries(bins) * INDEX_ENTRY > section.len() { fail .Corrupt { what: "list index table past the end", at: 12 } }
+    Index { field, docs, tag, bins, cuts: 0, bytes: section }
+}
+
+/// The index that answers `value`: a search of a column's lists for what is the same in every row.
+priv fn label_index(value: Value, indexes: [Index]) -> Option<Index> {
+    if SMALL { return .None }
+    let .Call { f: .ArrayHas | .ArrayAny | .ArrayAll, args } = value.node else { return .None }
+    let .Column(field) = args[0].node else { return .None }
+    let .Some(index) = find_index(indexes, field) else { return .None }
+    let read: Vec<u32> = []
+    args[1].add_columns(mut read)
+    if read.is_empty() && index.tag == LIST_TAG { .Some(index) } else { .None }
+}
+
+/// What to look for, from the second argument of `f`: the bytes that a column of `item`s has for each, `.None` if no
+/// such column can hold it, and whether a null is among them.
+priv fn wanted_items(b: Block, f: Func, item: artery.core.Field) -> (Vec<Option<Vec<u8>>>, bool) {
+    if f is .ArrayHas { return ([item_bytes(b, 0, item)], false) }
+    let out: Vec<Option<Vec<u8>>> = []
+    let with_null = false
+    let (from, to) = b.span(0)
+    for i in from..to { if b.items[0].has(i) { out.push(item_bytes(b.items[0], i, item)) } else { with_null = true } }
+    (out, with_null)
+}
+
+priv fn item_bytes(b: Block, i: u64, item: artery.core.Field) -> Option<Vec<u8>> {
+    let .Some(width) = artery.core.cell_width(item) else { return .Some(b.text(i).to_vec()) }
+    let cell: Vec<u8> = []
+    put(mut cell, b.int(i).to_u64(), width)
+    // The column's type may be too narrow for it.
+    if whole_number(cell, item) == b.int(i) { .Some(cell) } else { .None }
+}
+
+/// Adds the documents of table entry `i` to `words`, which are whole containers.
+priv fn Index.join(x: Index, i: u32, mut words: Vec<u64>) fails { artery.core.Error } {
+    if x.rows(i) < words.len() / 4 {
+        let docs: Vec<u32> = []
+        if !list_roaring(x.set(i)?, x.docs, mut docs) { fail .Corrupt { what: "column index bitmap", at: entry_at(i) } }
+        for doc in docs { words[(doc / 64).to_u64()] |= 1u64 << (doc % 64) }
+        return
+    }
+    let more: Vec<u64> = Vec.filled(words.len(), 0)
+    x.flip(i, mut more)?
+    for w in 0..words.len() { words[w] |= more[w] }
+}
+
+/// [[narrow_test]] with the index that [[label_index]] found for `value`. Rows that the index only takes to
+/// a shared bin are worked out one by one.
+priv fn narrow_by_labels<C: artery.core.Columns>(x: Index, value: Value, want: bool, columns: C, mut rows: Vec<u64>) fails { artery.core.Error } {
+    let .Call { f, args } = value.node else { return }
+    let .Some(.List { items, .. }) = args[0].meaning else { return }
+    // The same for every row, so any will do.
+    let first: u64 = 0
+    while first < rows.len() && rows[first] == 0 { first += 1 }
+    if first == rows.len() { return }
+    let patterns = Patterns {}
+    let other = run(args[1], columns, [(first * 64 + rows[first].trailing_zeros()).to_u32()], mut patterns)?
+    if !other.has(0) {
+        // Neither true nor false for any row.
+        for w in mut rows { w = 0 }
+        return
+    }
+    let (wanted, with_null) = wanted_items(other, f, items[0])
+    let nulls: Vec<u64> = Vec.filled(whole_containers(rows.len()), 0)
+    x.flip(0, mut nulls)?
+    drop_common(mut rows, nulls)
+    let null_items = x.bins + 1
+
+    // The rows for which it is true.
+    let found: Vec<u64> = Vec.filled(nulls.len(), 0)
+    if f is .ArrayAll {
+        for w in 0..rows.len() { found[w] = rows[w] }
+        let sure = true
+        let some: Vec<u64> = Vec.filled(nulls.len(), 0)
+        if with_null {
+            x.flip(null_items, mut some)?
+            keep_common(mut found, some)
+        }
+        for item in wanted {
+            for w in mut some { w = 0 }
+            if x.bin_of(item)? is .Some((bin, only)) {
+                x.flip(bin, mut some)?
+                sure = sure && only
+            }
+            keep_common(mut found, some)
+        }
+        found.truncate(rows.len())
+        if !sure { narrow_test(value, true, columns, mut found)? }
+    } else {
+        let perhaps: Vec<u64> = Vec.filled(nulls.len(), 0)
+        if with_null { x.join(null_items, mut found)? }
+        for item in wanted {
+            let .Some((bin, only)) = x.bin_of(item)? else { continue }
+            if only { x.join(bin, mut found)? } else { x.join(bin, mut perhaps)? }
+        }
+        found.truncate(rows.len())
+        perhaps.truncate(rows.len())
+        keep_common(mut perhaps, rows)
+        drop_common(mut perhaps, found)
+        narrow_test(value, true, columns, mut perhaps)?
+        for w in 0..rows.len() { found[w] |= perhaps[w] }
+    }
+    if want { keep_common(mut rows, found) } else { drop_common(mut rows, found) }
+}

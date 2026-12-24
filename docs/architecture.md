@@ -88,8 +88,8 @@ of what it has gathered so far, so sizes grow geometrically and there are only e
 segment that is a fifth deleted. Deletes are a bitmap per segment; row ids change when a segment is
 rewritten.
 
-A segment holds every column, a value index for each scalar column, a text index for each string
-column, and for each vector column its rows plus, from 1,024 rows up, a graph. A vector column's
+A segment holds every column, a value index for each scalar column, an index of the items for
+most list columns, a text index for each string column, and for each vector column its rows plus, from 1,024 rows up, a graph. A vector column's
 encoding and metric come from the newest segment's vector header, which is how `Table.create_index`
 changes them: it rewrites the whole table. The header also names the filter column, if the user chose
 one. `artery.graph.build_grouped` then adds links between rows with equal values in it, and a search
@@ -123,7 +123,8 @@ can answer; only what is left over runs as a `Value`, on the rows those kept. `s
 the `compute` columns of a query on the rows found.
 
 `Table.search` runs the filter to a `DocBits` for each segment and removes deleted rows. In a segment
-`artery.filter.eval_indexed` reads the `ColumnIndex` sections that `build_index` made at `optimize`;
+`artery.filter.eval_indexed` reads the `ColumnIndex` and `ListIndex` sections that `build_index` and
+`build_list_index` made at `optimize`;
 rows not yet in one are scanned with `eval`. It then searches the graph, which scans instead when few
 rows are left, runs BM25 with table-wide statistics, scans rows not yet in a segment, and merges by
 `RowId`. Where a segment has vector codes, the graph is walked by those and only the finalists are

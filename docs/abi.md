@@ -277,7 +277,8 @@ column to give it another one, and may use what the search adds. With only `comp
   `date_part` and `date_trunc`.
 - On lists: `array_has`, `array_has_any`, `array_has_all`, `array_length`, `empty`, `array_position`, `array_to_string`,
   `l[1]` for an item, counted from 1 or, if negative, from the end, and `['a', 'b']` or `make_array` for a new list.
-  Of a list of lists, structs or bytes only the length can be asked.
+  Of a list of lists, structs or bytes only the length can be asked. The first three use an index when they look for
+  the same in every row of a list column, unless its items are fractions.
 - `lower`, `upper`, `length`, `octet_length`, `btrim`, `trim`, `ltrim`, `rtrim`, `substr`, `left`, `right`,
   `replace`, `starts_with`, `ends_with`, `contains`, `strpos`, `concat`, `concat_ws`, `split_part`, `coalesce`,
   `nvl`, `nullif`, `nvl2`, `greatest`, `least`, `abs`, `ceil`, `floor`, `round`, `trunc`, `sqrt`, `signum`,
