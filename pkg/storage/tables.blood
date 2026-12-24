@@ -43,3 +43,47 @@ pub fn drop_table(database: str, name: str, wait: bool) needs { std.sys.Fs } fai
     // From here on the table does not exist, whatever happens to the rest.
     let _ = try std.sys.Fs.remove_tree(dir)
 }
+
+/// How often to start over because others create and drop the table meanwhile.
+priv const REPLACE_TRIES: u32 = 100
+
+/// [[Table.create_with]], but whatever table is there is replaced. A crash leaves the old table or the
+/// new one, and so does failing. One that cannot be opened because it is damaged, or because a later
+/// version wrote it, is dropped first, so then a crash or a failure may leave none.
+pub fn replace_table(database: str, name: str, schema: artery.core.Schema, ops: [Op], options: Options) -> Table needs { std.sys.Fs } fails { artery.core.Error } {
+    let dir = table_dir(database, name)?
+    for _ in 0..REPLACE_TRIES {
+        let created = try Table.create_with(dir, schema, ops, options)
+        match move created {
+            .Ok(t) => return t
+            .Err(.Exists { .. }) => ()
+            .Err(e) => fail e
+        }
+        let opened = try Table.open(dir, options)
+        match move opened {
+            .Ok(t) => {
+                let done = try {
+                    let _ = t.begin()?
+                    t.replace_all(schema, ops)?
+                }
+                t.end()
+                if done is .Ok(_) { return t }
+                let _ = release_all(move t)
+                if done is .Err(e) && !(e is .NotFound { .. }) { fail e.clone() }
+            }
+            .Err(.NotFound { .. }) => ()
+            .Err(e) => {
+                let broken = match e {
+                    .Corrupt { .. } | .Version { .. } => true
+                    // One of its files is missing.
+                    .Io { what, .. } => what == reason(.NotFound)
+                    _ => false
+                }
+                if !broken { fail e }
+                let dropped = try { drop_table(database, name, CAN_SHARE)? }
+                if dropped is .Err(e) && !(e is .NotFound { .. }) { fail e.clone() }
+            }
+        }
+    }
+    fail .Io { path: dir, what: "created and dropped faster than it can be replaced" }
+}

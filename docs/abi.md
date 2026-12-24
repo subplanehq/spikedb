@@ -20,6 +20,11 @@ The contract `artery.capi` exports and every binding calls.
   local disks, not on every network file system. In a browser one page, and on Windows one process,
   has a table open at a time: there a second open fails `9`, and on Windows a table that a call answered
   `101` on stays locked until the process ends.
+- `artery_replace_table` is `artery_create_table` for a name that may be taken. A crash or a failure
+  leaves the old table or the new one, whole. Handles that have the old one open show the new one, and
+  its columns, from their next call on; where only one can have a table open, it fails `9` while one
+  has. A table too damaged to open, or written by a later version, is dropped first, so then a crash in
+  between leaves none. Until it is done the disk holds both.
 - After `fork`, a table the parent opened fails `1` in the child, for everything but
   `artery_table_close`, which frees it there and leaves the parent's table and lock alone.
 - An empty filter counts every row in `artery_table_count`, and an empty query or options string means
@@ -36,6 +41,8 @@ int32_t artery_disconnect(uint64_t db);
 int32_t artery_table_names(uint64_t db, uint64_t *result);            /* JSON array */
 int32_t artery_create_table(uint64_t db, const uint8_t *name, size_t name_len,
                             const uint8_t *arrow, size_t arrow_len, uint64_t *table);
+int32_t artery_replace_table(uint64_t db, const uint8_t *name, size_t name_len,
+                             const uint8_t *arrow, size_t arrow_len, uint64_t *table);
 int32_t artery_open_table(uint64_t db, const uint8_t *name, size_t name_len, uint64_t *table);
 int32_t artery_drop_table(uint64_t db, const uint8_t *name, size_t name_len);
 

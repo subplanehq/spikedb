@@ -17,7 +17,7 @@ interface Addon {
 const Op = {
   connect: 0, disconnect: 1, tableNames: 2, createTable: 3, openTable: 4, dropTable: 5, closeTable: 6,
   schema: 7, add: 8, delete: 9, count: 10, optimize: 11, createIndex: 12, search: 13, searchVector: 14,
-  verify: 15, update: 16, merge: 17,
+  verify: 15, replaceTable: 16, update: 17, merge: 18,
 } as const;
 
 const here = (path: string): string => fileURLToPath(new URL(path, import.meta.url));
@@ -109,6 +109,9 @@ export class NativeDriver implements Driver {
   }
   createTable(db: bigint, name: string, arrow: Uint8Array): Promise<bigint> {
     return this.number(Op.createTable, db, utf8(name), arrow);
+  }
+  replaceTable(db: bigint, name: string, arrow: Uint8Array): Promise<bigint> {
+    return this.number(Op.replaceTable, db, utf8(name), arrow);
   }
   openTable(db: bigint, name: string): Promise<bigint> {
     return this.number(Op.openTable, db, utf8(name));

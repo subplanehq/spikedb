@@ -165,13 +165,13 @@ pub enum Change {
 
 /// Creates an empty table. Fails `Exists` if there is one already.
 pub fn Table.create(dir: str, schema: artery.core.Schema, options: Options) -> Table needs { std.sys.Fs } fails { artery.core.Error } {
-    Table.create_with(dir, schema, .None, options)?
+    Table.create_with(dir, schema, [], options)?
 }
 
-/// Creates a table whose first logged operation is `first`, which is on stable storage when this
-/// returns. A crash leaves the table with that operation or no table, and so does failing, unless it
-/// fails `Poisoned`: then there may be either.
-pub fn Table.create_with(dir: str, schema: artery.core.Schema, first: Option<Op>, options: Options) -> Table needs { std.sys.Fs } fails { artery.core.Error } {
+/// Creates a table whose log starts with `ops`, which are on stable storage when this returns. A crash
+/// leaves the table with all of them or no table, and so does failing, unless it fails `Poisoned`: then
+/// there may be either.
+pub fn Table.create_with(dir: str, schema: artery.core.Schema, ops: [Op], options: Options) -> Table needs { std.sys.Fs } fails { artery.core.Error } {
     if options.read_only { fail .Invalid { what: "a new table cannot be read-only" } }
     schema.validate()?
     if exists(current_path(dir))? { fail .Exists { what: "table $dir" } }
@@ -188,7 +188,7 @@ pub fn Table.create_with(dir: str, schema: artery.core.Schema, first: Option<Op>
             fail e.clone()
         }
     }
-    let staged = try stage_new(dir, schema, first, options, .Some(move lock))
+    let staged = try stage_new(dir, schema, ops, options, .Some(move lock))
     match move staged {
         .Err(e) => fail e
         .Ok(t) => {
@@ -215,7 +215,7 @@ pub fn Table.create_with(dir: str, schema: artery.core.Schema, first: Option<Op>
 
 /// Everything of a new table but `CURRENT`, on stable storage. Until that is there this is no table,
 /// only what the next attempt to create one clears away.
-priv fn stage_new(dir: str, schema: artery.core.Schema, first: Option<Op>, options: Options, move lock: Option<std.os.Fd>) -> Table needs { std.sys.Fs } fails { artery.core.Error } {
+priv fn stage_new(dir: str, schema: artery.core.Schema, ops: [Op], options: Options, move lock: Option<std.os.Fd>) -> Table needs { std.sys.Fs } fails { artery.core.Error } {
     let opened = try {
         sweep(dir, [], true)?
         // One that stayed would speak of a log that is gone.
@@ -257,10 +257,8 @@ priv fn stage_new(dir: str, schema: artery.core.Schema, first: Option<Op>, optio
         schema: schema.clone()
     }
     let filled = try {
-        if first is .Some(op) {
-            let _ = t.append(op)?
-            t.flush()?
-        }
+        for op in ops { let _ = t.append(op)? }
+        t.flush()?
         // The names must be durable before `CURRENT` can lead to them.
         sync_dir(dir)?
     }
@@ -615,9 +613,9 @@ priv fn Table.reopen(mut t: Table) -> Change needs { std.sys.Fs } fails { artery
     .Published
 }
 
-priv fn Table.check_op(t: Table, op: Op) fails { artery.core.Error } {
+priv fn check_op(schema: artery.core.Schema, op: Op) fails { artery.core.Error } {
     let batch: view artery.core.Batch = match op { .Insert(rows) => rows, .Change { rows, .. } => rows, .Delete(_) => return }
-    if batch.schema != t.schema { fail .Invalid { what: "the batch does not have the table's schema" } }
+    if batch.schema != schema { fail .Invalid { what: "the batch does not have the table's schema" } }
     batch.validate()?
 }
 
@@ -628,9 +626,12 @@ priv const KEPT_FRAME: u64 = 4 << 20
 /// reappear after a crash, or the table is `Poisoned`. An inserted batch must have the table's schema.
 pub fn Table.append(mut t: Table, op: Op) -> u64 needs { std.sys.Fs } fails { artery.core.Error } {
     t.check_writable()?
-    t.check_op(op)?
+    check_op(t.schema, op)?
     // An earlier version may not read the new frame, so it goes into a log that such a version refuses.
-    if t.log_version != LOG_VERSION { t.commit([], [], [], t.published, [], [])? }
+    if t.log_version != LOG_VERSION {
+        let m = t.plan([], [], [], t.published, true)?
+        t.commit(m, [], [], [])?
+    }
     let seq = t.next_seq
     t.opened = .None
     if (try encode_op(mut t.frame, seq, t.durable, t.options.now, op)) is .Err(e) {
@@ -670,8 +671,9 @@ pub fn Table.append(mut t: Table, op: Op) -> u64 needs { std.sys.Fs } fails { ar
 /// They are on stable storage when this returns. Returns the sequence number of the last. Writes
 /// the whole log anew, so this is for what is too much for one [[Table.append]]. Fails as [[Table.publish]] does.
 pub fn Table.append_all(mut t: Table, ops: [Op]) -> u64 needs { std.sys.Fs } fails { artery.core.Error } {
-    for op in ops { t.check_op(op)? }
-    t.commit([], [], [], t.published, ops, [])?
+    for op in ops { check_op(t.schema, op)? }
+    let m = t.plan([], [], [], t.published, true)?
+    t.commit(m, [], ops, [])?
     t.last_seq()
 }
 
@@ -732,31 +734,48 @@ pub fn Table.publish_moved(
     through: u64,
     moved: [(u64, Vec<artery.core.RowId>)],
 ) needs { std.sys.Fs } fails { artery.core.Error } {
-    t.commit(add, drop, deleted, through, [], moved)?
+    let m = t.plan(add, drop, deleted, through, false)?
+    t.commit(m, add, [], moved)?
 }
 
 /// Atomically replaces everything logged with `ops`, which must leave the table with the same rows,
 /// and replaces deleted-row bitmaps as [[Table.publish]] does. For a log that is mostly rows deleted
 /// again. The new operations are numbered on from the last one. Fails as `publish` does.
 pub fn Table.replace_log(mut t: Table, ops: [Op], deleted: [(u32, artery.core.DocBits)]) needs { std.sys.Fs } fails { artery.core.Error } {
-    for op in ops { t.check_op(op)? }
+    for op in ops { check_op(t.schema, op)? }
     if t.last_seq() == t.published { fail .Invalid { what: "there is no log to replace" } }
-    t.commit([], [], deleted, t.last_seq(), ops, [])?
+    let m = t.plan([], [], deleted, t.last_seq(), true)?
+    t.commit(m, [], ops, [])?
 }
 
-/// Publishes, and adds `ops` to what the new log keeps of the old one.
+/// Atomically replaces everything: the schema, every segment and everything logged. The table then
+/// holds only what `ops` insert. Its files, operations and segments are numbered on from the old
+/// ones, so other open tables find it as they find any publish. Fails as [[Table.publish]] does.
+pub fn Table.replace_all(mut t: Table, schema: artery.core.Schema, ops: [Op]) needs { std.sys.Fs } fails { artery.core.Error } {
+    t.check_writable()?
+    schema.validate()?
+    for op in ops { check_op(schema, op)? }
+    let m = Manifest {
+        number: t.manifest + 1
+        log: t.log_number + 1
+        published: t.last_seq()
+        next_segment: t.next_segment
+        schema: schema.clone()
+        segments: []
+    }
+    t.commit(m, [], ops, [])?
+}
+
+/// Publishes `m`, whose last segments are the files `add`, and adds `ops` to what the new log keeps of the
+/// old one.
 priv fn Table.commit(
     mut t: Table,
+    m: Manifest,
     add: [std.bytes.Bytes],
-    drop: [u32],
-    deleted: [(u32, artery.core.DocBits)],
-    through: u64,
     ops: [Op],
     moved: [(u64, Vec<artery.core.RowId>)],
 ) needs { std.sys.Fs } fails { artery.core.Error } {
-    t.check_writable()?
     t.opened = .None
-    let m = t.plan(add, drop, deleted, through, !ops.is_empty() || t.log_version != LOG_VERSION)?
     t.flush()?
     let staged = try t.stage(m, add, ops, moved)
     match move staged {
@@ -796,6 +815,7 @@ priv fn Table.commit(
 priv fn Table.plan(
     t: Table, add: [std.bytes.Bytes], drop: [u32], deleted: [(u32, artery.core.DocBits)], through: u64, relog: bool,
 ) -> Manifest fails { artery.core.Error } {
+    t.check_writable()?
     if through < t.published || through >= t.next_seq {
         fail .Invalid { what: "cannot publish through $through: the log holds ${t.published + 1} to ${t.next_seq - 1}" }
     }
@@ -833,7 +853,7 @@ priv fn Table.plan(
     }
     Manifest {
         number: t.manifest + 1
-        log: if through == t.published && !relog { t.log_number } else { t.log_number + 1 }
+        log: if through == t.published && !relog && t.log_version == LOG_VERSION { t.log_number } else { t.log_number + 1 }
         published: through
         next_segment: next
         schema: t.schema.clone()
@@ -940,6 +960,7 @@ priv fn Table.adopt(mut t: Table, m: Manifest, move staged: Staged) needs { std.
     }
     discard_file(manifest_path(t.dir, t.manifest))
     t.manifest = m.number
+    t.schema = m.schema.clone()
     if t.options.can_share() {
         close_some(std.mem.replace(mut t.current, open_current(t.dir)))
     }

@@ -24,6 +24,7 @@ for (const [at, [what, ...args]] of JSON.parse(steps).entries()) {
     if (what === "heal") writeSync(notes, "heal\n");
     db ??= await connect(root);
     if (what === "create") table = await db.createTable("t", rows(...args));
+    else if (what === "overwrite") table = await db.createTable("t", rows(...args), { mode: "overwrite" });
     else if (what === "drop") {
       table = undefined;
       await db.dropTable("t");

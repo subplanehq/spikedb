@@ -102,13 +102,13 @@ pub fn last_error(mut out: [u8]) -> std.ffi.CSize {
 /// A call that uses files. Each answers with one number: a handle, a count, or 0.
 @derive(Copy, Eq)
 priv enum Op {
-    Connect, TableNames, CreateTable, OpenTable, DropTable
+    Connect, TableNames, CreateTable, ReplaceTable, OpenTable, DropTable
     Close, Add, Delete, Update, Merge, Optimize, Verify, CreateIndex, Count, Schema, Search, SearchVector
 }
 
 /// An operation crosses `shim.c` as its position here.
-priv const OPS: [Op; 17] = [
-    .Connect, .TableNames, .CreateTable, .OpenTable, .DropTable
+priv const OPS: [Op; 18] = [
+    .Connect, .TableNames, .CreateTable, .ReplaceTable, .OpenTable, .DropTable
     .Close, .Add, .Delete, .Update, .Merge, .Optimize, .Verify, .CreateIndex, .Count, .Schema, .Search, .SearchVector
 ]
 
@@ -188,6 +188,11 @@ priv fn perform(call: Call) -> u64 needs { std.sys.Fs, std.sys.Clock, std.tasks.
             db.set_time(time())
             new_pool(db, name, db.create_table(name, read_arrow(call.b)?)?)?
         }
+        .ReplaceTable => {
+            let (db, name) = (database(h)?, text(call.a, "table name")?)
+            db.set_time(time())
+            new_pool(db, name, db.replace_table(name, read_arrow(call.b)?)?)?
+        }
         .OpenTable => {
             let (db, name) = (database(h)?, text(call.a, "table name")?)
             new_pool(db, name, db.open_table(name)?)?
@@ -234,6 +239,11 @@ pub fn table_names(db: u64, mut result: u64) -> i32 { provide { std.tasks.PoolTa
 @export("artery_create_table")
 pub fn create_table(db: u64, name: [u8], arrow: [u8], mut table: u64) -> i32 {
     provide { std.tasks.PoolTasks, Shim } { guarded(.CreateTable, db, name, arrow, [], mut table) }
+}
+
+@export("artery_replace_table")
+pub fn replace_table(db: u64, name: [u8], arrow: [u8], mut table: u64) -> i32 {
+    provide { std.tasks.PoolTasks, Shim } { guarded(.ReplaceTable, db, name, arrow, [], mut table) }
 }
 
 @export("artery_open_table")

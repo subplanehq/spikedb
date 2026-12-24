@@ -23,7 +23,7 @@
 enum op {
   OP_CONNECT, OP_DISCONNECT, OP_TABLE_NAMES, OP_CREATE_TABLE, OP_OPEN_TABLE, OP_DROP_TABLE,
   OP_CLOSE_TABLE, OP_SCHEMA, OP_ADD, OP_DELETE, OP_COUNT, OP_OPTIMIZE, OP_CREATE_INDEX, OP_SEARCH,
-  OP_SEARCH_VECTOR, OP_VERIFY, OP_UPDATE, OP_MERGE, OP_COUNT_OF
+  OP_SEARCH_VECTOR, OP_VERIFY, OP_REPLACE_TABLE, OP_UPDATE, OP_MERGE, OP_COUNT_OF
 };
 
 static struct {
@@ -33,6 +33,7 @@ static struct {
   int32_t (*disconnect)(uint64_t);
   int32_t (*table_names)(uint64_t, uint64_t *);
   int32_t (*create_table)(uint64_t, const uint8_t *, size_t, const uint8_t *, size_t, uint64_t *);
+  int32_t (*replace_table)(uint64_t, const uint8_t *, size_t, const uint8_t *, size_t, uint64_t *);
   int32_t (*open_table)(uint64_t, const uint8_t *, size_t, uint64_t *);
   int32_t (*drop_table)(uint64_t, const uint8_t *, size_t);
   int32_t (*table_close)(uint64_t);
@@ -104,6 +105,7 @@ static int32_t dispatch(struct call *c, uint64_t *out) {
     case OP_SEARCH_VECTOR:
       return lib.table_search_vector(c->handle, a, an, (const float *)b, bn / sizeof(float), out);
     case OP_VERIFY: return lib.table_verify(c->handle);
+    case OP_REPLACE_TABLE: return lib.replace_table(c->handle, a, an, b, bn, out);
     case OP_UPDATE: return lib.table_update(c->handle, a, an, b, bn, out);
     case OP_MERGE: return lib.table_merge(c->handle, a, an, b, bn, out);
     case OP_COUNT_OF: break;
@@ -318,6 +320,7 @@ static napi_value load(napi_env env, napi_callback_info info) {
     NEED(disconnect, "artery_disconnect");
     NEED(table_names, "artery_table_names");
     NEED(create_table, "artery_create_table");
+    NEED(replace_table, "artery_replace_table");
     NEED(open_table, "artery_open_table");
     NEED(drop_table, "artery_drop_table");
     NEED(table_close, "artery_table_close");

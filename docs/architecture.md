@@ -131,8 +131,10 @@ which Windows refuses while anyone has them open.
 
 ## Crashes and damage
 
-A write is safe once the call returns: `add` and `delete` flush the log, and creating a table, `optimize`
-and `create_index` build everything beside what is there and then replace `CURRENT`. `artery.storage`
+A write is safe once the call returns: `add` and `delete` flush the log, and creating or replacing a
+table, `optimize` and `create_index` build everything beside what is there and then replace `CURRENT`.
+A replaced table keeps its directory and goes on counting manifests, logs, segments and operations from
+the old one, so those who have it open find another published state, whose schema may differ. `artery.storage`
 tests this on a simulated disk and as a model (`protocol_tests.blood`). `tests/safety` tests it from
 outside: it runs sessions through the Python and Node packages with `disk.c` preloaded, which kills the
 process or fails the call at any change to a file, and writes the changes down so that `disk.py` can make

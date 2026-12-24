@@ -100,7 +100,7 @@ test "damage to flushed operations is reported, never dropped" {
 
 test "a table made with rows has them or does not exist" {
     provide { std.sim.SimDisk, std.sys.SimFs } {
-        let first: Option<artery.storage.Op> = .Some(.Insert(rows(1, 40)))
+        let first = [artery.storage.Op.Insert(rows(1, 40))]
         let _ = std.sim.Disk.run(.Cut { at: 0, before: false })?
         artery.storage.Table.close(artery.storage.Table.create_with(DIR, schema(), first, .{})?)?
         assert logged()? == [1]
@@ -159,6 +159,34 @@ test "what an unfinished write left does not mix with later writes" {
             let _ = t.append(.Insert(rows(4, 12)))?
         }
         assert logged()? == [1, 4]
+    }
+}
+
+test "a write whose first sector never landed is unfinished, wherever it starts" {
+    provide { std.sys.MemFs } {
+        let seen = artery.core.DocBits.none(64)
+        for size in 1..=64u32 {
+            let logs: Vec<Vec<u8>> = []
+            for ops in 1..=2u64 {
+                std.sys.Fs.remove_tree(DIR)?
+                let t = artery.storage.Table.create(DIR, schema(), .{})?
+                defer t.close()?
+                let _ = t.append(.Insert(rows(1, 70)))?
+                // A row id takes 8 bytes, so the operation after this one starts at every multiple of 8.
+                let _ = t.append(.Delete([artery.core.RowId { segment: artery.storage.LOG_SEGMENT, doc } for doc in 0..size]))?
+                if ops == 2 { let _ = t.append(.Insert(rows(2, 12)))? }
+                logs.push(std.sys.Fs.read(log_file())?)
+            }
+            let from = logs[0].len() - NOTE
+            leave(logs[0], [])?
+            let before = logged()?
+            seen.insert((from % 512 / 8).to_u32())
+            let torn = logs[1].slice(0, logs[1].len() - NOTE)
+            for at in from..std.num.min(artery.format.align_up(from + 1, 512), torn.len()) { torn[at] = if at < logs[0].len() { logs[0][at] } else { 0 } }
+            leave(torn, [])?
+            assert logged()? == before
+        }
+        assert seen.count() == 64
     }
 }
 

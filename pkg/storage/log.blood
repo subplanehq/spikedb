@@ -206,6 +206,8 @@ priv fn is_unfinished(log: [u8], at: u64, seq: u64, version: u32) -> bool {
     // Otherwise some of it must be missing. A sector that never landed reads as zeros or lies past
     // the end of the file; data that happens to end a sector in zero gets the benefit of the doubt.
     if log.len() % 8 != 0 || log.len() - at < 8 || log[log.len() - 8..] != FRAME_MARK[..] { return true }
+    // Frames go over the note after the one before, so in the first sector the note may be there still.
+    if log[at..at + 8] == NOTE_MAGIC[..] { return true }
     let end = artery.format.align_up(at + 1, SECTOR)
     while end < log.len() {
         if log[end - 1] == 0 { return true }

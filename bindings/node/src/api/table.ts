@@ -66,6 +66,11 @@ const dropped = new FinalizationRegistry<Shared>((shared) => {
   shared.release().catch(() => {});
 });
 
+function sameFields(a: ColumnField[], b: ColumnField[]): boolean {
+  const text = (fields: ColumnField[]): string => JSON.stringify(fields.map((f) => [f.name, f.kind, f.nullable, ...f.metadata]));
+  return text(a) === text(b);
+}
+
 export class Table implements AsyncDisposable {
   private isClosed = false;
 
@@ -101,20 +106,35 @@ export class Table implements AsyncDisposable {
 
   /** The table's columns, as an Arrow schema. Needs the `apache-arrow` package. */
   async schema(): Promise<Schema> {
-    const { fields } = this.live();
+    const { fields } = await this.reload();
     return (await toArrow({ fields, batches: [] }, fields.map(({ name }, from) => ({ from, name })))).schema;
   }
 
   /** Adds rows. They are on disk, and searchable, when this resolves. */
   async add(data: Data, options?: { mode?: "append" }): Promise<{ numRows: number }> {
-    const { fields, handle } = this.live();
+    const { handle } = this.live();
     if (options?.mode && options.mode !== "append") {
       throw new ArteryError("Unsupported", 'To replace every row, use createTable with mode "overwrite"');
     }
-    const rows = moreRows(data, fields);
-    if (rows.batches.length === 0) throw new ArteryError("Invalid", "There are no rows to add");
-    await this.driver.add(handle, encode(rows));
-    return { numRows: rows.batches[0]!.rows };
+    return this.withFields(async (fields) => {
+      const rows = moreRows(data, fields);
+      if (rows.batches.length === 0) throw new ArteryError("Invalid", "There are no rows to add");
+      await this.driver.add(handle, encode(rows));
+      return { numRows: rows.batches[0]!.rows };
+    });
+  }
+
+  /** Sends rows made for the table's columns, and again if those turn out to have changed. */
+  private async withFields<T>(send: (fields: ColumnField[]) => Promise<T>): Promise<T> {
+    const { fields } = this.shared;
+    try {
+      return await send(fields);
+    } catch (error) {
+      // Another process may have replaced the table by one with other columns.
+      const now = await this.reload().catch(() => null);
+      if (!now || sameFields(now.fields, fields)) throw error;
+      return send(now.fields);
+    }
   }
 
   /** How many rows there are, or how many match a `where` expression. */
@@ -134,14 +154,14 @@ export class Table implements AsyncDisposable {
    * searches scan them until the next `optimize`.
    */
   async update(options: UpdateOptions): Promise<UpdateResult> {
-    const { fields, handle } = this.live();
+    const { handle } = this.live();
     if (typeof options?.values !== "object" || options.values === null) {
       throw new ArteryError("Unsupported", "update takes { values, where }; expressions are not supported yet");
     }
     const values = options.values instanceof Map ? Object.fromEntries(options.values) : options.values;
     if (Object.keys(values).length === 0) throw new ArteryError("Invalid", "update needs at least one column to set");
-    const row = encode(someRows([values], fields));
-    const { updated } = await this.driver.update(handle, JSON.stringify({ where: options.where }), row);
+    const where = JSON.stringify({ where: options.where });
+    const { updated } = await this.withFields((fields) => this.driver.update(handle, where, encode(someRows([values], fields))));
     return { rowsUpdated: updated };
   }
 
@@ -152,8 +172,8 @@ export class Table implements AsyncDisposable {
    */
   mergeInsert(on: string | string[]): MergeInsertBuilder {
     return new MergeInsertBuilder(typeof on === "string" ? [on] : [...on], async (options, data) => {
-      const { fields, handle } = this.live();
-      return this.driver.merge(handle, options, encode(someRows(data, fields)));
+      const { handle } = this.live();
+      return this.withFields((fields) => this.driver.merge(handle, options, encode(someRows(data, fields))));
     });
   }
 
@@ -186,7 +206,7 @@ export class Table implements AsyncDisposable {
    * works without one, by scanning.
    */
   async createIndex(column: string, options?: Partial<IndexOptions>): Promise<void> {
-    const { fields, handle } = this.live();
+    const { fields, handle } = await this.reload();
     const field = fields.find((f) => f.name === column);
     if (!field) throw new ArteryError("NotFound", `There is no column '${column}'`);
     if (field.kind.type === "vector") {
