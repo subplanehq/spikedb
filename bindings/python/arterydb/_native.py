@@ -33,6 +33,8 @@ _STATUS_FUNCTIONS = {
     "artery_table_schema": (_U64, _OUT),
     "artery_table_add": (_U64, *_ROWS),
     "artery_table_delete": (_U64, *_TEXT, _OUT),
+    "artery_table_update": (_U64, *_TEXT, *_ROWS, _OUT),
+    "artery_table_merge": (_U64, *_TEXT, *_ROWS, _OUT),
     "artery_table_count": (_U64, *_TEXT, _OUT),
     "artery_table_optimize": (_U64,),
     "artery_table_verify": (_U64,),
@@ -110,6 +112,13 @@ def call_out(name: str, *args) -> int:
     out = _U64(0)
     call(name, *args, ctypes.byref(out))
     return out.value
+
+
+def call_counts(name: str, *args) -> tuple[int, int, int]:
+    """Like `call`, for functions whose last argument receives three numbers."""
+    out = (_U64 * 3)()
+    call(name, *args, out)
+    return tuple(out)
 
 
 def text(value: str) -> tuple[bytes, int]:
