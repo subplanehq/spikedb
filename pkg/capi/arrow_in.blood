@@ -143,6 +143,7 @@ priv fn read_field(meta: [u8], f: u64, parent: str, in_list: bool, mut to: Vec<a
             }
         }
         if tag == FIXED_SIZE_LIST && (size == 0 || size > std.i32.MAX.to_u64()) { fail .Unsupported { what: "lists of length ${size.to_u32().to_i32()} in '$name'" } }
+        artery.core.need_extras()?
         let items: Vec<artery.core.Field> = []
         let inside = Box.new(read_field(meta, item, "", true, mut items, depth + 1, mut left)?)
         to[at].kind = .Bytes
@@ -178,6 +179,12 @@ priv fn read_type(meta: [u8], tag: u64, kind: u64, name: str) -> (Layout, artery
             _ => fail damaged()
         }
     }
+    artery.core.need_extras()?
+    read_rare_type(meta, tag, kind, name)?
+}
+
+/// The types that are not in the browser package's core.
+@inline(never) priv fn read_rare_type(meta: [u8], tag: u64, kind: u64, name: str) -> (Layout, artery.core.ColumnType, Option<artery.core.Meaning>) fails { artery.core.Error } {
     if tag == DATE {
         let bits = if read_unit(meta, kind, 0, 1)? is .Second { 32u32 } else { 64u32 }
         return (.Int { width: bits.to_u64() / 8, signed: true }, .I64, .Some(.Date { bits }))
