@@ -39,7 +39,7 @@ int32_t artery_table_search(uint64_t table, const uint8_t *query, size_t query_l
 int32_t artery_table_search_vector(uint64_t table, const uint8_t *query, size_t query_len,
                                    const float *vector, size_t dim, uint64_t *result);
 
-const uint8_t *artery_result_data(uint64_t result, size_t *len);
+const uint8_t *artery_result_data(uint64_t result, uint64_t *len);
 int32_t artery_result_free(uint64_t result);
 ```
 
