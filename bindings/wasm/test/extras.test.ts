@@ -1,6 +1,6 @@
 /** The engine's other files: that calls fetch them when they need them, and what happens when they are not there. */
 import assert from "node:assert/strict";
-import { readFile } from "node:fs/promises";
+import { readdir, readFile } from "node:fs/promises";
 import { test } from "node:test";
 import * as arterydb from "arterydb-wasm";
 import { suite } from "../../node/test/suite.ts";
@@ -251,4 +251,45 @@ test("preload gets every file", async () => {
   await arterydb.init(core, { extras: new URL("file:///nowhere") });
   await assert.rejects(arterydb.preload(), /nowhere/);
   await arterydb.init(core, all);
+});
+
+/** A saved table as other builds left it. */
+async function saved(sample: string, table: string): Promise<arterydb.MemoryStorage> {
+  const from = new URL(`../../../pkg/engine/samples/${sample}/${table}.artery/`, import.meta.url);
+  const to = new arterydb.MemoryStorage();
+  for (const name of await readdir(from)) to.write(`db/${table}.artery/${name}`, await readFile(new URL(name, from)));
+  return to;
+}
+
+test("writes to a table with an old log, also when the extras come late", async () => {
+  const storage = await saved("2-rules", "sample");
+  await arterydb.init(core, { ...all, extras: new URL("file:///nowhere") });
+  try {
+    const before = storage.entries();
+    const table = await (await arterydb.connect("db", { storage })).openTable("sample");
+    const [rows, version] = [await table.countRows(), await table.version()];
+    await assert.rejects(table.delete("true"), { kind: "Io" });
+    assert.deepEqual([...storage.entries()].map(([path]) => path), [...before].map(([path]) => path));
+    await arterydb.init(core, all);
+    assert.equal(await table.countRows(), rows);
+    assert.equal((await table.delete("true")).version, version + 1);
+    assert.equal(await (await (await arterydb.connect("db", { storage })).openTable("sample")).countRows(), 0);
+  } finally {
+    await arterydb.init(core, all);
+  }
+});
+
+test("a table with old versions from elsewhere loses them at the next publish", async () => {
+  const storage = await saved("versions-2", "docs");
+  const files = () => [...storage.entries()].map(([path]) => path).filter((path) => path.includes("wal-"));
+  const table = await (await arterydb.connect("db", { storage })).openTable("docs");
+  const [rows, version] = [await table.countRows(), await table.version()];
+  assert.equal(files().filter((path) => path.endsWith(".log")).length, 4);
+  await table.optimize();
+  assert.equal(await table.countRows(), rows);
+  assert.equal(await table.version(), version + 1);
+  await table.close();
+  const again = await (await arterydb.connect("db", { storage })).openTable("docs");
+  assert.equal(await again.countRows(), rows);
+  assert.equal(files().filter((path) => path.endsWith(".log")).length, 1);
 });

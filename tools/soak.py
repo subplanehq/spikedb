@@ -137,13 +137,17 @@ class Model:
 
     def batch(self, first: int, n: int):
         import numpy as np
+
+        return self.rows(np.arange(first, first + n))
+
+    def rows(self, ids):
         import pyarrow as pa
 
-        at = self.slots(first, n)
+        at = ids % self.pool
         tags = [f"t{x}" for x in self.tags[at]]
         return pa.table(
             {
-                "id": np.arange(first, first + n),
+                "id": ids,
                 "vector": pa.FixedSizeListArray.from_arrays(self.vectors[at].ravel(), self.w.dim),
                 "tag": tags,
                 "text": [self.texts[i] for i in at],
@@ -355,7 +359,10 @@ class Soak:
         try:
             n = self.random.randint(1, 2 * w.batch - 1) if w.batch > 1 else 1
             rows = m.batch(m.next, n)
-            self.write(["add", n], lambda: self.timed("add", lambda: self.add(rows)))
+            if not w.grow and m.live.any() and self.random.random() < 0.3:
+                self.merge(n)
+            else:
+                self.write(["add", n], lambda: self.timed("add", lambda: self.add(rows)))
             if not w.grow:
                 self.delete()
             if w.optimize_every and self.steps % w.optimize_every == 0:
@@ -387,6 +394,29 @@ class Soak:
             self.audit()
             self.write(["drop", 0], lambda: self.db.drop_table("t"))
             self.table = self.db.create_table("t", schema=m.schema())
+
+    def merge(self, n: int) -> None:
+        """Adds `n` rows in one step with writing some others again, by a merge and then by an update.
+        Those stay as they were, so the model need not know."""
+        import numpy as np
+
+        m = self.model
+        ids = m.ids()
+        old = np.array(sorted(self.random.sample(ids.tolist(), min(n, len(ids)))))
+        rows = m.rows(np.concatenate([old, np.arange(m.next, m.next + n)]))
+
+        def act():
+            merge = self.table.merge_insert("id").when_matched_update_all().when_not_matched_insert_all()
+            done = self.timed("merge", lambda: merge.execute(rows))
+            if (done.num_updated_rows, done.num_inserted_rows) != (len(old), n):
+                raise Wrong(f"{done}, not {len(old)} updated and {n} inserted")
+
+        self.write(["add", n], act)
+        low, high = int(old[0]), int(old[0]) + 2 * n
+        want = int(((ids >= low) & (ids < high)).sum()) + max(0, min(high, m.next) - max(low, m.next - n))
+        done = self.timed("update", lambda: self.table.update(f"id >= {low} AND id < {high}", values_sql={"score": "score + 1 - 1"}))
+        if done.rows_updated != want:
+            raise Wrong(f"updated {done.rows_updated} rows, not {want}")
 
     def writer(self) -> int | None:
         """Which helper writes now. `None` for this process."""
