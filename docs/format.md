@@ -46,7 +46,8 @@ change to the bytes of a file or to what they mean, including how words are spli
 5. Save a table written by the new version, and never change or remove a saved one:
    `ARTERY_SAMPLE=$PWD/pkg/engine/samples/<name> blood test pkg/engine/ -k "a new table passes"`.
    Name it by the segment version, and by the commit if that has several. If the change is to
-   something the sample table lacks, add that to a new table of its own in `sample_tests.blood`.
+   something the sample table lacks, add that to a new table of its own in `sample_tests.blood`, as
+   the one with links by tag is (`samples/links-*`).
 6. Add a line to the table above.
 
 `blood test pkg/engine/` opens every saved table, compares every row and every kind of query with what

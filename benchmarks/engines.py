@@ -37,6 +37,9 @@ class ArteryDB:
         table = arterydb.connect(path).create_table("bench", schema=schema)
         for rows in _arrow_batches(data):
             table.add(rows)
+        self._index(table)
+
+    def _index(self, table) -> None:
         table.optimize()
 
     def open(self, path: Path) -> None:
@@ -53,6 +56,15 @@ class ArteryDB:
         if where is not None:
             query = query.where(f"tag = '{where}'")
         return query.ef(effort).select(["id"]).limit(k).to_arrow().column("id").to_pylist()
+
+
+class ArteryDBFilter(ArteryDB):
+    """ArteryDB told which column searches filter on, as Qdrant Edge is by its payload index."""
+
+    index = "graph with filter links, int8"
+
+    def _index(self, table) -> None:
+        table.create_index(filter_column="tag")
 
 
 class LanceDB:
@@ -225,6 +237,7 @@ class QdrantEdge:
 
 ENGINES = {
     "arterydb": ArteryDB,
+    "arterydb-filter": ArteryDBFilter,
     "lancedb": LanceDB,
     "lancedb-hnsw": LanceDBHnsw,
     "usearch": USearch,

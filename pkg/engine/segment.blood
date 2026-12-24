@@ -100,13 +100,15 @@ impl artery.graph.Probes<artery.vector.CodeScorer> for RowProbes {
 
 /// The file for one segment holding the live rows of the segments at positions `merge`, then the
 /// live logged rows. `.None` when there are none.
-priv fn build_segment(t: Table, merge: [u64], schema: artery.core.Schema) -> Option<std.bytes.Bytes> needs { std.tasks.Tasks } fails { artery.core.Error } {
+priv fn build_segment(t: Table, merge: [u64], schema: artery.core.Schema, filter_fields: [Option<u32>]) -> Option<std.bytes.Bytes> needs { std.tasks.Tasks } fails { artery.core.Error } {
     let segments = t.store.segments()
     let rows = new_rows(schema.clone())
     let vectors: Vec<VectorColumn> = []
     for f in 0..schema.fields.len() {
         if schema.fields[f].kind is .Vector { dim, encoding, metric } {
-            vectors.push(VectorColumn { field: f.to_u32(), encoding, data: artery.vector.Encoded.new(dim, encoding, metric)? })
+            let data = artery.vector.Encoded.new(dim, encoding, metric)?
+            data.set_filter_field(filter_fields[f])
+            vectors.push(VectorColumn { field: f.to_u32(), encoding, data: move data })
         }
     }
     for i in merge {
@@ -170,18 +172,19 @@ priv fn encode_rows(move rows: Rows, stored: artery.core.Schema, move vectors: V
         let VectorColumn { field, data, .. } = move column
         if docs >= GRAPH_MIN_DOCS {
             let encoded = artery.vector.Vectors.open(data.rows, data.side, docs)?
+            let groups: Vec<u32> = match encoded.header.filter_field { .Some(f) => value_groups(batch.columns[f.to_u64()], docs), .None => [] }
             if codes_speed_builds(encoded.header) {
                 let bytes = artery.vector.encode_codes(encoded)
                 let codes = artery.vector.Codes.open(bytes, encoded.header.dim, docs)?
-                let graph = if SINGLE { artery.graph.build_coarse(encoded, AnyProbes { codes: .Some(codes), vectors: encoded }, artery.graph.BuildOptions {})? } else {
-                    artery.graph.build_coarse(encoded, RowProbes { codes, vectors: encoded }, artery.graph.BuildOptions {})?
+                let graph = if SINGLE { artery.graph.build_grouped(encoded, AnyProbes { codes: .Some(codes), vectors: encoded }, groups, artery.graph.BuildOptions {})? } else {
+                    artery.graph.build_grouped(encoded, RowProbes { codes, vectors: encoded }, groups, artery.graph.BuildOptions {})?
                 }
                 parts.push(artery.format.Part { kind: .Graph, field, bytes: graph })
                 if artery.vector.codes_help(encoded.header.encoding, encoded.header.dim) {
                     parts.push(artery.format.Part { kind: .VectorCodes, field, bytes: move bytes })
                 }
             } else {
-                parts.push(artery.format.Part { kind: .Graph, field, bytes: if SINGLE { artery.graph.build_coarse(encoded, AnyProbes { codes: .None, vectors: encoded }, artery.graph.BuildOptions {})? } else {
+                parts.push(artery.format.Part { kind: .Graph, field, bytes: if SINGLE || !groups.is_empty() { artery.graph.build_grouped(encoded, AnyProbes { codes: .None, vectors: encoded }, groups, artery.graph.BuildOptions {})? } else {
                     artery.graph.build(encoded, artery.graph.BuildOptions {})?
                 } })
             }
@@ -190,6 +193,30 @@ priv fn encode_rows(move rows: Rows, stored: artery.core.Schema, move vectors: V
         parts.push(artery.format.Part { kind: .VectorSide, field, bytes: move data.side })
     }
     artery.format.encode_segment(docs, parts)
+}
+
+/// A number for each row that is the same where `c` holds the same value, and `NO_GROUP` where it is
+/// null. Two values may share a number, though it is rare: searches still filter, so that only costs
+/// them a little time.
+priv fn value_groups(c: artery.core.Column, docs: u32) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(docs.to_u64())
+    for doc in 0..docs {
+        if c.valid is .Some(v) && !artery.core.DocBits.contains(v, doc) {
+            out.push(artery.graph.NO_GROUP)
+            continue
+        }
+        let i = doc.to_u64()
+        let sum = match c.data {
+            .Bool(v) => if v[i] { 1 } else { 0 }
+            .I64(v) => std.rand.splitmix_word(1, v[i].cast_unsigned())
+            // Adding zero turns -0.0 into 0.0, which compare equal.
+            .F64(v) => std.rand.splitmix_word(1, (v[i] + 0.0).to_bits())
+            .Str { ends, bytes } => std.hash.xxh64(bytes[(if i == 0 { 0 } else { ends[i - 1].to_u64() })..ends[i].to_u64()], 0)
+            .Vector { .. } => 0
+        }
+        out.push((sum & 0x7fff_ffff).to_u32())
+    }
+    out
 }
 
 /// The index sections of column `field`. Vector columns have theirs made in [[encode_rows]].

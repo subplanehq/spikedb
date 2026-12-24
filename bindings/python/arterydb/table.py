@@ -100,6 +100,7 @@ class Table:
         *,
         config: Any = None,
         encoding: str | None = None,
+        filter_column: str | None = None,
         wait_timeout: timedelta | None = None,
         name: str | None = None,
     ) -> None:
@@ -107,8 +108,12 @@ class Table:
 
         `metric` is `l2`, `cosine` or `dot`, and `encoding` is `f32`, `f16`, `i8` or `bit`. Left out,
         each keeps its value. LanceDB's newer form works too: `create_index("column", config=IvfPq())`,
-        with a configuration from `arterydb.index`. The other arguments are LanceDB's and do nothing,
-        because there is one kind of index per kind of column.
+        with a configuration from `arterydb.index`.
+
+        `filter_column` names a column you often filter on with `=`. Vector searches with such a filter
+        get faster, for about 60 bytes a row and a slower `optimize`. It stays on until you pass `""`.
+
+        The other arguments are LanceDB's and do nothing: there is one kind of index per kind of column.
         """
         if metric in self.schema.names or config is not None:
             column = metric or vector_column_name
@@ -123,7 +128,12 @@ class Table:
             vector_column_name, metric = column, getattr(config, "distance_type", None)
         if metric is not None and metric.lower() not in METRICS:
             raise ValueError(f"{metric!r} is neither a column nor a metric ({', '.join(METRICS)})")
-        options = {"column": vector_column_name, "metric": metric and metric.lower(), "encoding": encoding}
+        options = {
+            "column": vector_column_name,
+            "metric": metric and metric.lower(),
+            "encoding": encoding,
+            "filter_column": filter_column,
+        }
         raw = json.dumps({k: v for k, v in options.items() if v is not None}).encode()
         with self._shared.use() as table:
             _native.call("artery_table_create_index", table, raw, len(raw))

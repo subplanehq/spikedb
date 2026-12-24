@@ -2,6 +2,7 @@
 
 import gc
 
+import numpy as np
 import pyarrow as pa
 import pytest
 
@@ -56,6 +57,32 @@ def test_create_index_changes_the_metric_searches_use(table):
     assert (metadata[b"artery.metric"], metadata[b"artery.encoding"]) == (b"cosine", b"i8")
     [row] = table.search([0.0, 5.0]).limit(1).to_list()
     assert row["id"] == 0 and row["_distance"] == pytest.approx(0.0, abs=1e-4)
+
+
+def test_a_filter_column_keeps_filtered_searches_exact_enough(db):
+    rng = np.random.default_rng(3)
+    vectors = rng.normal(size=(20_000, 16)).astype("f4")
+    shop = np.arange(len(vectors)) % 8
+    ids = np.arange(len(vectors))
+    column = pa.FixedSizeListArray.from_arrays(pa.array(vectors.ravel()), 16)
+    table = db.create_table("t", data=pa.table({"id": ids, "shop": [f"s{i}" for i in shop], "vector": column}))
+    table.create_index(metric="l2", filter_column="shop")
+    for where, keep in {
+        "shop = 's3'": shop == 3,
+        "shop = 's3' AND id < 6000": (shop == 3) & (ids < 6000),
+        "shop IN ('s3', 's4')": (shop == 3) | (shop == 4),
+        "shop = 's3' OR id < 1000": (shop == 3) | (ids < 1000),
+        "id >= 0": ids >= 0,
+    }.items():
+        hits = 0
+        for query in rng.normal(size=(40, 16)).astype("f4"):
+            distance = np.where(keep, ((vectors - query) ** 2).sum(axis=1), np.inf)
+            found = table.search(query).where(where).limit(10).to_arrow()["id"].to_pylist()
+            assert keep[found].all()
+            hits += len(set(found) & set(np.argsort(distance)[:10].tolist()))
+        assert hits >= 380, where
+    with pytest.raises(ValueError, match="nope"):
+        table.create_index(filter_column="nope")
 
 
 @pytest.mark.parametrize("reranker", [RRFReranker(K=10), LinearCombinationReranker(weight=0.5)])

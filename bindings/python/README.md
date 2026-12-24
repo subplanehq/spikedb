@@ -50,6 +50,7 @@ This writes a `<name>.artery` beside each `<name>.lance`, keeps the metric of ea
 - There is one tokenizer. It lower-cases and does not stem; asking `create_fts_index` for another one warns.
 - `select` picks and renames columns. It does not compute new ones.
 - Rows added since the last `optimize()` are found by scanning, so call it after a large `add`.
+- `create_index(filter_column="tag")` makes vector searches that filter on `tag = '...'` faster, for about 60 bytes a row and a slower `optimize`. It is off by default.
 - `nprobes`, `refine_factor`, and the settings of LanceDB's index types, such as `num_partitions`, are accepted and do nothing. ArteryDB does not have those index types; `ef` is the setting that trades speed for recall.
 - Filters always run before ranking.
 - Not here yet: `update`, `merge_insert`, versions and `checkout`, schema changes, and remote databases. `add` returns nothing, because there is no version number to report, and there are no `index_stats`.
