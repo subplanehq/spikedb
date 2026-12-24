@@ -92,8 +92,8 @@ Writing ArteryDB in **Blood** instead of Rust or C++ isn't a novelty—it unlock
 
 | Metric | Target | Strategy |
 | :--- | :--- | :--- |
-| **1M Vectors (768d, int8) p50 / p99** | `< 0.5 ms` / `< 1.5 ms` | `@derive(std.SoA)` + AVX-512 / NEON SIMD kernels |
-| **Hybrid (Vector + BM25 + Filter) p99** | `< 2.5 ms` | In-graph bitmap pre-filtering + SIMD block-max WAND |
+| **1M Vectors (768d, int8) p50 / p99** | `< 0.5 ms` / `< 1 ms` | `@derive(std.SoA)` + AVX-512 / NEON SIMD kernels |
+| **Hybrid (Vector + BM25 + Filter) p99** | `< 1 ms` | In-graph bitmap pre-filtering + SIMD block-max WAND |
 | **Cold Start Time** | `< 2 ms` | Zero-copy `mmap` header + lazy page hydration |
 | **Memory Overhead** | `< 1.2x` raw quantized data | Compact Vamana/HNSW neighbor lists + binary quantization |
 | **Wasm Bundle Size (gzipped)** | `< 150 KB` | Zero-bloat Blood core, no heavy runtime dependencies |
