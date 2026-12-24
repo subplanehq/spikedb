@@ -1,0 +1,321 @@
+/// Versions of a table: every write makes the next one. A version is a manifest and the start of its log.
+/// Publishing leaves the manifest it replaces, that one's log and its segments in place, and the new manifest lists
+/// them until [[Table.forget]].
+namespace artery.storage
+
+/// Where a table stands in its history.
+@derive(Eq)
+priv struct Line {
+    /// The table's version after operation `head`, and when that was made. Every later operation in the
+    /// log makes the next.
+    version: u64 = 1
+    head: u64 = 0
+    time: u64 = 0
+    /// Oldest first.
+    old: Vec<OldVersions> = []
+    /// Segment files that only old versions use. May name one that is in use.
+    kept: Vec<u32> = []
+    /// Versions with a name, which [[Table.forget]] keeps. Sorted.
+    tags: Vec<(str, u64)> = []
+    /// There is a history, of a table from elsewhere, and none can be kept here. The next publish drops it.
+    unread: bool = false
+}
+
+/// Versions `first..=last` of the table: those of manifest `manifest`, whose log is `log`. The last was made
+/// at `time`.
+@derive(Copy, Eq)
+priv struct OldVersions { manifest: u64, log: u64, first: u64, last: u64, time: u64 }
+
+priv fn push_line(mut out: std.bytes.Bytes, l: Line) {
+    for n in [l.version, l.head, l.time] { out.push_u64_le(n) }
+    if !CAN_KEEP {
+        push_numbers(mut out, [0, 0, 0])
+        return
+    }
+    out.push_u32_le(l.old.len().to_u32())
+    for o in l.old { for n in [o.manifest, o.log, o.first, o.last, o.time] { out.push_u64_le(n) } }
+    out.push_u32_le(l.kept.len().to_u32())
+    push_numbers(mut out, l.kept)
+    out.push_u32_le(l.tags.len().to_u32())
+    for tag in l.tags {
+        out.push_u64_le(tag.1)
+        out.push_u32_le(tag.0.len().to_u32())
+        out.push_bytes(std.bytes.of_str(tag.0))
+    }
+}
+
+priv fn read_line(mut r: std.bytes.Reader) -> Line fails { artery.core.Error } {
+    let head = need_bytes(mut r, 28, "manifest")?
+    let l = Line { version: std.bytes.load_u64_le(head, 0), head: std.bytes.load_u64_le(head, 8), time: std.bytes.load_u64_le(head, 16) }
+    if !CAN_KEEP {
+        l.unread = r.remaining() > 8
+        let _ = r.take(r.remaining())
+        return l
+    }
+    let runs = need_bytes(mut r, std.bytes.load_u32_le(head, 24).to_u64() * 40, "manifest")?
+    for i in 0..runs.len() / 40 {
+        let n = [std.bytes.load_u64_le(runs, i * 40 + j * 8) for j in 0..5u64]
+        l.old.push(OldVersions { manifest: n[0], log: n[1], first: n[2], last: n[3], time: n[4] })
+    }
+    let kept = need_bytes(mut r, need_u32(mut r, "manifest")?.to_u64() * 4, "manifest")?
+    for i in 0..kept.len() / 4 { l.kept.push(std.bytes.load_u32_le(kept, i * 4)) }
+    for _ in 0..need_u32(mut r, "manifest")? {
+        let version = need_u64(mut r, "manifest")?
+        let name = need_bytes(mut r, need_u32(mut r, "manifest")?.to_u64(), "manifest")?
+        let .Ok(name) = (try std.bytes.to_str(name)) else { fail corrupt("the name of a version is not UTF-8") }
+        l.tags.push((name, version))
+    }
+    l
+}
+
+/// What a publish means for the table's versions.
+priv struct Turn {
+    /// Whether it makes a version. Without, the rows are the same as before.
+    counts: bool
+    /// Versions made before this go, but for those with a name and the newest.
+    before: u64 = 0
+    /// The names from now on, if they change.
+    tags: Option<Vec<(str, u64)>> = .None
+}
+
+/// The history as `m` will have it once it holds `ops` more operations than the table, and whether that
+/// leaves out anything there was.
+priv fn next_line(t: Table, m: Manifest, ops: u64, turn: Turn) -> (Line, bool) needs { std.sys.Fs } fails { artery.core.Error } {
+    let now = t.version()
+    let next = Line {
+        version: if turn.counts { now + 1 } else { now }
+        head: t.last_seq() + ops
+        time: if turn.counts { t.options.now } else { t.time }
+    }
+    if !keeps(t.options) { return (next, true) }
+    next.tags = match turn.tags { .Some(tags) => tags.clone(), .None => t.line.tags.clone() }
+    next.old = t.line.old.clone()
+    next.kept = t.line.kept.clone()
+    let own = [id for id in own_files(t) if !uses_file(m, id)]
+    // Without a write since the last publish there may be no version that is only in this manifest.
+    let last = next.version - 1
+    let listed = last >= t.line.version
+    if listed { next.old.push(OldVersions { manifest: t.manifest, log: t.log_number, first: t.line.version, last, time: t.time }) }
+    let kept: Vec<OldVersions> = []
+    for o in next.old {
+        if o.time >= turn.before { kept.push(o) } else {
+            for tag in next.tags {
+                if tag.1 >= o.first && tag.1 <= o.last && !(kept.any { k => k.first == tag.1 }) { kept.push(OldVersions { first: tag.1, last: tag.1, ..o }) }
+            }
+        }
+    }
+    let cut = kept != next.old || (!listed && !own.is_empty())
+    if !cut {
+        for id in own { if !next.kept.contains(id) { next.kept.push(id) } }
+        return (next, false)
+    }
+    next.old = []
+    next.kept = []
+    for o in kept {
+        // Several may share a manifest, and those are next to each other.
+        if next.old.is_empty() || next.old[next.old.len() - 1].manifest != o.manifest {
+            match (try manifest_numbered(t.dir, o.manifest)) {
+                .Ok(m2) => { for id in files_of(m2) { if !uses_file(m, id) && !next.kept.contains(id) { next.kept.push(id) } } }
+                // It cannot be read, so there is no version to keep.
+                .Err(e) => if is_broken(e) { continue } else { fail e }
+            }
+        }
+        next.old.push(o)
+    }
+    (next, true)
+}
+
+priv fn files_of(m: Manifest) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for s in m.segments {
+        out.push(s.id)
+        for x in s.extras { out.push(x.id) }
+    }
+    out
+}
+
+priv fn own_files(t: Table) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for s in t.segments() {
+        out.push(s.id)
+        for x in s.extras.view_linear() { out.push(x.id) }
+    }
+    out
+}
+
+/// Removes the files that `m`, which is live now, leaves out of the history in `old`. Returns their size.
+priv fn remove_forgotten(dir: str, old: Line, m: Manifest) -> u64 needs { std.sys.Fs } {
+    let bytes: u64 = 0
+    for id in old.kept { if !uses_file(m, id) && !m.line.kept.contains(id) { bytes += discard_counted(segment_path(dir, id)) } }
+    for o in old.old {
+        if o.log != m.log && !(m.line.old.any { x => x.log == o.log }) { bytes += discard_counted(log_path(dir, o.log)) }
+        if !(m.line.old.any { x => x.manifest == o.manifest }) { bytes += discard_counted(manifest_path(dir, o.manifest)) }
+    }
+    bytes
+}
+
+/// Removes a file and answers how large it was, 0 if it is not there.
+priv fn discard_counted(path: str) -> u64 needs { std.sys.Fs } {
+    let size: Result<u64, artery.core.Error> = try {
+        let fd = open_file(path, .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        file_size(fd, path)?
+    }
+    let .Ok(n) = size else { return 0 }
+    discard_file(path)
+    n
+}
+
+/// The version that the table shows. The first is 1.
+pub fn Table.version(t: Table) -> u64 { t.line.version + (t.last_seq() - t.line.head) }
+
+/// The versions that have a name, sorted by it.
+pub fn Table.tags(t: Table) -> [(str, u64)] { t.line.tags }
+
+/// Whether version `v` can still be read.
+priv fn has_version(t: Table, v: u64) -> bool {
+    (v >= t.line.version && v <= t.version()) || t.line.old.any({ o => v >= o.first && v <= o.last })
+}
+
+priv fn gone(v: u64) -> artery.core.Error { .NotFound { what: "version $v no longer exists. Was it cleaned up?" } }
+
+/// Every version that can be read and when it was made, in microseconds since 1970, oldest first. Fails if
+/// others publish and clean up meanwhile: [[Table.refresh]] and try again.
+pub fn Table.versions(t: Table) -> Vec<(u64, u64)> needs { std.sys.Fs } fails { artery.core.Error } {
+    let out: Vec<(u64, u64)> = []
+    for o in t.line.old {
+        let line = manifest_numbered(t.dir, o.manifest)?.line
+        if o.last > line.version {
+            let log = open_file(log_path(t.dir, o.log), .Read)?
+            defer std.sys.Fs.close_quiet(move log)
+            push_times(mut out, log, log_path(t.dir, o.log), line, o.first, o.last)?
+        } else { out.push((line.version, line.time)) }
+    }
+    push_times(mut out, t.log, log_path(t.dir, t.log_number), t.line, t.line.version, t.version())?
+    out
+}
+
+/// Adds the times of versions `first..=last`, which `log` has. Reads only the start of each operation.
+priv fn push_times(mut out: Vec<(u64, u64)>, log: std.os.Fd, path: str, line: Line, first: u64, last: u64) needs { std.sys.Fs } fails { artery.core.Error } {
+    if first == line.version { out.push((first, line.time)) }
+    let at = LOG_HEADER
+    let head = std.bytes.Bytes.new()
+    read_some(log, 0, 16, mut head, path)?
+    let timed = std.bytes.load_u32_le(head, 8) > 1
+    let v = line.version
+    while v < last {
+        let head = std.bytes.Bytes.new()
+        read_some(log, at, artery.format.FRAME_HEADER + 16, mut head, path)?
+        let f = scanned_frame(head, 0)
+        if f.seq > line.head {
+            v += 1
+            if v >= first { out.push((v, if timed { std.bytes.load_u64_le(head, artery.format.FRAME_HEADER + 8) } else { line.time })) }
+        }
+        at += f.next
+    }
+}
+
+priv fn read_some(fd: std.os.Fd, at: u64, len: u64, mut out: std.bytes.Bytes, path: str) needs { std.sys.Fs } fails { artery.core.Error } {
+    let got = try { std.sys.Fs.read_at(fd, at, len, mut out)? } catch { e => fail io_error(e, path) }
+    if got != len { fail .Corrupt { what: "log ends too early", at } }
+}
+
+/// Opens version `v`, read-only. It stays readable while it is open, also if it is cleaned up meanwhile.
+/// Fails `NotFound` if there is no such version, or no longer.
+pub fn Table.open_version(dir: str, v: u64) -> Table needs { std.sys.Fs } fails { artery.core.Error } {
+    for _ in 0..READER_TRIES {
+        let before = read_current(dir)?
+        let opened = try open_files(dir, .{ read_only: true }, .None, .Some(v))
+        match move opened {
+            .Ok(t) => return t
+            .Err(e) => if read_current(dir)?.view_of() == before.view_of() { fail e }
+        }
+    }
+    fail .Io { path: dir.clone(), what: "republished faster than it can be opened" }
+}
+
+/// The manifest that has version `v`, starting from the live one.
+priv fn manifest_with(dir: str, move live: Manifest, v: u64) -> Manifest needs { std.sys.Fs } fails { artery.core.Error } {
+    if v >= live.line.version { return live }
+    let .Some(i) = live.line.old.find_index({ o => v >= o.first && v <= o.last }) else { fail gone(v) }
+    manifest_numbered(dir, live.line.old[i].manifest)?
+}
+
+/// Cuts what was read of a log down to version `v`.
+priv fn cut_at(mut log: std.bytes.Bytes, scan: LogScan, line: Line, v: u64) -> LogScan fails { artery.core.Error } {
+    let last = line.head + (v - line.version)
+    if last > scan.last { fail gone(v) }
+    let (at, tail) = (LOG_HEADER, LOG_HEADER)
+    for _ in scan.base..last {
+        tail = at
+        at = scanned_frame(log, at).next
+    }
+    log.truncate(at)
+    LogScan { last, tail, end: at, ..scan }
+}
+
+/// Makes the table what it was at version `v`, columns and all, as its next version. Fails as [[Table.publish]] does.
+pub fn Table.restore(mut t: Table, v: u64) needs { std.sys.Fs } fails { artery.core.Error } {
+    check_writable(t)?
+    if !has_version(t, v) { fail gone(v) }
+    let m = manifest_with(t.dir, read_manifest(t.dir)?, v)?
+    let path = log_path(t.dir, m.log)
+    let log = open_file(path, .Read)?
+    defer std.sys.Fs.close_quiet(move log)
+    let bytes = std.bytes.Bytes.new()
+    let scan = recover_log(log, m, path, seal_path(t.dir, m.log), true, mut bytes)?
+    let cut = cut_at(mut bytes, scan, m.line, v)?
+    let r = LogReader { log: move bytes, at: LOG_HEADER, version: cut.version, schema: m.schema.clone(), scanned: true }
+    let ops: Vec<Op> = []
+    while r.next()? is .Some(op) { ops.push(move op) }
+    let next = Manifest { number: t.manifest + 1, log: t.log_number + 1, published: t.last_seq(), next_segment: t.next_segment, line: Line {}, ..m.clone() }
+    let _ = commit(mut t, next, [], ops, [], Turn { counts: true })?
+}
+
+/// Gives version `v` a name, or with `.None` takes the name away. Fails `Exists` if another version has the
+/// name, unless `move_it`.
+pub fn Table.set_tag(mut t: Table, name: str, v: Option<u64>, move_it: bool) needs { std.sys.Fs } fails { artery.core.Error } {
+    check_writable(t)?
+    if !keeps(t.options) { fail .Unsupported { what: "old versions are not kept here" } }
+    let at = t.line.tags.find_index({ x => x.0 == name })
+    if at is .None && (move_it || v is .None) { fail .NotFound { what: "there is no version named '$name'" } }
+    if at is .Some(_) && !move_it && v is .Some(_) { fail .Exists { what: "a version named '$name'" } }
+    if at is .None { check_tag(name)? }
+    let tags = [x.clone() for x in t.line.tags if x.0 < name]
+    if v is .Some(v) {
+        if !has_version(t, v) { fail gone(v) }
+        tags.push((name.clone(), v))
+    }
+    for x in t.line.tags { if x.0 > name { tags.push(x.clone()) } }
+    let m = plan(t, [], [], [], t.published, t.schema, false)?
+    let _ = commit(mut t, m, [], [], [], Turn { counts: false, tags: .Some(move tags) })?
+}
+
+priv fn check_tag(name: str) fails { artery.core.Error } {
+    let ok = !name.is_empty() && name.len() <= 200 && !name.starts_with(".") && !name.ends_with(".lock") && !name.contains("..")
+    for b in std.bytes.of_str(name) {
+        let letter = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+        if !letter && b != '_' && b != '-' && b != '.' { ok = false }
+    }
+    if !ok { fail .Invalid { what: "'$name' cannot name a version: use letters, digits, '_', '-' and '.'" } }
+}
+
+/// Removes the versions made before `before`, in microseconds since 1970, but for the newest and those with a
+/// name. Versions whose operations are in one log go together, once the last of them is that old. Returns how
+/// many went and the size of the files removed. Writes a manifest and nothing else, so it also works on a
+/// disk that is all but full. Fails as [[Table.publish]] does.
+pub fn Table.forget(mut t: Table, before: u64) -> (u64, u64) needs { std.sys.Fs } fails { artery.core.Error } {
+    check_writable(t)?
+    let had = version_count(t)
+    let old = t.line.old.any({ o => o.time < before && (o.first != o.last || !(t.line.tags.any { x => x.1 == o.first })) })
+    if !old && (t.version() == t.line.version || t.time >= before) { return (0, 0) }
+    let m = plan(t, [], [], [], t.published, t.schema, false)?
+    let bytes = commit(mut t, m, [], [], [], Turn { counts: false, before })?
+    (had - version_count(t), bytes)
+}
+
+priv fn version_count(t: Table) -> u64 {
+    let n = t.version() - t.line.version + 1
+    for o in t.line.old { n += o.last - o.first + 1 }
+    n
+}

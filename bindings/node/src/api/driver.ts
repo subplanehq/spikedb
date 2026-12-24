@@ -1,5 +1,8 @@
-/** How many rows a call changed. `update` answers only the first. */
+import type { History } from "./versions.js";
+
+/** How many rows a call changed, and the version it made. `update` answers only the first count. */
 export interface Changes {
+  version: number;
   updated: number;
   inserted: number;
   deleted: number;
@@ -19,15 +22,19 @@ export interface Driver {
   dropTable(db: bigint, name: string): Promise<void>;
   closeTable(table: bigint): Promise<void>;
   schema(table: bigint): Promise<Uint8Array>;
-  add(table: bigint, arrow: Uint8Array): Promise<void>;
-  delete(table: bigint, where: string): Promise<number>;
+  /** Answers the version made, as `changeColumns` does. */
+  add(table: bigint, arrow: Uint8Array): Promise<number>;
+  delete(table: bigint, where: string): Promise<{ deleted: number; version: number }>;
   /** `options` is the JSON from `docs/abi.md`, and `arrow` one row with the new values. */
   update(table: bigint, options: string, arrow: Uint8Array): Promise<Changes>;
   merge(table: bigint, options: string, arrow: Uint8Array): Promise<Changes>;
   /** `options` is the JSON from `docs/abi.md`, and `arrow` has fields only. Either may be empty. */
-  changeColumns(table: bigint, options: string, arrow: Uint8Array): Promise<void>;
+  changeColumns(table: bigint, options: string, arrow: Uint8Array): Promise<number>;
   count(table: bigint, where: string): Promise<number>;
   optimize(table: bigint): Promise<void>;
+  version(table: bigint): Promise<number>;
+  /** Where old versions are kept. A browser has none, and leaves the code for them out. */
+  readonly history?: History;
   verify(table: bigint): Promise<void>;
   createIndex(table: bigint, options: string): Promise<void>;
   /** `query` is the JSON from `docs/abi.md`, without its vector. */

@@ -37,8 +37,8 @@ const db = await arterydb.connect("my_db", { storage });
 The engine comes in four files. `connect` fetches `arterydb.wasm`, which stores, filters and deletes rows
 and searches vectors. `arterydb-text.wasm` is fetched by the first text or hybrid search, and
 `arterydb-extras.wasm`, along with the text file, the first time a call needs it: `optimize`,
-`createIndex`, `update`, `mergeInsert`, replacing or dropping a table, changing its columns, computed
-columns, text searches for phrases, near misses, all words or combinations, columns with the positions of
+`createIndex`, `update`, `mergeInsert`, replacing or dropping a table, changing its columns, deletes once
+they add up to 1,024 rows that were not optimized yet, computed columns, text searches for phrases, near misses, all words or combinations, columns with the positions of
 words, lists, storing columns of dates and other less common types, and filters with functions,
 arithmetic, casts, dates, `ILIKE` or `IS TRUE`. The first regular expression in a filter or a computed
 column fetches `arterydb-regex.wasm` and the rest. That call takes longer once, and calls made after it wait

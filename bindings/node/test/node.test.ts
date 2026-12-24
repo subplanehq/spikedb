@@ -32,6 +32,66 @@ test("finds Chinese words by dictionary", async () => {
   await table.close();
 });
 
+test("goes back to old versions, names them and cleans them up", async () => {
+  const db = await arterydb.connect(join(root, "versions"));
+  const table = await db.createTable("t", [{ id: 1, vector: [1, 0] }]);
+  assert.equal((await table.add([{ id: 2, vector: [0, 1] }])).version, 2);
+  assert.equal((await table.delete("id = 1")).version, 3);
+  assert.equal((await table.update({ values: { id: 9 } })).version, 4);
+  assert.equal((await table.addColumns([{ name: "more", valueSql: "id + 1" }])).version, 5);
+  assert.equal((await table.dropColumns(["more"])).version, 6);
+  const upsert = table.mergeInsert("id").whenNotMatchedInsertAll();
+  assert.equal((await upsert.execute([{ id: 3, vector: [1, 1] }])).version, 7);
+  const ids = async (t = table) => (await t.query().toArray()).map((row) => row.id).sort();
+  const listed = await table.listVersions();
+  assert.deepEqual(listed.map((v) => v.version), [1, 2, 3, 4, 5, 6, 7]);
+  assert.ok(listed.every((v) => Math.abs(Date.now() - v.timestamp) < 60_000));
+
+  const other = await db.openTable("t");
+  await table.checkout(2);
+  assert.deepEqual([await table.version(), await ids(), await ids(other)], [2, [1, 2], [3, 9]]);
+  assert.deepEqual((await table.search([1, 0]).limit(1).toArray()).map((row) => row.id), [1]);
+  const refused = /cannot be modified when a specific version is checked out/;
+  await assert.rejects(table.add([{ id: 5, vector: [1, 1] }]), refused);
+  await assert.rejects(table.delete("true"), refused);
+  await assert.rejects(table.optimize(), refused);
+  await assert.rejects(table.dropColumns(["id"]), refused);
+  await assert.rejects(table.createIndex("vector"), refused);
+  const tags = await table.tags();
+  await tags.create("shown");
+  await tags.create("first", 1);
+  assert.deepEqual(await tags.list(), { shown: { version: 2 }, first: { version: 1 } });
+  // Writes through another table go on meanwhile, and so do reads under way when the version changes.
+  await other.add([{ id: 4, vector: [2, 2] }]);
+  const reading = ids();
+  await table.checkout("first");
+  assert.deepEqual([await reading, await ids()], [[1, 2], [1]]);
+  await table.checkoutLatest();
+  assert.deepEqual(await ids(), [3, 4, 9]);
+
+  await table.restore("shown");
+  assert.deepEqual([await table.version(), await ids(), await ids(other)], [9, [1, 2], [1, 2]]);
+  await assert.rejects(table.restore(), { kind: "Invalid" });
+  await assert.rejects(table.checkout(99), { kind: "NotFound" });
+  await assert.rejects(table.checkout("nope"), { kind: "NotFound" });
+  await assert.rejects(table.checkout(-1), { kind: "Invalid" });
+  await assert.rejects(tags.create("first", 2), { kind: "Exists" });
+  await assert.rejects(tags.create("a b", 2), { kind: "Invalid" });
+  await tags.update("first", 3);
+  assert.equal(await tags.getVersion("first"), 3);
+  await tags.delete("shown");
+  await assert.rejects(tags.delete("shown"), { kind: "NotFound" });
+  await assert.rejects(table.optimize({ cleanupOlderThan: new Date("nope") }), { kind: "Invalid" });
+  await table.optimize({ cleanupOlderThan: new Date(0) });
+  assert.ok((await table.listVersions()).length > 2);
+  await table.optimize({ cleanupOlderThan: new Date(Date.now() + 1000) });
+  assert.deepEqual((await table.listVersions()).map((v) => v.version), [3, await table.version()]);
+  await table.checkout(3);
+  await db.dropTable("t");
+  assert.equal(table.isOpen(), false);
+  await assert.rejects(ids(), { kind: "Closed" });
+});
+
 const ONE_AT_A_TIME = process.platform === "win32" && "one connection at a time has a table open there";
 
 test("a table that another process replaces goes on with its new columns", { skip: ONE_AT_A_TIME }, async () => {

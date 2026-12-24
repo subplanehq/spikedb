@@ -6,6 +6,7 @@
 import json
 import os
 import sys
+from datetime import timedelta
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parents[2] / "bindings/python"))
@@ -41,6 +42,16 @@ SCHEMA = pa.schema([
 
 def rows(first: int, end: int) -> pa.Table:
     return pa.Table.from_pylist([row(i) for i in range(first, end)], schema=SCHEMA)
+
+
+def version_with(table, count: int) -> int:
+    """The newest version with so many rows, or 0, which there never is."""
+    old = table._db.open_table("t")
+    for version in reversed(table.list_versions()):
+        old.checkout(version["version"])
+        if old.count_rows() == count:
+            return version["version"]
+    return 0
 
 
 def main(root: str, steps: list) -> None:
@@ -80,6 +91,10 @@ def main(root: str, steps: list) -> None:
                 merge.when_not_matched_by_source_delete().execute(rows(*arguments))
             elif what == "optimize":
                 table.optimize()
+            elif what == "restore":
+                table.restore(version_with(table, arguments[1] - arguments[0]))
+            elif what == "clean":
+                table.optimize(cleanup_older_than=timedelta(0))
             elif what == "index":
                 table.create_index(**arguments[0])
             note(f"done {at}")

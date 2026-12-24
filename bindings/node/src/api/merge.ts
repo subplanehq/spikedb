@@ -3,6 +3,7 @@ import type { Changes } from "./driver.js";
 import { ArteryError } from "./errors.js";
 
 export interface MergeResult {
+  version: number;
   numUpdatedRows: number;
   numInsertedRows: number;
   numDeletedRows: number;
@@ -47,7 +48,7 @@ export class MergeInsertBuilder {
     if (Object.keys(this.options).length === 0) {
       throw new ArteryError("Invalid", "mergeInsert needs at least one of its when methods, or it changes nothing");
     }
-    const { updated, inserted, deleted } = await this.run(JSON.stringify({ on: this.on, ...this.options }), data);
-    return { numUpdatedRows: updated, numInsertedRows: inserted, numDeletedRows: deleted };
+    const { version, updated, inserted, deleted } = await this.run(JSON.stringify({ on: this.on, ...this.options }), data);
+    return { version, numUpdatedRows: updated, numInsertedRows: inserted, numDeletedRows: deleted };
   }
 }

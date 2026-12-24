@@ -183,12 +183,12 @@ export function suite({
 
   test("adds, counts and deletes", async () => {
     const { table } = await withDocs();
-    assert.deepEqual(await table.add([{ id: 4, vector: [2, 2] }]), { numRows: 1 });
+    assert.deepEqual(await table.add([{ id: 4, vector: [2, 2] }]), { version: 2, numRows: 1 });
     assert.equal(await table.countRows(), 4);
     assert.equal(await table.countRows("tag = 'systems'"), 2);
     const [added] = await table.query().where("id = 4").toArray();
     assert.equal(added.text, null);
-    assert.deepEqual(await table.delete("tag = 'systems'"), { numDeletedRows: 2 });
+    assert.deepEqual(await table.delete("tag = 'systems'"), { version: 3, numDeletedRows: 2 });
     assert.deepEqual((await table.search([1, 0]).toArray()).map((row) => row.id), [2, 4]);
     await table.optimize();
     assert.deepEqual((await table.search([1, 0]).toArray()).map((row) => row.id), [2, 4]);
@@ -196,17 +196,17 @@ export function suite({
 
   test("updates rows", async () => {
     const { table } = await withDocs();
-    assert.deepEqual(await table.update({ values: { tag: "new" }, where: "id = 2" }), { rowsUpdated: 1 });
-    assert.deepEqual(await table.update({ values: new Map([["tag", "none"]]), where: "id > 100" }), { rowsUpdated: 0 });
+    assert.equal((await table.update({ values: { tag: "new" }, where: "id = 2" })).rowsUpdated, 1);
+    assert.equal((await table.update({ values: new Map([["tag", "none"]]), where: "id > 100" })).rowsUpdated, 0);
     const [row] = await table.query().where("tag = 'new'").toArray();
     assert.equal(row.id, 2);
-    assert.deepEqual(await table.update({ values: { vector: [9, 9], text: null } }), { rowsUpdated: 3 });
+    assert.equal((await table.update({ values: { vector: [9, 9], text: null } })).rowsUpdated, 3);
     assert.deepEqual((await table.query().toArray()).map((r) => [r.text, ...r.vector]), Array(3).fill([null, 9, 9]));
     await assert.rejects(table.update({ values: {} }), { kind: "Invalid" });
     await assert.rejects(table.update({ values: { nope: 1 } }), /nope/);
-    assert.deepEqual(await table.update({ valuesSql: { id: "id * 10", tag: "upper(tag)" }, where: "tag = 'new'" }), { rowsUpdated: 1 });
+    assert.equal((await table.update({ valuesSql: { id: "id * 10", tag: "upper(tag)" }, where: "tag = 'new'" })).rowsUpdated, 1);
     assert.equal((await table.query().where("id = 20").toArray())[0].tag, "NEW");
-    assert.deepEqual(await table.update({ id: "id + 1" }, { where: "id = 20" }), { rowsUpdated: 1 });
+    assert.equal((await table.update({ id: "id + 1" }, { where: "id = 20" })).rowsUpdated, 1);
     assert.equal(await table.countRows("id = 21"), 1);
     await assert.rejects(table.update({ valuesSql: { id: "id +" } }), { kind: "Parse" });
     await assert.rejects(table.update({ values: { id: 1 }, valuesSql: { id: "1" } } as never), { kind: "Invalid" });
@@ -216,7 +216,7 @@ export function suite({
     const { table } = await withDocs();
     const upsert = table.mergeInsert("id").whenMatchedUpdateAll().whenNotMatchedInsertAll();
     assert.deepEqual(await upsert.execute([{ id: 2, tag: "new" }, { id: 7, tag: "added", vector: [7, 7] }]), {
-      numUpdatedRows: 1, numInsertedRows: 1, numDeletedRows: 0,
+      version: 2, numUpdatedRows: 1, numInsertedRows: 1, numDeletedRows: 0,
     });
     const rows = await table.query().toArray();
     assert.equal(rows.length, 4);
@@ -224,7 +224,7 @@ export function suite({
     assert.notEqual(rows.find((r) => r.id === 2).text, null);
     assert.equal(rows.find((r) => r.id === 7).text, null);
     const sync = table.mergeInsert(["id"]).whenNotMatchedBySourceDelete({ where: "id < 7" });
-    assert.deepEqual(await sync.execute([{ id: 2 }]), { numUpdatedRows: 0, numInsertedRows: 0, numDeletedRows: 2 });
+    assert.deepEqual(await sync.execute([{ id: 2 }]), { version: 3, numUpdatedRows: 0, numInsertedRows: 0, numDeletedRows: 2 });
     assert.deepEqual((await table.query().toArray()).map((r) => r.id).sort(), [2, 7]);
     const newer = table.mergeInsert("id").whenMatchedUpdateAll({ where: "target.tag = 'new' and source.tag <> 'old'" });
     assert.equal((await newer.execute([{ id: 2, tag: "old" }])).numUpdatedRows, 0);

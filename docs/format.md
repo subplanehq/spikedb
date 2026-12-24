@@ -19,6 +19,7 @@ to its own. A higher one fails `Version` (status 7) before anything else in the 
 | | 4 | PR 85: languages, runs of characters, code, icu | more bits of that number, and the fourth one; still 3 or less for a table without these |
 | | 5 | changed columns | after each segment, further files and where each column is; still 4 or less when every segment holds its columns itself |
 | | 6 | phrases, own stop words, "won" no longer an English stop word | bits 13 and 15 of that number, and the fifth one of a `Str` field; the lists of version 5 are always there; still 5 or less for a table without these |
+| | 7 | versions | the history after the segments; every manifest is written as this version from now on |
 | Log | 2 | `update` and `merge_insert` | operation 3, and a time in every operation |
 | Segment file | 1 | the start | see below |
 | | 2 | PR 56 | none in the layout: it marks files free of what version 1 may hold |
@@ -58,7 +59,7 @@ change to the bytes of a file or to what they mean, including how words are spli
    those with links by tag (`samples/links-*`), of every type (`samples/types-*`, of which `types-2-lists` has a list index), with text rules
    (`samples/texts-*`), with vectors of bytes (`samples/bytes-*`), with changed rows
    (`samples/changes-*`), with other languages and tokenizers (`samples/words-*`), with changed
-   columns (`samples/columns-*`) and with phrases (`samples/phrases-*`) are.
+   columns (`samples/columns-*`), with phrases (`samples/phrases-*`) and with old versions (`samples/versions-*`) are.
 6. Add a line to the table above.
 
 `blood test pkg/engine/` opens every saved table, compares every row and every kind of query with what
@@ -69,7 +70,8 @@ was written, then does so again after `optimize` and after rebuilding all indexe
 ```text
 <database>/<table>.artery/
   CURRENT             name of the live manifest, replaced atomically
-  MANIFEST-<n>        schema, live segments, deleted-row bitmaps, first live log sequence
+  .CURRENT.mark       there while CURRENT is being replaced
+  MANIFEST-<n>        schema, live segments, deleted-row bitmaps, first live log sequence, history
   wal-<n>.log         log frames
   wal-<n>.end         how much of that log there was when it was closed, optional
   seg-<id>.art        segments, immutable
@@ -78,7 +80,12 @@ was written, then does so again after `optimize` and after rebuilding all indexe
 
 Files are written and flushed before anything names them, so renaming `CURRENT` is the only step that
 changes the table. Numbers and segment ids are never used again, and segment `0xffffffff` never
-exists: row ids of logged rows use it. Whoever holds the lock removes files no manifest names.
+exists: row ids of logged rows use it.
+
+The live manifest lists the older ones that are kept, with their logs and segments. Whoever holds the lock
+removes files that it does not name. When one was there, or `.CURRENT.mark`, the last writer may have died
+between renaming `CURRENT` and flushing the directory, so the directory is flushed before anything is written.
+The mark is written, and its name flushed, before `CURRENT` is renamed. What is in it does not matter.
 
 Dropping a table removes `CURRENT`, then every file but `LOCK`, and moves the directory to
 `<name>.artery.dropped` before that goes too. One a crash left there can be deleted.
@@ -90,7 +97,7 @@ Dropping a table removes `CURRENT`, then every file but `LOCK`, and moves the di
 | Bytes | Field |
 |---|---|
 | 0..8 | `ARTERYM\0` |
-| 8..12 | version, 1 to 6 |
+| 8..12 | version, 1 to 7 |
 | 12..16 | zero |
 | 16..24 | file length |
 | 24..32 | XXH64 of the file without this field |
@@ -112,6 +119,19 @@ the number of places, 0 or one for each field of the schema: file `u32`, 0 for t
 1 on for a further one, and field `u32` in that file. So dropping, renaming or copying a column writes a
 manifest and no rows. Two columns may have the same place. A vector column whose file has no rows for it, only a header, is
 null in every row.
+
+From version 7 on the table's history comes last:
+
+| Field | |
+|---|---|
+| `version`, `head`, `time` | `u64` each: the version of the table after operation `head`, and when that was made. Every operation in the log after `head` makes the next |
+| old versions | their number `u32`, and for each run of them five `u64`: manifest, log, first version, last version, time of the last. Oldest first |
+| kept segments | their number `u32`, and for each file that only old versions use its id `u32` |
+| tags | their number `u32`, and for each its version `u64`, the length of its name `u32` and the name. Sorted by name |
+
+So an old version is a manifest and its log up to an operation, and opening one is opening the table as it was
+then. In a manifest from before version 7, what was published counts as version 1. Times are microseconds since
+1970, 0 where there is no clock.
 
 A schema is the number of fields as `u32`, then for each field six `u32`s and its name: type (0 `Bool`,
 1 `I64`, 2 `F64`, 3 `Str`, 4 vector, 5 `Bytes`), nullable, dimension, encoding tag, metric tag, name

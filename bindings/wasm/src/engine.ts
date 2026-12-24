@@ -31,6 +31,7 @@ interface Exports {
   artery_table_change_columns(table: Handle, options: Num, optionsLength: Num, arrow: Num, arrowLength: Num): Num;
   artery_table_count(table: Handle, where: Num, whereLength: Num, rows: Num): Num;
   artery_table_optimize(table: Handle): Num;
+  artery_table_version(table: Handle, version: Num): Num;
   artery_table_verify(table: Handle): Num;
   artery_table_create_index(table: Handle, options: Num, optionsLength: Num): Num;
   artery_table_search(table: Handle, query: Num, queryLength: Num, result: Num): Num;
@@ -82,7 +83,7 @@ export class Engine implements Driver {
 
   /**
    * Copies `inputs` into the module's memory and makes one call with their positions and that of
-   * eight bytes for its output, which this returns.
+   * eight bytes for its output, which this returns. Eight more after them are free for `run` to use.
    */
   private async call(
     inputs: (string | Uint8Array)[],
@@ -101,10 +102,10 @@ export class Engine implements Driver {
       return at;
     };
     try {
-      const out = reserve(8);
+      const out = reserve(16);
       const at = bytes.map((part) => (part.length === 0 ? 0 : reserve(part.length)));
       const memory = new Uint8Array(this.wasm.memory.buffer);
-      memory.fill(0, out, out + 8);
+      memory.fill(0, out, out + 16);
       bytes.forEach((part, i) => memory.set(part, at[i]));
       const lengths = bytes.map((part) => part.length);
       let status = run(at, lengths, out);
@@ -177,6 +178,21 @@ export class Engine implements Driver {
     return copy;
   }
 
+  /** Makes a call that changes `table`, and answers the version that it made as well. */
+  private async change<T>(
+    table: bigint,
+    make: (then: (status: number, out: number) => number) => Promise<T>,
+  ): Promise<{ answer: T; version: number }> {
+    let version = 0;
+    // Before any other call, which could change the table again.
+    const answer = await make((status, out) => {
+      if (status !== 0 || (status = this.wasm.artery_table_version(table, out + 8)) !== 0) return status;
+      version = Number(new DataView(this.wasm.memory.buffer).getBigUint64(out + 8, true));
+      return 0;
+    });
+    return { answer, version };
+  }
+
   resolve(uri: string): string {
     if (/^[a-z][a-z0-9+.-]+:\/\//i.test(uri)) {
       throw new ArteryError("Unsupported", `ArteryDB opens a directory in its own storage, not ${uri}`);
@@ -213,30 +229,40 @@ export class Engine implements Driver {
   schema(table: bigint): Promise<Uint8Array> {
     return this.bytes([], (_at, _n, out) => this.wasm.artery_table_schema(table, out));
   }
-  async add(table: bigint, arrow: Uint8Array): Promise<void> {
-    await this.call([arrow], ([p], [n]) => this.wasm.artery_table_add(table, p!, n!));
+  async add(table: bigint, arrow: Uint8Array): Promise<number> {
+    return (await this.change(table, (then) =>
+      this.call([arrow], ([p], [n], out) => then(this.wasm.artery_table_add(table, p!, n!), out)))).version;
   }
-  async delete(table: bigint, where: string): Promise<number> {
-    return Number(await this.call([where], ([p], [n], out) => this.wasm.artery_table_delete(table, p!, n!, out)));
+  async delete(table: bigint, where: string): Promise<{ deleted: number; version: number }> {
+    const { answer, version } = await this.change(table, (then) =>
+      this.call([where], ([p], [n], out) => then(this.wasm.artery_table_delete(table, p!, n!, out), out)));
+    return { deleted: Number(answer), version };
   }
   async update(table: bigint, options: string, arrow: Uint8Array): Promise<Changes> {
-    const json = await this.bytes([options, arrow], (at, n, out) =>
-      this.wasm.artery_table_update(table, at[0]!, n[0]!, at[1]!, n[1]!, out));
-    return JSON.parse(new TextDecoder().decode(json));
+    const { answer, version } = await this.change(table, (then) =>
+      this.bytes([options, arrow], (at, n, out) =>
+        then(this.wasm.artery_table_update(table, at[0]!, n[0]!, at[1]!, n[1]!, out), out)));
+    return { ...JSON.parse(new TextDecoder().decode(answer)), version };
   }
   async merge(table: bigint, options: string, arrow: Uint8Array): Promise<Changes> {
-    const json = await this.bytes([options, arrow], (at, n, out) =>
-      this.wasm.artery_table_merge(table, at[0]!, n[0]!, at[1]!, n[1]!, out));
-    return JSON.parse(new TextDecoder().decode(json));
+    const { answer, version } = await this.change(table, (then) =>
+      this.bytes([options, arrow], (at, n, out) =>
+        then(this.wasm.artery_table_merge(table, at[0]!, n[0]!, at[1]!, n[1]!, out), out)));
+    return { ...JSON.parse(new TextDecoder().decode(answer)), version };
   }
-  async changeColumns(table: bigint, options: string, arrow: Uint8Array): Promise<void> {
-    await this.call([options, arrow], (at, n) => this.wasm.artery_table_change_columns(table, at[0]!, n[0]!, at[1]!, n[1]!));
+  async changeColumns(table: bigint, options: string, arrow: Uint8Array): Promise<number> {
+    return (await this.change(table, (then) =>
+      this.call([options, arrow], (at, n, out) =>
+        then(this.wasm.artery_table_change_columns(table, at[0]!, n[0]!, at[1]!, n[1]!), out)))).version;
   }
   async count(table: bigint, where: string): Promise<number> {
     return Number(await this.call([where], ([p], [n], out) => this.wasm.artery_table_count(table, p!, n!, out)));
   }
   async optimize(table: bigint): Promise<void> {
     await this.call([], () => this.wasm.artery_table_optimize(table));
+  }
+  async version(table: bigint): Promise<number> {
+    return Number(await this.call([], (_at, _n, out) => this.wasm.artery_table_version(table, out)));
   }
   async verify(table: bigint): Promise<void> {
     await this.call([], () => this.wasm.artery_table_verify(table));

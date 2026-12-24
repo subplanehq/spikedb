@@ -34,7 +34,7 @@ This writes a `<name>.artery` beside each `<name>.lance`, keeps the metric of ea
 
 ## What is the same
 
-- **Tables:** `connect`, `create_table`, `open_table`, `drop_table`, `table_names`, `add`, `update`, `merge_insert`, `delete`, `add_columns`, `alter_columns`, `drop_columns`, `count_rows`, `optimize`, `to_arrow` and `to_pandas`, with `on_bad_vectors` where rows come in.
+- **Tables:** `connect`, `create_table`, `open_table`, `drop_table`, `table_names`, `add`, `update`, `merge_insert`, `delete`, `add_columns`, `alter_columns`, `drop_columns`, `count_rows`, `optimize`, `version`, `checkout`, `checkout_latest`, `restore`, `list_versions`, `tags`, `cleanup_old_versions`, `to_arrow` and `to_pandas`, with `on_bad_vectors` where rows come in.
 - **Indexes:** `create_index` in its older and its newer (`config=`) form, `create_scalar_index`, `create_fts_index` and `list_indices`.
 - **Searches:** `search` with one vector, several vectors or text, then `where`, `limit`, `offset`, `select`, `metric`, `distance_range`, `ef`, `with_row_id`, `rerank`, and `to_list`, `to_arrow`, `to_batches`, `to_pandas`, `to_polars` or `to_pydantic`.
 - **Models:** `arterydb.pydantic` has `LanceModel` and `Vector`.
@@ -63,7 +63,10 @@ This writes a `<name>.artery` beside each `<name>.lance`, keeps the metric of ea
 - `create_index(filter_column="tag")` makes vector searches that filter on `tag = '...'` faster, for about 60 bytes a row and a slower `optimize`. It is off by default.
 - `nprobes`, `refine_factor`, and the settings of LanceDB's index types, such as `num_partitions`, are accepted and do nothing. ArteryDB does not have those index types; `ef` is the setting that trades speed for recall.
 - Filters always run before ranking.
-- Not here yet: versions and `checkout`, and remote databases. No result has a version number, `add` returns nothing, and there are no `index_stats`.
+- Not here yet: remote databases, branches and `index_stats`.
+- Old versions stay for 7 days, as in LanceDB, and take space until `optimize()` finds them older than that. To free the space of deleted rows now, call `optimize(cleanup_older_than=timedelta(0))`. Tagged versions stay.
+- A delete that matches nothing makes no version. Writes between two calls of `optimize` are cleaned up together, once the last is old enough. `list_versions` has no metadata.
+- A table keeps showing the newest version after someone else overwrites it; in LanceDB it needs `checkout_latest()`.
 - `add(mode="overwrite")` and `create_table(mode="overwrite")` replace the table in one step: a crash leaves the old one or the new one. Until it is done the disk holds both.
 - Searches do not check the rows and indexes they read, so after damage on disk they can return wrong rows without an error. `table.verify()` reads the whole table and raises `CorruptError` if anything is damaged. A damaged index is repaired by `create_index()`; damaged rows have to come from a copy.
-- When the disk is completely full, `delete` and `optimize` fail too, because both write before they free anything.
+- When the disk is completely full, `delete`, `optimize` and `cleanup_old_versions` fail too, because all of them write before they free anything. Cleaning up needs only a few KB.

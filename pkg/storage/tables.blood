@@ -45,6 +45,15 @@ pub fn drop_table(database: str, name: str, wait: bool) needs { std.sys.Fs } fai
     let _ = try remove_table(dir)
 }
 
+/// Whether trying again is of no use: a file is damaged, missing, or of a later version.
+priv fn is_broken(e: artery.core.Error) -> bool {
+    match e {
+        .Corrupt { .. } | .Version { .. } => true
+        .Io { what, .. } => what == reason(.NotFound)
+        _ => false
+    }
+}
+
 /// How often to start over because others create and drop the table meanwhile.
 priv const REPLACE_TRIES: u32 = 100
 
@@ -66,7 +75,7 @@ pub fn replace_table(database: str, name: str, schema: artery.core.Schema, ops: 
             .Ok(t) => {
                 let done = try {
                     let _ = t.begin()?
-                    t.replace_all(schema, ops)?
+                    t.replace_all(schema, ops, true)?
                 }
                 t.end()
                 if done is .Ok(_) { return t }
@@ -75,13 +84,7 @@ pub fn replace_table(database: str, name: str, schema: artery.core.Schema, ops: 
             }
             .Err(.NotFound { .. }) => ()
             .Err(e) => {
-                let broken = match e {
-                    .Corrupt { .. } | .Version { .. } => true
-                    // One of its files is missing.
-                    .Io { what, .. } => what == reason(.NotFound)
-                    _ => false
-                }
-                if !broken { fail e }
+                if !is_broken(e) { fail e }
                 let dropped = try { drop_table(database, name, CAN_SHARE)? }
                 if dropped is .Err(e) && !(e is .NotFound { .. }) { fail e.clone() }
             }

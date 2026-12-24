@@ -5,7 +5,22 @@ namespace artery.storage.tests
 
 /// A segment as (id, first value, rows, deleted rows), and the log as [[log_of]] reads it.
 @derive(Eq, Show)
-priv struct Model { segments: Vec<(u32, i64, u32, u32)>, log: Vec<i64>, published: u64, next: u32, max_len: u32 = 40 }
+priv struct Model {
+    segments: Vec<(u32, i64, u32, u32)>, log: Vec<i64>, published: u64, next: u32, max_len: u32 = 40
+    version: u64 = 1, old: Vec<Old> = [], tags: Vec<(str, u64)> = [], keep: bool = false
+}
+
+/// What an old version has to hold.
+@derive(Eq, Show)
+priv struct Old { version: u64, segments: Vec<(u32, i64, u32, u32)>, log: Vec<i64>, max_len: u32 }
+
+priv fn Model.as_old(m: Model) -> Old { Old { version: m.version, segments: m.segments.clone(), log: m.log.clone(), max_len: m.max_len } }
+
+/// Makes the next version.
+priv fn Model.count(mut m: Model, before: Model) {
+    m.old.push(before.as_old())
+    m.version += 1
+}
 
 @derive(Copy, Show)
 priv enum Step {
@@ -30,14 +45,21 @@ priv enum Step {
     Columns { max_len: u32, start: i64, rows: u32, drop: bool }
     Flush
     Reopen
+    /// Removes old versions but those with a name.
+    Forget
+    /// Goes back this many versions, or to the oldest.
+    Restore { back: u64 }
+    /// Names the version that many back.
+    Tag { back: u64 }
+    Untag
 }
 
 /// What the model expects. `allowed` holds every state a power loss may leave now; `.None` in it is
 /// no table at all.
 priv struct World { now: Model, allowed: Vec<Option<Model>>, durability: artery.storage.Durability, errors: u64, bad: Vec<str> }
 
-priv fn World.new(durability: artery.storage.Durability) -> World {
-    World { now: Model { segments: [], log: [], published: 0, next: 0 }, allowed: [.None], durability, errors: 0, bad: [] }
+priv fn World.new(durability: artery.storage.Durability, keep: bool) -> World {
+    World { now: Model { segments: [], log: [], published: 0, next: 0, keep }, allowed: [.None], durability, errors: 0, bad: [] }
 }
 
 priv fn Model.after(m: Model, step: Step) -> Model {
@@ -66,6 +88,8 @@ priv fn Model.after(m: Model, step: Step) -> Model {
         }
         .Rules { max_len, add } => {
             next = m.after(.Publish { keep: std.u64.MAX, add, drop: false, delete: false })
+            next.version = m.version
+            next.old = m.old.clone()
             next.max_len = max_len
         }
         .Rewrite { start, .. } => {
@@ -86,13 +110,52 @@ priv fn Model.after(m: Model, step: Step) -> Model {
             next.log = [start]
             next.max_len = max_len
         }
+        .Forget => next.old = [o.clone() for o in m.old if m.tags.any { t => t.1 == o.version }]
+        .Restore { back } => {
+            let to = m.back(back)
+            next.segments = to.segments.clone()
+            next.published += next.log.len()
+            next.log = to.log.clone()
+            next.max_len = to.max_len
+        }
+        .Tag { back } => next.tags = [("a", m.back(back).version)]
+        .Untag => next.tags = []
         .Flush | .Reopen => ()
+    }
+    match step {
+        .Several { .. } | .Insert { .. } | .Delete { .. } | .Change { .. } | .Publish { .. } | .Rules { .. } | .Replace { .. } | .Columns { .. } | .Restore { .. } => next.count(m)
+        _ => ()
+    }
+    if !m.keep {
+        // Then the versions in the live log are all there are, and a new manifest leaves none of them.
+        next.tags = []
+        if !(step is .Insert { .. } | .Delete { .. } | .Change { .. } | .Tag { .. } | .Untag | .Flush | .Reopen) { next.old = [] }
     }
     next
 }
 
+/// The version that many back, or the oldest.
+priv fn Model.back(m: Model, back: u64) -> Old {
+    if back == 0 || m.old.is_empty() { m.as_old() } else { m.old[std.u64.saturating_sub(m.old.len(), back)].clone() }
+}
+
 /// The table's state, with every checksum and stored value checked on the way.
-priv fn read_model(mut t: artery.storage.Table) -> Model needs { std.sys.Fs } fails { artery.core.Error } {
+priv fn read_model(mut t: artery.storage.Table, keep: bool) -> Model needs { std.sys.Fs } fails { artery.core.Error } {
+    let now = read_state(mut t)?
+    let version = t.version()
+    let old: Vec<Old> = []
+    for (v, _) in t.versions()? {
+        if v == version { continue }
+        let then = artery.storage.Table.open_version(DIR, v)?
+        let found = try read_state(mut then)
+        then.abandon()
+        if found is .Ok(m) && m.version != v { fail .Invalid { what: "version $v opens as another" } }
+        old.push(found?.as_old())
+    }
+    Model { old, tags: t.tags().to_vec(), keep, ..now }
+}
+
+priv fn read_state(mut t: artery.storage.Table) -> Model needs { std.sys.Fs } fails { artery.core.Error } {
     t.verify()?
     let segments: Vec<(u32, i64, u32, u32)> = []
     for s in t.segments() {
@@ -101,7 +164,7 @@ priv fn read_model(mut t: artery.storage.Table) -> Model needs { std.sys.Fs } fa
         let deleted = match s.deleted { .Some(bits) => bits.count(), .None => 0 }
         segments.push((s.id, first, s.head.docs, deleted))
     }
-    Model { segments, log: log_of(mut t)?, published: t.published_seq(), next: t.next_segment_id(), max_len: t.schema().fields[1].text.max_len }
+    Model { segments, log: log_of(mut t)?, published: t.published_seq(), next: t.next_segment_id(), max_len: t.schema().fields[1].text.max_len, version: t.version() }
 }
 
 /// The table's schema with this limit on words.
@@ -149,11 +212,11 @@ priv fn perform(mut t: artery.storage.Table, before: Model, step: Step) needs { 
         }
         .Rewrite { start, rows: n } => {
             let drop: Vec<u32> = if before.segments.is_empty() { [] } else { [before.segments[0].0] }
-            t.replace_log([.Insert(rows_as(t.schema(), start, n))], drop, [])?
+            t.replace_log([.Insert(rows_as(t.schema(), start, n))], drop, [], false)?
         }
         .Replace { start, rows: n } => {
             let ops: Vec<artery.storage.Op> = if n > 0 { [.Insert(rows(start, n))] } else { [] }
-            t.replace_all(schema(), ops)?
+            t.replace_all(schema(), ops, true)?
         }
         .Columns { max_len, start, rows: n, drop } => {
             let wanted = limited(t, max_len)
@@ -163,6 +226,10 @@ priv fn perform(mut t: artery.storage.Table, before: Model, step: Step) needs { 
             t.change_columns(artery.storage.NewColumns { schema: wanted.clone(), from: [.Some(0), .None, .Some(2), .Some(3), .Some(4)], add }, [.Insert(rows_as(wanted, start, n))], dropped, [])?
         }
         .Flush => t.flush()?
+        .Forget => { let _ = t.forget(1)? }
+        .Restore { back } => t.restore(before.back(back).version)?
+        .Tag { back } => if before.keep { t.set_tag("a", .Some(before.back(back).version), !before.tags.is_empty())? }
+        .Untag => if !before.tags.is_empty() { t.set_tag("a", .None, false)? }
         .Reopen => ()
     }
 }
@@ -183,8 +250,10 @@ priv fn World.step(mut w: World, mut t: artery.storage.Table, step: Step) -> boo
     match (try perform(mut t, w.now, step)) {
         .Ok(_) => {
             let lazy = w.durability is .Lazy && step is .Insert { .. } | .Delete { .. } | .Change { .. }
+            // A step with nothing to do flushes nothing.
+            let idle = next == w.now && !(step is .Flush)
             w.now = next.clone()
-            if lazy { w.allowed.push(.Some(next)) } else { w.allowed = [.Some(next)] }
+            if lazy { w.allowed.push(.Some(next)) } else if !idle { w.allowed = [.Some(next)] }
         }
         .Err(.Poisoned) => {
             w.errors += 1
@@ -193,8 +262,8 @@ priv fn World.step(mut w: World, mut t: artery.storage.Table, step: Step) -> boo
         }
         .Err(_) => w.errors += 1
     }
-    match (try read_model(mut t)) {
-        .Ok(m) => { if m != w.now { w.bad.push("after $step: $m, expected ${w.now}") } }
+    match (try read_model(mut t, w.now.keep)) {
+        .Ok(m) => { if m != w.now { w.bad.push("after $step: ${difference(m, w.now)}") } }
         .Err(e) => w.bad.push("after $step: $e")
     }
     true
@@ -205,14 +274,14 @@ priv fn World.step(mut w: World, mut t: artery.storage.Table, step: Step) -> boo
 priv fn World.run(mut w: World, script: [Step], stop: bool) needs { std.sys.Fs } {
     let at: u64 = 0
     for _ in 0..script.len() + 4 {
-        match (try open_or_create(w.durability)) {
+        match (try open_or_create(w.durability, w.now.keep)) {
             .Err(e) => {
                 w.errors += 1
                 if stop { return }
                 if !(e is .Io { .. }) { w.bad.push("opening: $e") }
             }
             .Ok(t) => {
-                match (try read_model(mut t)) {
+                match (try read_model(mut t, w.now.keep)) {
                     .Ok(m) => w.settle(.Some(m), "opening")
                     .Err(e) => w.bad.push("opening: $e")
                 }
@@ -232,18 +301,33 @@ priv fn World.run(mut w: World, script: [Step], stop: bool) needs { std.sys.Fs }
     }
 }
 
-priv fn open_or_create(durability: artery.storage.Durability) -> artery.storage.Table needs { std.sys.Fs } fails { artery.core.Error } {
+priv fn open_or_create(durability: artery.storage.Durability, keep_old: bool) -> artery.storage.Table needs { std.sys.Fs } fails { artery.core.Error } {
     if std.sys.Fs.exists("$DIR/CURRENT") ?? false {
-        return artery.storage.Table.open(DIR, .{ durability })?
+        return artery.storage.Table.open(DIR, .{ durability, keep_old })?
     }
-    artery.storage.Table.create(DIR, schema(), .{ durability })?
+    artery.storage.Table.create(DIR, schema(), .{ durability, keep_old })?
+}
+
+/// What went wrong first, which a failing assert shows. A list it does not.
+priv fn World.first_bad(w: World) -> str { if w.bad.is_empty() { "" } else { w.bad[0].clone() } }
+
+/// Both in short, from where they differ.
+priv fn difference(a: Model, b: Model) -> str {
+    let (x, y) = ("$a", "$b")
+    let (p, q) = (std.bytes.of_str(x), std.bytes.of_str(y))
+    let at: u64 = 0
+    while at < p.len() && at < q.len() && p[at] == q[at] { at += 1 }
+    "found ..${x[at..std.num.min(at + 50, p.len())]}, expected ..${y[at..std.num.min(at + 50, q.len())]}"
 }
 
 /// Checks a state found on opening. From then on it is the only one.
 priv fn World.settle(mut w: World, move found: Option<Model>, when: str) {
-    let fresh = Model { segments: [], log: [], published: 0, next: 0 }
+    let fresh = Model { segments: [], log: [], published: 0, next: 0, keep: w.now.keep }
     let known = w.allowed.contains(found) || (found == .Some(fresh) && w.allowed.contains(.None))
-    if !known { w.bad.push("$when found $found, allowed ${w.allowed}") }
+    if !known {
+        let near = [if found is .Some(a) && x is .Some(b) { difference(a, b) } else { "found nothing, or nothing allowed" } for x in w.allowed]
+        w.bad.push("$when: $near")
+    }
     if found is .Some(m) { w.now = m.clone() }
     w.allowed = [found]
 }
@@ -262,7 +346,7 @@ priv fn World.crash(mut w: World, seed: u64) needs { std.sys.Fs, std.sim.Disk } 
 }
 
 /// Every kind of step, with batches small enough to share a sector and large enough to span several.
-priv const SCRIPT: [Step; 30] = [
+priv const SCRIPT: [Step; 41] = [
     .Insert { start: 1, rows: 1 }
     .Insert { start: 2, rows: 40 }
     .Publish { keep: 1, add: 3, drop: false, delete: false }
@@ -285,13 +369,24 @@ priv const SCRIPT: [Step; 30] = [
     .Columns { max_len: 11, start: 16, rows: 1, drop: false }
     .Publish { keep: 1, add: 1, drop: true, delete: false }
     .Insert { start: 8, rows: 2 }
+    .Tag { back: 2 }
+    .Restore { back: 9 }
+    .Insert { start: 17, rows: 3 }
     .Change { start: 9, rows: 20 }
+    .Forget
     .Several { start: 10, rows: 3 }
     .Change { start: 11, rows: 1 }
+    .Restore { back: 1 }
+    .Tag { back: 0 }
     .Replace { start: 12, rows: 35 }
     .Publish { keep: 0, add: 2, drop: false, delete: false }
     .Insert { start: 13, rows: 2 }
+    .Rewrite { start: 18, rows: 3 }
+    .Untag
     .Replace { start: 0, rows: 0 }
+    .Restore { back: 2 }
+    .Reopen
+    .Forget
     .Insert { start: 14, rows: 2 }
 ]
 
@@ -300,8 +395,8 @@ priv const CRASHES: u64 = 6
 
 /// Runs [[SCRIPT]] with the power cut around every write, sync and rename. Answers how many there
 /// were and what went wrong.
-priv fn cut_everywhere(durability: artery.storage.Durability, part: u64, parts: u64) -> (u64, Vec<str>) needs { std.sys.Fs, std.sim.Disk } fails { std.sys.IoError } {
-    let w = World.new(durability)
+priv fn cut_everywhere(durability: artery.storage.Durability, keep: bool, part: u64, parts: u64) -> (u64, Vec<str>) needs { std.sys.Fs, std.sim.Disk } fails { std.sys.IoError } {
+    let w = World.new(durability, keep)
     let _ = std.sim.Disk.run(.Cut { at: 0, before: false })?
     w.run(SCRIPT, true)
     let edges = match std.sim.Disk.run(.CutState)? { .Cut { edges, .. } => edges, _ => 0 }
@@ -312,7 +407,7 @@ priv fn cut_everywhere(durability: artery.storage.Durability, part: u64, parts: 
             for seed in 0..CRASHES {
                 let _ = std.sim.Disk.run(.Reset)?
                 let _ = std.sim.Disk.run(.Cut { at, before })?
-                let w = World.new(durability)
+                let w = World.new(durability, keep)
                 w.run(SCRIPT, true)
                 if seed % 3 != 0 {
                     // Only the process dies at first: the next one sees, and may build on, writes
@@ -330,21 +425,28 @@ priv fn cut_everywhere(durability: artery.storage.Durability, part: u64, parts: 
 
 test "a power loss at any write leaves exactly what was promised" (seed: u64) {
     provide { std.sim.SimDisk, std.sys.SimFs } {
-        let (edges, bad) = cut_everywhere(.Commit, seed % 8, 8)?
-        assert edges > 50 && bad == []
+        let (edges, bad) = cut_everywhere(.Commit, seed % 16 < 8, seed % 8 * 2, 16)?
+        assert edges > 25 && (if bad.is_empty() { "" } else { bad[0].clone() }) == ""
+    }
+}
+
+test "a power loss at any other write leaves exactly what was promised" (seed: u64) {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let (edges, bad) = cut_everywhere(.Commit, seed % 16 < 8, seed % 8 * 2 + 1, 16)?
+        assert edges > 25 && (if bad.is_empty() { "" } else { bad[0].clone() }) == ""
     }
 }
 
 test "a power loss at any write of a lazy table leaves a prefix" (seed: u64) {
     provide { std.sim.SimDisk, std.sys.SimFs } {
-        let (edges, bad) = cut_everywhere(.Lazy, seed % 8, 8)?
-        assert edges > 50 && bad == []
+        let (edges, bad) = cut_everywhere(.Lazy, seed % 16 >= 8, seed % 8, 8)?
+        assert edges > 50 && (if bad.is_empty() { "" } else { bad[0].clone() }) == ""
     }
 }
 
 /// Fails the `at`th write, sync or truncate and carries on, for every `at` until none is reached. Some
 /// may fail without an error, such as notes, so only a few such in a row mean the end.
-priv fn fail_everywhere(durability: artery.storage.Durability, short: bool, part: u64, parts: u64) -> (u64, Vec<str>) needs { std.sys.Fs, std.sim.Disk } fails { std.sys.IoError } {
+priv fn fail_everywhere(durability: artery.storage.Durability, keep: bool, short: bool, part: u64, parts: u64) -> (u64, Vec<str>) needs { std.sys.Fs, std.sim.Disk } fails { std.sys.IoError } {
     let bad: Vec<str> = []
     let (tried, silent) = (0u64, 0u64)
     let at = if part == 0 { parts } else { part }
@@ -352,7 +454,7 @@ priv fn fail_everywhere(durability: artery.storage.Durability, short: bool, part
         let errors: u64 = 0
         for seed in 0..CRASHES {
             let _ = std.sim.Disk.run(.Reset)?
-            let w = World.new(durability)
+            let w = World.new(durability, keep)
             std.sim.Disk.faults(if short {
                 .{ eio_at: 0, space: 0, short_write_at: at }
             } else {
@@ -373,11 +475,11 @@ priv fn fail_everywhere(durability: artery.storage.Durability, short: bool, part
 
 test "every step works on a disk without errors" {
     provide { std.sim.SimDisk, std.sys.SimFs } {
-        for durability in [artery.storage.Durability.Commit, .Lazy] {
+        for (durability, keep) in [(artery.storage.Durability.Commit, true), (.Commit, false), (.Lazy, true), (.Lazy, false)] {
             let _ = std.sim.Disk.run(.Reset)?
-            let w = World.new(durability)
+            let w = World.new(durability, keep)
             w.run(SCRIPT, false)
-            assert w.errors == 0 && w.bad == []
+            assert w.first_bad() == "" && w.errors == 0
         }
     }
 }
@@ -386,8 +488,8 @@ test "a disk error at any write is reported and loses nothing" (seed: u64) {
     provide { std.sim.SimDisk, std.sys.SimFs } {
         for durability in [artery.storage.Durability.Commit, .Lazy] {
             for short in [false, true] {
-                let (tried, bad) = fail_everywhere(durability, short, seed % 8, 8)?
-                assert tried > 6 * CRASHES && bad == []
+                let (tried, bad) = fail_everywhere(durability, short == (seed % 16 < 8), short, seed % 8, 8)?
+                assert tried > 6 * CRASHES && (if bad.is_empty() { "" } else { bad[0].clone() }) == ""
             }
         }
     }
@@ -395,7 +497,7 @@ test "a disk error at any write is reported and loses nothing" (seed: u64) {
 
 /// A step chosen at random. Values never repeat within a run, so no two states look alike.
 priv fn random_step(mut rng: std.Tape, at: u64) -> Step {
-    match rng.pick(13) {
+    match rng.pick(17) {
         0 | 1 | 2 => .Insert { start: at.to_i64() + 1, rows: rng.pick(60).to_u32() + 1 }
         3 => .Delete { rows: rng.pick(200).to_u32() + 1 }
         4 | 5 => .Publish { keep: rng.pick(4), add: rng.pick(3).to_u32() * 20, drop: rng.pick(3) == 0, delete: rng.pick(3) == 0 }
@@ -404,6 +506,10 @@ priv fn random_step(mut rng: std.Tape, at: u64) -> Step {
         7 => .Rewrite { start: at.to_i64() + 1, rows: rng.pick(60).to_u32() + 1 }
         9 => .Change { start: at.to_i64() + 1, rows: rng.pick(60).to_u32() + 1 }
         10 => .Several { start: at.to_i64() + 1, rows: rng.pick(30).to_u32() + 1 }
+        12 => .Restore { back: rng.pick(5) }
+        13 => .Forget
+        14 => .Tag { back: rng.pick(5) }
+        15 => if rng.pick(2) == 0 { .Untag } else { .Columns { max_len: rng.pick(9).to_u32() + 1, start: at.to_i64() + 1, rows: rng.pick(30).to_u32() + 1, drop: rng.pick(3) == 0 } }
         11 => .Replace { start: at.to_i64() + 1, rows: rng.pick(3).to_u32() * 25 }
         _ => .Reopen
     }
@@ -416,7 +522,7 @@ test "random sessions, crashes and disk errors never lose or invent anything" (s
     let (cuts, errors, at) = (0u64, 0u64, 0u64)
     for run in 0..12u64 {
         provide { std.sim.SimDisk, std.sys.SimFs } {
-            let w = World.new(if run % 2 == 0 { .Commit } else { .Lazy })
+            let w = World.new(if run % 2 == 0 { .Commit } else { .Lazy }, run % 3 != 0)
             let used: u64 = 0
             for _ in 0..12u64 {
                 let script: Vec<Step> = []
@@ -445,7 +551,7 @@ test "random sessions, crashes and disk errors never lose or invent anything" (s
                 std.sim.Disk.faults(.{ eio_at: 0, space: 0 })
                 w.run([.Reopen], false)
             }
-            assert w.bad == []
+            assert w.first_bad() == ""
         }
     }
     assert cuts > 10 && errors > 10

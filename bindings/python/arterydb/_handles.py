@@ -179,10 +179,25 @@ if hasattr(os, "register_at_fork"):
 
 
 class SharedTable:
-    """A name that resolves to the open handle, reopening after another user dropped and recreated it."""
+    """A name that resolves to the open handle, reopening after another user dropped and recreated it.
 
-    def __init__(self, db: Database, name: str, table: OpenTable):
-        self.db, self.name, self._table = db, name, table
+    With `version`, the handle is this object's own, of that version of the table.
+    """
+
+    def __init__(self, db: Database, name: str, table: OpenTable, version: int | None = None):
+        self.db, self.name, self._table, self.version = db, name, table, version
+
+    def at(self, version: int) -> "SharedTable":
+        """The same table as it was at `version`."""
+        return SharedTable(self.db, self.name, self._open(version), version)
+
+    def _open(self, version: int | None) -> OpenTable:
+        table = open_table(self.db, self.name)
+        if version is None:
+            return table
+        with SharedTable(self.db, self.name, table).use() as raw:
+            old = _native.call_out("artery_table_open_version", raw, version)
+        return OpenTable((self.db.path, f"{self.name}/{old}"), old)
 
     @contextlib.contextmanager
     def use(self) -> Iterator[int]:
@@ -194,7 +209,7 @@ class SharedTable:
                 finally:
                     table.end()
                 return
-            self._table = open_table(self.db, self.name)
+            self._table = self._open(self.version)
 
     def close(self) -> None:
         self._table.close()

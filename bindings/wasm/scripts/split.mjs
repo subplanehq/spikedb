@@ -32,6 +32,7 @@ const DOORS = {
     "artery.capi.read_rare_type",
     "artery.capi.read_update_options",
     "artery.engine.Table.merge_locked",
+    "artery.engine.Table.tidy",
     "artery.engine.Table.update",
     "artery.engine.TextSearch.combine",
     "artery.engine.TextSearch.rare_terms_of",
@@ -48,6 +49,7 @@ const DOORS = {
     "artery.filter.result_of",
     "artery.filter.times_in_step",
     "artery.storage.drop_table",
+    "artery.storage.renew_log",
     "artery.storage.replace_table",
     "artery.text.Index.matches",
     "artery.text.group_places",
@@ -103,12 +105,14 @@ export function assign(graph, outside, nameOf = (id) => id) {
 
 /**
  * Splits `text`, a module as `wasm-dis` writes it with the names of its functions, into one text for each
- * file. `ranges` says where in memory the constants of each are.
+ * file. `ranges` says where in memory the constants of each are. Leaves out what is exported and not `wanted`,
+ * and everything that only that uses.
  */
-export function split(text, ranges) {
+export function split(text, ranges, wanted) {
   const parts = text.split(/\n(?= \()/);
   parts[parts.length - 1] = parts.at(-1).replace(/\n\)\s*$/, "");
   const kinds = Map.groupBy(parts.slice(1), (part) => /^ \((\w+)/.exec(part)[1]);
+  kinds.set("export", kinds.get("export").filter((part) => wanted(/"(.*?)"/.exec(part)[1])));
   const kind = (name) => kinds.get(name) ?? [];
   const functions = new Map(kind("func").map((part) => [new RegExp(`^ \\(func (${NAME})`).exec(part)[1], part]));
   const calls = new Map([...functions].map(([name, part]) => [name, new Set(all(part, `\\((?:call|return_call|ref\\.func) (${NAME})`))]));

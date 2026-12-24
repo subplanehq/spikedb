@@ -41,6 +41,13 @@ _STATUS_FUNCTIONS = {
     "artery_table_change_columns": (_U64, *_TEXT, *_ROWS),
     "artery_table_count": (_U64, *_TEXT, _OUT),
     "artery_table_optimize": (_U64,),
+    "artery_table_optimize_only": (_U64,),
+    "artery_table_clean": (_U64, _U64, _OUT),
+    "artery_table_version": (_U64, _OUT),
+    "artery_table_versions": (_U64, _OUT),
+    "artery_table_open_version": (_U64, _U64, _OUT),
+    "artery_table_restore": (_U64, _U64),
+    "artery_table_tag": (_U64, *_TEXT),
     "artery_table_verify": (_U64,),
     "artery_table_create_index": (_U64, *_TEXT),
     "artery_table_search": (_U64, *_TEXT, _OUT),
@@ -72,6 +79,8 @@ def load() -> ctypes.CDLL:
         function = getattr(lib, name)
         function.restype = ctypes.c_int32
         function.argtypes = argtypes
+    lib.artery_last_version.restype = _U64
+    lib.artery_last_version.argtypes = []
     lib.artery_last_error.restype = _SIZE
     lib.artery_last_error.argtypes = [ctypes.c_char_p, _SIZE]
     lib.artery_result_data.restype = ctypes.c_void_p
@@ -116,6 +125,11 @@ def call_out(name: str, *args) -> int:
     out = _U64(0)
     call(name, *args, ctypes.byref(out))
     return out.value
+
+
+def last_version() -> int:
+    """The version this thread's last successful call on a table left it at."""
+    return library().artery_last_version()
 
 
 def text(value: str) -> tuple[bytes, int]:

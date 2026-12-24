@@ -21,6 +21,8 @@ pub struct Options {
     pub shared: bool = false
     /// The time to log operations with, in microseconds since 1970. See [[Table.set_time]].
     pub now: u64 = 0
+    /// Whether versions of the table stay readable once others have been published, until [[Table.forget]].
+    pub keep_old: bool = false
 }
 
 /// Whether tables can be shared here. In a browser one page has the files to itself, and asking this
@@ -29,6 +31,11 @@ pub struct Options {
 pub const CAN_SHARE: bool = !(std.os.target() is .Wasm | .Windows)
 
 priv fn Options.can_share(o: Options) -> bool { CAN_SHARE && o.shared }
+
+/// Whether old versions can be kept here. A browser has little room, for the files and for this code.
+priv const CAN_KEEP: bool = !(std.os.target() is .Wasm)
+
+priv fn keeps(o: Options) -> bool { CAN_KEEP && o.keep_old }
 
 /// One replayable change.
 pub enum Op {
@@ -185,6 +192,9 @@ pub linear struct Table {
     priv manifest: u64
     priv log_number: u64
     priv published: u64
+    priv line: Line
+    /// When the version that the table shows was made.
+    priv time: u64
     priv next_segment: u32
     priv log: std.os.Fd
     /// Where the next frame goes, and its sequence.
@@ -291,12 +301,13 @@ priv fn lock_new(dir: str, wait: bool) -> std.os.Fd needs { std.sys.Fs } fails {
 /// Everything of a new table but `CURRENT`, on stable storage. Until that is there this is no table,
 /// only what the next attempt to create one clears away.
 priv fn stage_new(dir: str, schema: artery.core.Schema, ops: [Op], options: Options, move lock: Option<std.os.Fd>) -> Table needs { std.sys.Fs } fails { artery.core.Error } {
+    let line = Line { head: ops.len(), time: options.now }
     let opened = try {
         sweep(dir, [], true)?
         // One that stayed would speak of a log that is gone.
         if exists(seal_path(dir, 1))? { fail .Io { path: seal_path(dir, 1), what: "cannot be removed" } }
         write_new(log_path(dir, 1), log_header(0, 0))?
-        let m = Manifest { number: 1, log: 1, published: 0, next_segment: 0, schema: schema.clone(), segments: [] }
+        let m = Manifest { number: 1, log: 1, published: 0, next_segment: 0, schema: schema.clone(), segments: [], line: line.clone() }
         write_new(manifest_path(dir, 1), encode_manifest(m))?
         open_file(log_path(dir, 1), .ReadWrite)?
     }
@@ -315,6 +326,8 @@ priv fn stage_new(dir: str, schema: artery.core.Schema, ops: [Op], options: Opti
         manifest: 1
         log_number: 1
         published: 0
+        line
+        time: options.now
         next_segment: 0
         log
         log_end: LOG_HEADER
@@ -362,7 +375,7 @@ pub fn Table.open(dir: str, options: Options) -> Table needs { std.sys.Fs } fail
     if !exists(current_path(dir))? { fail .NotFound { what: "table $dir" } }
     if options.read_only { return open_reader(dir, options)? }
     if options.can_share() { return open_shared(dir, options)? }
-    open_files(dir, options, .Some(take_lock(dir, false)?))?
+    open_files(dir, options, .Some(take_lock(dir, false)?), .None)?
 }
 
 /// Whoever is writing leaves the table in order, so it needs repair only if nobody is.
@@ -370,7 +383,7 @@ priv fn open_shared(dir: str, options: Options) -> Table needs { std.sys.Fs } fa
     let lock = try take_lock(dir, false)
     match move lock {
         .Ok(lock) => {
-            let t = open_files(dir, options, .Some(move lock))?
+            let t = open_files(dir, options, .Some(move lock), .None)?
             t.end()
             t
         }
@@ -380,14 +393,15 @@ priv fn open_shared(dir: str, options: Options) -> Table needs { std.sys.Fs } fa
 }
 
 /// Opens every file the live manifest names. With the lock, which it is passed, it also repairs the
-/// log's end and removes files no longer used.
-priv fn open_files(dir: str, options: Options, move lock: Option<std.os.Fd>) -> Table needs { std.sys.Fs } fails { artery.core.Error } {
+/// log's end and removes files no longer used. With `version` it opens that one, which takes no lock.
+priv fn open_files(dir: str, options: Options, move lock: Option<std.os.Fd>, version: Option<u64>) -> Table needs { std.sys.Fs } fails { artery.core.Error } {
     errdefer unlock(move lock)
     let repair = lock is .Some(_)
     let current: Option<std.os.Fd> = if options.can_share() { .Some(try { std.sys.Fs.open(current_path(dir), .Read)? } catch { e => fail table_error(e, current_path(dir), dir) }) } else { .None }
     errdefer close_some(move current)
     let named = if current is .Some(fd) { read_open(fd, current_path(dir))? } else { read_current(dir)? }
     let m = named_manifest(dir, named)?
+    if version is .Some(v) { m = manifest_with(dir, move m, v)? }
     let segments = map_segments(dir, m)?
     errdefer { let _ = unmap_all(move segments) }
     let log = open_file(log_path(dir, m.log), if options.read_only { .Read } else { .ReadWrite })?
@@ -395,7 +409,9 @@ priv fn open_files(dir: str, options: Options, move lock: Option<std.os.Fd>) -> 
     let bytes = std.bytes.Bytes.new()
     let scan = recover_log(log, m, log_path(dir, m.log), seal_path(dir, m.log), !repair, mut bytes)?
     bytes.truncate(scan.end)
-    if repair { sweep(dir, live_files(m), m.number == 1)? }
+    if version is .Some(v) { scan = cut_at(mut bytes, scan, m.line, v)? }
+    // Files of a history that was not read are not known to be old.
+    if m.line.unread { sync_dir(dir)? } else if repair { sweep(dir, live_files(m), m.number == 1)? }
     let tail: Option<(u64, u64)> = if repair || scan.last == scan.base { .None } else { .Some((scan.tail, std.bytes.load_u64_le(bytes, scan.tail + 16))) }
     Table {
         dir: dir.clone()
@@ -404,6 +420,8 @@ priv fn open_files(dir: str, options: Options, move lock: Option<std.os.Fd>) -> 
         manifest: m.number
         log_number: m.log
         published: m.published
+        line: m.line.clone()
+        time: if scan.last > m.line.head && scan.version > 1 { frame_time(bytes, scan.tail) } else { m.line.time }
         next_segment: m.next_segment
         log
         log_end: scan.end
@@ -443,7 +461,7 @@ priv fn open_reader(dir: str, options: Options) -> Table needs { std.sys.Fs } fa
     let damaged: u32 = 0
     for _ in 0..READER_TRIES {
         let before = read_current(dir)?
-        let opened = try open_files(dir, options, .None)
+        let opened = try open_files(dir, options, .None, .None)
         match move opened {
             .Ok(t) => return t
             .Err(e) => {
@@ -582,6 +600,9 @@ pub fn Table.last_seq(t: Table) -> u64 { t.next_seq - 1 }
 /// is operation `published_seq() + 1 + i`.
 pub fn Table.published_seq(t: Table) -> u64 { t.published }
 
+/// Whether nothing can be written, as in a table from [[Table.open_version]].
+pub fn Table.is_read_only(t: Table) -> bool { t.options.read_only }
+
 /// The number of the published state it shows. Every publish makes a higher one.
 pub fn Table.generation(t: Table) -> u64 { t.manifest }
 
@@ -613,9 +634,9 @@ priv fn Table.log_on_disk(t: Table) -> LogReader needs { std.sys.Fs } fails { ar
     LogReader { log, at: LOG_HEADER, version: t.log_version, schema: t.schema.clone(), scanned: false }
 }
 
-priv fn Table.check_writable(t: Table) fails { artery.core.Error } {
+priv fn check_writable(t: Table) fails { artery.core.Error } {
     if t.poisoned { fail .Poisoned }
-    if t.options.read_only { fail .Invalid { what: "the table is open read-only" } }
+    if t.options.read_only { fail .Invalid { what: "table cannot be modified when a specific version is checked out" } }
     if !t.held { fail .Invalid { what: "writes to a shared table go between begin and end" } }
 }
 
@@ -721,6 +742,7 @@ pub fn Table.refresh(mut t: Table) -> Change needs { std.sys.Fs } fails { artery
         if f.seq != t.next_seq || !is_whole(bytes, f, t.log_version) { return t.reopen()? }
         t.tail = .Some((t.log_end + at, std.bytes.load_u64_le(bytes, at + 16)))
         t.next_seq += 1
+        if t.log_version > 1 { t.time = frame_time(bytes, at) }
         at = f.next
     }
     if at == 0 { return .None }
@@ -762,13 +784,10 @@ priv const KEPT_FRAME: u64 = 4 << 20
 /// Logs one operation and returns its sequence number. If this fails, the operation will not
 /// reappear after a crash, or the table is `Poisoned`. An inserted batch must have the table's schema.
 pub fn Table.append(mut t: Table, op: Op) -> u64 needs { std.sys.Fs } fails { artery.core.Error } {
-    t.check_writable()?
+    check_writable(t)?
     check_op(t.schema, op)?
     // An earlier version may not read the new frame, so it goes into a log that such a version refuses.
-    if t.log_version != LOG_VERSION {
-        let m = t.plan([], [], [], t.published, t.schema, true)?
-        t.commit(m, [], [], [])?
-    }
+    if t.has_old_log() { renew_log(mut t)? }
     let seq = t.next_seq
     t.opened = .None
     if (try encode_op(mut t.frame, seq, t.durable, t.options.now, op)) is .Err(e) {
@@ -799,9 +818,18 @@ pub fn Table.append(mut t: Table, op: Op) -> u64 needs { std.sys.Fs } fails { ar
     }
     t.log_end += size
     t.next_seq = seq + 1
+    t.time = t.options.now
     t.tail = .None
     if commit { note_durable(t.log, t.log_end, seq, path) }
     seq
+}
+
+/// Whether the next [[Table.append]] has to write the log anew first, for which a browser needs the extras.
+pub fn Table.has_old_log(t: Table) -> bool { t.log_version != LOG_VERSION }
+
+@inline(never) priv fn renew_log(mut t: Table) needs { std.sys.Fs } fails { artery.core.Error } {
+    let m = plan(t, [], [], [], t.published, t.schema, true)?
+    let _ = commit(mut t, m, [], [], [], Turn { counts: false })?
 }
 
 /// Logs several operations, of which a crash leaves all or none, and other processes see all or none.
@@ -809,8 +837,8 @@ pub fn Table.append(mut t: Table, op: Op) -> u64 needs { std.sys.Fs } fails { ar
 /// the whole log anew, so this is for what is too much for one [[Table.append]]. Fails as [[Table.publish]] does.
 pub fn Table.append_all(mut t: Table, ops: [Op]) -> u64 needs { std.sys.Fs } fails { artery.core.Error } {
     for op in ops { check_op(t.schema, op)? }
-    let m = t.plan([], [], [], t.published, t.schema, true)?
-    t.commit(m, [], ops, [])?
+    let m = plan(t, [], [], [], t.published, t.schema, true)?
+    let _ = commit(mut t, m, [], ops, [], Turn { counts: true })?
     t.last_seq()
 }
 
@@ -833,7 +861,7 @@ priv fn Table.roll_back(mut t: Table) needs { std.sys.Fs } fails { artery.core.E
 
 /// Puts every logged operation on stable storage: what `Lazy` appends leave undone.
 pub fn Table.flush(mut t: Table) needs { std.sys.Fs } fails { artery.core.Error } {
-    t.check_writable()?
+    check_writable(t)?
     if t.durable + 1 == t.next_seq { return }
     let synced = try { sync_file(t.log, log_path(t.dir, t.log_number))? }
     if synced is .Err(_) {
@@ -876,25 +904,26 @@ pub fn Table.publish_moved(
     schema: artery.core.Schema,
 ) needs { std.sys.Fs } fails { artery.core.Error } {
     if !differs_in_text(t.schema, schema) { fail .Invalid { what: "a publish cannot change the table's columns" } }
-    let m = t.plan(add, drop, deleted, through, schema, false)?
-    t.commit(m, add, [], moved)?
+    let m = plan(t, add, drop, deleted, through, schema, false)?
+    let _ = commit(mut t, m, add, [], moved, Turn { counts: true })?
 }
 
 /// Atomically replaces everything logged with `ops`, and drops segments and replaces deleted-row
 /// bitmaps as [[Table.publish]] does. `ops` must insert whatever logged rows are to stay, and delete
 /// nothing. For a log that is mostly rows deleted again. The new operations are numbered on from the last
-/// one. Fails as `publish` does.
-pub fn Table.replace_log(mut t: Table, ops: [Op], drop: [u32], deleted: [(u32, artery.core.DocBits)]) needs { std.sys.Fs } fails { artery.core.Error } {
+/// one. `counts` is whether the rows are others than before, so that it makes a version. Fails as `publish` does.
+pub fn Table.replace_log(mut t: Table, ops: [Op], drop: [u32], deleted: [(u32, artery.core.DocBits)], counts: bool) needs { std.sys.Fs } fails { artery.core.Error } {
     for op in ops { check_op(t.schema, op)? }
-    let m = t.plan([], drop, deleted, t.last_seq(), t.schema, true)?
-    t.commit(m, [], ops, [])?
+    let m = plan(t, [], drop, deleted, t.last_seq(), t.schema, true)?
+    let _ = commit(mut t, m, [], ops, [], Turn { counts })?
 }
 
 /// Atomically replaces everything: the schema, every segment and everything logged. The table then
 /// holds only what `ops` insert. Its files, operations and segments are numbered on from the old
-/// ones, so other open tables find it as they find any publish. Fails as [[Table.publish]] does.
-pub fn Table.replace_all(mut t: Table, schema: artery.core.Schema, ops: [Op]) needs { std.sys.Fs } fails { artery.core.Error } {
-    t.check_writable()?
+/// ones, so other open tables find it as they find any publish. `counts` is as in [[Table.replace_log]].
+/// Fails as [[Table.publish]] does.
+pub fn Table.replace_all(mut t: Table, schema: artery.core.Schema, ops: [Op], counts: bool) needs { std.sys.Fs } fails { artery.core.Error } {
+    check_writable(t)?
     schema.validate()?
     for op in ops { check_op(schema, op)? }
     let m = Manifest {
@@ -904,8 +933,9 @@ pub fn Table.replace_all(mut t: Table, schema: artery.core.Schema, ops: [Op]) ne
         next_segment: t.next_segment
         schema: schema.clone()
         segments: []
+        line: Line {}
     }
-    t.commit(m, [], ops, [])?
+    let _ = commit(mut t, m, [], ops, [], Turn { counts })?
 }
 
 /// What [[Table.change_columns]] makes of a table's columns.
@@ -934,7 +964,7 @@ pub fn Table.change_columns(mut t: Table, to: NewColumns, ops: [Op], drop: [u32]
         }
     }
     for op in ops { check_op(schema, op)? }
-    let m = t.plan([], drop, deleted, t.last_seq(), t.schema, true)?
+    let m = plan(t, [], drop, deleted, t.last_seq(), t.schema, true)?
     m.schema = schema.clone()
     if to.add.len() != (if fresh.is_empty() { 0 } else { m.segments.len() }) { fail .Invalid { what: "${to.add.len()} files for ${m.segments.len()} segments" } }
     if to.add.len() > (LOG_SEGMENT - m.next_segment).to_u64() { fail .Invalid { what: "out of segment ids" } }
@@ -963,7 +993,7 @@ pub fn Table.change_columns(mut t: Table, to: NewColumns, ops: [Op], drop: [u32]
             m.segments[i] = without_unused(Entry { places, ..s })
         }
     }
-    t.commit(m, to.add, ops, [])?
+    let _ = commit(mut t, m, to.add, ops, [], Turn { counts: true })?
 }
 
 /// `s` without the extra files that have none of the table's columns.
@@ -980,24 +1010,40 @@ priv fn without_unused(s: Entry) -> Entry {
 }
 
 /// Publishes `m`, whose newest files are `add`, and adds `ops` to what the new log keeps of the
-/// old one.
-priv fn Table.commit(
+/// old one. Returns the size of the files that went with old versions.
+priv fn commit(
     mut t: Table,
     m: Manifest,
     add: [std.bytes.Bytes],
     ops: [Op],
     moved: [(u64, Vec<artery.core.RowId>)],
-) needs { std.sys.Fs } fails { artery.core.Error } {
+    turn: Turn,
+) -> u64 needs { std.sys.Fs } fails { artery.core.Error } {
     t.opened = .None
     t.flush()?
+    let (line, cut) = next_line(t, m, ops.len(), turn)?
+    swap_in(mut t, Manifest { line, ..m.clone() }, cut, add, ops, moved)?
+}
+
+/// The rest of [[commit]], for a manifest that is complete. `cut` is whether its history leaves out some of `t`'s.
+priv fn swap_in(mut t: Table, m: Manifest, cut: bool, add: [std.bytes.Bytes], ops: [Op], moved: [(u64, Vec<artery.core.RowId>)]) -> u64 needs { std.sys.Fs } fails { artery.core.Error } {
     let staged = try t.stage(m, add, ops, moved)
     match move staged {
         .Ok(staged) => {
-            let committed = try { replace_file(current_path(t.dir), "MANIFEST-${m.number}")? }
+            let committed = try {
+                // Where old files stay, nothing else would tell [[sweep]] of a publish that stopped halfway.
+                if keeps(t.options) { std.sys.Fs.close_quiet(open_file(mark_path(t.dir), .Truncate)?) }
+                replace_file(current_path(t.dir), "MANIFEST-${m.number}")?
+            }
             match committed {
                 .Ok(_) => {
                     t.next_seq += ops.len()
+                    if keeps(t.options) { discard_file(mark_path(t.dir)) }
+                    // Where none are kept there are only those that came with a table from elsewhere, and
+                    // opening it again sweeps those up.
+                    let old = if CAN_KEEP && cut { t.line.clone() } else { Line {} }
                     t.adopt(m, move staged)
+                    if CAN_KEEP && cut { remove_forgotten(t.dir, old, m) } else { 0 }
                 }
                 .Err(e) => {
                     release(move staged)
@@ -1011,6 +1057,7 @@ priv fn Table.commit(
                         t.poisoned = true
                         fail .Poisoned
                     }
+                    if keeps(t.options) { discard_file(mark_path(t.dir)) }
                     t.discard_staged(m)
                     fail e
                 }
@@ -1036,11 +1083,11 @@ priv fn differs_in_text(a: artery.core.Schema, b: artery.core.Schema) -> bool {
 
 /// Checks a publish and works out the manifest it leads to. `relog` is whether it needs a new log even if
 /// no operation leaves the old one.
-priv fn Table.plan(
+priv fn plan(
     t: Table, add: [std.bytes.Bytes], drop: [u32], deleted: [(u32, artery.core.DocBits)], through: u64,
     schema: artery.core.Schema, relog: bool,
 ) -> Manifest fails { artery.core.Error } {
-    t.check_writable()?
+    check_writable(t)?
     if through < t.published || through >= t.next_seq {
         fail .Invalid { what: "cannot publish through $through: the log holds ${t.published + 1} to ${t.next_seq - 1}" }
     }
@@ -1085,6 +1132,7 @@ priv fn Table.plan(
         next_segment: next
         schema: schema.clone()
         segments
+        line: Line {}
     }
 }
 
@@ -1137,7 +1185,7 @@ priv fn Table.new_log(t: Table, through: u64, ops: [Op], moved: [(u64, Vec<arter
                     let op = decode_op(log, f, t.log_version, t.schema)?
                     if ids is .Some(i) { op = with_ids(move op, moved[i].1.clone()) }
                     // Version 1 does not say when it was.
-                    let time = if t.log_version == 1 { t.options.now } else { std.bytes.load_u64_le(log, f.start + 8) }
+                    let time = if t.log_version == 1 { t.options.now } else { frame_time(log, at) }
                     encode_op(mut frame, f.seq, f.seq - 1, time, op)?
                     out.push_bytes(frame)
                 }
@@ -1167,22 +1215,30 @@ priv fn Table.discard_staged(t: Table, m: Manifest) needs { std.sys.Fs } {
     discard_file(manifest_path(t.dir, m.number))
 }
 
-/// Takes on the state that was just published, and removes the files only the old one used.
+/// Takes on the state that was just published, and removes the files that only the one before used, unless
+/// that is an old version now.
 priv fn Table.adopt(mut t: Table, m: Manifest, move staged: Staged) needs { std.sys.Fs } {
     let Staged { segments: fresh, log, log_end } = move staged
     let all = std.mem.replace(mut t.segments, Vec.new_linear())
     all.drain_with { move s => t.keep_segment(m, move s) }
     fresh.drain_with { move s => t.keep_segment(m, move s) }
+    // In the manifest's order, which going back to an old version need not keep.
+    for i in 0..(if CAN_KEEP { m.segments.len() } else { 0 }) {
+        for j in i + 1..t.segments.len() {
+            if is_mapped_as(t.segments.view_linear()[i], m.segments[i]) { break }
+            t.segments.swap(i, j)
+        }
+    }
     if move log is .Some(fd) {
         std.sys.Fs.close_quiet(std.mem.replace(mut t.log, move fd))
-        discard_file(log_path(t.dir, t.log_number))
+        if !CAN_KEEP || !(m.line.old.any { o => o.log == t.log_number }) { discard_file(log_path(t.dir, t.log_number)) }
         discard_file(seal_path(t.dir, t.log_number))
         t.log_number = m.log
         t.log_end = log_end
         t.log_version = LOG_VERSION
         t.durable = t.next_seq - 1
     }
-    discard_file(manifest_path(t.dir, t.manifest))
+    if !CAN_KEEP || !(m.line.old.any { o => o.manifest == t.manifest }) { discard_file(manifest_path(t.dir, t.manifest)) }
     t.manifest = m.number
     t.schema = m.schema.clone()
     if t.options.can_share() {
@@ -1192,7 +1248,8 @@ priv fn Table.adopt(mut t: Table, m: Manifest, move staged: Staged) needs { std.
     t.tail = .None
     t.published = m.published
     t.next_segment = m.next_segment
-    t.schema = m.schema.clone()
+    t.line = m.line.clone()
+    t.time = m.line.time
 }
 
 priv fn Table.keep_segment(mut t: Table, m: Manifest, move s: Mapped) needs { std.sys.Fs } {
@@ -1204,7 +1261,7 @@ priv fn Table.keep_segment(mut t: Table, m: Manifest, move s: Mapped) needs { st
     let ids: Vec<u32> = [s.id]
     for x in s.extras.view_linear() { ids.push(x.id) }
     let _ = unmap_segment(move s)
-    for id in ids { if !uses_file(m, id) { discard_file(segment_path(t.dir, id)) } }
+    for id in ids { if !uses_file(m, id) && !(CAN_KEEP && m.line.kept.contains(id)) { discard_file(segment_path(t.dir, id)) } }
 }
 
 /// Whether `s` is made up of the files that `e` names, in the same way.

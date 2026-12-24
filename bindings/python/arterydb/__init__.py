@@ -5,11 +5,13 @@ import os as _os
 from .db import DBConnection, connect
 from .query import QueryBuilder
 from .merge import MergeInsertBuilder, MergeResult
-from .table import DeleteResult, Table, UpdateResult
+from .table import Table
+from .versions import CleanupStats, DeleteResult, UpdateResult
 
 __version__ = "0.0.1"
 
 __all__ = [
+    "CleanupStats",
     "DBConnection",
     "DeleteResult",
     "MergeInsertBuilder",
