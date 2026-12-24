@@ -47,6 +47,22 @@ pub fn bench_dot_i8(mut b: std.perf.Bencher) -> u64 {
     DIM
 }
 
+pub fn bench_dot_i8_wide(mut b: std.perf.Bencher) -> u64 {
+    let (x, y) = (row(1), row(1))
+    let q: Vec<i16> = [v.to_i8().to_i16() for v in x.view_of()]
+    while b.step() { let _ = artery.kernel.dot_i8_wide(q, y).black_box() }
+    DIM
+}
+
+/// A 768-bit code against a four-bit query.
+pub fn bench_dot_bits(mut b: std.perf.Bencher) -> u64 {
+    let (planes, code) = (row(1), row(1))
+    planes.truncate(3 * artery.kernel.BIT_BLOCK)
+    code.truncate(DIM / 8)
+    while b.step() { let _ = artery.kernel.dot_bits(planes, code).black_box() }
+    DIM
+}
+
 pub fn bench_hamming_768_bits(mut b: std.perf.Bencher) -> u64 {
     let (x, y) = (row(1), row(1))
     x.truncate(DIM / 8)

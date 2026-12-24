@@ -76,15 +76,12 @@ pub linear struct Table {
     priv store: artery.storage.Table
     /// The stored schema, with each vector column's encoding and metric as last indexed.
     priv schema: artery.core.Schema
-    priv fresh: Rows
-    /// Deleted rows of `fresh`.
-    priv fresh_gone: Vec<u32>
+    priv logged: Logged
     /// For each segment, the rows not deleted. `.None` when that is all of them.
     priv live: Vec<Option<artery.core.DocBits>>
-    /// Indexes over `fresh`, by field. Built by the first search that needs them and dropped by
-    /// the next write.
-    priv fresh_vectors: Vec<Option<artery.vector.Encoded>>
-    priv fresh_text: Vec<Option<artery.text.Encoded>>
+    /// For each segment and field, the rows whose vector is not null. `.None` when that is all of
+    /// them, or the field is not a vector.
+    priv present: Vec<Vec<Option<artery.core.DocBits>>>
     priv scratch: artery.graph.Scratch
 }
 
@@ -100,27 +97,24 @@ priv fn Table.load(move store: artery.storage.Table) -> Table needs { std.sys.Fs
     errdefer close_store(move store)
     let ops = store.replay()?
     let schema = indexed_schema(store)?
-    let fresh = new_rows(schema.clone())
-    let gone: Vec<u32> = []
+    let logged = new_logged(schema)?
     let live = live_rows(store)
+    let present = present_rows(store, schema)?
     for op in ops {
         match op {
             .Insert(rows) => {
-                check_room(fresh, rows)?
-                push_batch(mut fresh, rows)
+                check_room(logged.rows, rows)?
+                logged.push(rows)?
             }
-            .Delete(ids) => mark_deleted(store, fresh.len, ids, mut live, mut gone)?
+            .Delete(ids) => mark_deleted(store, logged.rows.len, ids, mut live, mut logged.gone)?
         }
     }
-    let n = schema.fields.len()
     Table {
         store
         schema
-        fresh
-        fresh_gone: gone
+        logged
         live
-        fresh_vectors: [.None for _ in 0..n]
-        fresh_text: [.None for _ in 0..n]
+        present
         scratch: artery.graph.Scratch.new()
     }
 }
@@ -153,6 +147,27 @@ priv fn live_rows(store: artery.storage.Table) -> Vec<Option<artery.core.DocBits
         }
     }
     out
+}
+
+priv fn present_rows(store: artery.storage.Table, schema: artery.core.Schema) -> Vec<Vec<Option<artery.core.DocBits>>> fails { artery.core.Error } {
+    let out: Vec<Vec<Option<artery.core.DocBits>>> = []
+    for m in store.segments() {
+        let row: Vec<Option<artery.core.DocBits>> = []
+        for f in 0..schema.fields.len() {
+            row.push(if schema.fields[f].kind is .Vector { .. } { stored_present(m, f.to_u32())? } else { .None })
+        }
+        out.push(move row)
+    }
+    out
+}
+
+/// The rows whose vector is not null. `.None` when that is all of them.
+priv fn stored_present(m: artery.storage.Mapped, field: u32) -> Option<artery.core.DocBits> fails { artery.core.Error } {
+    if m.head.find(.ColumnValid, field) is .None { return .None }
+    let bytes = m.head.bytes(m.bytes(), .ColumnValid, field)?
+    let words = (m.head.docs.to_u64() + 63) / 64
+    if bytes.len() != words * 8 { fail .Corrupt { what: "validity bitmap of the wrong length", at: 0 } }
+    .Some(artery.core.DocBits.from_words([std.bytes.load_u64_le(bytes, i * 8) for i in 0..words], m.head.docs))
 }
 
 /// Applies one logged delete. Ids come from disk on replay, so they are checked.
@@ -196,7 +211,7 @@ pub fn Table.count_rows(t: Table, filter: Option<str>) -> u64 fails { artery.cor
     let segments = t.store.segments()
     let n: u64 = 0
     for i in 0..allowed.len() {
-        let docs = if i < segments.len() { segments[i].head.docs } else { t.fresh.len }
+        let docs = if i < segments.len() { segments[i].head.docs } else { t.logged.rows.len }
         n += match allowed[i] { .Some(bits) => artery.core.DocBits.count(bits).to_u64(), .None => docs.to_u64() }
     }
     n
@@ -206,18 +221,10 @@ pub fn Table.add(mut t: Table, move rows: artery.core.Batch) needs { std.sys.Fs 
     let batch = conform(move rows, t.store.schema())?
     if batch.rows == 0 { return }
     check_vectors(batch)?
-    check_room(t.fresh, batch)?
+    check_room(t.logged.rows, batch)?
     let op: artery.storage.Op = .Insert(move batch)
     let _ = t.store.append(op)?
-    if op is .Insert(logged) { push_batch(mut t.fresh, logged) }
-    forget_fresh_indexes(mut t)
-}
-
-priv fn forget_fresh_indexes(mut t: Table) {
-    for i in 0..t.schema.fields.len() {
-        t.fresh_vectors[i] = .None
-        t.fresh_text[i] = .None
-    }
+    if op is .Insert(added) { t.logged.push(added)? }
 }
 
 /// Refuses vectors an index cannot hold, before they reach the log.
@@ -227,6 +234,7 @@ priv fn check_vectors(b: artery.core.Batch) fails { artery.core.Error } {
         let .Vector { dim, encoding, .. } = field.kind else { continue }
         let .Vector { values, .. } = b.columns[i].data else { continue }
         let most: f32 = if encoding is .F16 { 65504.0 } else { std.f32.MAX }
+        if all_within(values, most) { continue }
         for j in 0..values.len() {
             // Written so that NaN fails it too.
             if values[j].abs() <= most { continue }
@@ -237,6 +245,23 @@ priv fn check_vectors(b: artery.core.Batch) fails { artery.core.Error } {
     }
 }
 
+/// Whether every magnitude is at most `most`. False if there is a NaN.
+priv fn all_within(values: [f32], most: f32) -> bool {
+    let limit = std.simd.f32x8.splat(most)
+    let i: u64 = 0
+    let good = std.simd.boolx8.splat(true)
+    while i + 8 <= values.len() {
+        good = good & (std.simd.f32x8.load_slice(values, i).abs() <= limit)
+        i += 8
+    }
+    let rest = true
+    while i < values.len() {
+        rest = rest && values[i].abs() <= most
+        i += 1
+    }
+    rest && good.all()
+}
+
 /// Deletes the rows matching `filter` and returns how many there were.
 pub fn Table.delete(mut t: Table, filter: str) -> u64 needs { std.sys.Fs } fails { artery.core.Error } {
     let ids = matching_rows(t, .Some(filter.clone()))?
@@ -245,7 +270,7 @@ pub fn Table.delete(mut t: Table, filter: str) -> u64 needs { std.sys.Fs } fails
     let op: artery.storage.Op = .Delete(move ids)
     let _ = t.store.append(op)?
     if op is .Delete(logged) {
-        mark_deleted(t.store, t.fresh.len, logged, mut t.live, mut t.fresh_gone)?
+        mark_deleted(t.store, t.logged.rows.len, logged, mut t.live, mut t.logged.gone)?
     }
     n
 }
@@ -260,9 +285,8 @@ pub fn Table.optimize(mut t: Table) needs { std.sys.Fs, std.tasks.Tasks } fails 
             live: match t.live[i] { .Some(bits) => artery.core.DocBits.count(bits), .None => docs }
         })
     }
-    let merge = choose_merge(t.fresh.len.to_u64() - t.fresh_gone.len(), sizes)
-    let fresh = t.fresh.len > 0
-    if !fresh && merge.is_empty() { return }
+    let merge = choose_merge(t.logged.rows.len.to_u64() - t.logged.gone.len(), sizes)
+    if t.logged.rows.len == 0 && merge.is_empty() { return }
     let schema = t.schema.clone()
     rewrite(mut t, merge, move schema)?
 }
@@ -313,10 +337,9 @@ priv fn rewrite(mut t: Table, merge: [u64], move schema: artery.core.Schema) nee
     let through = t.store.last_seq()
     t.store.publish(add, drop, deleted, through)?
     t.live = live_rows(t.store)
-    t.fresh = new_rows(schema.clone())
-    t.fresh_gone = []
+    t.present = present_rows(t.store, schema)?
+    t.logged = new_logged(schema)?
     t.schema = move schema
-    forget_fresh_indexes(mut t)
 }
 
 pub fn Table.close(move t: Table) needs { std.sys.Fs } fails { artery.core.Error } {

@@ -58,7 +58,12 @@ Indexes see `u32` document numbers inside one segment. Only the engine and fusio
 
 ## A write, and a search
 
-`Table.add` validates the batch, logs it, then keeps it in memory, where searches scan it.
+`Table.add` validates the batch, logs it, then keeps it in memory, where searches scan it. What the
+scans need is only ever extended, so a search after a small write pays for that write alone. Vectors
+get codes of one byte an element with a bound on their error, which rule out most rows without
+changing the answer (`scan.blood`). Text gets small BM25 indexes over runs of rows, merged as they
+grow (`logged.blood`).
+
 `Table.optimize` turns the logged rows into one immutable segment with its indexes and publishes it,
 which atomically replaces the manifest and trims the log. It folds in segments up to twice the size
 of what it has gathered so far, so sizes grow geometrically and there are only ever a few, and any
@@ -78,6 +83,9 @@ rows are left, runs BM25 with table-wide statistics, scans rows not yet in a seg
 query takes the best `max(limit, ef)` of each side into fusion.
 
 ## The C library
+
+Large scans, index builds and `optimize` use every core through `std.tasks`. The exports provide the
+pool of threads, which `BLOOD_THREADS` limits; WebAssembly runs the same code on one.
 
 `artery.capi` keeps open databases, tables and results in `std.hot`, whose handles are checked, so a
 stale or mistyped one is an error rather than a crash. Every call that uses files goes through `run`,

@@ -29,38 +29,37 @@ pub fn Encoded.len(e: Encoded) -> u64 { e.side.len() / SIDE_BYTES }
 pub fn Encoded.push(mut e: Encoded, values: [f32]) fails { artery.core.Error } {
     let h = e.header
     if values.len() != h.dim.to_u64() { fail .Dimension { want: h.dim, got: values.len().to_u32() } }
-    let start = e.rows.len()
-    let packed = start + h.encoding.row_bytes(h.dim)
-    let scale = match h.encoding {
-        .F32 => {
-            for x in values { e.rows.push_u32_le(x.to_bits()) }
-            1.0f32
+    let scale: f32 = 1.0
+    match h.encoding {
+        .F32 | .Bit => {}
+        // The first magnitude that rounds past the largest `f16`.
+        .F16 => if artery.kernel.largest(values) >= 65_520.0 {
+            fail .Invalid { what: "a value is not a number or does not fit a float16 vector" }
         }
-        .F16 => {
-            for x in values {
-                if artery.kernel.narrow_f16(x) & 0x7c00 == 0x7c00 { fail .Invalid { what: "$x does not fit a float16 vector" } }
-            }
-            for x in values { e.rows.push_u16_le(artery.kernel.narrow_f16(x)) }
-            1.0f32
-        }
-        .I8 => {
-            let scale = i8_scale(values)?
-            push_i8(mut e.rows, values, scale)
-            scale
-        }
-        .Bit => {
-            push_bits(mut e.rows, values)
-            1.0f32
-        }
+        .I8 => { scale = i8_scale(values)? }
     }
-    let row: [u8] = e.rows.view_of()[start..packed]
+    let start = e.rows.len()
+    e.rows.resize(start + h.stride.to_u64(), 0)
+    let row = e.rows.slice_mut(start, start + h.encoding.row_bytes(h.dim))
     // The length of what was stored, not of `values`: see `docs/format.md`.
     let norm2 = match h.encoding {
-        .F32 | .Bit => artery.kernel.norm2(values)
-        .F16 => artery.kernel.dot_f16_rows(row, row)
-        .I8 => i8_dot(row, row, scale, scale)
+        .F32 => {
+            artery.kernel.store_f32(values, mut row)
+            artery.kernel.norm2(values)
+        }
+        .F16 => {
+            artery.kernel.store_f16(values, mut row)
+            artery.kernel.dot_f16_rows(row, row)
+        }
+        .I8 => {
+            artery.kernel.store_i8(values, scale, mut row)
+            i8_dot(row, row, scale, scale)
+        }
+        .Bit => {
+            artery.kernel.store_signs(values, mut row)
+            artery.kernel.norm2(values)
+        }
     }
-    e.rows.resize(start + h.stride.to_u64(), 0)
     e.side.push_u32_le(scale.to_bits())
     e.side.push_u32_le(norm2.to_bits())
 }
@@ -90,37 +89,17 @@ priv const SIDE_BYTES: u64 = 8
 
 /// The scale that maps the largest magnitude to 127.
 priv fn i8_scale(values: [f32]) -> f32 fails { artery.core.Error } {
-    let top: f32 = 0.0
-    for x in values {
-        if !x.is_finite() { fail .Invalid { what: "$x does not fit an int8 vector" } }
-        if x.abs() > top { top = x.abs() }
-    }
+    let top = artery.kernel.largest(values)
+    if !top.is_finite() { fail .Invalid { what: "a value is not a number and does not fit an int8 vector" } }
     let scale = top / 127.0
     // Zero for a zero vector, and for one so small that the division underflows.
     if scale > 0.0 { scale } else { 1.0 }
-}
-
-priv fn push_i8(mut out: std.bytes.Bytes, values: [f32], scale: f32) {
-    // The clamp matters only when `scale` is subnormal, and so too coarse to land on 127.
-    for x in values { out.push_byte(std.num.clamp((x / scale).round().to_i32(), -127, 127).to_u8()) }
 }
 
 /// The dot product of two decoded `I8` vectors.
 @inline
 priv fn i8_dot(a: [u8], b: [u8], a_scale: f32, b_scale: f32) -> f32 {
     artery.kernel.dot_i8(a, b).to_f32() * (a_scale * b_scale)
-}
-
-priv fn push_bits(mut out: std.bytes.Bytes, values: [f32]) {
-    let byte: u8 = 0
-    for i in 0..values.len() {
-        if values[i] >= 0.0 { byte |= 1u8 << (i % 8).to_u8() }
-        if i % 8 == 7 {
-            out.push_byte(byte)
-            byte = 0
-        }
-    }
-    if values.len() % 8 != 0 { out.push_byte(byte) }
 }
 
 /// A stored vector column, borrowed from its two sections. Opening copies nothing.
@@ -180,8 +159,10 @@ pub struct QueryScorer {
     priv metric: artery.core.Metric
     /// The query itself, for `F32` and `F16`.
     priv query: Vec<f32>
-    /// The query encoded like a row, for `I8` and `Bit`.
-    priv code: std.bytes.Bytes
+    /// The query encoded like a row, for `Bit`.
+    priv code: Vec<u8>
+    /// The query encoded like a row and widened, for `I8`.
+    priv wide: Vec<i16>
     priv side: Side
 }
 
@@ -195,18 +176,24 @@ pub fn Vectors.query(v: Vectors, query: [f32], metric: artery.core.Metric) -> Qu
         fail .Dimension { want: v.header.dim, got: query.len().to_u32() }
     }
     let floats: Vec<f32> = []
-    let code = std.bytes.Bytes.new()
+    let code: Vec<u8> = []
+    let wide: Vec<i16> = []
     let side = Side { scale: 1.0, norm2: artery.kernel.norm2(query) }
     match v.header.encoding {
         .F32 | .F16 => { floats = query.to_vec() }
         .I8 => {
             let scale = i8_scale(query)?
-            push_i8(mut code, query, scale)
+            code = Vec.filled(query.len(), 0)
+            artery.kernel.store_i8(query, scale, mut code)
             side = Side { scale, norm2: i8_dot(code, code, scale, scale) }
+            wide = [x.to_i8().to_i16() for x in code]
         }
-        .Bit => push_bits(mut code, query)
+        .Bit => {
+            code = Vec.filled((query.len() + 7) / 8, 0)
+            artery.kernel.store_signs(query, mut code)
+        }
     }
-    QueryScorer { vectors: v, metric, query: floats, code, side }
+    QueryScorer { vectors: v, metric, query: floats, code, wide, side }
 }
 
 /// `1 - cos`, or 1 if either vector is zero. In `f64` the product of two `f32` norms neither
@@ -271,7 +258,7 @@ impl artery.core.Scorer for QueryScorer {
                 from_dot(s.metric, artery.kernel.dot_f16(s.query, row), s.side, side)
             }
             .I8 => {
-                let dot = i8_dot(s.code, row, s.side.scale, side.scale)
+                let dot = artery.kernel.dot_i8_wide(s.wide, row).to_f32() * (s.side.scale * side.scale)
                 from_dot(s.metric, dot, s.side, side)
             }
             .Bit => {
@@ -316,11 +303,22 @@ impl artery.core.Points for Vectors {
 
     fn dist_from(s: Self, a: u32, docs: [u32], mut out: [f32]) {
         let batch = s.batch()
+        // Widening pays for itself by the second row.
+        let wide: Vec<i16> = if s.header.encoding is .I8 { [x.to_i8().to_i16() for x in s.packed(a)] } else { [] }
+        let own = s.side_of(a)
         let at: u64 = 0
         while at < docs.len() {
             let end = std.num.min(at + batch, docs.len())
             s.warm(docs[at..end])
-            for i in at..end { out[i] = s.dist_between(a, docs[i]) }
+            for i in at..end {
+                out[i] = if s.header.encoding is .I8 {
+                    let side = s.side_of(docs[i])
+                    let dot = artery.kernel.dot_i8_wide(wide, s.row(docs[i])).to_f32() * (own.scale * side.scale)
+                    from_dot(s.header.metric, dot, own, side)
+                } else {
+                    s.dist_between(a, docs[i])
+                }
+            }
             at = end
         }
     }

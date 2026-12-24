@@ -1,0 +1,92 @@
+/// The rows logged since the last segment. Searches scan them, so what a scan needs is kept beside
+/// them and only ever extended: a search after a small write pays for that write, not for every row.
+namespace artery.engine
+
+struct Logged {
+    /// Vector columns hold only their nulls here; `vectors` has their values.
+    rows: Rows
+    /// By field. Columns that are not vectors have an empty one.
+    vectors: Vec<VectorLog>
+    /// By field: text indexes over consecutive runs of rows, together a prefix of them.
+    texts: Vec<Vec<TextRun>>
+    /// Deleted rows.
+    gone: Vec<u32>
+}
+
+priv fn new_logged(schema: artery.core.Schema) -> Logged fails { artery.core.Error } {
+    let vectors = [new_vector_log(if field.kind is .Vector { dim, .. } { dim } else { 1 })? for field in schema.fields]
+    let texts: Vec<Vec<TextRun>> = [[] for _ in schema.fields]
+    Logged { rows: new_rows(schema.clone()), vectors, texts, gone: [] }
+}
+
+/// Appends a validated batch of the same schema that [[check_room]] accepted.
+fn Logged.push(mut l: Logged, b: artery.core.Batch) fails { artery.core.Error } {
+    for i in 0..b.columns.len() {
+        let .Vector { dim, values } = b.columns[i].data else { continue }
+        let n = dim.to_u64()
+        for row in 0..b.rows.to_u64() { l.vectors[i].rows.push(values[row * n..(row + 1) * n])? }
+    }
+    push_batch(mut l.rows, b)
+}
+
+/// The logged rows that have not been deleted.
+fn Logged.live(l: Logged) -> artery.core.DocBits {
+    let bits = artery.core.DocBits.all(l.rows.len)
+    for doc in l.gone { bits.remove(doc) }
+    bits
+}
+
+/// Rows whose value in column `field` is not missing. `.None` when that is all of them.
+fn Logged.present(l: Logged, field: u64) -> Option<artery.core.DocBits> {
+    let missing = l.rows.columns[field].missing
+    if missing.is_empty() { return .None }
+    let words = Vec.filled((l.rows.len.to_u64() + 63) / 64, ~0u64)
+    for i in 0..missing.len() { words[i] = ~missing[i] }
+    .Some(artery.core.DocBits.from_words(move words, l.rows.len))
+}
+
+/// The text index of rows `from..from + docs`.
+priv struct TextRun { from: u32, docs: u32, index: artery.text.Encoded }
+
+/// Rows `from..from + docs` of a table, numbered from 0.
+@derive(Copy)
+priv struct Span { rows: view Rows, from: u32, docs: u32 }
+
+impl artery.core.Columns for Span {
+    fn len(s: Self) -> u32 { s.docs }
+    fn is_null(s: Self, field: u32, doc: u32) -> bool { artery.core.Columns.is_null(s.rows, field, s.from + doc) }
+    fn bool_at(s: Self, field: u32, doc: u32) -> bool { artery.core.Columns.bool_at(s.rows, field, s.from + doc) }
+    fn int_at(s: Self, field: u32, doc: u32) -> i64 { artery.core.Columns.int_at(s.rows, field, s.from + doc) }
+    fn float_at(s: Self, field: u32, doc: u32) -> f64 { artery.core.Columns.float_at(s.rows, field, s.from + doc) }
+    fn bytes_at(s: Self, field: u32, doc: u32) -> [u8] { artery.core.Columns.bytes_at(s.rows, field, s.from + doc) }
+}
+
+/// Indexes the text of rows added since the last call. The new run takes in earlier ones up to twice
+/// its size, so there are only ever a few and each row is indexed a logarithmic number of times.
+fn Logged.index_text(mut l: Logged, field: u64) fails { artery.core.Error } {
+    let end = l.rows.len
+    let runs = l.texts[field].len()
+    let from = if runs == 0 { 0 } else { l.texts[field][runs - 1].from + l.texts[field][runs - 1].docs }
+    if from == end { return }
+    while runs > 0 && l.texts[field][runs - 1].docs.to_u64() <= (end - from).to_u64() * 2 {
+        runs -= 1
+        from = l.texts[field][runs].from
+    }
+    let lent: view Rows = l.rows
+    let index = artery.text.build(Span { rows: lent, from, docs: end - from }, field.to_u32())?
+    l.texts[field].truncate(runs)
+    l.texts[field].push(TextRun { from, docs: end - from, index })
+}
+
+/// Bits `from..from + docs` of `bits`, numbered from 0.
+priv fn bits_in(bits: artery.core.DocBits, from: u32, docs: u32) -> artery.core.DocBits {
+    let words = bits.words()
+    let (at, shift) = ((from / 64).to_u64(), from % 64)
+    let out: Vec<u64> = Vec.with_capacity((docs.to_u64() + 63) / 64)
+    for i in 0..(docs.to_u64() + 63) / 64 {
+        let word = words[at + i] >> shift
+        if shift != 0 && at + i + 1 < words.len() { word |= words[at + i + 1] << (64 - shift) }
+        out.push(word)
+    }
+    artery.core.DocBits.from_words(move out, docs)
+}

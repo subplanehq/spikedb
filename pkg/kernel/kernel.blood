@@ -72,6 +72,30 @@ pub fn widen_f16(bits: u16) -> f32 {
     std.f32.from_bits(size.to_bits() | fill | (bits & 0x8000).to_u32() << 16)
 }
 
+/// `widen_f16` for the eight elements from byte `at` on, which is what WebAssembly scans with.
+@inline(always)
+pub fn widen_f16x8(row: [u8], at: u64) -> simd<f32, 8> {
+    let bits = std.simd.i32x8.widen_i16(std.simd.i16x8.load(row, at))
+    let small = as_f32(((bits & std.simd.i32x8.splat(0x7fff)) << 13) | ((bits & std.simd.i32x8.splat(0x8000)) << 16))
+    let size = small * std.simd.f32x8.splat(std.f32.from_bits(0x7780_0000))
+    let top = std.simd.f32x8.abs(size) >= std.simd.f32x8.splat(65_536.0)
+    as_f32(as_i32(size) | std.simd.i32x8.select(top, std.simd.i32x8.splat(0x7f80_0000), std.simd.i32x8.splat(0)))
+}
+
+@inline(always)
+priv fn as_f32(v: simd<i32, 8>) -> simd<f32, 8> {
+    let bytes: [u8; 32] = [0; 32]
+    v.store(mut bytes, 0)
+    std.simd.f32x8.load(bytes, 0)
+}
+
+@inline(always)
+priv fn as_i32(v: simd<f32, 8>) -> simd<i32, 8> {
+    let bytes: [u8; 32] = [0; 32]
+    v.store(mut bytes, 0)
+    std.simd.i32x8.load(bytes, 0)
+}
+
 /// `sum(xs[i]^2)`: exactly `dot_f32` of a vector with its own row, so an exact match is at cosine
 /// distance zero and not merely near it.
 pub fn norm2(xs: [f32]) -> f32 { dot(Floats { xs }, Floats { xs }, xs.len()) }
@@ -95,20 +119,111 @@ pub fn warm(row: [u8]) {
 pub fn dot_i8(a: [u8], b: [u8]) -> i32 {
     let n = a.len()
     let y = b[0..n]
-    let zero = std.simd.i32x8.splat(0)
-    let (s0, s1) = (zero, zero)
+    let sums = Sums.new()
     let i: u64 = 0
     while i + 32 <= n {
-        s0 = s0.wrapping_add(products(a, y, i))
-        s1 = s1.wrapping_add(products(a, y, i + 16))
+        let (p, q) = (a[i..i + 32], y[i..i + 32])
+        sums.add(widen(p, 0).madd(widen(q, 0)), widen(p, 16).madd(widen(q, 16)))
         i += 32
     }
-    let sum = s0.wrapping_add(s1).reduce_add()
+    let sum = sums.finish()
     while i < n {
         sum += a[i].to_i8().to_i32() * y[i].to_i8().to_i32()
         i += 1
     }
     sum
+}
+
+/// `dot_i8` for a query whose bytes were widened to `i16` once, ahead of many rows: a third faster.
+/// Exact on the same terms.
+pub fn dot_i8_wide(q: [i16], row: [u8]) -> i32 {
+    let n = q.len()
+    let y = row[0..n]
+    let sums = Sums.new()
+    let i: u64 = 0
+    while i + 32 <= n {
+        let (p, r) = (q[i..i + 32], y[i..i + 32])
+        sums.add(std.simd.i16x16.load_slice(p, 0).madd(widen(r, 0)), std.simd.i16x16.load_slice(p, 16).madd(widen(r, 16)))
+        i += 32
+    }
+    let sum = sums.finish()
+    while i < n {
+        sum += q[i].to_i32() * y[i].to_i8().to_i32()
+        i += 1
+    }
+    sum
+}
+
+@inline(always)
+priv fn widen(row: [u8], at: u64) -> simd<i16, 16> { std.simd.i16x16.widen_i8(std.simd.i8x16.load(row, at)) }
+
+/// Adds up `madd` results. Blood 0.0.22 writes `madd` as multiplies, shuffles and an add, and counts on
+/// LLVM to see the one instruction in them. In a shared library LLVM first reorders a chain of
+/// additions, which hides it and makes the loop three times slower. It leaves alone a value used
+/// twice, so `mix` uses each one again. Look for `vpmaddwd` in the built library, not in `blood bench`.
+priv struct Sums { a: simd<i32, 8>, b: simd<i32, 8>, mix: simd<i32, 8> }
+
+@inline(always)
+priv fn Sums.new() -> Sums {
+    let zero = std.simd.i32x8.splat(0)
+    Sums { a: zero, b: zero, mix: zero }
+}
+
+@inline(always)
+priv fn Sums.add(mut s: Sums, x: simd<i32, 8>, y: simd<i32, 8>) {
+    s.a = s.a.wrapping_add(x)
+    s.b = s.b.wrapping_add(y)
+    s.mix = s.mix ^ x ^ y
+}
+
+@inline(always)
+priv fn Sums.finish(s: Sums) -> i32 {
+    let _ = s.mix.lane(0).black_box()
+    s.a.wrapping_add(s.b).reduce_add()
+}
+
+/// Bytes in a block of `dot_bits`' query: 32 for each of its four bit planes.
+pub const BIT_BLOCK: u64 = 128
+
+/// The sum of the four-bit query elements whose bit is set in `code`, bit `i % 8` of byte `i / 8`
+/// being element `i`. `planes` holds the query in blocks of 256 elements: 32 bytes with every
+/// element's lowest bit, laid out like `code`, then 32 with the next bit, and so on. Exact up to
+/// 65,536 elements. Traps unless `code` is a multiple of 8 bytes and `planes` has a whole block for
+/// every 32 of them or part of 32.
+pub fn dot_bits(planes: [u8], code: [u8]) -> u32 {
+    let n = code.len()
+    let q = planes[0..(n + 31) / 32 * BIT_BLOCK]
+    let zero = std.simd.i16x16.splat(0)
+    let (low, high) = (zero, zero)
+    let i: u64 = 0
+    while i + 32 <= n {
+        let c = std.simd.u8x32.load(code, i)
+        let block = q[i * 4..i * 4 + BIT_BLOCK]
+        let p0 = (c & std.simd.u8x32.load(block, 0)).popcount()
+        let p1 = (c & std.simd.u8x32.load(block, 32)).popcount()
+        let p2 = (c & std.simd.u8x32.load(block, 64)).popcount()
+        let p3 = (c & std.simd.u8x32.load(block, 96)).popcount()
+        // p0 + 2 * (p1 + 2 * (p2 + 2 * p3)), at most 120 a byte.
+        let upper = p2.wrapping_add(p3).wrapping_add(p3)
+        let middle = p1.wrapping_add(upper).wrapping_add(upper)
+        let bytes = p0.wrapping_add(middle).wrapping_add(middle).to_array()
+        low = low.wrapping_add(std.simd.i16x16.widen_u8(std.simd.u8x16.load(bytes, 0)))
+        high = high.wrapping_add(std.simd.i16x16.widen_u8(std.simd.u8x16.load(bytes, 16)))
+        i += 32
+    }
+    let ones = std.simd.i16x16.splat(1)
+    let sum = low.madd(ones).wrapping_add(high.madd(ones)).reduce_add().to_u64()
+    let block = i * 4
+    while i < n {
+        let c = std.bytes.load_u64_le(code, i)
+        let at = block + i % 32
+        sum += (c & std.bytes.load_u64_le(q, at)).popcount()
+        sum += 2 * (c & std.bytes.load_u64_le(q, at + 32)).popcount()
+        sum += 4 * (c & std.bytes.load_u64_le(q, at + 64)).popcount()
+        sum += 8 * (c & std.bytes.load_u64_le(q, at + 96)).popcount()
+        i += 8
+    }
+    sum.to_u32()
 }
 
 /// Bits that differ.
@@ -128,14 +243,12 @@ pub fn hamming(a: [u8], b: [u8]) -> u32 {
     sum.to_u32()
 }
 
-@inline(always)
-priv fn products(a: [u8], b: [u8], at: u64) -> simd<i32, 8> {
-    let x = std.simd.i16x16.widen_i8(std.simd.i8x16.load(a, at))
-    x.madd(std.simd.i16x16.widen_i8(std.simd.i8x16.load(b, at)))
-}
 
 /// A vector the float loops can read eight lanes at a time.
 priv trait Lanes {
+    /// The 64 elements from `i` on. Cutting a block out checks its bounds once, and the compiler then
+    /// drops the check on each load from it.
+    fn block(s: Self, i: u64) -> Self from { s };
     fn eight(s: Self, i: u64) -> simd<f32, 8>;
     fn one(s: Self, i: u64) -> f32;
 }
@@ -145,23 +258,22 @@ priv trait Lanes {
 @derive(Copy) priv struct Row16 { bytes: [u8] }
 
 impl Lanes for Floats {
+    @inline(always) fn block(s: Self, i: u64) -> Self { Floats { xs: s.xs[i..i + 64] } }
     @inline(always) fn eight(s: Self, i: u64) -> simd<f32, 8> { std.simd.f32x8.load_slice(s.xs, i) }
     @inline(always) fn one(s: Self, i: u64) -> f32 { s.xs[i] }
 }
 
 impl Lanes for Row32 {
+    @inline(always) fn block(s: Self, i: u64) -> Self { Row32 { bytes: s.bytes[i * 4..i * 4 + 256] } }
     @inline(always) fn eight(s: Self, i: u64) -> simd<f32, 8> { std.simd.f32x8.load(s.bytes, i * 4) }
     @inline(always) fn one(s: Self, i: u64) -> f32 { std.f32.from_bits(std.bytes.load_u32_le(s.bytes, i * 4)) }
 }
 
 impl Lanes for Row16 {
+    @inline(always) fn block(s: Self, i: u64) -> Self { Row16 { bytes: s.bytes[i * 2..i * 2 + 128] } }
     @inline(always) fn eight(s: Self, i: u64) -> simd<f32, 8> {
         if std.os.target_os() != 3u8 { return std.simd.f16x8.load(s.bytes, i * 2).to_f32() }
-        let b = s.bytes
-        std.simd.f32x8.from_array([
-            f16_at(b, i), f16_at(b, i + 1), f16_at(b, i + 2), f16_at(b, i + 3)
-            f16_at(b, i + 4), f16_at(b, i + 5), f16_at(b, i + 6), f16_at(b, i + 7)
-        ])
+        widen_f16x8(s.bytes, i * 2)
     }
     @inline(always) fn one(s: Self, i: u64) -> f32 { f16_at(s.bytes, i) }
 }
@@ -172,23 +284,34 @@ priv fn mul_add(a: simd<f32, 8>, b: simd<f32, 8>, c: simd<f32, 8>) -> simd<f32, 
     if std.os.target_os() == 3u8 { a * b + c } else { a.fma(b, c) }
 }
 
+/// The float loops keep eight sums going: a fused multiply-add takes about four cycles and two can
+/// start in each, so fewer sums would leave the processor waiting for itself.
 @inline(always)
-priv fn dot<A: Lanes, B: Lanes>(a: A, b: B, n: u64) -> f32 {
+priv fn total(a: simd<f32, 8>, b: simd<f32, 8>, c: simd<f32, 8>, d: simd<f32, 8>) -> simd<f32, 8> { (a + b) + (c + d) }
+
+@inline(always)
+priv fn dot<A: Lanes + std.Copy, B: Lanes + std.Copy>(a: A, b: B, n: u64) -> f32 {
     let zero = std.simd.f32x8.splat(0.0)
     let (s0, s1, s2, s3) = (zero, zero, zero, zero)
+    let (s4, s5, s6, s7) = (zero, zero, zero, zero)
     let i: u64 = 0
-    while i + 32 <= n {
-        s0 = mul_add(a.eight(i), b.eight(i), s0)
-        s1 = mul_add(a.eight(i + 8), b.eight(i + 8), s1)
-        s2 = mul_add(a.eight(i + 16), b.eight(i + 16), s2)
-        s3 = mul_add(a.eight(i + 24), b.eight(i + 24), s3)
-        i += 32
+    while i + 64 <= n {
+        let (x, y) = (a.block(i), b.block(i))
+        s0 = mul_add(x.eight(0), y.eight(0), s0)
+        s1 = mul_add(x.eight(8), y.eight(8), s1)
+        s2 = mul_add(x.eight(16), y.eight(16), s2)
+        s3 = mul_add(x.eight(24), y.eight(24), s3)
+        s4 = mul_add(x.eight(32), y.eight(32), s4)
+        s5 = mul_add(x.eight(40), y.eight(40), s5)
+        s6 = mul_add(x.eight(48), y.eight(48), s6)
+        s7 = mul_add(x.eight(56), y.eight(56), s7)
+        i += 64
     }
     while i + 8 <= n {
         s0 = mul_add(a.eight(i), b.eight(i), s0)
         i += 8
     }
-    let sum = ((s0 + s1) + (s2 + s3)).reduce_add()
+    let sum = (total(s0, s1, s2, s3) + total(s4, s5, s6, s7)).reduce_add()
     while i < n {
         sum += a.one(i) * b.one(i)
         i += 1
@@ -197,29 +320,38 @@ priv fn dot<A: Lanes, B: Lanes>(a: A, b: B, n: u64) -> f32 {
 }
 
 @inline(always)
-priv fn l2<A: Lanes, B: Lanes>(a: A, b: B, n: u64) -> f32 {
+priv fn l2<A: Lanes + std.Copy, B: Lanes + std.Copy>(a: A, b: B, n: u64) -> f32 {
     let zero = std.simd.f32x8.splat(0.0)
     let (s0, s1, s2, s3) = (zero, zero, zero, zero)
+    let (s4, s5, s6, s7) = (zero, zero, zero, zero)
     let i: u64 = 0
-    while i + 32 <= n {
-        let (d0, d1) = (a.eight(i) - b.eight(i), a.eight(i + 8) - b.eight(i + 8))
-        let (d2, d3) = (a.eight(i + 16) - b.eight(i + 16), a.eight(i + 24) - b.eight(i + 24))
-        s0 = mul_add(d0, d0, s0)
-        s1 = mul_add(d1, d1, s1)
-        s2 = mul_add(d2, d2, s2)
-        s3 = mul_add(d3, d3, s3)
-        i += 32
+    while i + 64 <= n {
+        let (x, y) = (a.block(i), b.block(i))
+        s0 = add_square(x, y, 0, s0)
+        s1 = add_square(x, y, 8, s1)
+        s2 = add_square(x, y, 16, s2)
+        s3 = add_square(x, y, 24, s3)
+        s4 = add_square(x, y, 32, s4)
+        s5 = add_square(x, y, 40, s5)
+        s6 = add_square(x, y, 48, s6)
+        s7 = add_square(x, y, 56, s7)
+        i += 64
     }
     while i + 8 <= n {
-        let d = a.eight(i) - b.eight(i)
-        s0 = mul_add(d, d, s0)
+        s0 = add_square(a, b, i, s0)
         i += 8
     }
-    let sum = ((s0 + s1) + (s2 + s3)).reduce_add()
+    let sum = (total(s0, s1, s2, s3) + total(s4, s5, s6, s7)).reduce_add()
     while i < n {
         let d = a.one(i) - b.one(i)
         sum += d * d
         i += 1
     }
     sum
+}
+
+@inline(always)
+priv fn add_square<A: Lanes + std.Copy, B: Lanes + std.Copy>(a: A, b: B, i: u64, sum: simd<f32, 8>) -> simd<f32, 8> {
+    let d = a.eight(i) - b.eight(i)
+    mul_add(d, d, sum)
 }

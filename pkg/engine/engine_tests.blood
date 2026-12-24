@@ -58,7 +58,7 @@ priv fn ids(b: artery.core.Batch) -> Vec<i64> {
 }
 
 /// Runs the same questions against a table whatever mix of segments and logged rows holds it.
-priv fn check_answers(mut t: Table, rows: u32) fails { artery.core.Error } {
+priv fn check_answers(mut t: Table, rows: u32) needs { std.tasks.Tasks } fails { artery.core.Error } {
     assert t.count_rows(.None)? == rows.to_u64()
     assert t.count_rows(.Some("id < 9 AND tag = 'red'"))? == 3
 
@@ -119,7 +119,7 @@ priv fn points(from: u32, to: u32, encoding: artery.core.Encoding) -> artery.cor
     }
 }
 
-priv fn near_ids(mut t: Table, at: f32, limit: u32, move filter: Option<str>) -> Vec<i64> fails { artery.core.Error } {
+priv fn near_ids(mut t: Table, at: f32, limit: u32, move filter: Option<str>) -> Vec<i64> needs { std.tasks.Tasks } fails { artery.core.Error } {
     ids(t.search(artery.core.Query { vector: .Some(circle(at)), limit, filter })?)
 }
 
@@ -270,7 +270,7 @@ test "rows gathered from batches keep their values, offsets and nulls" {
     let docs: Vec<u32> = [74, 73, 2]
     for f in 0..4u64 { push_column(mut some, f, all, f.to_u32(), docs)? }
     some.len = 3
-    for doc in docs { for x in vector_at(all, 3, doc) { some.columns[3].values.push(x) } }
+    for doc in docs { for x in circle(doc.to_f32()) { some.columns[3].values.push(x) } }
     let got = into_batch(move some)
     got.validate()?
     assert ids(got) == [74, 73, 2]

@@ -110,11 +110,12 @@ priv enum Call {
 }
 
 /// Where each target keeps its files: WebAssembly asks JavaScript for them. Only an export may choose
-/// a file system, so each export below that needs one picks between these two.
-priv bundle NativeFiles = { std.sys.SystemFs }
-priv bundle WebFiles = { artery.webfs.Host, artery.webfs.WebFs }
+/// a file system, so each export below that needs one picks between these two. Large work is spread
+/// over the machine's cores, which for WebAssembly is one.
+priv bundle NativeFiles = { std.sys.SystemFs, std.tasks.PoolTasks }
+priv bundle WebFiles = { artery.webfs.Host, artery.webfs.WebFs, std.tasks.PoolTasks }
 
-priv fn run(call: Call, mut out: u64) -> i32 needs { std.sys.Fs, Shim, std.tasks.Tasks } {
+priv fn run(call: Call, mut out: u64) -> i32 needs { std.sys.Fs, std.tasks.Tasks, Shim } {
     try {
         out = perform(call)?
         0
@@ -161,8 +162,8 @@ priv fn perform(call: Call) -> u64 needs { std.sys.Fs, std.tasks.Tasks } fails {
 @export("artery_connect")
 pub fn connect(path: [u8], mut db: u64) -> i32 {
     let call: Call = .Connect { path }
-    if std.os.target() is .Wasm { return provide { WebFiles, std.tasks.PoolTasks, Shim } { run(call, mut db) } }
-    provide { NativeFiles, std.tasks.PoolTasks, Shim } { run(call, mut db) }
+    if std.os.target() is .Wasm { return provide { WebFiles, Shim } { run(call, mut db) } }
+    provide { NativeFiles, Shim } { run(call, mut db) }
 }
 
 @export("artery_disconnect")
@@ -175,30 +176,30 @@ pub fn disconnect(db: u64) -> i32 {
 @export("artery_table_names")
 pub fn table_names(db: u64, mut result: u64) -> i32 {
     let call: Call = .TableNames { db }
-    if std.os.target() is .Wasm { return provide { WebFiles, std.tasks.PoolTasks, Shim } { run(call, mut result) } }
-    provide { NativeFiles, std.tasks.PoolTasks, Shim } { run(call, mut result) }
+    if std.os.target() is .Wasm { return provide { WebFiles, Shim } { run(call, mut result) } }
+    provide { NativeFiles, Shim } { run(call, mut result) }
 }
 
 @export("artery_create_table")
 pub fn create_table(db: u64, name: [u8], arrow: [u8], mut table: u64) -> i32 {
     let call: Call = .CreateTable { db, name, arrow }
-    if std.os.target() is .Wasm { return provide { WebFiles, std.tasks.PoolTasks, Shim } { run(call, mut table) } }
-    provide { NativeFiles, std.tasks.PoolTasks, Shim } { run(call, mut table) }
+    if std.os.target() is .Wasm { return provide { WebFiles, Shim } { run(call, mut table) } }
+    provide { NativeFiles, Shim } { run(call, mut table) }
 }
 
 @export("artery_open_table")
 pub fn open_table(db: u64, name: [u8], mut table: u64) -> i32 {
     let call: Call = .OpenTable { db, name }
-    if std.os.target() is .Wasm { return provide { WebFiles, std.tasks.PoolTasks, Shim } { run(call, mut table) } }
-    provide { NativeFiles, std.tasks.PoolTasks, Shim } { run(call, mut table) }
+    if std.os.target() is .Wasm { return provide { WebFiles, Shim } { run(call, mut table) } }
+    provide { NativeFiles, Shim } { run(call, mut table) }
 }
 
 @export("artery_drop_table")
 pub fn drop_table(db: u64, name: [u8]) -> i32 {
     let none: u64 = 0
     let call: Call = .DropTable { db, name }
-    if std.os.target() is .Wasm { return provide { WebFiles, std.tasks.PoolTasks, Shim } { run(call, mut none) } }
-    provide { NativeFiles, std.tasks.PoolTasks, Shim } { run(call, mut none) }
+    if std.os.target() is .Wasm { return provide { WebFiles, Shim } { run(call, mut none) } }
+    provide { NativeFiles, Shim } { run(call, mut none) }
 }
 
 /// What a call does to an open table. Data rather than a closure, which could not use the file system.
@@ -240,8 +241,8 @@ priv fn apply(mut t: artery.engine.Table, move action: Action) -> u64 needs { st
 pub fn table_close(table: u64) -> i32 {
     let none: u64 = 0
     let call: Call = .Close { table }
-    if std.os.target() is .Wasm { return provide { WebFiles, std.tasks.PoolTasks, Shim } { run(call, mut none) } }
-    provide { NativeFiles, std.tasks.PoolTasks, Shim } { run(call, mut none) }
+    if std.os.target() is .Wasm { return provide { WebFiles, Shim } { run(call, mut none) } }
+    provide { NativeFiles, Shim } { run(call, mut none) }
 }
 
 @export("artery_table_schema")
@@ -265,15 +266,15 @@ pub fn table_schema(table: u64, mut result: u64) -> i32 {
 pub fn table_add(table: u64, arrow: [u8]) -> i32 {
     let none: u64 = 0
     let call: Call = .Add { table, arrow }
-    if std.os.target() is .Wasm { return provide { WebFiles, std.tasks.PoolTasks, Shim } { run(call, mut none) } }
-    provide { NativeFiles, std.tasks.PoolTasks, Shim } { run(call, mut none) }
+    if std.os.target() is .Wasm { return provide { WebFiles, Shim } { run(call, mut none) } }
+    provide { NativeFiles, Shim } { run(call, mut none) }
 }
 
 @export("artery_table_delete")
 pub fn table_delete(table: u64, filter: [u8], mut deleted: u64) -> i32 {
     let call: Call = .Delete { table, filter }
-    if std.os.target() is .Wasm { return provide { WebFiles, std.tasks.PoolTasks, Shim } { run(call, mut deleted) } }
-    provide { NativeFiles, std.tasks.PoolTasks, Shim } { run(call, mut deleted) }
+    if std.os.target() is .Wasm { return provide { WebFiles, Shim } { run(call, mut deleted) } }
+    provide { NativeFiles, Shim } { run(call, mut deleted) }
 }
 
 /// An empty filter counts every row.
@@ -298,28 +299,29 @@ pub fn table_count(table: u64, filter: [u8], mut rows: u64) -> i32 {
 pub fn table_optimize(table: u64) -> i32 {
     let none: u64 = 0
     let call: Call = .Optimize { table }
-    if std.os.target() is .Wasm { return provide { WebFiles, std.tasks.PoolTasks, Shim } { run(call, mut none) } }
-    provide { NativeFiles, std.tasks.PoolTasks, Shim } { run(call, mut none) }
+    if std.os.target() is .Wasm { return provide { WebFiles, Shim } { run(call, mut none) } }
+    provide { NativeFiles, Shim } { run(call, mut none) }
 }
 
 @export("artery_table_create_index")
 pub fn table_create_index(table: u64, options: [u8]) -> i32 {
     let none: u64 = 0
     let call: Call = .CreateIndex { table, options }
-    if std.os.target() is .Wasm { return provide { WebFiles, std.tasks.PoolTasks, Shim } { run(call, mut none) } }
-    provide { NativeFiles, std.tasks.PoolTasks, Shim } { run(call, mut none) }
+    if std.os.target() is .Wasm { return provide { WebFiles, Shim } { run(call, mut none) } }
+    provide { NativeFiles, Shim } { run(call, mut none) }
 }
 
-priv fn search(table: u64, query: artery.core.Query) -> u64 fails { artery.core.Error, BadHandle } {
-    match std.hot.try_with_box_mut<artery.engine.Table, Result<artery.core.Batch, artery.core.Error>>(table, { mut t => try t.search(query) }) {
-        .Some(found) => new_result(batch_stream(found?)?)?
-        .None => fail BadHandle {}
-    }
+priv fn search(table: u64, query: artery.core.Query) -> u64 needs { std.tasks.Tasks } fails { artery.core.Error, BadHandle } {
+    let .Claimed(held) = move std.hot.try_box_lease(table, TABLE) else { fail BadHandle {} }
+    let (lease, t) = move held
+    let found = try { t.search(query)? }
+    std.hot.box_restore(move lease, move t)
+    new_result(batch_stream(found?)?)?
 }
 
 @export("artery_table_search")
 pub fn table_search(table: u64, query: [u8], mut result: u64) -> i32 {
-    provide { Shim } {
+    provide { Shim, std.tasks.PoolTasks } {
         try {
             result = search(table, read_query(query, .None)?)?
             0
@@ -332,7 +334,7 @@ pub fn table_search(table: u64, query: [u8], mut result: u64) -> i32 {
 
 @export("artery_table_search_vector")
 pub fn table_search_vector(table: u64, query: [u8], vector: [f32], mut result: u64) -> i32 {
-    provide { Shim } {
+    provide { Shim, std.tasks.PoolTasks } {
         try {
             result = search(table, read_query(query, .Some(vector.to_vec()))?)?
             0
