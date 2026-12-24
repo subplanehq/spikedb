@@ -112,6 +112,23 @@ pub fn Vectors.open(rows: [u8], side: [u8], docs: u32) -> Vectors fails { artery
     Vectors { header, docs, rows, side }
 }
 
+/// Side data to use in place of what is stored, or `.None` if that is right. Segments of version 1
+/// may hold `I8` rows with the length of the original vector where that of the stored row belongs,
+/// which makes L2 distances wrong. Reads every row.
+pub fn Vectors.repaired_side(v: Vectors) -> Option<std.bytes.Bytes> {
+    if !(v.header.encoding is .I8) { return .None }
+    let fixed = std.bytes.Bytes.new()
+    for doc in 0..v.docs {
+        let side = v.side_of(doc)
+        let row = v.packed(doc)
+        let norm2 = i8_dot(row, row, side.scale, side.scale)
+        if norm2.to_bits() == side.norm2.to_bits() { continue }
+        if fixed.is_empty() { fixed.push_bytes(v.side) }
+        fixed.put_u32_le(doc.to_u64() * SIDE_BYTES + 4, norm2.to_bits())
+    }
+    if fixed.is_empty() { .None } else { .Some(move fixed) }
+}
+
 /// Document `doc`'s encoded bytes, with stride padding. Traps unless `doc < len()`.
 @inline
 pub fn Vectors.row(v: Vectors, doc: u32) -> [u8] {

@@ -132,7 +132,6 @@ priv fn number_end(src: [u8], from: u64) -> u64 {
     i
 }
 
-/// `word` is upper case.
 /// Whether two words are equal but for the case of their ASCII letters.
 priv fn same_word(s: str, word: str) -> bool {
     let a: [u8] = s
@@ -342,6 +341,11 @@ priv fn number(digits: str, minus: bool, at: u64) -> Literal fails { artery.core
     .F64(if minus { -x } else { x })
 }
 
+/// What a column has in it, for messages.
+priv fn holds(kind: artery.core.ColumnType) -> str {
+    match kind { .Bool => "true or false", .I64 => "whole numbers", .F64 => "numbers", .Str => "text", .Vector { .. } => "vectors" }
+}
+
 /// The operator with its sides swapped.
 priv fn flip(op: Compare) -> Compare {
     match op { .Eq => .Eq, .Ne => .Ne, .Lt => .Gt, .Le => .Ge, .Gt => .Lt, .Ge => .Le }
@@ -366,7 +370,7 @@ priv fn to_kind(schema: artery.core.Schema, field: u32, value: Literal, at: u64)
             .Some(.F64(n.to_f64()))
         }
         .Vector { .. } => fail bad("'${f.name}' is a vector column; only IS NULL applies", at)
-        _ => fail bad("'${f.name}' holds ${f.kind}, which does not compare with this value", at)
+        _ => fail bad("'${f.name}' holds ${holds(f.kind)}, which does not compare with this value", at)
     }
 }
 

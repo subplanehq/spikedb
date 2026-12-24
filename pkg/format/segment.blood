@@ -2,7 +2,9 @@ namespace artery.format
 
 /// The first eight bytes of every segment file.
 pub const SEGMENT_MAGIC: [u8; 8] = b"ARTERY1\0"
-pub const SEGMENT_VERSION: u32 = 1
+/// The version written. Files from `SEGMENT_OLDEST` on are read; `docs/format.md` lists what changed.
+pub const SEGMENT_VERSION: u32 = 2
+pub const SEGMENT_OLDEST: u32 = 1
 /// Sections start on this boundary. A mapped file is page-aligned, so mapped sections are too.
 pub const SECTION_ALIGN: u64 = 64
 
@@ -81,7 +83,7 @@ pub struct SectionSpec { pub kind: SectionKind, pub field: u32, pub len: u64 }
 
 /// A segment file's header and section table, decoded. Segments are immutable once published.
 @derive(Eq, Show)
-pub struct Segment { pub docs: u32, pub file_len: u64, pub sections: Vec<Section> }
+pub struct Segment { pub version: u32, pub docs: u32, pub file_len: u64, pub sections: Vec<Section> }
 
 pub fn align_up(n: u64, to: u64) -> u64 { (n + to - 1) / to * to }
 
@@ -95,14 +97,14 @@ pub fn Segment.plan(docs: u32, specs: [SectionSpec]) -> Segment {
         sections.push(Section { kind: spec.kind, field: spec.field, offset: at, len: spec.len, checksum: 0 })
         at += spec.len
     }
-    Segment { docs, file_len: at, sections }
+    Segment { version: SEGMENT_VERSION, docs, file_len: at, sections }
 }
 
 /// The header and section table: the first bytes of the file.
 pub fn Segment.encode_head(s: Segment) -> std.bytes.Bytes {
     let out = std.bytes.Bytes.with_capacity(HEADER + s.sections.len() * ENTRY)
     out.push_bytes(SEGMENT_MAGIC)
-    out.push_u32_le(SEGMENT_VERSION)
+    out.push_u32_le(s.version)
     out.push_u32_le(s.sections.len().to_u32())
     out.push_u32_le(s.docs)
     out.push_u32_le(0)
@@ -136,7 +138,7 @@ pub fn Segment.open(file: [u8]) -> Segment fails { artery.core.Error } {
     if file.len() < HEADER { fail .Corrupt { what: "segment shorter than its header", at: file.len() } }
     if file[0..8] != SEGMENT_MAGIC[..] { fail .Corrupt { what: "not an ArteryDB segment", at: 0 } }
     let version = std.bytes.load_u32_le(file, 8)
-    if version != SEGMENT_VERSION { fail .Version { found: version, supported: SEGMENT_VERSION } }
+    if version < SEGMENT_OLDEST || version > SEGMENT_VERSION { fail .Version { found: version, supported: SEGMENT_VERSION } }
     let count = std.bytes.load_u32_le(file, 12)
     let head = HEADER + count.to_u64() * ENTRY
     if count > MAX_SECTIONS || head > file.len() { fail .Corrupt { what: "section table past the end", at: 12 } }
@@ -163,7 +165,7 @@ pub fn Segment.open(file: [u8]) -> Segment fails { artery.core.Error } {
             })
         }
     }
-    Segment { docs: std.bytes.load_u32_le(file, 16), file_len, sections }
+    Segment { version, docs: std.bytes.load_u32_le(file, 16), file_len, sections }
 }
 
 pub fn Segment.find(s: Segment, kind: SectionKind, field: u32) -> Option<Section> {

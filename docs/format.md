@@ -1,7 +1,56 @@
-# On-disk format, version 1
+# On-disk format
 
-Pre-alpha: this may still change without a migration. All integers and floats are little-endian.
+Not frozen yet, but every version so far still opens: see [Versions](#versions) and
+[Changing the format](#changing-the-format). All integers and floats are little-endian.
 `pkg/format` implements the parts marked *built*; the rest is the plan for the package named.
+
+## Versions
+
+Each file and each index that has changed carries its own version, and a build reads every version up
+to its own. A higher one fails `Version` (status 7) before anything else in the file is looked at.
+
+| What | Version | Written since | Change |
+|---|---|---|---|
+| Manifest, log | 1 | the start | |
+| | 1 | PR 59 | notes after a log's end and in `wal-<n>.end`; older builds cut off the first and skip the second |
+| Segment file | 1 | the start | see below |
+| | 2 | PR 56 | none in the layout: it marks files free of what version 1 may hold |
+| Column value index | 1, 2 | the start, PR 23 | cuts in place of a bitmap for every 64 bins |
+| Graph | 0, 1 | the start, PR 55 | room for links within groups; 0 also stands for the unpacked layout below |
+| Text postings | 0, 1 | the start, PR 39 | four bits for every document for common words |
+
+Several builds wrote segments of version 1, so opening one checks for two things
+(`pkg/engine/upgrade.blood`):
+
+- Before PR 16, `norm2` of an `I8` row was the length of the original vector, which makes L2 distances
+  wrong. Every length is worked out again from its row, which reads the whole column. If any differs,
+  the new ones are used and the graph, built from the wrong ones, is not.
+- Before PR 35, a graph's neighbors were not packed. Such a graph is not used.
+
+Without its graph a segment is scanned: slower, with the same answers or better. The next `optimize`
+writes such a segment again from its rows, as version 2.
+
+## Changing the format
+
+Rows must never be lost to an upgrade, and an older build must never misread a newer file. So, for any
+change to the bytes of a file or to what they mean, including how words are split:
+
+1. Raise the version of what changed. If builds already released would accept the new bytes and
+   misread them, raise that of the segment file, manifest or log too, so that they refuse the file.
+   They skip a section of an unknown kind, so one they must not ignore needs this as well.
+2. Keep reading every older version of the rows: schema, vectors, side data, columns, validity, log
+   and manifest. An older index may instead be left unused and rebuilt from the rows, if searches
+   until then give right answers without it. Text indexes have no such fallback, so keep reading them.
+3. Never put a new kind of record in a log whose header has the old version. Publish first.
+4. Never reuse a tag or a version, and never give zeroed or reserved bytes a meaning without step 1.
+5. Save a table written by the new version, and never change or remove a saved one:
+   `ARTERY_SAMPLE=$PWD/pkg/engine/samples/<name> blood test pkg/engine/ -k "a new table passes"`.
+   Name it by the segment version, and by the commit if that has several. If the change is to
+   something the sample table lacks, add that to a new table of its own in `sample_tests.blood`.
+6. Add a line to the table above.
+
+`blood test pkg/engine/` opens every saved table, compares every row and every kind of query with what
+was written, then does so again after `optimize` and after rebuilding all indexes.
 
 ## Directory
 
@@ -49,7 +98,7 @@ A schema is the number of fields as `u32`, then for each field six `u32`s and it
 | Bytes | Field |
 |---|---|
 | 0..8 | `ARTERY1\0` |
-| 8..12 | version, 1 |
+| 8..12 | version, 2 |
 | 12..16 | number of sections |
 | 16..20 | number of documents |
 | 20..24 | zero |

@@ -50,12 +50,14 @@ priv fn read_rows(m: artery.storage.Mapped, field: u32, vectors: artery.vector.V
 
 /// Asks for the picked columns of `hits`, all at once.
 priv fn warm_values(t: Table, picked: [u64], hits: [artery.core.RowId]) needs { std.sys.Fs } fails { artery.core.Error } {
-    for m in t.store.segments() {
+    let segments = t.store.segments()
+    for i in 0..segments.len() {
+        let m = segments[i]
         let docs = [hit.doc for hit in hits if hit.segment == m.id]
         if docs.is_empty() { continue }
         for f in picked {
             if t.schema.fields[f].kind is .Vector { .. } {
-                read_rows(m, f.to_u32(), open_vectors(m, f.to_u32())?, docs)
+                read_rows(m, f.to_u32(), column_vectors(t, i, f.to_u32())?, docs)
             } else { m.read_values_ahead(f.to_u32(), docs) }
         }
     }

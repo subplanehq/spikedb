@@ -1,7 +1,7 @@
 /** What the package promises, whichever engine build is underneath. `bindings/wasm` runs it too. */
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { Field, FixedSizeList, Float32, Int32, Schema, tableFromArrays, Utf8 } from "apache-arrow";
+import { Field, FixedSizeList, Float32, Int32, makeData, RecordBatch, Schema, Struct, Table, tableFromArrays, Utf8 } from "apache-arrow";
 import type * as arterydb from "arterydb";
 
 type Package = Omit<typeof arterydb, "connect">;
@@ -153,6 +153,12 @@ export function suite({ Index, rerankers, Vector }: Package, connect: (name: str
     let rows = 0;
     for await (const batch of copy.query()) rows += batch.numRows;
     assert.equal(rows, 3);
+
+    const id = tableFromArrays({ id: Int32Array.of(4) });
+    const both = new Schema([...id.schema.fields, ...id.schema.fields]);
+    const column = id.getChildAt(0)!.data[0]!;
+    const twice = new Table(both, new RecordBatch(both, makeData({ type: new Struct(both.fields), length: 1, children: [column, column] })));
+    await assert.rejects(table.add(twice), { kind: "Invalid" });
   });
 
   test("creates, lists, reopens and drops tables", async () => {
@@ -205,6 +211,38 @@ export function suite({ Index, rerankers, Vector }: Package, connect: (name: str
     for (const found of await Promise.all(searches)) assert.equal(found[0].id, 1);
     await Promise.all(adds);
     assert.equal(await table.countRows(), 23);
+  });
+
+  test("a table is only replaced by rows that can be stored", async () => {
+    const { db } = await withDocs();
+    const bad = [{ id: 1, vector: [NaN, 1] }];
+    await assert.rejects(db.createTable("docs", bad, { mode: "overwrite" }), { kind: "Invalid" });
+    await assert.rejects(db.createTable("docs", [{ _rowid: 1 }], { mode: "overwrite" }), { kind: "Invalid" });
+    await assert.rejects(db.createTable("docs", DOCS.slice(1), { mode: "append" as never }), /mode must be/);
+    assert.equal(await (await db.openTable("docs")).countRows(), 3);
+  });
+
+  test("text and names come back exactly", async () => {
+    const db = await fresh();
+    const texts = ["\ufeffstarts with a byte order mark", "nul \0 inside", "", "\u{1f600} e\u0301 日本", "\ufeff"];
+    const rows = texts.map((s) => JSON.parse(JSON.stringify({ s, "\ufeffname": 1, 'a "b" `c`': 2 }).replace("{", '{"__proto__": "p", ')));
+    const table = await db.createTable("t", rows);
+    assert.deepEqual(await table.query().toArray(), rows);
+    assert.equal(Object.getOwnPropertyDescriptor((await table.query().toArray())[0], "__proto__")?.value, "p");
+  });
+
+  test("refuses calls that TypeScript would, instead of guessing", async () => {
+    const { table } = await withDocs();
+    for (const rows of [[5], [null], [[1]], undefined, {}, "abc"]) await assert.rejects(table.add(rows as never), { kind: "Invalid" });
+    // A filter that went missing must not return every row.
+    for (const where of [undefined, null, 5]) {
+      assert.throws(() => table.query().where(where as never), { kind: "Invalid" });
+      await assert.rejects(table.delete(where as never), { kind: "Invalid" });
+    }
+    for (const columns of [undefined, null, 5]) assert.throws(() => table.query().select(columns as never), { kind: "Invalid" });
+    for (const k of [NaN, -1, Infinity]) await assert.rejects(rerankers.RRFReranker.create(k), { kind: "Invalid" });
+    for (const weight of [NaN, -0.1, 1.1]) await assert.rejects(rerankers.LinearCombinationReranker.create(weight), { kind: "Invalid" });
+    assert.equal(await table.countRows(), 3);
   });
 
   test("reports what the engine refuses", async () => {

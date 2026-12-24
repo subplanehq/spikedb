@@ -268,17 +268,78 @@ test "an index can be rebuilt smaller and for another metric" {
 }
 
 test "merging folds small and worn segments and leaves large ones" {
-    assert choose_merge(0, []).is_empty()
-    assert choose_merge(0, [SegmentSize { docs: 100, live: 100 }]).is_empty()
+    assert choose_merge(0, 0, []).is_empty()
+    assert choose_merge(0, 0, [SegmentSize { docs: 100, live: 100 }]).is_empty()
     let sizes: [SegmentSize; 4] = [
         SegmentSize { docs: 100_000, live: 100_000 }
         SegmentSize { docs: 150, live: 150 }
         SegmentSize { docs: 400, live: 400 }
         SegmentSize { docs: 90_000, live: 60_000 }
     ]
-    assert choose_merge(100, sizes) == [0, 1, 2, 3]
-    assert choose_merge(10, sizes) == [0, 3]
-    assert choose_merge(10, sizes[0..3]).is_empty()
+    assert choose_merge(100, 0, sizes) == [0, 1, 2, 3]
+    assert choose_merge(10, 0, sizes) == [0, 3]
+    assert choose_merge(10, 0, sizes[0..3]).is_empty()
+}
+
+test "merging stops where a column of text would pass 4 GB" {
+    let gb: u64 = 1 << 30
+    let sizes: [SegmentSize; 3] = [
+        SegmentSize { docs: 100, live: 100, text: 3 * gb }
+        SegmentSize { docs: 90, live: 90, text: gb / 2 }
+        SegmentSize { docs: 100, live: 10, text: 4 * gb }
+    ]
+    assert choose_merge(100, gb, sizes) == [1]
+    assert choose_merge(100, gb / 4, sizes) == [0, 1]
+    assert choose_merge(100, 4 * gb - 1, sizes).is_empty()
+    // One that is worn is still rewritten by itself.
+    assert choose_merge(0, 0, sizes) == [2]
+}
+
+test "a text is refused for its own length, not its column's" {
+    let rows = sample(0, 3)
+    check_texts(rows, 25)?
+    rows.columns[2] = strings(["four", "seven77", "six666"])
+    rows.columns[1] = strings(["", "", ""])
+    check_texts(rows, 7)?
+    assert (try check_texts(rows, 6)) is .Err(.Invalid { what: "'text' has over 1 GB of text in row 1" })
+}
+
+/// A row of the sample table with nothing but a vector.
+priv fn one_vector(values: [f32]) -> artery.core.Batch {
+    artery.core.Batch {
+        schema: artery.core.Schema { fields: [field("vector", .Vector { dim: 4, encoding: .F32 })] }
+        rows: 1
+        columns: [artery.core.Column { data: .Vector { dim: 4, values: values.to_vec() } }]
+    }
+}
+
+test "values no index can hold are refused before they are logged" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("artery")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let db = connect(dir.join("db"))?
+        let t = db.create_table("t", sample(0, 3))?
+        defer t.close()?
+        for bad in [0.0f32 / 0.0, 1.0f32 / 0.0] {
+            assert (try t.add(one_vector([1.0, bad, 0.0, 0.0]))) is .Err(.Invalid { .. })
+            match move (try db.create_table("u", one_vector([1.0, bad, 0.0, 0.0]))) {
+                .Ok(made) => {
+                    made.close()?
+                    assert false
+                }
+                .Err(e) => assert e is .Invalid { .. }
+            }
+        }
+        assert t.count_rows(.None)? == 3 && db.table_names()? == ["t"]
+        // What counts is how the column is stored now, not when the table was made.
+        t.add(one_vector([70_000.0, 0.0, 0.0, 0.0]))?
+        assert t.delete("id IS NULL")? == 1
+        t.create_index(.None, .None, .Some(.F16))?
+        assert (try t.add(one_vector([70_000.0, 0.0, 0.0, 0.0]))) is .Err(.Invalid { .. })
+        t.add(one_vector([65_504.0, 0.0, 0.0, 0.0]))?
+        t.optimize()?
+        assert t.count_rows(.None)? == 4
+    }
 }
 
 test "a batch is rearranged to the table's columns" {
