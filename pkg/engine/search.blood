@@ -196,12 +196,12 @@ priv fn search_vectors(
     let segments = t.store.segments()
     let n = segments.len()
     for i in 0..n {
-        let vectors = open_vectors(segments[i], f)?
+        let vectors = column_vectors(t, i, f)?
         let scorer = vectors.query(query, by)?
         let graph: Option<artery.graph.Graph> = .None
         let codes: Option<artery.vector.CodeScorer> = .None
         let place: Option<artery.vector.Codes> = .None
-        if by == vectors.header.metric && segments[i].head.find(.Graph, f) is .Some(_) {
+        if by == vectors.header.metric && !skips_graph(t.upgrades[i], f) && segments[i].head.find(.Graph, f) is .Some(_) {
             graph = .Some(artery.graph.Graph.open(segments[i].head.bytes(segments[i].bytes(), .Graph, f)?, segments[i].head.docs)?)
             if segments[i].head.find(.VectorCodes, f) is .Some(_) {
                 let stored = artery.vector.Codes.open(segments[i].head.bytes(segments[i].bytes(), .VectorCodes, f)?, dim, segments[i].head.docs)?
@@ -412,7 +412,7 @@ priv fn gather(t: Table, picked: [u64], hits: [(artery.core.RowId, f32)], score:
             for c in 0..picked.len() {
                 push_column(mut rows, c, .Stored { columns }, picked[c].to_u32(), docs)?
                 if t.schema.fields[picked[c]].kind is .Vector { .. } {
-                    let vectors = open_vectors(segments[i], picked[c].to_u32())?
+                    let vectors = column_vectors(t, i, picked[c].to_u32())?
                     for doc in docs { vectors.decode(doc, mut rows.columns[c].values) }
                 }
             }
