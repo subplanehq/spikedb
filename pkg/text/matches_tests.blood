@@ -1,0 +1,220 @@
+/// Phrases, all of several words, and words that are nearly another, each compared with going through the text.
+namespace artery.text.nearly
+
+priv fn column(rows: [str]) -> artery.core.Batch {
+    let ends: Vec<u32> = []
+    let bytes: Vec<u8> = []
+    for row in rows {
+        bytes.push_str(row)
+        ends.push(bytes.len().to_u32())
+    }
+    artery.core.Batch {
+        schema: artery.core.Schema { fields: [artery.core.Field { name: "text", kind: .Str }] }
+        rows: rows.len().to_u32()
+        columns: [artery.core.Column { data: .Str { ends, bytes } }]
+    }
+}
+
+priv fn with_places() -> artery.core.TextRules { artery.core.TextRules { positions: true, ..artery.core.TextRules.plain() } }
+
+/// `n` rows of up to `longest` words, low numbers much the most common.
+priv fn sample(mut rng: std.Tape, n: u64, vocab: u64, longest: u64) -> Vec<str> {
+    let rows: Vec<str> = []
+    for _ in 0..n {
+        let row = ""
+        for _ in 0..rng.pick(longest + 1) {
+            let top = rng.pick(vocab) + 1
+            row.push("w${rng.pick(rng.pick(top) + 1)} ")
+        }
+        rows.push(row)
+    }
+    rows
+}
+
+/// Whether `words` has a term of each place of `w`, for a phrase from where the one before was on.
+priv fn is_match(words: [str], w: artery.text.Wanted) -> bool {
+    let groups: Vec<(u32, Vec<u64>)> = []
+    for i in 0..w.terms.len() {
+        let here = [at for at in 0..words.len() if words[at] == w.terms[i]]
+        if i > 0 && w.places[i] == w.places[i - 1] {
+            let last = groups.len() - 1
+            groups[last].1.append_copy(here)
+        } else { groups.push((w.places[i], here)) }
+    }
+    let .Phrase { slop } = w.how else {
+        return if w.how is .Any { groups.any({ g => !g.1.is_empty() }) } else { groups.all({ g => !g.1.is_empty() }) }
+    }
+    let ends = groups[0].1.clone()
+    for i in 1..groups.len() {
+        let step = (groups[i].0 - groups[i - 1].0).to_u64()
+        ends = [at for at in groups[i].1 if ends.any({ e => e + step <= at && at <= e + step + slop.to_u64() })]
+    }
+    !ends.is_empty()
+}
+
+test "phrases and all of some words are found where they are" (seed: u64) {
+    let rng = std.tape.fresh(seed)
+    let n = [3u64, 127, 128, 300, 6000, 9000][seed % 6]
+    // Long rows of few words have counts over what a dense list has codes for.
+    let (vocab, longest) = if seed % 2 == 0 { (12u64, 60u64) } else { (300u64, 12u64) }
+    let rows = sample(mut rng, n, vocab, longest)
+    let e = artery.text.build(column(rows), 0, with_places(), [])?
+    let index = artery.text.Index.open(e.terms, e.postings, e.norms, n.to_u32())?
+    let plain = artery.text.build(column(rows), 0, artery.core.TextRules.plain(), [])?
+    let without = artery.text.Index.open(plain.terms, plain.postings, plain.norms, n.to_u32())?
+    let split = [artery.text.tokenize(row, artery.core.TextRules.plain(), [])? for row in rows]
+    let all = artery.core.AllDocs { n: n.to_u32() }
+    for _ in 0..12u64 {
+        let w = artery.text.Wanted { terms: [], places: [], how: [artery.text.How.Any, .All, .Phrase { slop: 0 }, .Phrase { slop: 0 }, .Phrase { slop: 2 }][rng.pick(5)] }
+        let place: u32 = 0
+        for i in 0..rng.pick(4) + 1 {
+            if i > 0 { place += [0u32, 1, 1, 1, 2][rng.pick(5)] }
+            let term = "w${rng.pick(rng.pick(vocab + 2) + 1)}"
+            // The same word twice at one place is one word.
+            let twice = false
+            for j in 0..w.terms.len() { twice = twice || (w.places[j] == place && w.terms[j] == term) }
+            if twice { continue }
+            w.terms.push(term)
+            w.places.push(place)
+        }
+        let stats = artery.text.Stats { found: Vec.filled(w.terms.len(), 0) }
+        index.add_stats(w.terms, mut stats)?
+        let docs = artery.core.DocBits.none(n.to_u32())
+        let keep = [1u64, 1, 10, 500][rng.pick(4)]
+        for doc in 0..n { if rng.pick(keep) == 0 { docs.insert(doc.to_u32()) } }
+        let sorted = w.terms.clone()
+        sorted.sort()
+        // The index with places answers other searches as one without.
+        let sorted_stats = artery.text.Stats { found: Vec.filled(sorted.len(), 0) }
+        without.add_stats(sorted, mut sorted_stats)?
+        let any = without.search(sorted, sorted_stats, artery.text.Bm25 {}, docs, n.to_u32())?
+        assert index.search(sorted, sorted_stats, artery.text.Bm25 {}, docs, n.to_u32())? == any
+        let want = [m for m in any if is_match(split[m.doc.to_u64()], w)]
+        let best = index.matches(w, stats, artery.text.Bm25 {}, docs, .Some(n.to_u32()))?
+        assert same(best, want)
+        let few = index.matches(w, stats, artery.text.Bm25 {}, docs, .Some(5))?
+        assert few == best[0..std.num.min(best.len(), 5)]
+        let every = index.matches(w, stats, artery.text.Bm25 {}, docs, .None)?
+        for i in 1..every.len() { assert every[i - 1].doc < every[i].doc }
+        every.sort()
+        assert every == best
+        if !(w.how is .Phrase { .. }) { assert same(without.matches(w, stats, artery.text.Bm25 {}, all, .Some(n.to_u32()))?, index.matches(w, stats, artery.text.Bm25 {}, all, .Some(n.to_u32()))?) }
+    }
+}
+
+/// The same documents with the same scores, up to what rounding does to a word that is there twice.
+priv fn same(a: [artery.core.Match], b: [artery.core.Match]) -> bool {
+    if a.len() != b.len() { return false }
+    let x = a.to_vec()
+    let y = b.to_vec()
+    x.sort_by({ p, q => p.doc.cmp(q.doc) })
+    y.sort_by({ p, q => p.doc.cmp(q.doc) })
+    for i in 0..x.len() { if x[i].doc != y[i].doc || (x[i].score - y[i].score).abs() > 0.000_01 * y[i].score + 0.000_001 { return false } }
+    true
+}
+
+test "words left out keep their places" {
+    let rules = artery.core.TextRules { positions: true, max_len: 10 }
+    let rows = ["quick brown fox", "quick the brown fox", "brown quick", "quick abcdefghijklmnop brown", "the quick brown the fox"]
+    let e = artery.text.build(column(rows), 0, rules, [])?
+    let index = artery.text.Index.open(e.terms, e.postings, e.norms, 5)?
+    let asks: [(str, [u32], u32)] = [
+        ("quick brown", [0, 4], 0), ("quick the brown", [1, 3], 0), ("quick brown", [0, 1, 3, 4], 1), ("the brown", [0, 1, 2, 3, 4], 0),
+        ("brown a fox", [4], 0), ("brown quick", [2], 7), ("quick 0123456789abc brown", [1, 3], 0),
+    ]
+    for ask in asks {
+        let places: Vec<u32> = []
+        let terms = artery.text.tokenize_at(ask.0, rules, [], mut places)?
+        let stats = artery.text.Stats { found: Vec.filled(terms.len(), 0) }
+        index.add_stats(terms, mut stats)?
+        let found = index.matches(artery.text.Wanted { terms, places, how: .Phrase { slop: ask.2 } }, stats, artery.text.Bm25 {}, artery.core.AllDocs { n: 5 }, .None)?
+        assert [m.doc for m in found] == ask.1
+    }
+}
+
+test "a name and its first part are at one place" {
+    let rules = artery.core.TextRules { words: .Code { rules: artery.core.CodeRules { split: true } }, stem: false, drop_stop_words: false, max_len: 12 }
+    let places: Vec<u32> = []
+    // As LanceDB numbers them. The second name is too long to be kept whole.
+    assert artery.text.tokenize_at("getUserName2 now x_y", rules, [], mut places)? == ["get", "user", "name", "2", "now", "x_y", "x", "y"]
+    assert places == [0u32, 1, 2, 3, 4, 5, 5, 6]
+    places.clear()
+    assert artery.text.tokenize_at("fooBar baz", rules, [], mut places)? == ["foobar", "foo", "bar", "baz"]
+    assert places == [0u32, 0, 1, 2]
+}
+
+priv fn distance(a: [u32], b: [u32]) -> u64 {
+    let row = [j for j in 0..b.len() + 1]
+    for i in 0..a.len() {
+        let before = row[0]
+        row[0] = i + 1
+        for j in 0..b.len() {
+            let cost = std.num.min(before + if a[i] == b[j] { 0 } else { 1 }, std.num.min(row[j], row[j + 1]) + 1)
+            before = row[j + 1]
+            row[j + 1] = cost
+        }
+    }
+    row[b.len()]
+}
+
+priv fn chars(text: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for c in text.chars() {
+        let x: u32 = c
+        out.push(x)
+    }
+    out
+}
+
+test "the words near another are those a few edits away" (seed: u64) {
+    let rng = std.tape.fresh(seed)
+    let letters = ["a", "b", "c", "é", "東", "ab", "x"]
+    let words: Vec<str> = []
+    for _ in 0..[1u64, 60, 3000][seed % 3] {
+        let word = ""
+        for _ in 0..rng.pick(9) + 1 { word.push(letters[rng.pick(letters.len())]) }
+        words.push(word)
+    }
+    let e = artery.text.build(column(words), 0, artery.core.TextRules { words: .Whole, ..artery.core.TextRules.plain() }, [])?
+    let index = artery.text.Index.open(e.terms, e.postings, e.norms, words.len().to_u32())?
+    words.sort()
+    words.dedup()
+    for _ in 0..40u64 {
+        let ask = if rng.pick(3) == 0 { "" } else { words[rng.pick(words.len())].clone() }
+        if rng.pick(2) == 0 { ask.push(letters[rng.pick(letters.len())]) }
+        let edits = rng.pick(5).to_u32()
+        let prefix = [0u32, 0, 1, 3, 40][rng.pick(5)]
+        let limit = [1u64, 5, 50, 100_000][rng.pick(4)]
+        let wanted = chars(ask)
+        let same = std.num.min(prefix.to_u64(), wanted.len())
+        let want: Vec<str> = []
+        for word in words {
+            let have = chars(word)
+            if want.len() < limit && have.len() >= same && have[0..same] == wanted[0..same] && distance(wanted, have) <= edits.to_u64() { want.push(word.clone()) }
+        }
+        let got = index.near(ask, edits, prefix, limit)?
+        assert got == want
+    }
+    assert index.near(words[0], 4_000_000_000, 0, 1_000_000)?.len() == words.len()
+}
+
+test "damage to places and terms fails or answers, but never traps" (seed: u64) {
+    let rng = std.tape.fresh(seed)
+    let rows = sample(mut rng, 600, 30, 40)
+    let e = artery.text.build(column(rows), 0, with_places(), [])?
+    let docs = artery.core.AllDocs { n: 600 }
+    for round in 0..300u64 {
+        let t = e.terms.clone()
+        let p = e.postings.clone()
+        for _ in 0..rng.pick(4) + 1 {
+            let byte = rng.pick(256).to_u8()
+            if round % 3 == 0 { let at = rng.pick(t.len()); t.set(at, byte) } else { let at = rng.pick(p.len()); p.set(at, byte) }
+        }
+        if (try artery.text.Index.open(t, p, e.norms, 600)) is .Ok(index) {
+            let stats = artery.text.Stats { docs: 600, tokens: 12_000, found: Vec.filled(3, 600) }
+            let w = artery.text.Wanted { terms: ["w0", "w${rng.pick(30)}", "w${rng.pick(30)}"], places: [0, 0, 1], how: .Phrase { slop: 0 } }
+            assert (try index.matches(w, stats, artery.text.Bm25 {}, docs, .None)) is .Ok(_) | .Err(.Corrupt { .. }) | .Err(.Invalid { .. })
+            assert (try index.near("w12", 1, 0, 50)) is .Ok(_) | .Err(.Corrupt { .. })
+        }
+    }
+}

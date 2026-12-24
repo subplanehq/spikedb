@@ -593,9 +593,10 @@ pub fn Table.create_index(
 /// before there were any keeps lower-casing alone until this is called. Other rules mean reading the
 /// column again and writing every segment anew, but not building its graphs again.
 pub fn Table.create_text_index(mut t: Table, column: str, rules: artery.core.TextRules) needs { std.sys.Fs, std.tasks.Tasks } fails { artery.core.Error } {
-    let rules = artery.core.TextRules { picked: true, ..rules }
-    // It says nothing then, and a table in English can be read by earlier builds and in a browser.
-    if !rules.stem && !rules.drop_stop_words { rules.language = .English }
+    let rules = artery.core.TextRules { picked: true, ..rules.clone() }
+    // They say nothing then, and a table without them can be read by earlier builds and in a browser.
+    if !rules.drop_stop_words { rules.stop_words = .None }
+    if !rules.stem && (!rules.drop_stop_words || rules.stop_words is .Some(_)) { rules.language = .English }
     rules.validate()?
     artery.text.check_rules(rules)?
     rebuild(mut t, .Text { column: column.clone(), rules })?
@@ -645,8 +646,7 @@ priv fn rebuild_once(mut t: Table, why: Rebuild) -> bool needs { std.sys.Fs, std
         }
         .Text { column, rules } => {
             let field = text_fields(schema, .Some(column.clone()))?[0]
-            let old = schema.fields[field].text
-            schema.fields[field].text = rules
+            let old = std.mem.replace(mut schema.fields[field].text, rules.clone())
             let merge = small_segments(t)
             if t.logged.rows.len == 0 && merge.is_empty() && old == rules { return true }
             let same = artery.core.TextRules { picked: rules.picked, ..old }
@@ -744,7 +744,7 @@ priv fn plan_rewrite(t: Table, move groups: Vec<Vec<u64>>, schema: artery.core.S
 /// texts by the rules in `schema`.
 priv fn stored_schema(t: Table, schema: artery.core.Schema) -> artery.core.Schema {
     let out = t.store.schema().to_owned()
-    for f in 0..out.fields.len() { out.fields[f].text = schema.fields[f].text }
+    for f in 0..out.fields.len() { out.fields[f].text = schema.fields[f].text.clone() }
     out
 }
 

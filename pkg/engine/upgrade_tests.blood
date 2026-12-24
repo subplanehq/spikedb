@@ -60,7 +60,7 @@ test "every index can be rebuilt from the stored rows" {
         ruin_indexes(dir.join("sample.artery")?)?
         let t = db.open_table("sample")?
         defer t.close()?
-        assert (try t.search(artery.core.Query { text: .Some("common") })) is .Err(_)
+        assert (try t.search(artery.core.Query { text: .Some(artery.core.Words.any("common")) })) is .Err(_)
         t.create_index(.None, .None, .None, .None)?
         check_sample(mut t)?
         t.store.verify()?
@@ -83,9 +83,9 @@ test "a table without a vector column can have its indexes rebuilt too" {
         ruin_indexes(dir.join("words.artery")?)?
         let t = db.open_table("words")?
         defer t.close()?
-        assert (try t.search(artery.core.Query { text: .Some("common") })) is .Err(_)
+        assert (try t.search(artery.core.Query { text: .Some(artery.core.Words.any("common")) })) is .Err(_)
         t.create_index(.None, .None, .None, .None)?
-        assert t.search(artery.core.Query { text: .Some("common"), limit: 500 })?.rows == 200
+        assert t.search(artery.core.Query { text: .Some(artery.core.Words.any("common")), limit: 500 })?.rows == 200
         assert t.count_rows(.Some("tag = 't7'"))? == 3
         assert (try t.create_index(.None, .Some(.Dot), .None, .None)) is .Err(.Invalid { .. })
     }

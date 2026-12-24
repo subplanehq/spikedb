@@ -174,6 +174,71 @@ priv fn Json.flag(mut j: Json) -> bool fails { artery.core.Error } {
     fail j.expected("true or false")
 }
 
+/// Text searches in each other go no deeper than this.
+priv const MAX_WORDS_DEPTH: u32 = 32
+
+/// What to look for in text: a string, which is a phrase if it is in quotes, or an object.
+priv fn Json.words(mut j: Json, depth: u32) -> artery.core.Words fails { artery.core.Error } {
+    if j.peek() == '"' {
+        let text = j.text()?
+        if text.len() < 2 || text.byte(0) != '"' || text.byte(text.len() - 1) != '"' { return artery.core.Words.any(text) }
+        return .Phrase { text: text[1..text.len() - 1].clone(), column: .None, slop: 0 }
+    }
+    if depth == MAX_WORDS_DEPTH { fail .Invalid { what: "a text search nested more than $MAX_WORDS_DEPTH deep" } }
+    let (match_text, phrase, column): (Option<str>, Option<str>, Option<str>) = (.None, .None, .None)
+    let fuzzy = artery.core.Fuzzy {}
+    let (boost, all, slop, by) = (1.0f32, false, 0u32, 0.5f32)
+    let best: Option<Vec<artery.core.Words>> = .None
+    let (yes, less): (Option<artery.core.Words>, Option<artery.core.Words>) = (.None, .None)
+    let (must, should, never): (Vec<artery.core.Words>, Vec<artery.core.Words>, Vec<artery.core.Words>) = ([], [], [])
+    // Which kinds of search the keys belong to: a bit each for match, phrase, best_of, positive and must.
+    let kinds: u32 = 31
+    let first = true
+    while j.key(mut first)? is .Some(key) {
+        let of: u32 = 1
+        if key == "match" { j.text_to(mut match_text)?
+        } else if key == "boost" { boost = j.number()?.to_f32()
+        } else if key == "fuzziness" { fuzzy.edits = j.whole()?
+        } else if key == "prefix_length" { fuzzy.prefix = j.whole()?
+        } else if key == "max_expansions" { fuzzy.most = j.whole()?
+        } else if key == "operator" {
+            let name = j.text()?
+            all = name == "and"
+            if !all && name != "or" { fail .Invalid { what: "unknown operator '$name'; there are and and or" } }
+        } else if key == "column" {
+            j.text_to(mut column)?
+            of = 3
+        } else if key == "phrase" || key == "slop" {
+            if key == "phrase" { j.text_to(mut phrase)? } else { slop = j.whole()? }
+            of = 2
+        } else if key == "best_of" {
+            best = .Some(j.several_words(depth + 1)?)
+            of = 4
+        } else if key == "positive" || key == "negative" || key == "negative_boost" {
+            if key == "positive" { yes = .Some(j.words(depth + 1)?) } else if key == "negative" { less = .Some(j.words(depth + 1)?) } else { by = j.number()?.to_f32() }
+            of = 8
+        } else if key == "must" || key == "should" || key == "must_not" {
+            let some = j.several_words(depth + 1)?
+            if key == "must" { must = some } else if key == "should" { should = some } else { never = some }
+            of = 16
+        } else { fail unknown(j, key) }
+        kinds &= of
+    }
+    if kinds == 1 && match_text is .Some(text) { return .Match { text: text.clone(), column, boost, all, fuzzy } }
+    if kinds == 2 && phrase is .Some(text) { return .Phrase { text: text.clone(), column, slop } }
+    if kinds == 4 && best is .Some(of) { return .Best(of) }
+    if kinds == 8 && yes is .Some(yes) && less is .Some(less) { return .Less { yes, less, by } }
+    if kinds == 16 { return .Boolean { must, should, never } }
+    fail .Invalid { what: "a text search needs match, phrase, best_of, both positive and negative, or must, should and must_not, and only what goes with that" }
+}
+
+priv fn Json.several_words(mut j: Json, depth: u32) -> Vec<artery.core.Words> fails { artery.core.Error } {
+    let out: Vec<artery.core.Words> = []
+    let first = true
+    while j.more(mut first, '[', ']')? { out.push(j.words(depth)?) }
+    out
+}
+
 priv fn Json.numbers(mut j: Json) -> Vec<f32> fails { artery.core.Error } {
     let out: Vec<f32> = []
     let first = true
@@ -227,7 +292,7 @@ priv fn read_query(json: [u8], move vector: Option<Vec<f32>>) -> artery.core.Que
             if q.vector is .Some(_) { fail .Invalid { what: "the query has two vectors" } }
             q.vector = .Some(j.numbers()?)
         } else if key == "vector_column" { j.text_to(mut q.vector_column)?
-        } else if key == "text" { j.text_to(mut q.text)?
+        } else if key == "text" { q.text = .Some(j.words(0)?)
         } else if key == "text_column" { j.text_to(mut q.text_column)?
         } else if key == "filter" { j.text_to(mut q.filter)?
         } else if key == "limit" { q.limit = j.whole()?
@@ -343,8 +408,9 @@ priv fn read_index_options(json: [u8]) -> IndexOptions fails { artery.core.Error
 }
 
 /// The settings of [[read_text_rules]] that are on or off.
-priv const FLAGS: [str; 9] = [
+priv const FLAGS: [str; 10] = [
     "lower_case", "stem", "drop_stop_words", "fold_accents", "prefix_only", "split_names", "split_digits", "keep_whole", "operators",
+    "positions",
 ]
 
 /// How to index a string column. Whatever is left out is as in a new table.
@@ -353,6 +419,7 @@ priv fn read_text_rules(mut j: Json) -> artery.core.TextRules fails { artery.cor
     let words = "letters"
     let (min, max, prefix) = (3u32, 3u32, false)
     let code = artery.core.CodeRules {}
+    let stop_words: Option<Vec<str>> = .None
     // Whether there were settings that only go with some `words`.
     let (grams, names) = (false, false)
     let first = true
@@ -362,6 +429,7 @@ priv fn read_text_rules(mut j: Json) -> artery.core.TextRules fails { artery.cor
             let name = j.text()?
             r.language = artery.core.Language.named(name) ?? fail .Invalid { what: "no stems or stop words for the language '$name'" }
         } else if key == "max_len" { r.max_len = j.whole()?
+        } else if key == "stop_words" { stop_words = .Some(j.texts()?)
         } else if key == "min_gram" || key == "max_gram" {
             let n = j.whole()?
             // No longer run is a word the index can hold.
@@ -381,10 +449,11 @@ priv fn read_text_rules(mut j: Json) -> artery.core.TextRules fails { artery.cor
                 5 => { code.split = on }
                 6 => { code.split_digits = on }
                 7 => { code.keep_whole = on }
-                _ => { code.operators = on }
+                8 => { code.operators = on }
+                _ => { r.positions = on }
             }
             grams = grams || which == 4
-            names = names || which > 4
+            names = names || (which > 4 && which < 9)
         }
     }
     if grams && words != "grams" { fail .Invalid { what: "min_gram, max_gram and prefix_only go with the words 'grams'" } }
@@ -393,6 +462,7 @@ priv fn read_text_rules(mut j: Json) -> artery.core.TextRules fails { artery.cor
         } else if words == "grams" { .Grams { min, max, prefix } } else if words == "code" { .Code { rules: code }
         } else if words == "icu" { .Icu { split: false } } else if words == "icu_split" { .Icu { split: true }
         } else { fail .Invalid { what: "unknown words '$words'; there are letters, spaces, whole, grams, code, icu and icu_split" } }
+    if r.drop_stop_words && stop_words is .Some(own) { r = r.with_stop_words(own) }
     r.validate()?
     r
 }

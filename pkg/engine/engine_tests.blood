@@ -71,11 +71,11 @@ priv fn check_answers(mut t: Table, rows: u32) needs { std.sys.Fs, std.tasks.Tas
     let filtered = t.search(artery.core.Query { vector: .Some(circle(50.2)), limit: 2, filter: .Some("tag = 'red'") })?
     assert ids(filtered) == [51, 48]
 
-    let text = t.search(artery.core.Query { text: .Some("number77"), text_column: .Some("text"), limit: 5 })?
+    let text = t.search(artery.core.Query { text: .Some(artery.core.Words.any("number77")), text_column: .Some("text"), limit: 5 })?
     assert ids(text) == [77]
     assert text.schema.index_of("_score") is .Some(_)
 
-    let both = t.search(artery.core.Query { vector: .Some(circle(20.0)), text: .Some("number20"), limit: 1 })?
+    let both = t.search(artery.core.Query { vector: .Some(circle(20.0)), text: .Some(artery.core.Words.any("number20")), limit: 1 })?
     assert ids(both) == [20]
     assert both.schema.index_of("_relevance_score") is .Some(_)
 
@@ -468,7 +468,7 @@ test "the first searches of a reopened table answer like the later ones" {
                 for i in 0..COLD_SEARCHES {
                     let at = i * 90
                     let query = artery.core.Query { vector: .Some([(at.to_f32() * 0.002 * (d % 16 + 1).to_f32()).cos() for d in 0..dim]), limit: 5 }
-                    if i % 4 == 1 { query.text = .Some("number$at") }
+                    if i % 4 == 1 { query.text = .Some(artery.core.Words.any("number$at")) }
                     if i % 4 == 2 { query.filter = .Some("tag = 'red'") }
                     let got = t.search(query)?
                     assert got.rows == 5 && ids(got)[0] == at.to_i64()
