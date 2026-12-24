@@ -164,11 +164,13 @@ test "text index options are read, and refused where they mean nothing" {
     assert french.text == .Some(artery.core.TextRules { language: .French, words: .Code { rules: artery.core.CodeRules { split: true } } })
     let grams = read_index_options(b"{\"column\": \"t\", \"text\": {\"max_gram\": 999, \"words\": \"grams\"}}")?
     assert grams.text == .Some(artery.core.TextRules { words: .Grams { min: 3, max: 255, prefix: false } })
+    let icu = read_index_options(b"{\"column\": \"t\", \"text\": {\"words\": \"icu_split\"}}")?
+    assert icu.text == .Some(artery.core.TextRules { words: .Icu { split: true } })
     let wrong = [
         "{\"column\": \"t\", \"text\": {\"language\": \"klingon\"}}", "{\"column\": \"t\", \"text\": {\"min_gram\": 2}}"
         "{\"column\": \"t\", \"text\": {\"words\": \"grams\", \"operators\": true}}", "{\"column\": \"t\", \"text\": {\"words\": \"grams\", \"min_gram\": 4}}"
         "{\"text\": {}}", "{\"column\": \"t\", \"text\": {}, \"metric\": \"l2\"}", "{\"column\": \"t\", \"text\": {\"stem\": 1}}"
-        "{\"column\": \"t\", \"text\": {\"stem\": tru}}", "{\"column\": \"t\", \"text\": {\"words\": \"icu\"}}"
+        "{\"column\": \"t\", \"text\": {\"stem\": tru}}", "{\"column\": \"t\", \"text\": {\"words\": \"jieba\"}}"
         "{\"column\": \"t\", \"text\": {\"max_len\": 65536}}", "{\"column\": \"t\", \"text\": {\"picked\": true}}"
     ]
     for w in wrong { assert (try read_index_options(std.bytes.of_str(w))) is .Err(.Invalid { .. }) }
