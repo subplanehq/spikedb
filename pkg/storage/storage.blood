@@ -83,7 +83,7 @@ pub fn Mapped.read_values_ahead(m: Mapped, field: u32, docs: [u32]) needs { std.
         .Vector { .. } => ()
         .Bool => for doc in docs { m.read_ahead(p.data.0 + doc.to_u64(), 1) }
         .I64 | .F64 => for doc in docs { m.read_ahead(p.data.0 + doc.to_u64() * 8, 8) }
-        .Str => {
+        .Str | .Bytes => {
             for doc in docs {
                 let before = std.num.min(doc, 1)
                 m.read_ahead(p.data.0 + (doc - before).to_u64() * 4, 4 + before.to_u64() * 4)
@@ -167,7 +167,7 @@ pub fn Table.create(dir: str, schema: artery.core.Schema, options: Options) -> T
 /// fails `Poisoned`: then there may be either.
 pub fn Table.create_with(dir: str, schema: artery.core.Schema, first: Option<Op>, options: Options) -> Table needs { std.sys.Fs } fails { artery.core.Error } {
     if options.read_only { fail .Invalid { what: "a new table cannot be read-only" } }
-    check_schema(schema)?
+    schema.validate()?
     if exists(current_path(dir))? { fail .Exists { what: "table $dir" } }
     make_dirs(dir)?
     let lock = take_lock(dir, options.can_share())?

@@ -83,7 +83,7 @@ priv fn push_column(mut r: Rows, to: u64, from: AnyColumns, field: u32, docs: [u
         .Bool => for doc in docs { r.columns[to].bools.push(from.bool_at(field, doc)) }
         .I64 => for doc in docs { r.columns[to].ints.push(from.int_at(field, doc)) }
         .F64 => for doc in docs { r.columns[to].floats.push(from.float_at(field, doc)) }
-        .Str => for doc in docs {
+        .Str | .Bytes => for doc in docs {
             if !from.is_null(field, doc) { r.columns[to].bytes.push_bytes(from.bytes_at(field, doc)) }
             if r.columns[to].bytes.len() >= std.u32.MAX.to_u64() {
                 fail .Invalid { what: "'${r.schema.fields[to].name}' has over 4 GB of text, the most one segment or result can hold" }
@@ -104,7 +104,7 @@ priv fn into_batch(move r: Rows) -> artery.core.Batch {
             .Bool => .Bool(move bools)
             .I64 => .I64(move ints)
             .F64 => .F64(move floats)
-            .Str => .Str { ends: move ends, bytes: move bytes }
+            .Str | .Bytes => .Str { ends: move ends, bytes: move bytes }
             .Vector { dim, .. } => .Vector { dim, values: move values }
         }
         let valid: Option<artery.core.DocBits> = .None
@@ -148,8 +148,8 @@ impl artery.core.Columns for Rows {
 }
 
 /// Rearranges a batch into exactly `schema`: columns are matched by name, a missing nullable column
-/// is filled with nulls, and whole numbers are accepted where the table holds fractions. Storage
-/// checks the result against the schema, so nulls where none may be are found there.
+/// is filled with nulls, and numbers are accepted where the table holds another type of them that has
+/// room. Storage checks the result against the schema, so nulls where none may be are found there.
 priv fn conform(move rows: artery.core.Batch, schema: artery.core.Schema) -> artery.core.Batch fails { artery.core.Error } {
     rows.validate()?
     let artery.core.Batch { schema: from, rows: n, columns } = move rows
@@ -165,8 +165,23 @@ priv fn conform(move rows: artery.core.Batch, schema: artery.core.Schema) -> art
             .None => .None
         }
         match move found {
-            .Some(c) => out.push(widen(move c, field.kind))
+            .Some(c) => {
+                let given = from.fields[(from.index_of(field.name) ?? 0).to_u64()]
+                if given.meaning is .Some(.Null) && !(field.meaning is .Some(.Null)) {
+                    if !field.nullable && n > 0 { fail .Invalid { what: "no value for column '${field.name}'" } }
+                    out.push(null_column(field.kind, n))
+                } else {
+                    check_type(given, field)?
+                    out.push(fit(move c, field)?)
+                }
+            }
             .None => {
+                // The values of a struct cannot come without it: whether it is there would be unknown.
+                if field.meaning is .Some(.Struct { .. }) {
+                    for other in from.fields {
+                        if other.name.starts_with("${field.name}.") { fail .Invalid { what: "'${other.name}' without the struct '${field.name}'" } }
+                    }
+                }
                 if !field.nullable { fail .Invalid { what: "no value for column '${field.name}'" } }
                 out.push(null_column(field.kind, n))
             }
@@ -175,11 +190,86 @@ priv fn conform(move rows: artery.core.Batch, schema: artery.core.Schema) -> art
     artery.core.Batch { schema: schema.clone(), rows: n, columns: out }
 }
 
-priv fn widen(move c: artery.core.Column, kind: artery.core.ColumnType) -> artery.core.Column {
+/// Whether values of `from` can go into `to`, but for numbers that turn out not to fit.
+priv fn check_type(from: artery.core.Field, to: artery.core.Field) fails { artery.core.Error } {
+    let number = is_number(from) && is_number(to)
+    let whole = number && from.kind is .F64 && to.kind is .I64
+    let same = match to.meaning {
+        .Some(.List { size, items }) => match from.meaning {
+            .Some(.List { size: other, items: given }) => size == other && same_types(items, given)
+            _ => false
+        }
+        .Some(.Struct { .. }) => from.meaning is .Some(.Struct { .. })
+        _ => from.meaning == to.meaning
+    }
+    let text = from.kind is .Str && to.kind is .Bytes && to.meaning is .None
+    if whole || !(number || text || (same && same_kind(from.kind, to.kind))) { fail .Invalid { what: "'${to.name}' is ${describe(to)}, not ${describe(from)}" } }
+}
+
+priv fn is_number(f: artery.core.Field) -> bool {
+    f.kind is .I64 | .F64 && f.meaning is .None | .Some(.Int { .. } | .Float { .. })
+}
+
+priv fn same_kind(a: artery.core.ColumnType, b: artery.core.ColumnType) -> bool {
+    match a { .Vector { .. } => b is .Vector { .. }, _ => a == b }
+}
+
+/// Whether lists of one can be lists of the other. What an item is called does not matter, but the names in
+/// a struct do.
+priv fn same_types(a: [artery.core.Field], b: [artery.core.Field]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i].kind != b[i].kind { return false }
+        if i > 0 && a[i].name[a[0].name.len()..] != b[i].name[b[0].name.len()..] { return false }
+        let same = match a[i].meaning {
+            .Some(.List { size, items }) => match b[i].meaning {
+                .Some(.List { size: other, items: given }) => size == other && same_types(items, given)
+                _ => false
+            }
+            _ => a[i].meaning == b[i].meaning
+        }
+        if !same { return false }
+    }
+    true
+}
+
+/// A column's type, for error messages.
+priv fn describe(f: artery.core.Field) -> str {
+    match f.meaning {
+        .Some(.Int { bits, signed }) => if signed { "int$bits" } else { "uint$bits" }
+        .Some(.Float { bits }) => "float$bits"
+        .Some(.Date { bits }) => "date$bits"
+        .Some(.Time { unit }) => "time[${unit_name(unit)}]"
+        .Some(.Timestamp { unit, zone }) => if zone.is_empty() { "timestamp[${unit_name(unit)}]" } else { "timestamp[${unit_name(unit)}, $zone]" }
+        .Some(.Duration { unit }) => "duration[${unit_name(unit)}]"
+        .Some(.Decimal { precision, scale, .. }) => "decimal($precision, $scale)"
+        .Some(.Fixed { size }) => "binary of length $size"
+        .Some(.Struct { .. }) => "a struct"
+        .Some(.List { size, items }) => {
+            let length = if size == 0 { "" } else { " of length $size" }
+            "lists$length of ${describe(items[0])}"
+        }
+        .Some(.Null) => "null"
+        .None => match f.kind { .Bool => "bool", .I64 => "int64", .F64 => "float64", .Str => "string", .Bytes => "binary", .Vector { .. } => "a vector" }
+    }
+}
+
+priv fn unit_name(u: artery.core.TimeUnit) -> str { match u { .Second => "s", .Milli => "ms", .Micro => "us", .Nano => "ns" } }
+
+/// Turns numbers into those of the table's column.
+priv fn fit(move c: artery.core.Column, field: artery.core.Field) -> artery.core.Column fails { artery.core.Error } {
     let artery.core.Column { data, valid } = move c
-    if kind is .F64 && data is .I64(ints) {
-        let floats = [x.to_f64() for x in ints]
-        return artery.core.Column { data: .F64(move floats), valid: move valid }
+    if field.kind is .F64 && data is .I64(ints) { data = .F64([x.to_f64() for x in ints]) }
+    if field.meaning is .Some(.Float { bits }) && data is .F64(v) {
+        data = .F64([if bits == 32 { x.to_f32().to_f64() } else { artery.kernel.widen_f16(artery.kernel.narrow_f16(x.to_f32())).to_f64() } for x in v])
+    }
+    if field.meaning is .Some(.Int { bits, signed }) && data is .I64(v) {
+        let least = if signed { -(1i64 << (bits - 1).to_i64()) } else { 0i64 }
+        let most = if signed { (1i64 << (bits - 1).to_i64()) - 1 } else { (1i64 << bits.to_i64()) - 1 }
+        for row in 0..v.len() {
+            let there = match valid { .Some(bits) => bits.contains(row.to_u32()), .None => true }
+            if there && (v[row] < least || v[row] > most) { fail .Invalid { what: "${v[row]} does not fit in '${field.name}', which is ${describe(field)}" } }
+        }
     }
     artery.core.Column { data: move data, valid: move valid }
 }
@@ -190,7 +280,7 @@ priv fn null_column(kind: artery.core.ColumnType, rows: u32) -> artery.core.Colu
         .Bool => .Bool(Vec.filled(n, false))
         .I64 => .I64(Vec.filled(n, 0))
         .F64 => .F64(Vec.filled(n, 0.0))
-        .Str => .Str { ends: Vec.filled(n, 0), bytes: [] }
+        .Str | .Bytes => .Str { ends: Vec.filled(n, 0), bytes: [] }
         .Vector { dim, .. } => .Vector { dim, values: Vec.filled(n * dim.to_u64(), 0.0) }
     }
     artery.core.Column { data: move data, valid: .Some(artery.core.DocBits.none(rows)) }

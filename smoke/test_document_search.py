@@ -166,7 +166,6 @@ def test_only_documents_changed_since_a_date(db, embed):
     assert [row["id"] for row in recent] == [7, 8]
 
 
-@pytest.mark.gap("a nested column cannot be stored")
 def test_metadata_kept_as_a_nested_object(db, embed):
     table = db.create_table("docs", data=[{"id": 1, "metadata": {"page": 3, "file": "a.pdf"}, "vector": embed("a")}])
     assert [row["metadata"]["file"] for row in table.search().where("metadata.page = 3").to_list()] == ["a.pdf"]

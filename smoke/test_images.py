@@ -99,7 +99,6 @@ def test_a_picture_and_its_caption_each_have_a_vector(db):
     assert (by_picture[0]["id"], by_caption[0]["id"]) == (5, 0)
 
 
-@pytest.mark.gap("bytes cannot be stored")
 def test_thumbnails_kept_beside_the_vectors(db):
     table = db.create_table("images", data=[{"id": 1, "thumbnail": b"\x89PNG\x00", "vector": [1.0, 2.0]}])
     assert table.search([1.0, 2.0]).to_list()[0]["thumbnail"] == b"\x89PNG\x00"
