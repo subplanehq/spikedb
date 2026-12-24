@@ -91,7 +91,6 @@ def test_tickets_opened_this_week(db):
     assert table.count_rows("opened >= timestamp '2026-03-25 00:00:00'") == 6
 
 
-@pytest.mark.gap("select has no expressions")
 def test_only_the_columns_a_page_needs(table):
     [row] = table.search().where("id = 10").select({"ticket": "id", "days": "hours / 24"}).to_list()
     assert row["ticket"] == 10 and row["days"] == pytest.approx(1 / 24)

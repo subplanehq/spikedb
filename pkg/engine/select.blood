@@ -1,0 +1,90 @@
+/// The columns of a result: those read from the table and those worked out from them.
+namespace artery.engine
+
+/// What [[gather]] has to do for a query.
+priv struct Plan {
+    /// Positions in the table of the columns to read.
+    read: Vec<u64>
+    /// How many of them, from the first, the result shows. The rest are only there for `computed`.
+    shown: u64
+    /// `_distance`, `_score` or `_relevance_score`, if the query ranks.
+    score: Option<str>
+    /// Expressions with their names, whose columns are positions in what is read, followed by the row ids
+    /// and the score.
+    computed: Vec<(str, artery.filter.Value)>
+}
+
+/// Fails if the query names a column that is not there or has an expression that cannot be worked out.
+priv fn plan(schema: artery.core.Schema, query: artery.core.Query) -> Plan fails { artery.core.Error } {
+    let score: Option<str> = match (query.vector, query.text) {
+        (.Some(_), .Some(_)) => .Some(RELEVANCE)
+        (.Some(_), .None) => .Some(DISTANCE)
+        (.None, .Some(_)) => .Some(SCORE)
+        (.None, .None) => .None
+    }
+    let read = pick_columns(schema, query.select)?
+    let shown = read.len()
+    let computed: Vec<(str, artery.filter.Value)> = []
+    if query.compute.is_empty() { return Plan { read, shown, score, computed } }
+    // Expressions may use what the search adds, as in `1 - _distance`.
+    let stored = schema.fields.len()
+    let all = artery.core.Schema { fields: [f.clone() for f in schema.fields] }
+    all.fields.push(artery.core.Field { name: ROW_ID, kind: .I64 })
+    if score is .Some(name) { all.fields.push(artery.core.Field { name: name.clone(), kind: .F64 }) }
+    let used: Vec<u32> = []
+    for c in query.compute {
+        let name = c.0.clone()
+        let taken = name.is_empty() || is_reserved(name)
+        for have in computed { taken = taken || have.0 == name }
+        for i in 0..shown { taken = taken || schema.fields[read[i]].name == name }
+        if taken { fail .Invalid { what: "the result cannot have a computed column '$name': the name is empty, reserved or used twice" } }
+        let value = match (try expression(c.1, all)) {
+            .Ok(v) => v
+            .Err(.Parse { what, at }) => fail .Parse { what: "in '$name': $what", at }
+            .Err(e) => fail e
+        }
+        value.add_columns(mut used)
+        computed.push((name, value))
+    }
+    for f in used { if f.to_u64() < stored && !read.contains(f.to_u64()) { read.push(f.to_u64()) } }
+    let places: Vec<u32> = []
+    for f in 0..all.fields.len() {
+        let place = if f < stored { read.find_index({ x => x == f }) ?? 0 } else { read.len() + f - stored }
+        places.push(place.to_u32())
+    }
+    Plan { read, shown, score, computed: [(c.0.clone(), c.1.renumbered(places)) for c in computed] }
+}
+
+/// `text` as an expression, unless it is exactly the name of a column.
+priv fn expression(text: str, schema: artery.core.Schema) -> artery.filter.Value fails { artery.core.Error } {
+    if schema.index_of(text) is .Some(i) { artery.filter.Value.of_column(schema, i) } else { artery.filter.parse_value(text, schema)? }
+}
+
+/// `b`, which has the columns that `p` reads, with the computed columns in place of those only read for them.
+priv fn compute(p: Plan, move b: artery.core.Batch) -> artery.core.Batch fails { artery.core.Error } {
+    if p.computed.is_empty() { return b }
+    let made: Vec<artery.core.Column> = []
+    let docs: Vec<u32> = [doc for doc in 0..b.rows]
+    let fields = [b.schema.fields[i].clone() for i in 0..p.shown]
+    for c in p.computed {
+        let field = artery.core.Field { name: c.0.clone(), kind: c.1.kind() ?? .Bool, nullable: c.1.nullable() }
+        if c.1.column() is .Some(f) && b.columns[f.to_u64()].data is .Vector { dim, values } {
+            // No expression works on vectors, but one can be given another name.
+            field.kind = b.schema.fields[f.to_u64()].kind
+            made.push(artery.core.Column { data: .Vector { dim, values: values.clone() }, valid: b.columns[f.to_u64()].valid.clone() })
+        } else {
+            made.push(if SINGLE { c.1.eval(AnyColumns.Given { batch: b }, docs)? } else { c.1.eval(b, docs)? })
+        }
+        fields.push(field)
+    }
+    for i in p.read.len()..b.schema.fields.len() { fields.push(b.schema.fields[i].clone()) }
+    let columns: Vec<artery.core.Column> = []
+    let rows = b.rows
+    let i: u64 = 0
+    for c in move b.columns {
+        if i == p.read.len() { columns.append_move(std.mem.replace(mut made, [])) }
+        if i < p.shown || i >= p.read.len() { columns.push(move c) }
+        i += 1
+    }
+    artery.core.Batch { schema: artery.core.Schema { fields }, rows, columns }
+}

@@ -23,7 +23,7 @@ priv enum Node { Column(u32), Const(Option<Literal>), Call { f: Func, args: Vec<
 /// Values may nest this deep, so that running one cannot exhaust the stack.
 priv const MAX_NESTED: u32 = 200
 
-/// The type of the values, or `.None` for a bare `NULL`, which has none.
+/// The type of the values, or `.None` for a bare `NULL`, which has none, and for a vector column.
 pub fn Value.kind(v: Value) -> Option<artery.core.ColumnType> {
     match v.holds {
         .Bool => .Some(.Bool)
@@ -32,6 +32,35 @@ pub fn Value.kind(v: Value) -> Option<artery.core.ColumnType> {
         .Str => .Some(.Str)
         .Null | .Vector => .None
     }
+}
+
+/// The values of column `field` as they are. Those of a vector column cannot be worked out.
+pub fn Value.of_column(schema: artery.core.Schema, field: u32) -> Value {
+    let f = schema.fields[field.to_u64()]
+    let holds: Kind = match f.kind { .Bool => .Bool, .I64 => .I64, .F64 => .F64, .Str => .Str, .Vector { .. } => .Vector }
+    Value { node: .Column(field), holds, nullable: f.nullable, at: 0, depth: 0 }
+}
+
+/// Which column it is, if it is no more than that.
+pub fn Value.column(v: Value) -> Option<u32> { if v.node is .Column(f) { .Some(f) } else { .None } }
+
+/// Adds the columns it reads to `out`, each once.
+pub fn Value.add_columns(v: Value, mut out: Vec<u32>) {
+    match v.node {
+        .Column(f) => { if !out.contains(f) { out.push(f) } }
+        .Const(_) => {}
+        .Call { args, .. } => { for arg in args { arg.add_columns(mut out) } }
+    }
+}
+
+/// The same expression, reading column `to[f]` wherever this one reads `f`.
+pub fn Value.renumbered(v: Value, to: [u32]) -> Value {
+    let node: Node = match v.node {
+        .Column(f) => .Column(to[f.to_u64()])
+        .Const(c) => .Const(c.clone())
+        .Call { f, args } => .Call { f, args: [arg.renumbered(to) for arg in args] }
+    }
+    Value { node, holds: v.holds, nullable: v.nullable, at: v.at, depth: v.depth }
 }
 
 /// Whether any row can come out as null, as far as the schema tells.
@@ -208,7 +237,8 @@ priv fn is_const(v: Value) -> bool { v.node is .Const(_) }
 priv fn call(f: Func, move args: Vec<Value>, holds: Kind, at: u64) -> Value fails { artery.core.Error } {
     let depth: u32 = 0
     let nullable = false
-    let fixed = true
+    // The matches keep their call, so that `is_matches` can tell them from a condition.
+    let fixed = !(f is .Matches)
     for arg in args {
         depth = std.num.max(depth, arg.depth + 1)
         nullable = nullable || arg.nullable

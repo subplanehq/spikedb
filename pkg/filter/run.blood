@@ -316,6 +316,14 @@ priv fn order(kind: Kind, a: Block, i: u64, b: Block, j: u64) -> std.Ordering {
     }
 }
 
+/// As functions compare in LanceDB, unlike operators: -0 is less than 0.
+priv fn strict_order(kind: Kind, a: Block, i: u64, b: Block, j: u64) -> std.Ordering {
+    let by = order(kind, a, i, b, j)
+    if !(by is .Equal && kind is .F64) { return by }
+    let (x, y) = (a.float(i), b.float(j))
+    if x != 0.0 { .Equal } else { (y.to_bits() >> 63).cmp(x.to_bits() >> 63) }
+}
+
 priv fn failed(what: str) -> artery.core.Error { .Invalid { what: what.clone() } }
 
 /// Works out row `i` and adds it to `out`, except that a text is left for the caller to end. False, having
@@ -351,7 +359,7 @@ priv fn one_row(f: Func, of: Kind, holds: Kind, args: [Block], i: u64, mut out: 
                 }
                 let better = match best {
                     .None => true
-                    .Some(b) => match order(of, args[a], i, args[b], i) { .Less => f is .Least, .Equal => false, .Greater => f is .Greatest }
+                    .Some(b) => match strict_order(of, args[a], i, args[b], i) { .Less => f is .Least, .Equal => false, .Greater => f is .Greatest }
                 }
                 if better { best = .Some(a) }
             }
@@ -359,7 +367,7 @@ priv fn one_row(f: Func, of: Kind, holds: Kind, args: [Block], i: u64, mut out: 
             push_value(of, args[a], i, mut out)
         }
         .NullIf => {
-            if !args[0].has(i) || args[1].has(i) && order(of, args[0], i, args[1], i) is .Equal { return false }
+            if !args[0].has(i) || args[1].has(i) && strict_order(of, args[0], i, args[1], i) is .Equal { return false }
             push_value(of, args[0], i, mut out)
         }
         .Nvl2 => {

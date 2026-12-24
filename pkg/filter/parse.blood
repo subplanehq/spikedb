@@ -43,7 +43,7 @@ priv struct Parser { tokens: Vec<Spanned>, pos: u64, depth: u32, quotes: Quotes,
 /// may match the one that differs only in case.
 pub fn parse(text: str, schema: artery.core.Schema) -> Expr fails { artery.core.Error } {
     let v = parse_all(text, schema, .Name)?
-    if !(v.holds is .Bool | .Null) { fail bad("expected a condition, and this is ${describe(v)}; names that are not plain words go in backticks", v.at) }
+    if !(v.holds is .Bool | .Null) { fail bad("expected a condition, and this is ${describe(v)}; names that are not plain words go in backticks or double quotes", v.at) }
     to_expr(v)
 }
 
@@ -481,9 +481,9 @@ priv fn Parser.column(mut p: Parser, start: u64) -> Value fails { artery.core.Er
         let hint = if p.tokens[start].token is .Quoted(_) { "; text goes in single quotes" } else { "" }
         fail bad("no column named '$name'$hint", at)
     }
-    let field = p.schema.fields[i]
-    let holds: Kind = match field.kind { .Bool => .Bool, .I64 => .I64, .F64 => .F64, .Str => .Str, .Vector { .. } => .Vector }
-    Value { node: .Column(i.to_u32()), holds, nullable: field.nullable, at, depth: 0 }
+    let v = Value.of_column(p.schema, i.to_u32())
+    v.at = at
+    v
 }
 
 /// Whole numbers too big for an `i64` become an `f64`, which still compares correctly.

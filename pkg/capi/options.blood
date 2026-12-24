@@ -216,6 +216,13 @@ priv fn read_query(json: [u8], move vector: Option<Vec<f32>>) -> artery.core.Que
         } else if key == "metric" { q.metric = .Some(metric_named(j.text()?)?)
         } else if key == "fusion" { q.fusion = read_fusion(mut j)?
         } else if key == "select" { q.select = .Some(j.texts()?)
+        } else if key == "compute" {
+            let fresh = true
+            while j.more(mut fresh, '{', '}')? {
+                let name = j.text()?
+                if !j.eat(':') { fail j.expected("a colon") }
+                q.compute.push((name, j.text()?))
+            }
         } else { fail unknown(j, key) }
     }
     j.end()?
