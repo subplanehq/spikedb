@@ -26,8 +26,14 @@ priv fn plan(schema: artery.core.Schema, query: artery.core.Query) -> Plan fails
     }
     let read = pick_columns(schema, query.select)?
     let shown = read.len()
+    if query.compute.is_empty() { return Plan { read, shown, score, computed: [] } }
+    artery.core.need_extras()?
+    plan_computed(schema, query, move read, move score)?
+}
+
+@inline(never) priv fn plan_computed(schema: artery.core.Schema, query: artery.core.Query, move read: Vec<u64>, move score: Option<str>) -> Plan fails { artery.core.Error } {
+    let shown = read.len()
     let computed: Vec<Computed> = []
-    if query.compute.is_empty() { return Plan { read, shown, score, computed } }
     // Expressions may use what the search adds, as in `1 - _distance`.
     let stored = schema.fields.len()
     let all = artery.core.Schema { fields: [f.clone() for f in schema.fields] }
@@ -68,9 +74,12 @@ priv fn expression(text: str, schema: artery.core.Schema) -> artery.filter.Value
     if schema.index_of(text) is .Some(i) { artery.filter.Value.of_column(schema, i) } else { artery.filter.parse_value(text, schema)? }
 }
 
-/// `b`, which has the columns that `p` reads, with the computed columns in place of those only read for them.
 priv fn compute(p: Plan, move b: artery.core.Batch) -> artery.core.Batch fails { artery.core.Error } {
-    if p.computed.is_empty() { return b }
+    if p.computed.is_empty() { b } else { work_out(p, move b)? }
+}
+
+/// `b`, which has the columns that `p` reads, with the computed columns in place of those only read for them.
+@inline(never) priv fn work_out(p: Plan, move b: artery.core.Batch) -> artery.core.Batch fails { artery.core.Error } {
     let docs: Vec<u32> = [doc for doc in 0..b.rows]
     let made: Vec<artery.core.Column> = []
     for c in p.computed {

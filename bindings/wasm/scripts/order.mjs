@@ -42,10 +42,30 @@ function bodies(module) {
   });
 }
 
-/** How many functions `module` imports. All its imports are functions. */
+/** How many functions `module` imports. */
 function imported(module) {
   const section = [...sections(module)].find(({ kind }) => kind === 2);
-  return section ? number(module, section.start)[0] : 0;
+  if (!section) return 0;
+  let [count, at] = number(module, section.start);
+  const skip = () => ([, at] = number(module, at));
+  const limits = () => {
+    const most = module[at++] & 1;
+    skip();
+    if (most) skip();
+  };
+  let functions = 0;
+  for (; count > 0; count--) {
+    for (let names = 0; names < 2; names++) {
+      const [length, start] = number(module, at);
+      at = start + length;
+    }
+    const kind = module[at++];
+    if (kind === 0) functions++, skip();
+    else if (kind === 1) at++, limits();
+    else if (kind === 2) limits();
+    else at += 2; // A global: its type, and whether it changes.
+  }
+  return functions;
 }
 
 /** The places of `parts`, each after those it shares the most runs with. */

@@ -28,7 +28,7 @@ priv enum ArrayKind { Null, Bits, Fixed, Text, Struct, List }
 priv const MAX_VALUES: u64 = 0xffff_ffff
 
 /// Reads the buffers of an array whose node, and bitmap `valid`, have been read.
-priv fn read_array(meta: [u8], mut c: Cursor, body: [u8], layout: Layout, len: u64, bitmap: [u8]) -> Array fails { artery.core.Error } {
+@inline(never) priv fn read_array(meta: [u8], mut c: Cursor, body: [u8], layout: Layout, len: u64, bitmap: [u8]) -> Array fails { artery.core.Error } {
     let valid = bitmap.to_vec()
     match layout {
         .Null | .Vector { .. } => Array { len, kind: .Null }
@@ -94,7 +94,7 @@ priv fn read_offsets(meta: [u8], mut c: Cursor, body: [u8], width: u64, len: u64
 }
 
 /// Appends value `i`, which is not null, as `cells.blood` lays it out.
-priv fn put_cell(mut out: Vec<u8>, body: [u8], a: Array, i: u64) {
+@inline(never) priv fn put_cell(mut out: Vec<u8>, body: [u8], a: Array, i: u64) {
     match a.kind {
         .Null => ()
         .Bits => out.push(if bit_at(body[a.data.at..], i) { 1 } else { 0 })
@@ -166,7 +166,7 @@ priv fn new_builder(fields: [artery.core.Field], i: u64) -> Builder {
 }
 
 /// A column of lists as one array.
-priv fn build_lists(f: artery.core.Field, c: artery.core.Column) -> Builder fails { artery.core.Error } {
+@inline(never) priv fn build_lists(f: artery.core.Field, c: artery.core.Column) -> Builder fails { artery.core.Error } {
     let fields = [f.clone()]
     let out = new_builder(fields, 0)
     let .Str { ends, bytes } = c.data else { return out }
@@ -246,7 +246,7 @@ priv fn push_value(mut b: Builder, fields: [artery.core.Field], i: u64, mut r: a
 }
 
 /// Appends the node of each array, and returns how many buffers they have.
-priv fn count_arrays(b: Builder, fields: [artery.core.Field], i: u64, mut nodes: Vec<(u64, u64)>) -> u64 {
+@inline(never) priv fn count_arrays(b: Builder, fields: [artery.core.Field], i: u64, mut nodes: Vec<(u64, u64)>) -> u64 {
     nodes.push((b.len, b.nulls.len()))
     let n = buffer_count(fields[i])
     match fields[i].meaning {
@@ -274,7 +274,7 @@ priv fn buffer_count(f: artery.core.Field) -> u64 {
     }
 }
 
-priv fn put_arrays(mut out: std.bytes.Bytes, mut body: Body, b: Builder, fields: [artery.core.Field], i: u64) {
+@inline(never) priv fn put_arrays(mut out: std.bytes.Bytes, mut body: Body, b: Builder, fields: [artery.core.Field], i: u64) {
     if fields[i].meaning is .Some(.Null) { return }
     let from = out.len()
     if !b.nulls.is_empty() {

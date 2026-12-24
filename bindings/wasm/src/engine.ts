@@ -39,19 +39,29 @@ interface Exports {
   ): Num;
   artery_result_data(result: Handle, length: Num): Num;
   artery_result_free(result: Handle): Num;
+  /** Says whether the extras are there, and returns whether a call has missed them since the last time. */
+  artery_extras(there: Num): Num;
 }
 
 /** One running copy of the engine, over one store. Calls run to completion, so they never overlap. */
 export class Engine implements Driver {
   private readonly fs: FileSystem;
   private readonly wasm: Exports;
+  private readonly env: WebAssembly.ModuleImports;
   private stopped: ArteryError | null = null;
+  /** The extras on their way, which later calls wait for so that calls keep their order. */
+  private coming: Promise<void> | null = null;
 
-  constructor(module: WebAssembly.Module, private readonly store: Store) {
+  /** `extras` loads the module's other file, which has what most pages never use. */
+  constructor(
+    module: WebAssembly.Module,
+    private readonly store: Store,
+    private readonly extras: () => Promise<WebAssembly.Module>,
+  ) {
     this.fs = new FileSystem(store);
     let memory: WebAssembly.Memory;
-    const env = imports(this.fs, () => memory);
-    this.wasm = new WebAssembly.Instance(module, { env }).exports as unknown as Exports;
+    this.env = imports(this.fs, () => memory);
+    this.wasm = new WebAssembly.Instance(module, { env: this.env }).exports as unknown as Exports;
     memory = this.wasm.memory;
     this.wasm.__wasm_call_ctors?.();
     const version = this.wasm.artery_abi_version();
@@ -73,6 +83,7 @@ export class Engine implements Driver {
   ): Promise<bigint> {
     if (this.stopped) throw this.stopped;
     await this.store.prepare();
+    while (this.coming) await this.coming.catch(() => {});
     if (this.stopped) throw this.stopped;
     const bytes = inputs.map((input) => (typeof input === "string" ? new TextEncoder().encode(input) : input));
     const held: [at: number, size: number][] = [];
@@ -88,7 +99,14 @@ export class Engine implements Driver {
       const memory = new Uint8Array(this.wasm.memory.buffer);
       memory.fill(0, out, out + 8);
       bytes.forEach((part, i) => memory.set(part, at[i]));
-      const status = run(at, bytes.map((part) => part.length), out);
+      const lengths = bytes.map((part) => part.length);
+      let status = run(at, lengths, out);
+      // A call that misses the extras has done nothing yet, so it can be made again.
+      if (status !== 0 && this.wasm.artery_extras(0)) {
+        this.coming = this.addExtras().finally(() => (this.coming = null));
+        await this.coming;
+        status = run(at, lengths, out);
+      }
       if (status !== 0) throw errorOf(status, this.lastError(reserve));
       return new DataView(this.wasm.memory.buffer).getBigUint64(out, true);
     } catch (error) {
@@ -100,6 +118,22 @@ export class Engine implements Driver {
     } finally {
       if (this.running) for (const [at, size] of held) this.wasm.blood_free(at, size);
     }
+  }
+
+  private async addExtras(): Promise<void> {
+    try {
+      const module = await this.extras();
+      if (!WebAssembly.Module.imports(module).some((wanted) => wanted.module === "core")) throw new Error("this is another file");
+      await WebAssembly.instantiate(module, { env: this.env, core: this.wasm as unknown as WebAssembly.ModuleImports });
+    } catch (error) {
+      // Not being there and being of another version than the core both end here.
+      throw new ArteryError(
+        "Io",
+        `This call needs arterydb-extras.wasm, which could not be loaded (${String(error)}). ` +
+          "It belongs beside arterydb.wasm, from the same version; pass it to init() if it is elsewhere",
+      );
+    }
+    this.wasm.artery_extras(1);
   }
 
   private lastError(reserve: (size: number) => number): string {

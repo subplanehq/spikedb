@@ -34,14 +34,29 @@ const db = await arterydb.connect("my_db", { storage });
 
 ## Loading the module
 
-`arterydb.wasm` is fetched from beside the script, which bundlers that understand
-`new URL("…", import.meta.url)` handle for you. Otherwise tell `init` where it is before connecting.
-Edge runtimes that compile modules when you deploy pass the module itself:
+The engine comes in two files. `connect` fetches `arterydb.wasm`, which stores, searches, filters and
+deletes rows. `arterydb-extras.wasm` is fetched the first time a call needs it: `optimize`, `createIndex`,
+`update`, `mergeInsert`, replacing a table, computed columns, lists, and storing columns of dates and other
+less common types. That call takes longer once, and calls made after it wait their turn. If the file cannot
+be loaded, the call fails with `error.kind === "Io"`, having changed nothing, and the next one tries again.
+
+A page that has to work offline gets both at the start, or adds both to what its service worker keeps:
+
+```typescript
+await arterydb.preload();
+```
+
+Both are fetched from beside the script, which bundlers that understand `new URL("…", import.meta.url)`
+handle for you. Otherwise tell `init` where they are before connecting. Edge runtimes that compile modules
+when you deploy pass the modules themselves:
 
 ```typescript
 import module from "arterydb-wasm/arterydb.wasm";
-await arterydb.init(module);
+import extras from "arterydb-wasm/arterydb-extras.wasm";
+await arterydb.init(module, extras);
 ```
+
+The two have to be from the same version of the package, which is checked.
 
 Everything runs on the calling thread, so use a worker if building an index would hold up the page.
 A segment being searched is held in the module's memory, which cannot exceed 4 GB.
@@ -54,5 +69,5 @@ cd bindings/wasm
 npm ci && npm run build && npm test
 ```
 
-`npm run build` prints the gzipped size. The browser tests need Chromium, or `ARTERYDB_CHROMIUM` set to one.
+`npm run build` prints the gzipped sizes. The browser tests need Chromium, or `ARTERYDB_CHROMIUM` set to one.
 `src/files.ts` is the other side of `pkg/webfs`.
