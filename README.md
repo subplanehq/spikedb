@@ -12,8 +12,10 @@ No Docker containers. No network hops. No lakehouse overhead. Just bare-metal SI
 
 Modern local AI—agents, desktop apps, CLI tools, and edge RAG pipelines—should not have to choose between **convenience** and **raw speed**.
 
-* **LanceDB** pioneered embedded vector search, but has evolved into a heavyweight multimodal data lakehouse. Its columnar disk-first architecture (IVF-PQ) optimizes for terabyte-scale ML training pipelines at the expense of query latency and recall. Waiting 40–60ms for a local query breaks real-time agent loops.
-* **Qdrant & Milvus** deliver great HNSW speed, but force you to operate a networked server, manage Docker/clusters, and pay serialization and TCP overhead on every lookup.
+* **LanceDB** pioneered embedded vector search, but has evolved into a heavyweight multimodal data lakehouse. Its columnar disk-first architecture optimizes for terabyte-scale ML training pipelines at the expense of query latency. In our measurements its vector search p99 was 11.4 ms with the default IVF-PQ index and 5.2 ms with HNSW, and its filtered hybrid search p99 was 21.6 ms and 12.6 ms.
+* **Qdrant & Milvus** deliver great HNSW speed. Run as servers, they add a service to operate and a network round trip to every lookup. Both also have embedded versions: Milvus Lite, which its authors aim at local development and small workloads, and **Qdrant Edge**, the fastest embedded engine we measured and the one to beat. Its p99 was 0.6 ms for vector search and 1.1 ms for filtered hybrid search, but it took 2.2 seconds to open the table.
+
+*(Measured on 100,000 synthetic rows of 768 dimensions, top 10, one query at a time, on a 4-core 2.1 GHz Xeon. Each engine ran at its cheapest setting that reached 95% recall@10 on vector search. LanceDB 0.42.1, Qdrant Edge 0.10.0; Milvus Lite was not measured.)*
 
 **ArteryDB eliminates the trade-off.** It strips away the lakehouse bloat and server tax to give you **SQLite-like embedded simplicity with hardware-limit HNSW/Vamana speed.**
 
