@@ -203,11 +203,11 @@ pub fn Table.count_rows(t: Table, filter: Option<str>) -> u64 fails { artery.cor
 }
 
 pub fn Table.add(mut t: Table, move rows: artery.core.Batch) needs { std.sys.Fs } fails { artery.core.Error } {
-    let rows = conform(move rows, t.store.schema())?
-    if rows.rows == 0 { return }
-    check_vectors(rows)?
-    check_room(t.fresh, rows)?
-    let op: artery.storage.Op = .Insert(move rows)
+    let batch = conform(move rows, t.store.schema())?
+    if batch.rows == 0 { return }
+    check_vectors(batch)?
+    check_room(t.fresh, batch)?
+    let op: artery.storage.Op = .Insert(move batch)
     let _ = t.store.append(op)?
     if op is .Insert(logged) { push_batch(mut t.fresh, logged) }
     forget_fresh_indexes(mut t)

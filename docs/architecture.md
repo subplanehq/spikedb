@@ -69,10 +69,12 @@ column, and for each vector column its rows plus, from 1,024 rows up, a graph. A
 encoding and metric come from the newest segment's vector header, which is how `Table.create_index`
 changes them: it rewrites the whole table.
 
-`Table.search` runs the filter to a `DocBits` for each segment and removes deleted rows. It then
-searches the graph, or scans when few rows are left or the query names another metric than the graph
-was built for, runs BM25 with table-wide statistics, scans rows not yet in a segment, and merges by
-`RowId`. A hybrid query takes the best `max(limit, ef)` of each side into fusion.
+`Table.search` runs the filter to a `DocBits` for each segment and removes deleted rows. In a segment
+`artery.filter.eval_indexed` reads the `ColumnIndex` sections that `build_index` made at `optimize`;
+rows not yet in one are scanned with `eval`. It then searches the graph, which scans instead when few
+rows are left, runs BM25 with table-wide statistics, scans rows not yet in a segment, and merges by
+`RowId`. A query for another metric than the graph was built for is answered by scanning. A hybrid
+query takes the best `max(limit, ef)` of each side into fusion.
 
 ## The C library
 
