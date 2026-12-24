@@ -11,10 +11,12 @@ import { createHash } from "node:crypto";
  */
 const DOORS = {
   text: [
+    "artery.capi.Json.words",
     "artery.engine.Logged.index_text",
     "artery.engine.TextSearch.run",
     "artery.engine.add_text_fields",
     "artery.engine.text_parts",
+    "artery.fusion.fuse",
   ],
   extras: [
     "artery.capi.Json.words_object",
