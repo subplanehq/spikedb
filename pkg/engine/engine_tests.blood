@@ -481,3 +481,47 @@ test "a filter column is linked, remembered, and can be taken away" {
         assert kind_links(again)? == 0
     }
 }
+
+/// Flips a bit in the middle of a section of the table's only segment.
+priv fn damage(dir: str, kind: artery.format.SectionKind, field: u32) needs { std.sys.Fs } fails { artery.core.Error, std.sys.IoError } {
+    let path = "$dir/seg-0.art"
+    let file = std.sys.Fs.read(path)?
+    let .Some(s) = artery.format.Segment.open(file)?.find(kind, field) else { fail .NotFound { what: "section" } }
+    file[s.offset + s.len / 2] ^= 0x10
+    std.sys.Fs.write(path, file)?
+}
+
+test "rows that were damaged on disk are not copied into a new segment" {
+    // Text, whether a vector is null, vectors, and their lengths; then two indexes.
+    for (kind, field, rows) in [
+        (artery.format.SectionKind.ColumnData, 2u32, true)
+        (.Vectors, 3, true)
+        (.VectorSide, 3, true)
+        (.TextPostings, 2, false)
+        (.ColumnIndex, 0, false)
+    ] {
+        provide { std.sys.Host, std.tasks.PoolTasks } {
+            let tmp = std.r#test.TempDir.with_prefix("artery")?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let db = connect(tmp.join("db"))?
+            {
+                let t = db.create_table("docs", sample(0, 100))?
+                defer t.close()?
+                t.optimize()?
+            }
+            damage(tmp.join("db/docs.artery"), kind, field)?
+            let t = db.open_table("docs")?
+            defer t.close()?
+            t.add(sample(100, 200))?
+            let merged = try t.optimize()
+            if rows {
+                assert merged is .Err(.Corrupt { .. }) && (try t.create_index(.None, .None, .None, .None)) is .Err(.Corrupt { .. })
+                assert t.count_rows(.None)? == 200
+            } else {
+                // Indexes are made anew, so the damage is gone.
+                assert merged is .Ok(_)
+                check_answers(mut t, 200)?
+            }
+        }
+    }
+}

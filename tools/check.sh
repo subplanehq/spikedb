@@ -14,3 +14,5 @@ python3 -m pytest -q bindings/python benchmarks smoke
 for package in node wasm; do
   (cd "bindings/$package" && npm ci --silent && npm run --silent build && npm test --silent)
 done
+# Needs the Node package built.
+python3 -m pytest -q tests/safety
