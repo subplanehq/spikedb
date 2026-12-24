@@ -29,6 +29,7 @@ Passages of English Wikipedia with their 768-dimensional Cohere embeddings, from
 ## What to keep in mind
 
 - One data set is one data set. Compare engines within a run, and try your own rows before choosing.
+- ArteryDB is measured twice: as it comes, and with `filter_column="tag"`, which trades memory for faster filtered search. Qdrant Edge does the same for a column with a payload index, which its adapter creates.
 - LanceDB is measured twice: with IVF-PQ, its default, and with IVF-HNSW-SQ, the closest to ArteryDB's index. USearch holds only vectors, so it has no filtered or hybrid numbers.
 - LanceDB and Qdrant Edge may use several threads for one query. Nothing pins them to one.
 - A shared or virtual machine makes p99 noisy. Run twice before believing a small difference.

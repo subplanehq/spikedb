@@ -74,6 +74,10 @@ A search result's `_rowid` is `UInt64` and its score column `Float32`. A `_rowid
 one vector column, and the other two keep their value when left out. The call rebuilds the index
 before it returns, so the table must have rows; for an empty one, set the field metadata instead.
 
+`"filter_column": "tag"` names a column that searches often filter on with `=`. The graph then links
+rows with equal values there, which makes those searches faster, takes about 60 bytes a row and slows
+the build. It is off by default, stays on through later calls, and `""` turns it off.
+
 ## Query JSON
 
 The fields of `artery.core.Query`, all optional:

@@ -82,7 +82,9 @@ rewritten.
 A segment holds every column, a value index for each scalar column, a text index for each string
 column, and for each vector column its rows plus, from 1,024 rows up, a graph. A vector column's
 encoding and metric come from the newest segment's vector header, which is how `Table.create_index`
-changes them: it rewrites the whole table.
+changes them: it rewrites the whole table. The header also names the filter column, if the user chose
+one. `artery.graph.build_grouped` then adds links between rows with equal values in it, and a search
+whose filter keeps one value of it follows those (`fixed_fields`, `Graph.in_one_group`).
 
 `Table.search` runs the filter to a `DocBits` for each segment and removes deleted rows. In a segment
 `artery.filter.eval_indexed` reads the `ColumnIndex` sections that `build_index` made at `optimize`;

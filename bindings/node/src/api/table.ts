@@ -151,8 +151,8 @@ export class Table implements AsyncDisposable {
     const field = fields.find((f) => f.name === column);
     if (!field) throw new ArteryError("NotFound", `There is no column '${column}'`);
     if (field.kind.type === "vector") {
-      const { metric, encoding } = options?.config ?? {};
-      await this.driver.createIndex(handle, JSON.stringify({ column, metric, encoding }));
+      const { metric, encoding, filterColumn } = options?.config ?? {};
+      await this.driver.createIndex(handle, JSON.stringify({ column, metric, encoding, filter_column: filterColumn }));
       await this.shared.load();
     } else if (field.kind.type === "text") {
       await this.driver.optimize(handle);
