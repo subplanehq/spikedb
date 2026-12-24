@@ -1,0 +1,223 @@
+"""The async API, as `lancedb.connect_async` returns it.
+
+Each call runs in a worker thread, so the event loop stays free while the library works.
+"""
+
+import asyncio
+import os
+from collections.abc import Iterable
+from typing import Any
+
+import pyarrow as pa
+
+from .db import DBConnection, connect
+from .index import IndexConfig
+from .query import QueryBuilder
+from .table import DeleteResult, Table
+
+
+async def connect_async(uri: str | os.PathLike) -> "AsyncConnection":
+    """Opens the database directory at `uri`, creating it if needed."""
+    return AsyncConnection(await asyncio.to_thread(connect, uri))
+
+
+class AsyncConnection:
+    def __init__(self, db: DBConnection):
+        self._db = db
+
+    @property
+    def uri(self) -> str:
+        return self._db.uri
+
+    async def table_names(self, *, start_after: str | None = None, limit: int | None = None) -> list[str]:
+        return await asyncio.to_thread(self._db.table_names, start_after, limit)
+
+    async def create_table(self, name: str, data: Any = None, schema: Any = None, **options: Any) -> "AsyncTable":
+        """Takes what `DBConnection.create_table` takes."""
+        return AsyncTable(await asyncio.to_thread(self._db.create_table, name, data, schema, **options))
+
+    async def open_table(self, name: str) -> "AsyncTable":
+        return AsyncTable(await asyncio.to_thread(self._db.open_table, name))
+
+    async def drop_table(self, name: str, *, ignore_missing: bool = False) -> None:
+        await asyncio.to_thread(self._db.drop_table, name, ignore_missing)
+
+    def close(self) -> None:
+        """Does nothing: open tables are closed when the last user lets go of them."""
+
+    async def drop_all_tables(self) -> None:
+        await asyncio.to_thread(self._db.drop_all_tables)
+
+    def __repr__(self) -> str:
+        return f"AsyncConnection(uri={self.uri!r})"
+
+
+class AsyncTable:
+    def __init__(self, table: Table):
+        self._table = table
+
+    @property
+    def name(self) -> str:
+        return self._table.name
+
+    async def schema(self) -> pa.Schema:
+        return await asyncio.to_thread(lambda: self._table.schema)
+
+    async def count_rows(self, filter: str | None = None) -> int:
+        return await asyncio.to_thread(self._table.count_rows, filter)
+
+    async def add(self, data: Any, **options: Any) -> None:
+        """Takes what `Table.add` takes."""
+        await asyncio.to_thread(self._table.add, data, **options)
+
+    async def delete(self, where: str) -> DeleteResult:
+        return await asyncio.to_thread(self._table.delete, where)
+
+    async def create_index(self, column: str, *, config: Any = None, **options: Any) -> None:
+        """Indexes one column, with a configuration from `arterydb.index` if given."""
+        await asyncio.to_thread(self._table.create_index, column, config=config, **options)
+
+    async def list_indices(self) -> list[IndexConfig]:
+        return await asyncio.to_thread(self._table.list_indices)
+
+    async def wait_for_index(self, index_names: Iterable[str], timeout: Any = None) -> None:
+        """Returns at once: indexes are ready when the call that builds them returns."""
+
+    async def optimize(self, **options: Any) -> None:
+        await asyncio.to_thread(self._table.optimize, **options)
+
+    async def head(self, n: int = 5) -> pa.Table:
+        return await asyncio.to_thread(self._table.head, n)
+
+    async def to_arrow(self) -> pa.Table:
+        return await asyncio.to_thread(self._table.to_arrow)
+
+    async def to_pandas(self) -> Any:
+        return await asyncio.to_thread(self._table.to_pandas)
+
+    def close(self) -> None:
+        self._table.close()
+
+    def query(self) -> "AsyncQuery":
+        """Starts a scan. `nearest_to` and `nearest_to_text` make it a search, or together a hybrid one."""
+        return AsyncQuery(self._table)
+
+    def vector_search(self, query_vector: Any) -> "AsyncQuery":
+        return self.query().nearest_to(query_vector)
+
+    async def search(
+        self,
+        query: Any = None,
+        vector_column_name: str | None = None,
+        query_type: str = "auto",
+        fts_columns: str | list[str] | None = None,
+    ) -> "AsyncQuery":
+        """Takes what `Table.search` takes, except that a hybrid search starts from `query()`."""
+        if query_type == "hybrid":
+            raise NotImplementedError("use query().nearest_to(vector).nearest_to_text(words) for a hybrid search")
+        self._table.search(query, vector_column_name, query_type, fts_columns)  # refuses bad arguments
+        found = self.query()
+        if query is None:
+            return found
+        if isinstance(query, str):
+            return found.nearest_to_text(query, fts_columns)
+        found.nearest_to(query)
+        return found if vector_column_name is None else found.column(vector_column_name)
+
+    def __repr__(self) -> str:
+        return f"AsyncTable(name={self.name!r})"
+
+
+class AsyncQuery:
+    """Each method returns the query; `to_arrow`, `to_list`, `to_pandas` and `to_polars` run it."""
+
+    def __init__(self, table: Table):
+        self._table = table
+        self._vector: Any = None
+        self._text: str | None = None
+        self._vector_column: str | None = None
+        self._text_column: str | list[str] | None = None
+        self._steps: list[tuple[str, tuple]] = []
+
+    def nearest_to(self, query_vector: Any) -> "AsyncQuery":
+        self._vector = query_vector
+        return self
+
+    def nearest_to_text(self, query: str, columns: str | list[str] | None = None) -> "AsyncQuery":
+        self._text, self._text_column = query, columns
+        return self
+
+    def column(self, column: str) -> "AsyncQuery":
+        """The vector column to search."""
+        self._vector_column = column
+        return self
+
+    def _step(self, method: str, *arguments: Any) -> "AsyncQuery":
+        self._steps.append((method, arguments))
+        return self
+
+    # These are the methods of `QueryBuilder`, which checks the arguments when the query runs.
+    def where(self, predicate: str) -> "AsyncQuery":
+        return self._step("where", predicate)
+
+    def limit(self, limit: int) -> "AsyncQuery":
+        return self._step("limit", limit)
+
+    def offset(self, offset: int) -> "AsyncQuery":
+        return self._step("offset", offset)
+
+    def select(self, columns: list[str] | dict[str, str]) -> "AsyncQuery":
+        return self._step("select", columns)
+
+    def with_row_id(self) -> "AsyncQuery":
+        return self._step("with_row_id")
+
+    def distance_type(self, distance_type: str) -> "AsyncQuery":
+        return self._step("distance_type", distance_type)
+
+    def distance_range(self, lower_bound: float | None = None, upper_bound: float | None = None) -> "AsyncQuery":
+        return self._step("distance_range", lower_bound, upper_bound)
+
+    def ef(self, ef: int) -> "AsyncQuery":
+        return self._step("ef", ef)
+
+    def nprobes(self, nprobes: int) -> "AsyncQuery":
+        return self._step("nprobes", nprobes)
+
+    def refine_factor(self, refine_factor: int) -> "AsyncQuery":
+        return self._step("refine_factor", refine_factor)
+
+    def rerank(self, *reranker: Any) -> "AsyncQuery":
+        return self._step("rerank", *reranker)
+
+    def _build(self) -> QueryBuilder:
+        if self._vector is not None and self._text is not None:
+            query = self._table.search(None, self._vector_column, "hybrid", self._text_column)
+            query.vector(self._vector).text(self._text)
+        elif self._vector is not None:
+            query = self._table.search(self._vector, self._vector_column, "vector")
+        elif self._text is not None:
+            query = self._table.search(self._text, None, "fts", self._text_column)
+        else:
+            query = self._table.search()
+        for method, arguments in self._steps:
+            getattr(query, method)(*arguments)
+        return query
+
+    async def _run(self, method: str, *arguments: Any) -> Any:
+        return await asyncio.to_thread(lambda: getattr(self._build(), method)(*arguments))
+
+    async def to_arrow(self) -> pa.Table:
+        return await self._run("to_arrow")
+
+    async def to_list(self) -> list[dict[str, Any]]:
+        return await self._run("to_list")
+
+    async def to_pandas(self) -> Any:
+        return await self._run("to_pandas")
+
+    async def to_polars(self) -> Any:
+        return await self._run("to_polars")
+
+    async def to_pydantic(self, model: type) -> list:
+        return await self._run("to_pydantic", model)

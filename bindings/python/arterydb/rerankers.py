@@ -8,8 +8,11 @@ class RRFReranker:
     """Reciprocal rank fusion: each ranking adds `1 / (K + rank)`."""
 
     K: int = 60
+    return_score: str = "relevance"
 
     def __post_init__(self):
+        if self.return_score != "relevance":
+            raise NotImplementedError("a hybrid search returns its relevance score only")
         if self.K <= 0:
             raise ValueError("K must be greater than 0")
 
