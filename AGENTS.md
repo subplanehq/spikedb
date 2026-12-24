@@ -51,5 +51,6 @@ Blood is new and pre-alpha, so check rather than guess: `blood guide list`, `blo
 - `f16` conversions do not link on WebAssembly: use `artery.kernel.f16_at` and `narrow_f16`. `fma` is an
   emulated call there, so write `a * b + c`.
 - The browser package has to stay under 150 KB: `npm run build` in `bindings/wasm` prints its size. One
-  `f32` or `f64` printed in a message adds 16 KB of tables, so say what is wrong with it instead.
+  `f32` or `f64` printed in a message adds 16 KB of tables, so say what is wrong with it instead, and
+  the first use of std's `sort` or `sort_by` adds 5 KB: `artery.core.sort` does not.
 - `blood build` is what finds link errors like that one. `blood check` and native tests do not.

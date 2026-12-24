@@ -27,6 +27,12 @@ static View view_of(const Text *text) {
     return (View){text->bytes, text->len};
 }
 
+/* Where the bytes of `text` are, and in the high half how many. */
+SHARED uint64_t wasm_view(const Text *text) {
+    View view = view_of(text);
+    return (uint64_t)view.len << 32 | (uint32_t)view.bytes;
+}
+
 /* Appends to a Blood `str`. `wasm-cc` writes this one. */
 void wasm_push(Text *text, const uint8_t *more, uint64_t len);
 
