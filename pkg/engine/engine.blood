@@ -75,6 +75,8 @@ pub linear struct Table {
     priv store: artery.storage.Table
     /// The stored schema, with each vector column's encoding and metric as last indexed.
     priv schema: artery.core.Schema
+    /// For each vector column, the column that searches of it are expected to filter on.
+    priv filter_fields: Vec<Option<u32>>
     priv logged: Logged
     /// For each segment, the rows not deleted. `.None` when that is all of them.
     priv live: Vec<Option<artery.core.DocBits>>
@@ -113,6 +115,7 @@ priv fn Table.load(move store: artery.storage.Table, known: Option<artery.storag
     let t = Table {
         store
         schema
+        filter_fields: []
         logged
         live: []
         present: []
@@ -130,7 +133,9 @@ priv fn Table.load(move store: artery.storage.Table, known: Option<artery.storag
 /// Reads everything kept in memory from the store again. `known` is as for [[Table.load]].
 priv fn Table.reload(mut t: Table, known: Option<artery.storage.Op> = .None) needs { std.sys.Fs } fails { artery.core.Error } {
     t.stale = true
-    t.schema = indexed_schema(t.store)?
+    let (schema, filter_fields) = indexed_schema(t.store)?
+    t.schema = move schema
+    t.filter_fields = move filter_fields
     t.logged = new_logged(t.schema)?
     t.live = live_rows(t.store)
     t.present = present_rows(t.store, t.schema)?
@@ -197,18 +202,23 @@ priv fn Table.begin(mut t: Table) -> Option<Vec<Vec<artery.core.RowId>>> needs {
 }
 
 /// The stored schema with every vector column's encoding and metric taken from the newest segment,
-/// which is where `create_index` leaves them.
-priv fn indexed_schema(store: artery.storage.Table) -> artery.core.Schema fails { artery.core.Error } {
+/// which is where `create_index` leaves them, and with that each column's `filter_fields`.
+priv fn indexed_schema(store: artery.storage.Table) -> (artery.core.Schema, Vec<Option<u32>>) fails { artery.core.Error } {
     let schema = store.schema().to_owned()
+    let filter_fields: Vec<Option<u32>> = [.None for _ in 0..schema.fields.len()]
     let segments = store.segments()
-    if segments.is_empty() { return schema }
+    if segments.is_empty() { return (move schema, move filter_fields) }
     for i in 0..schema.fields.len() {
         if schema.fields[i].kind is .Vector { .. } {
             let head = stored_vectors(segments[segments.len() - 1], i.to_u32())?.header
             schema.fields[i].kind = .Vector { dim: head.dim, encoding: head.encoding, metric: head.metric }
+            if head.filter_field is .Some(f) {
+                if f.to_u64() >= schema.fields.len() { fail .Corrupt { what: "vectors filtered by column $f", at: 0 } }
+                filter_fields[i] = .Some(f)
+            }
         }
     }
-    schema
+    (move schema, move filter_fields)
 }
 
 priv fn live_rows(store: artery.storage.Table) -> Vec<Option<artery.core.DocBits>> {
@@ -383,19 +393,32 @@ pub fn Table.optimize(mut t: Table) needs { std.sys.Fs, std.tasks.Tasks } fails 
 /// not, without reading the old indexes: that repairs one that is damaged.
 ///
 /// Turning a smaller encoding back into a larger one does not recover the lost precision.
+///
+/// `filter_column` names a column that searches often filter on with `=`. The graph then gets more
+/// links, between rows with the same value there, which makes those searches faster, the graph about
+/// 60 bytes a row larger and building it slower. An empty name goes back to none.
 pub fn Table.create_index(
     mut t: Table,
     column: Option<str>,
     metric: Option<artery.core.Metric>,
     encoding: Option<artery.core.Encoding>,
+    filter_column: Option<str>,
 ) needs { std.sys.Fs, std.tasks.Tasks } fails { artery.core.Error } {
-    rebuild(mut t, .Index { column: column.clone(), metric, encoding })?
+    rebuild(mut t, .Index { column: column.clone(), metric, encoding, filter_column: filter_column.clone() })?
+}
+
+/// The column a `filter_column` setting means. `.None` when it is empty.
+priv fn filter_field(schema: artery.core.Schema, name: str) -> Option<u32> fails { artery.core.Error } {
+    if name.is_empty() { return .None }
+    let .Some(f) = schema.index_of(name) else { fail .Invalid { what: "the table has no column '$name'" } }
+    if schema.fields[f.to_u64()].kind is .Vector { .. } { fail .Invalid { what: "'$name' is a vector column, which filters cannot use" } }
+    .Some(f)
 }
 
 /// Why segments are rewritten.
 priv enum Rebuild {
     Fold
-    Index { column: Option<str>, metric: Option<artery.core.Metric>, encoding: Option<artery.core.Encoding> }
+    Index { column: Option<str>, metric: Option<artery.core.Metric>, encoding: Option<artery.core.Encoding>, filter_column: Option<str> }
 }
 
 /// How often to build a segment while others may write. If someone else publishes first it was built
@@ -415,6 +438,7 @@ priv fn rebuild(mut t: Table, why: Rebuild) needs { std.sys.Fs, std.tasks.Tasks 
 /// False if another process published first.
 priv fn rebuild_once(mut t: Table, why: Rebuild) -> bool needs { std.sys.Fs, std.tasks.Tasks } fails { artery.core.Error } {
     let schema = t.schema.clone()
+    let filter_fields = t.filter_fields.clone()
     let merge: Vec<u64> = []
     match why {
         .Fold => {
@@ -433,8 +457,8 @@ priv fn rebuild_once(mut t: Table, why: Rebuild) -> bool needs { std.sys.Fs, std
             merge = choose_merge(t.logged.rows.len.to_u64() - t.logged.gone.len(), text, sizes)
             if t.logged.rows.len == 0 && merge.is_empty() { return true }
         }
-        .Index { column, metric, encoding } => {
-            if column is .Some(_) || metric is .Some(_) || encoding is .Some(_) {
+        .Index { column, metric, encoding, filter_column } => {
+            if column is .Some(_) || metric is .Some(_) || encoding is .Some(_) || filter_column is .Some(_) {
                 let field = vector_field(schema, column)?
                 let .Vector { dim, encoding: old_encoding, metric: old_metric } = schema.fields[field].kind else { return true }
                 schema.fields[field].kind = .Vector {
@@ -442,6 +466,7 @@ priv fn rebuild_once(mut t: Table, why: Rebuild) -> bool needs { std.sys.Fs, std
                     encoding: encoding.unwrap_or(old_encoding)
                     metric: metric.unwrap_or(old_metric)
                 }
+                if filter_column is .Some(name) { filter_fields[field] = filter_field(schema, name)? }
             }
             if t.count_rows(.None)? == 0 {
                 fail .Invalid { what: "the table has no rows to index; set the column's metric and encoding when creating it" }
@@ -449,7 +474,7 @@ priv fn rebuild_once(mut t: Table, why: Rebuild) -> bool needs { std.sys.Fs, std
             merge = [i for i in 0..t.live.len()]
         }
     }
-    let plan = plan_rewrite(t, move merge, schema)?
+    let plan = plan_rewrite(t, move merge, schema, filter_fields)?
     publish_rewrite(mut t, move plan)?
 }
 
@@ -469,8 +494,8 @@ priv struct Rewrite {
     logged: u32
 }
 
-/// Builds one segment to `schema` from the segments at positions `merge` and every logged row.
-priv fn plan_rewrite(t: Table, move merge: Vec<u64>, schema: artery.core.Schema) -> Rewrite needs { std.tasks.Tasks } fails { artery.core.Error } {
+/// Builds one segment to `schema` and `filter_fields` from the segments at positions `merge` and every logged row.
+priv fn plan_rewrite(t: Table, move merge: Vec<u64>, schema: artery.core.Schema, filter_fields: [Option<u32>]) -> Rewrite needs { std.tasks.Tasks } fails { artery.core.Error } {
     let moving: Vec<Moving> = []
     if !SINGLE {
         for i in merge {
@@ -479,7 +504,7 @@ priv fn plan_rewrite(t: Table, move merge: Vec<u64>, schema: artery.core.Schema)
         }
         moving.push(Moving { segment: artery.storage.LOG_SEGMENT, live: t.logged.live() })
     }
-    let file = build_segment(t, merge, schema)?
+    let file = build_segment(t, merge, schema, filter_fields)?
     Rewrite { merge, file, moving, through: t.store.last_seq(), logged: t.logged.rows.len }
 }
 

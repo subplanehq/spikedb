@@ -32,7 +32,7 @@ test "every open table sees what the others wrote, whatever was optimized" {
         b.optimize()?
         a.refresh()?
         check_answers(mut a, 120)?
-        a.create_index(.None, .Some(.Cosine), .Some(.F16))?
+        a.create_index(.None, .Some(.Cosine), .Some(.F16), .None)?
         assert all_ids(mut b)? == span(0, 120)
         assert b.schema().fields[3].kind is .Vector { encoding: .F16, metric: .Cosine, .. }
     }
@@ -58,7 +58,7 @@ test "rows added and deleted while a segment is built are neither lost nor doubl
             let mine = round % 3 != 2
             let merge = [i for i in 0..a.live.len() if rng.pick(2) == 0]
             let schema = a.schema.clone()
-            let plan = plan_rewrite(a, merge, schema)?
+            let plan = plan_rewrite(a, merge, schema, a.filter_fields)?
             for _ in 0..rng.pick(4) {
                 if rng.pick(2) == 0 {
                     b.add(sample(next, next + 5))?
