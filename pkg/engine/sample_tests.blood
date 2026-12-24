@@ -115,10 +115,10 @@ priv fn check_sample(mut t: Table) needs { std.sys.Fs, std.tasks.Tasks } fails {
 
     let words = ["straße", "école", "京", "москва", "e\u{301}te\u{301}", "plain"]
     for w in 0..6u32 {
-        let found = t.search(artery.core.Query { text: .Some(words[w.to_u64()].clone()), limit: 10_000 })?
+        let found = t.search(artery.core.Query { text: .Some(artery.core.Words.any(words[w.to_u64()])), limit: 10_000 })?
         assert sample_found(found) == [i for i in kept if i % 6 == w]
     }
-    assert sample_found(t.search(artery.core.Query { text: .Some("common"), limit: 10_000 })?) == kept
+    assert sample_found(t.search(artery.core.Query { text: .Some(artery.core.Words.any("common")), limit: 10_000 })?) == kept
 
     for at in [0u32, 77, 333, 640, 1050, SAMPLE_ROWS + 5, SAMPLE_ROWS + 30] {
         let query = sample_vector(sample_rows(at, at + 1), 6, 0)
@@ -139,7 +139,7 @@ priv fn check_sample(mut t: Table) needs { std.sys.Fs, std.tasks.Tasks } fails {
                 assert (artery.core.Columns.float_at(near, 9, row) - exact.to_f64()).abs() < 0.001
             }
         }
-        let wide = t.search(artery.core.Query { vector: .Some(sample_vector(sample_rows(at, at + 1), 7, 0)), vector_column: .Some("wide"), text: .Some("row$at"), limit: 1 })?
+        let wide = t.search(artery.core.Query { vector: .Some(sample_vector(sample_rows(at, at + 1), 7, 0)), vector_column: .Some("wide"), text: .Some(artery.core.Words.any("row$at")), limit: 1 })?
         assert artery.core.Columns.int_at(wide, 0, 0) == at.to_i64()
     }
 }
@@ -313,7 +313,7 @@ priv fn write_typed(db: Database) needs { std.sys.Fs, std.tasks.Tasks } fails { 
 priv fn check_typed(mut t: Table) needs { std.sys.Fs, std.tasks.Tasks } fails { artery.core.Error } {
     let want = typed_rows(0, TYPED_ROWS)
     // Tables of manifest version 2 split text by the rules of their time.
-    for i in 0..want.schema.fields.len() { want.schema.fields[i].text = t.schema().fields[i].text }
+    for i in 0..want.schema.fields.len() { want.schema.fields[i].text = t.schema().fields[i].text.clone() }
     assert t.schema() == want.schema
     let all = t.search(artery.core.Query { limit: 1000 })?
     assert all.rows == TYPED_ROWS - 1
@@ -487,7 +487,7 @@ priv fn check_columns(mut t: Table) needs { std.sys.Fs, std.tasks.Tasks } fails 
         for j in 0..4u64 { assert (half[j] - full[j]).abs() < 0.001 }
     }
     assert t.search(artery.core.Query { filter: .Some("name = 'row7' AND twice = 14") })?.rows == 1
-    let found = t.search(artery.core.Query { text: .Some("row20"), limit: 3 })?
+    let found = t.search(artery.core.Query { text: .Some(artery.core.Words.any("row20")), limit: 3 })?
     assert found.rows == 1
 }
 

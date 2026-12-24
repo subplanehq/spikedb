@@ -9,13 +9,56 @@ pub enum Fusion {
     Linear { weight: f32 }
 }
 
+/// What a text search looks for. Every part gives each row it finds a score.
+@derive(Eq, Show)
+pub enum Words {
+    /// Rows with any word of `text`, or with `all` of them.
+    Match {
+        text: str
+        /// `.None` is for every column of the query, where a row has the score of its best.
+        column: Option<str>
+        /// What scores are multiplied by.
+        boost: f32
+        all: bool
+        fuzzy: Fuzzy
+    }
+    /// Rows where the words of `text` follow each other, each with up to `slop` words more before it than in
+    /// `text`. The column needs [[TextRules.positions]].
+    Phrase { text: str, column: Option<str>, slop: u32 }
+    /// The best score that any of these gives a row.
+    Best(Vec<Words>)
+    /// Rows found by `yes`, whose scores go down by `by` times what `less` gives them.
+    Less { yes: Words, less: Words, by: f32 }
+    /// Rows that all of `must` find, or any of `should` if there is no `must`, and none of `never`. The scores
+    /// of the first two are added up.
+    Boolean { must: Vec<Words>, should: Vec<Words>, never: Vec<Words> }
+}
+
+/// Which words count as a word looked for. The defaults are LanceDB's.
+@derive(Copy, Eq, Show)
+pub struct Fuzzy {
+    /// How many characters may be put in, left out or changed.
+    ///
+    /// As in LanceDB, only 0 changes the words looked for as the column's rules say. With more they are
+    /// compared as they are, "Running" with "run" too, which is what a column that stems has for it.
+    pub edits: u32 = 0
+    /// How many characters at the start have to be the same.
+    pub prefix: u32 = 0
+    /// The most words to look for in place of all those of the text. The first by the alphabet are taken, for
+    /// one word of the text after the other.
+    pub most: u32 = 50
+}
+
+/// The words of `text`, any of them and as they are.
+pub fn Words.any(text: str) -> Words { .Match { text: text.clone(), column: .None, boost: 1.0, all: false, fuzzy: Fuzzy {} } }
+
 /// One search. `vector` alone is a vector search, `text` alone is BM25, both together are hybrid,
 /// and neither scans the rows `filter` keeps.
 pub struct Query {
     pub vector: Option<Vec<f32>> = .None
     /// Which vector column to search; needed only when the table has several.
     pub vector_column: Option<str> = .None
-    pub text: Option<str> = .None
+    pub text: Option<Words> = .None
     pub text_column: Option<str> = .None
     /// A SQL `where` expression, applied before ranking.
     pub filter: Option<str> = .None

@@ -135,11 +135,30 @@ test "narrow integers widen and sliced text starts at its first offset" {
 
 test "query options are read, and misspelt ones refused" {
     let q = read_query(std.bytes.of_str(r#"{"vector": [1, 2.5], "text": "a \"b\"", "limit": 3, "metric": "dot", "select": [], "compute": {"n": "id + 1"}, "ef": null, "fusion": {"linear": {"weight": 0.25}}}"#), .None)?
-    assert q.vector == .Some([1.0, 2.5]) && q.text == .Some("a \"b\"") && q.limit == 3 && q.ef == 64
+    assert q.vector == .Some([1.0, 2.5]) && q.text is .Some(.Match { text: "a \"b\"", all: false, .. }) && q.limit == 3 && q.ef == 64
     assert q.metric == .Some(.Dot) && q.select == .Some([]) && q.compute == [artery.core.Expression { name: "n", sql: "id + 1" }] && q.fusion == .Linear { weight: 0.25 }
     assert read_query([], .Some([1.0]))?.vector == .Some([1.0])
     let wrong = ["{\"limt\": 3}", "{\"limit\": -1}", "{\"limit\": 5000000000}", "[1]", "{\"metric\": \"l1\"}", "{\"fusion\": {}}"]
     for w in wrong { assert (try read_query(std.bytes.of_str(w), .None)) is .Err(.Invalid { .. }) }
+}
+
+test "text searches are read, and refused where parts do not go together" {
+    let read = [
+        ("\"\\\"a b\\\"\"", artery.core.Words.Phrase { text: "a b", column: .None, slop: 0 })
+        ("{\"match\":\"a\"}", artery.core.Words.any("a"))
+        ("{\"operator\":\"and\",\"match\":\"a\",\"column\":\"c\",\"boost\":2,\"fuzziness\":1,\"prefix_length\":3,\"max_expansions\":4}", artery.core.Words.Match { text: "a", column: .Some("c"), boost: 2.0, all: true, fuzzy: artery.core.Fuzzy { edits: 1, prefix: 3, most: 4 } })
+        ("{\"phrase\":\"a\",\"slop\":2,\"column\":\"c\"}", artery.core.Words.Phrase { text: "a", column: .Some("c"), slop: 2 })
+        ("{\"best_of\":[{\"match\":\"a\"}]}", artery.core.Words.Best([artery.core.Words.any("a")]))
+        ("{\"positive\":\"a\",\"negative\":\"b\",\"negative_boost\":0.25}", artery.core.Words.Less { yes: artery.core.Words.any("a"), less: artery.core.Words.any("b"), by: 0.25 })
+        ("{\"must\":[\"a\"],\"must_not\":[\"b\"]}", artery.core.Words.Boolean { must: [artery.core.Words.any("a")], should: [], never: [artery.core.Words.any("b")] })
+    ]
+    for i in 0..read.len() { assert read_query(std.bytes.of_str("{\"text\":${read[i].0}}"), .None)?.text == .Some(read[i].1.clone()) }
+    let deep = "\"a\""
+    for _ in 0..40 { deep = "{\"best_of\":[$deep]}" }
+    for bad in ["{}", "{\"match\":\"a\",\"slop\":1}", "{\"match\":\"a\",\"phrase\":\"a\"}", "{\"positive\":\"a\"}", "{\"match\":\"a\",\"operator\":\"xor\"}", "{\"match\":\"a\",\"fuzzines\":1}", "{\"match\":\"a\",\"fuzziness\":-1}", "[]"] {
+        assert (try read_query(std.bytes.of_str("{\"text\":$bad}"), .None)) is .Err(.Invalid { .. })
+    }
+    assert (try read_query(std.bytes.of_str("{\"text\":$deep}"), .None)) is .Err(.Invalid { .. })
 }
 
 test "options for changing rows are read, and wrong ones refused" {
@@ -159,6 +178,8 @@ test "options for changing rows are read, and wrong ones refused" {
 test "text index options are read, and refused where they mean nothing" {
     let o = read_index_options(std.bytes.of_str(r#"{"column": "t", "text": {"words": "spaces", "stem": false, "fold_accents": true, "lower_case": null, "max_len": 0}}"#))?
     assert o.text == .Some(artery.core.TextRules { words: .Spaces, stem: false, max_len: 0 })
+    let own = read_index_options(b"{\"column\": \"t\", \"text\": {\"positions\": true, \"stop_words\": [\"b\", \"a\", \"b\"]}}")?
+    assert own.text == .Some(artery.core.TextRules { positions: true, stop_words: .Some(["a", "b"]) })
     assert read_index_options(b"{\"column\": \"t\", \"text\": {}}")?.text == .Some(artery.core.TextRules {})
     let french = read_index_options(b"{\"column\": \"t\", \"text\": {\"language\": \"french\", \"words\": \"code\", \"split_names\": true}}")?
     assert french.text == .Some(artery.core.TextRules { language: .French, words: .Code { rules: artery.core.CodeRules { split: true } } })

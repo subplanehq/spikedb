@@ -18,6 +18,7 @@ to its own. A higher one fails `Version` (status 7) before anything else in the 
 | | 3 | PR 78: text rules | the third number of a `Str` field, 0 before, says how its text is split; still 1 or 2 when that is 0 in all |
 | | 4 | PR 85: languages, runs of characters, code, icu | more bits of that number, and the fourth one; still 3 or less for a table without these |
 | | 5 | changed columns | after each segment, further files and where each column is; still 4 or less when every segment holds its columns itself |
+| | 6 | phrases, own stop words, "won" no longer an English stop word | bits 13 and 15 of that number, and the fifth one of a `Str` field; the lists of version 5 are always there; still 5 or less for a table without these |
 | Log | 2 | `update` and `merge_insert` | operation 3, and a time in every operation |
 | Segment file | 1 | the start | see below |
 | | 2 | PR 56 | none in the layout: it marks files free of what version 1 may hold |
@@ -56,8 +57,8 @@ change to the bytes of a file or to what they mean, including how words are spli
    something the sample table lacks, add that to a new table of its own in `sample_tests.blood`, as
    those with links by tag (`samples/links-*`), of every type (`samples/types-*`, of which `types-2-lists` has a list index), with text rules
    (`samples/texts-*`), with vectors of bytes (`samples/bytes-*`), with changed rows
-   (`samples/changes-*`), with other languages and tokenizers (`samples/words-*`) and with changed
-   columns (`samples/columns-*`) are.
+   (`samples/changes-*`), with other languages and tokenizers (`samples/words-*`), with changed
+   columns (`samples/columns-*`) and with phrases (`samples/phrases-*`) are.
 6. Add a line to the table above.
 
 `blood test pkg/engine/` opens every saved table, compares every row and every kind of query with what
@@ -89,7 +90,7 @@ Dropping a table removes `CURRENT`, then every file but `LOCK`, and moves the di
 | Bytes | Field |
 |---|---|
 | 0..8 | `ARTERYM\0` |
-| 8..12 | version, 1 to 5 |
+| 8..12 | version, 1 to 6 |
 | 12..16 | zero |
 | 16..24 | file length |
 | 24..32 | XXH64 of the file without this field |
@@ -143,12 +144,15 @@ value: `pkg/core/cells.blood` has its bytes.
 
 For a `Str` field that is not in a list the dimension's place holds its text rules (`artery.core.TextRules`): bit 0 the column
 is picked for text search, 1 case is kept, 2 stems, 3 stop words are left out, 4 accents are folded, bits
-5 and 6 and then 12 to 14 what a word is (0 a run of letters and digits, 1 what is between spaces, 2 the
+5, 6, 12 and 14 what a word is (0 a run of letters and digits, 1 what is between spaces, 2 the
 whole text, 3 every few characters, 4 a name in code), 7 to 11 the language (`artery.core.Language`), and 16 to
-31 the length from which words are left out, 0 for none. Bit 15 is zero. The encoding's place has more: for 3,
+31 the length from which words are left out, 0 for none. Bit 15 says that the text index has positions, and
+bit 13 that English stop words are LanceDB's: without it, "won" is one too. The encoding's place has more: for 3,
 the fewest characters in bits 0 to 7, the most in 8 to 15, and in 16 whether only the start of the text counts; for 4,
 in bits 0 to 3 whether names are split, digits split from letters, split names kept whole, and operators
-words. Whatever else is set, the manifest is refused.
+words. Whatever else is set, the manifest is refused. The metric's place is 0, or one more than the
+number of stop words the column has in place of its language's. Those come right after the field's name, ascending,
+each a length and its bytes.
 Every text index in the segments was built by its column's rules, so changing them rewrites those indexes
 and the manifest in one step. Tables from before have 0 there, which is how they split text.
 
@@ -277,7 +281,7 @@ format, and needs a new rule beside the old one.
   documents or more has four bits for every document instead, with the count, and the same bounds for
   every 4,096 documents. Layout in `pkg/text/build.blood`.
 - **Norms** (7): the exact number of tokens in the segment as a `u64`, the layout of the postings as a
-  `u32` (1), a zero `u32`, then a byte for each document that gives its length to within about 3%.
+  `u32` (1, or 2 with positions), a zero `u32`, then a byte for each document that gives its length to within about 3%.
   Mapping in `pkg/text/norms.blood`. Postings of layout 0, which had blocks for every term, are still
   read.
 

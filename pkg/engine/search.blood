@@ -109,7 +109,7 @@ priv fn vector_field(schema: artery.core.Schema, name: Option<str>) -> u64 fails
 }
 
 /// The columns a text query searches: the one named, or those picked for it, or every string column.
-priv fn text_fields(schema: artery.core.Schema, name: Option<str>) -> Vec<u64> fails { artery.core.Error } {
+fn text_fields(schema: artery.core.Schema, name: Option<str>) -> Vec<u64> fails { artery.core.Error } {
     if name is .Some(n) {
         let i = field_named(schema, n)?
         if !(schema.fields[i].kind is .Str) { fail .Invalid { what: "'$n' is not a string column" } }
@@ -142,8 +142,8 @@ pub fn Table.search(mut t: Table, query: artery.core.Query) -> artery.core.Batch
         if t.logged.rows.len >= CODED_MIN_ROWS { t.logged.vectors[field].encode()? }
     }
     let columns: Vec<u64> = []
-    if query.text is .Some(_) {
-        columns = text_fields(t.schema, query.text_column)?
+    if query.text is .Some(words) {
+        add_text_fields(t.schema, words, query.text_column, mut columns)?
         for f in columns {
             t.need_data(t.schema.fields[f].text)?
             t.logged.index_text(f, t.icu.bytes())?
@@ -160,10 +160,9 @@ pub fn Table.search(mut t: Table, query: artery.core.Query) -> artery.core.Batch
     for i in 0..allowed.len() { rows += source_docs(t, i).to_u64() }
     let wide = hybrid && rows >= t.split_min_rows && !(std.os.target() is .Wasm)
     if wide && query.vector is .Some(v) && query.text is .Some(text) {
-        let parts = text_parts(t, columns)?
-        let text_data = t.text_data()
+        let s = TextSearch { schema: t.schema, column: query.text_column.clone(), parts: text_parts(t, columns)?, text_data: t.text_data(), allowed }
         scope {
-            let words = fork { search_text(parts, text, text_data, allowed, k)? }
+            let words = fork { s.run(text, k)? }
             let mine = try search_vectors(t, mut scratch, field, v, query.metric, allowed, fixed, k, query.ef, cold)
             let theirs = std.tasks.Task.join(move words)
             match move mine {
@@ -177,7 +176,10 @@ pub fn Table.search(mut t: Table, query: artery.core.Query) -> artery.core.Batch
         }
     } else {
         if query.vector is .Some(v) { near = search_vectors(t, mut scratch, field, v, query.metric, allowed, fixed, k, query.ef, cold)? }
-        if query.text is .Some(text) { matches = search_text(text_parts(t, columns)?, text, t.text_data(), allowed, k)? }
+        if query.text is .Some(text) {
+            let s = TextSearch { schema: t.schema, column: query.text_column.clone(), parts: text_parts(t, columns)?, text_data: t.text_data(), allowed }
+            matches = s.run(text, k)?
+        }
     }
     t.scratch = move scratch
     if hybrid {
@@ -318,93 +320,6 @@ priv fn nearest_of<S: artery.core.Scorer, C: artery.core.Scorer, D: artery.core.
         return artery.graph.search(g, scorer, docs, k, ef, mut scratch)?
     }
     artery.core.flat_search(scorer, docs, k.to_u64())
-}
-
-/// The best `k` documents of one text index.
-priv fn best_matches(index: artery.text.Index, terms: [str], stats: artery.text.Stats, docs: artery.core.AnyDocs, k: u32) -> Vec<artery.core.Match> fails { artery.core.Error } {
-    if SINGLE { return index.search(terms, stats, artery.text.Bm25 {}, docs, k)? }
-    match docs {
-        .All { n } => index.search(terms, stats, artery.text.Bm25 {}, artery.core.AllDocs { n }, k)?
-        .Some { bits } => index.search(terms, stats, artery.text.Bm25 {}, bits, k)?
-    }
-}
-
-priv fn open_text(m: artery.storage.Mapped, field: u32) -> artery.text.Index from { m } fails { artery.core.Error } {
-    artery.text.Index.open(
-        m.part(.TextTerms, field)?,
-        m.part(.TextPostings, field)?,
-        m.part(.TextNorms, field)?,
-        m.head.docs,
-    )?
-}
-
-/// A text index over documents `from..from + docs` of source `source`, as [[allowed_rows]] orders them.
-priv struct TextPart { field: u64, rules: artery.core.TextRules, source: u64, segment: u32, from: u32, docs: u32, index: artery.text.Index }
-
-/// Every text index of `fields`, field by field.
-priv fn text_parts(t: Table, fields: [u64]) -> Vec<TextPart> from { t } fails { artery.core.Error } {
-    let segments = t.store.segments()
-    let out: Vec<TextPart> = []
-    for field in fields {
-        let rules = t.schema.fields[field].text
-        for i in 0..segments.len() {
-            let docs = segments[i].head.docs
-            out.push(TextPart { field, rules, source: i, segment: segments[i].id, from: 0, docs, index: open_text(segments[i], field.to_u32())? })
-        }
-        for run in t.logged.texts[field] {
-            let index = artery.text.Index.open(run.index.terms, run.index.postings, run.index.norms, run.docs)?
-            out.push(TextPart { field, rules, source: segments.len(), segment: artery.storage.LOG_SEGMENT, from: run.from, docs: run.docs, index })
-        }
-    }
-    out
-}
-
-/// A row matching in several columns gets its best column's score.
-priv fn search_text(
-    parts: [TextPart],
-    text: str,
-    text_data: [u8],
-    allowed: [Option<artery.core.DocBits>],
-    k: u32,
-) -> Vec<(artery.core.RowId, f32)> fails { artery.core.Error } {
-    if k == 0 { return [] }
-    let hits: Vec<artery.core.Scored> = []
-    let start: u64 = 0
-    while start < parts.len() {
-        // A word is as rare as it is in the whole column.
-        let end = start
-        // A word that is there twice, or in two forms, counts twice, as in LanceDB.
-        let terms = artery.text.tokenize(text, parts[start].rules, text_data)?
-        artery.core.sort(mut terms)
-        let stats = artery.text.Stats { found: Vec.filled(terms.len(), 0) }
-        while end < parts.len() && parts[end].field == parts[start].field {
-            parts[end].index.add_stats(terms, mut stats)?
-            end += 1
-        }
-        // Nothing is found by stop words alone.
-        for i in start..if terms.is_empty() { start } else { end } {
-            let TextPart { source, segment, from, docs, index, .. } = parts[i]
-            let found = match allowed[source] {
-                .Some(bits) => if docs == bits.len() {
-                    best_matches(index, terms, stats, .Some { bits }, k)?
-                } else {
-                    let run = bits_in(bits, from, docs)
-                    best_matches(index, terms, stats, .Some { bits: run }, k)?
-                }
-                .None => best_matches(index, terms, stats, .All { n: docs }, k)?
-            }
-            for x in found { hits.push(artery.core.Scored { row: artery.core.RowId { segment, doc: from + x.doc }, score: x.score }) }
-        }
-        start = end
-    }
-    let top: artery.core.TopK<artery.core.Scored> = artery.core.TopK.new(k.to_u64())
-    if parts.len() > 0 && parts[parts.len() - 1].field != parts[0].field {
-        artery.core.sort_by(mut hits) { a, b => if a.row == b.row { a.cmp(b) } else { a.row.cmp(b.row) } }
-    }
-    for i in 0..hits.len() {
-        if i == 0 || hits[i].row != hits[i - 1].row { top.push(hits[i]) }
-    }
-    [(s.row, s.score) for s in top.finish()]
 }
 
 /// Positions of the selected columns. The ones a result always carries may be named too.

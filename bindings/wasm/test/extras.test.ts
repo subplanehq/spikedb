@@ -29,7 +29,7 @@ const DOCS = [
 ];
 const HARD = [{ id: 1, tags: ["a", "b"], at: new Date(5000) }, { id: 2, tags: [], at: new Date(6000) }];
 
-/** A copy of a database with three tables, which no engine has opened. */
+/** A copy of a database with four tables, which no engine has opened. */
 async function copy(): Promise<arterydb.MemoryStorage> {
   const to = new arterydb.MemoryStorage();
   for (const [path, bytes] of made.entries()) to.write(path, bytes);
@@ -43,6 +43,9 @@ const made = new arterydb.MemoryStorage();
   const indexed = await db.createTable("indexed", DOCS);
   await indexed.optimize();
   await indexed.close();
+  const placed = await db.createTable("placed", DOCS);
+  await placed.createIndex("text", { config: arterydb.Index.fts({ withPosition: true, customStopWords: ["crash"] }) });
+  await placed.close();
 }
 
 type Step = (db: arterydb.Connection) => Promise<unknown>;
@@ -101,6 +104,13 @@ const RARE: Record<string, Step> = {
   "merging": on("docs", async (t) => [
     await t.mergeInsert("id").whenMatchedUpdateAll().whenNotMatchedInsertAll().execute([{ ...DOCS[0]!, tag: "x" }, { ...DOCS[1]!, id: 9 }]), await rows(t),
   ]),
+  "a phrase": on("placed", async (t) => (await t.search('"mapped graph"').toArray()).map((r) => r.id)),
+  "adding to a table with positions": on("placed", async (t) => { await t.add(DOCS); return (await t.search("memory").toArray()).map((r) => r.id).sort(); }),
+  "all words": on("indexed", async (t) => (await t.search(new arterydb.MatchQuery("memory graph", "text", { operator: arterydb.Operator.And })).toArray()).map((r) => r.id)),
+  "nearly the word": on("docs", async (t) => (await t.search(new arterydb.MatchQuery("grapf", "text", { fuzziness: 1 })).toArray()).map((r) => r.id)),
+  "a boolean search": on("docs", async (t) => (await t.search(new arterydb.BooleanQuery([
+    [arterydb.Occur.Must, new arterydb.MatchQuery("memory", "text")], [arterydb.Occur.MustNot, new arterydb.MatchQuery("crash", "text")],
+  ])).toArray()).map((r) => r.id)),
   "computed columns": on("indexed", (t) => t.query().select({ twice: "id * 2" }).toArray()),
   "replacing a table": async (db) => rows(await db.createTable("docs", [DOCS[2]!], { mode: "overwrite" })),
   "a table with lists": async (db) => rows(await db.createTable("lists", HARD)),
@@ -139,7 +149,7 @@ test("without the extras, what needs them says so and changes nothing, and the r
         // "optimizing again" adds rows first, which works without the extras.
         await assert.rejects(step(db), (error: arterydb.ArteryError) => error.kind === "Io" && why.test(error.message), name);
         if (name !== "optimizing again") assert.deepEqual(storage.entries(), before, name);
-        assert.deepEqual(await db.tableNames(), ["docs", "hard", "indexed"], name);
+        assert.deepEqual(await db.tableNames(), ["docs", "hard", "indexed", "placed"], name);
       }
     }
     // Once they can be loaded, the same engine goes on with them.

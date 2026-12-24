@@ -16,13 +16,23 @@ pub const MAX_TEXT: u64 = 0x4000_0000
 ///
 /// `data` is what is in [[ICU_DATA]] if [[needs_icu_data]], and otherwise anything.
 pub fn tokenize(text: str, rules: artery.core.TextRules, data: [u8]) -> Vec<str> fails { artery.core.Error } {
+    let places: Vec<u32> = []
+    tokenize_at(text, rules, data, mut places)?
+}
+
+/// [[tokenize]], with the place of each term in the text added to `places`: how many words come before it,
+/// those that are left out included. A name and its first part are at one place.
+pub fn tokenize_at(text: str, rules: artery.core.TextRules, data: [u8], mut places: Vec<u32>) -> Vec<str> fails { artery.core.Error } {
     check_data(rules, data)?
     let words = Row.new()
     if !words.split(text, rules, data) { fail .Invalid { what: "query text is too long" } }
     let out: Vec<str> = Vec.with_capacity(words.len())
     let term = std.bytes.Bytes.new()
+    let place = Place {}
     for i in 0..words.len() {
+        let at = place.next(words, i)
         if !finish(words.word(i), rules, data, mut term) { continue }
+        places.push(at)
         out.push(try { term.to_str()? } catch { std.Malformed { .. } => fail .Invalid { what: "text is not UTF-8" } })
     }
     out
@@ -36,7 +46,7 @@ fn check_data(rules: artery.core.TextRules, data: [u8]) fails { artery.core.Erro
 
 /// Fails unless this build can follow the rules. The module for browsers has only English, to be small.
 pub fn check_rules(rules: artery.core.TextRules) fails { artery.core.Error } {
-    if std.os.target() is .Wasm && rules.language != .English && (rules.stem || rules.drop_stop_words) {
+    if std.os.target() is .Wasm && rules.language != .English && (rules.stem || (rules.drop_stop_words && rules.stop_words is .None)) {
         fail .Unsupported { what: "stems and stop words of languages other than English in a browser" }
     }
     if std.os.target() is .Wasm && rules.words is .Icu { .. } { fail .Unsupported { what: "the words 'icu' in a browser" } }
@@ -55,7 +65,10 @@ fn finish(word: [u8], rules: artery.core.TextRules, data: [u8], mut out: std.byt
     if !(std.os.target() is .Wasm) && rules.language != .English {
         out.push_bytes(word)
         if rules.stem { stem_in(rules.language, mut out) }
-        if rules.drop_stop_words && (if rules.words is .Icu { .. } { is_any_stop_word(out.view_of(), data) } else { is_stop_word_in(rules.language, out.view_of()) }) { return false }
+        if rules.drop_stop_words {
+            let stop = if rules.stop_words is .Some(words) { is_among(words, out.view_of()) } else if rules.words is .Icu { .. } { is_any_stop_word(out.view_of(), data) } else { is_stop_word_in(rules.language, out.view_of()) }
+            if stop { return false }
+        }
         if rules.fold_accents && std.bytes.find_non_ascii(out.view_of(), 0, out.len()) < out.len() {
             let accented = std.bytes.Bytes.new()
             accented.push_bytes(out.view_of())
@@ -66,16 +79,53 @@ fn finish(word: [u8], rules: artery.core.TextRules, data: [u8], mut out: std.byt
     }
     let ascii = std.bytes.find_non_ascii(word, 0, word.len()) == word.len()
     let any = needs_icu_data(rules)
-    if any && rules.drop_stop_words && !ascii {
+    if rules.drop_stop_words && !ascii && (any || rules.stop_words is .Some(_)) {
         out.push_bytes(word)
         if rules.stem { stem(mut out) }
-        if is_any_stop_word(out.view_of(), data) { return false }
+        if (if rules.stop_words is .Some(words) { is_among(words, out.view_of()) } else { is_any_stop_word(out.view_of(), data) }) { return false }
         out.clear()
     }
     if rules.fold_accents && !ascii { fold(word, rules.lower_case, mut out) } else { out.push_bytes(word) }
     if rules.stem { stem(mut out) }
-    if rules.drop_stop_words && ascii && (if any { is_any_stop_word(out.view_of(), data) } else { is_stop_word(out.view_of()) }) { return false }
+    if rules.drop_stop_words && ascii {
+        let stop = if rules.stop_words is .Some(words) { is_among(words, out.view_of()) } else if any { is_any_stop_word(out.view_of(), data) } else { is_stop_word(out.view_of()) || (rules.stops_won && out.view_of() == b"won") }
+        if stop { return false }
+    }
     !out.is_empty() && out.len() <= MAX_TERM
+}
+
+/// Whether the ascending `words` have `word`.
+priv fn is_among(words: Vec<str>, word: [u8]) -> bool {
+    let lo: u64 = 0
+    let hi = words.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        match std.bytes.cmp(std.bytes.of_str(words[mid]), word) {
+            .Equal => return true
+            .Less => { lo = mid + 1 }
+            .Greater => { hi = mid }
+        }
+    }
+    false
+}
+
+/// Works out the places of a row's words, from the first on.
+@derive(Copy)
+struct Place { next: u32 = 0, repeat: u64 = 0, gap: u64 = 0 }
+
+/// The place of word `i` of `row`, which is the one after that of the last call.
+@inline
+fn Place.next(mut p: Place, row: Row, i: u64) -> u32 {
+    while p.gap < row.gaps.len() && row.gaps[p.gap] <= i {
+        p.gap += 1
+        p.next += 1
+    }
+    if p.repeat < row.repeats.len() && row.repeats[p.repeat] == i {
+        p.repeat += 1
+        return p.next - 1
+    }
+    p.next += 1
+    p.next - 1
 }
 
 /// The words of one text. Reused from text to text, so nothing is allocated for each.
@@ -87,9 +137,11 @@ struct Row {
     /// Those words that are the first part of the one before. The two are at one place in the text, and
     /// count once for its length.
     repeats: Vec<u64>
+    /// For each word that was too long to keep, how many before it were kept.
+    gaps: Vec<u64>
 }
 
-fn Row.new() -> Row { Row { text: std.bytes.Bytes.new(), cuts: [], repeats: [] } }
+fn Row.new() -> Row { Row { text: std.bytes.Bytes.new(), cuts: [], repeats: [], gaps: [] } }
 
 @inline
 fn Row.len(row: Row) -> u64 { row.cuts.len() / 2 }
@@ -102,12 +154,14 @@ fn Row.split(mut row: Row, text: [u8], rules: artery.core.TextRules, data: [u8])
     row.text.clear()
     row.cuts.clear()
     row.repeats.clear()
+    row.gaps.clear()
     if text.len() > MAX_TEXT { return false }
     let most = if rules.max_len == 0 { MAX_TERM } else { std.num.min(rules.max_len.to_u64() - 1, MAX_TERM) }
     if rules.words is .Letters {
         if row.split_ascii(text, rules.lower_case, most) { return true }
         row.text.clear()
         row.cuts.clear()
+        row.gaps.clear()
     }
     if !std.bytes.is_valid_utf8(text) { return false }
     match rules.words {
@@ -156,7 +210,10 @@ fn Row.split_ascii(mut row: Row, text: [u8], lower_case: bool, most: u64) -> boo
         let kept: u64 = 0
         for i in 0..row.len() {
             let (start, end) = (row.cuts[2 * i], row.cuts[2 * i + 1])
-            if (end - start).to_u64() > most { continue }
+            if (end - start).to_u64() > most {
+                row.gaps.push(kept)
+                continue
+            }
             row.cuts[2 * kept] = start
             row.cuts[2 * kept + 1] = end
             kept += 1
@@ -341,7 +398,8 @@ priv fn Row.cut_name(mut row: Row, mut from: u64, mut parts: Vec<u64>, keep_whol
     }
     if count <= 1 { row.push(from, to, most) } else {
         let whole = row.len()
-        if keep_whole { row.push(from, to, most) }
+        // If it is too long its place is still that of its first part.
+        if keep_whole && to - from <= most { row.push(from, to, most) }
         let first = true
         start = from
         for end in parts {
@@ -375,10 +433,13 @@ fn Row.cut(mut row: Row, mut from: u64, most: u64) {
 /// Adds a word, unless it is empty or too long.
 @inline
 priv fn Row.push(mut row: Row, from: u64, to: u64, most: u64) {
-    if to > from && to - from <= most {
-        row.cuts.push(from.to_u32())
-        row.cuts.push(to.to_u32())
+    if to <= from { return }
+    if to - from > most {
+        row.gaps.push(row.len())
+        return
     }
+    row.cuts.push(from.to_u32())
+    row.cuts.push(to.to_u32())
 }
 
 /// The lowercase of an ASCII letter or digit, or 0.

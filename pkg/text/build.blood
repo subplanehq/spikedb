@@ -27,6 +27,14 @@
 /// The section ends with 8 zero bytes, so a bit stream can be read a word at a time.
 ///
 /// Layout 0, which is still read, had no dense lists, and 8 more bytes before a list's entries.
+///
+/// Layout 2 is for columns with positions, and is layout 1 with something after each term's postings: for
+/// each of its documents where in the text the word is, as many numbers as its count. The first is how many
+/// words come before, those left out included, and each next one how much further it is. They are in
+/// chunks, each a bit stream: one for fewer than 128 documents, after a byte with its width; else one for
+/// each block, or for each 256 documents of a dense list, where they are in the order of the codes. Those
+/// follow a `u64` for each chunk, its width in the low byte and in the rest where it starts, counting from
+/// the first of these, and after the last chunk a `u64` says where in the postings of the term that is.
 namespace artery.text
 
 priv const BLOCK_ENTRY: u64 = 16
@@ -41,6 +49,7 @@ priv const MANY: u32 = 15
 
 /// The layout described above, as the norms section names it.
 priv const LAYOUT: u32 = 1
+priv const WITH_PLACES: u32 = 2
 
 /// Whether a term in `df` of `docs` documents has a dense list.
 priv fn is_dense(df: u64, docs: u64) -> bool { df >= BLOCK && df * 6 >= docs }
@@ -276,6 +285,9 @@ pub fn build<C: artery.core.Columns>(text: C, field: u32, rules: artery.core.Tex
     let norms = std.bytes.Bytes.with_capacity(NORMS_HEADER + docs.to_u64())
     norms.resize(NORMS_HEADER, 0)
     let tokens: u64 = 0
+    // If they are wanted, the place of every word that is kept: a `Posting` with the term for a document
+    // and the place for a count.
+    let spots: Vec<u64> = []
     let row = Row.new()
     let keys: Vec<Key> = []
     let ids: Vec<u64> = []
@@ -288,6 +300,14 @@ pub fn build<C: artery.core.Columns>(text: C, field: u32, rules: artery.core.Tex
                 finished.push(if finish(forms.word(form), rules, data, mut term) { words.id_of(key_of(term.view_of()), term.view_of())? } else { NO_WORD })
             }
             let start = pairs.len()
+            if rules.positions {
+                let place = Place {}
+                for i in 0..ids.len() {
+                    let at = place.next(row, i)
+                    let id = if two { finished[ids[i]] } else { ids[i] }
+                    if id != NO_WORD { spots.push(posting(id.to_u32(), at)) }
+                }
+            }
             for found in ids {
                 let id = if two { finished[found] } else { found }
                 if id == NO_WORD { continue }
@@ -311,7 +331,7 @@ pub fn build<C: artery.core.Columns>(text: C, field: u32, rules: artery.core.Tex
         norms.push_byte(norm_of(std.num.min(len, 0xffff_ffff).to_u32()))
     }
     norms.put_u64_le(0, tokens)
-    norms.put_u32_le(8, LAYOUT)
+    norms.put_u32_le(8, if rules.positions { WITH_PLACES } else { LAYOUT })
 
     // Frees them.
     forms = Dictionary.new()
@@ -334,6 +354,10 @@ pub fn build<C: artery.core.Columns>(text: C, field: u32, rules: artery.core.Tex
     }
     // Frees them.
     pairs = []
+    // The same for the places. `after[term]` says where those of `term` end.
+    let after: Vec<u64> = []
+    let places: Vec<u32> = []
+    if rules.positions { group_places(move spots, words.terms.len(), mut after, mut places) }
 
     let terms = TermsWriter.new()
     let postings = std.bytes.Bytes.new()
@@ -344,10 +368,30 @@ pub fn build<C: artery.core.Columns>(text: C, field: u32, rules: artery.core.Tex
         let from = to - n.to_u64()
         let at = postings.len()
         push_list(lists.view_of()[from..to], norms.view_of(), mut postings)?
+        if rules.positions {
+            push_places(lists.view_of()[from..to], places.view_of()[if id == 0 { 0 } else { after[id - 1] }..after[id]], docs.to_u64(), at, mut postings)
+        }
         terms.add(words.word(id), Found { docs: n, at, len: postings.len() - at })?
     }
     postings.push_u64_le(0)
     Encoded { terms: terms.finish()?, postings, norms }
+}
+
+/// The places in `spots` term by term, and in `after` where each of the `n` terms' end.
+@inline(never) priv fn group_places(move spots: Vec<u64>, n: u64, mut after: Vec<u64>, mut places: Vec<u32>) {
+    after = Vec.filled(n, 0)
+    for spot in spots { after[doc_of(spot).to_u64()] += 1 }
+    let sum: u64 = 0
+    for one in mut after {
+        sum += one
+        one = sum - one
+    }
+    places = Vec.filled(sum, 0)
+    for spot in spots {
+        let term = doc_of(spot).to_u64()
+        places[after[term]] = tf_of(spot)
+        after[term] += 1
+    }
 }
 
 /// Appends the postings of a dense term.

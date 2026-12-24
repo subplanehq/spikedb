@@ -19,7 +19,9 @@ const DOCS = [
 const close = (a: number, b: number): boolean => Math.abs(a - b) < 1e-5;
 
 /** `connect` opens the database `name`, the same one each time within a run. */
-export function suite({ Index, rerankers, Vector }: Package, connect: (name: string) => Promise<arterydb.Connection>): void {
+export function suite({
+  BooleanQuery, BoostQuery, Index, MatchQuery, MultiMatchQuery, Occur, Operator, PhraseQuery, rerankers, Vector,
+}: Package, connect: (name: string) => Promise<arterydb.Connection>): void {
   let count = 0;
   const fresh = () => connect(`db${count++}`);
   const withDocs = async () => {
@@ -274,6 +276,36 @@ export function suite({ Index, rerankers, Vector }: Package, connect: (name: str
     await assert.rejects(table.createIndex("text", { config: Index.fts({ splitIdentifiers: true }) }), /code/);
     await assert.rejects(table.createIndex("text", { config: Index.fts({ language: "Klingon" }) }), /klingon/);
     assert.throws(() => Index.fts({ baseTokenizer: "jieba" as "raw" }), /jieba/);
+  });
+
+  test("searches for phrases, near misses and combinations as LanceDB does", async () => {
+    const table = await (await fresh()).createTable("t", [
+      { id: 0, text: "the quick brown fox", body: "red" },
+      { id: 1, text: "brown quick ox", body: "fox" },
+      { id: 2, text: "foxes run", body: "quick quick" },
+    ]);
+    await assert.rejects(table.search('"quick brown"').toArray(), /positions/);
+    await table.createIndex("text", { config: Index.fts({ withPosition: true, customStopWords: ["the"] }) });
+    await table.createIndex("body", { config: Index.fts() });
+    const find = async (query: arterydb.FullTextQuery | string, columns?: string[]) =>
+      (await table.query().fullTextSearch(query, { columns }).toArray()).map((row) => [row.id, Math.round(row._score * 1000) / 1000]);
+    const match = (words: string, options?: arterydb.MatchOptions) => new MatchQuery(words, "text", options);
+    // Numbers from running this on @lancedb/lancedb 0.42.1.
+    assert.deepEqual(await find(match("quick fox")), [[0, 0.894], [2, 0.524], [1, 0.447]]);
+    assert.deepEqual(await find(match("quick fox", { operator: Operator.And })), [[0, 0.894]]);
+    assert.deepEqual(await find(match("quack", { fuzziness: 1 })), [[0, 0.447], [1, 0.447]]);
+    assert.deepEqual(await find(match("quack", { fuzziness: 1, prefixLength: 3 })), []);
+    assert.deepEqual(await find(new PhraseQuery("quick brown", "text")), [[0, 0.894]]);
+    assert.deepEqual(await find('"quick brown"', ["text"]), [[0, 0.894]]);
+    assert.deepEqual(await find(new PhraseQuery("quick fox", "text")), []);
+    assert.deepEqual(await find(new PhraseQuery("quick fox", "text", { slop: 1 })), [[0, 0.894]]);
+    assert.deepEqual(await find(new BoostQuery(match("quick"), match("fox"))), [[1, 0.447], [0, 0.224]]);
+    assert.deepEqual(await find(new MultiMatchQuery("quick fox", ["text", "body"], { boosts: [1, 3] })), [[2, 3.547], [1, 3.278], [0, 0.894]]);
+    assert.deepEqual(await find("quick fox", ["text", "body"]), [[2, 1.182], [1, 1.093], [0, 0.894]]);
+    assert.deepEqual(await find(new BooleanQuery([[Occur.Must, match("quick")], [Occur.MustNot, match("ox")]])), [[0, 0.447]]);
+    assert.deepEqual((await table.search(match("run")).toArray()).map((row) => row.id), [2]);
+    assert.throws(() => new MultiMatchQuery("a", ["text"], { boosts: [1, 2] }), /boosts/);
+    await assert.rejects(find(new BooleanQuery([])), /nothing/);
   });
 
   test("infers types as LanceDB does, and says why it cannot", async () => {

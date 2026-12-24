@@ -5,7 +5,7 @@ namespace artery.storage
 priv const MANIFEST_MAGIC: [u8; 8] = b"ARTERYM\0"
 /// Version 1 knows five column types and nothing more of a column, version 2 the rest but text rules. See
 /// [[version_for]]. From version 5 on, a segment may be more than one file: see [[Entry]].
-priv const MANIFEST_VERSION: u32 = 5
+priv const MANIFEST_VERSION: u32 = 6
 priv const PIECES_VERSION: u32 = 5
 priv const MANIFEST_HEADER: u64 = 72
 
@@ -51,7 +51,8 @@ priv fn encode_manifest(m: Manifest) -> std.bytes.Bytes {
     let out = std.bytes.Bytes.new()
     out.push_bytes(MANIFEST_MAGIC)
     let pieces = m.segments.any({ s => !s.places.is_empty() })
-    out.push_u32_le(if pieces { PIECES_VERSION } else { version_for(m.schema) })
+    let version = std.num.max(version_for(m.schema), if pieces { PIECES_VERSION } else { 1 })
+    out.push_u32_le(version)
     out.push_u32_le(0)
     out.push_u64_le(0)
     out.push_u64_le(0)
@@ -75,7 +76,7 @@ priv fn encode_manifest(m: Manifest) -> std.bytes.Bytes {
             }
             .None => out.push_u32_le(0)
         }
-        if pieces {
+        if version >= PIECES_VERSION {
             out.push_u32_le(s.extras.len().to_u32())
             for x in s.extras {
                 out.push_u32_le(x.id)

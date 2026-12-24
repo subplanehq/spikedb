@@ -1,0 +1,258 @@
+/// Text searches: what each part of [[artery.core.Words]] finds in the text indexes of a table, and how the
+/// parts are put together.
+namespace artery.engine
+
+/// A text index over documents `from..from + docs` of source `source`, as [[allowed_rows]] orders them.
+priv struct TextPart { field: u64, source: u64, segment: u32, from: u32, docs: u32, index: artery.text.Index }
+
+/// Everything a text search reads.
+struct TextSearch {
+    schema: view artery.core.Schema
+    /// The column of the words that name none, if the query names it.
+    column: Option<str>
+    /// Every text index of the columns searched, column by column.
+    parts: Vec<TextPart>
+    text_data: [u8]
+    allowed: view Vec<Option<artery.core.DocBits>>
+}
+
+/// Whether this looks for any of some words as they are, which is all that the browser package's core can do.
+priv fn is_plain(words: artery.core.Words) -> bool { words is .Match { all, fuzzy, .. } && !all && fuzzy.edits == 0 }
+
+/// Adds the columns that `words` are looked for in to `out`, each once.
+fn add_text_fields(schema: artery.core.Schema, words: artery.core.Words, column: Option<str>, mut out: Vec<u64>) fails { artery.core.Error } {
+    if !is_plain(words) {
+        artery.core.need_extras()?
+        return add_rare_fields(schema, words, column, mut out)?
+    }
+    if words is .Match { column: own, .. } { for f in text_fields(schema, if own is .Some(_) { own.clone() } else { column.clone() })? { if !out.contains(f) { out.push(f) } } }
+}
+
+@inline(never) priv fn add_rare_fields(schema: artery.core.Schema, words: artery.core.Words, column: Option<str>, mut out: Vec<u64>) fails { artery.core.Error } {
+    match words {
+        .Match { column: own, .. } => {
+            for f in text_fields(schema, if own is .Some(_) { own.clone() } else { column.clone() })? { if !out.contains(f) { out.push(f) } }
+        }
+        .Phrase { column: own, .. } => {
+            for f in text_fields(schema, if own is .Some(_) { own.clone() } else { column.clone() })? {
+                if !schema.fields[f].text.positions { fail .Invalid { what: "'${schema.fields[f].name}' has no word positions, which a phrase takes: index it again with them" } }
+                if !out.contains(f) { out.push(f) }
+            }
+        }
+        .Best(of) => {
+            if of.is_empty() { fail .Invalid { what: "the best of no searches" } }
+            for part in of { add_rare_fields(schema, part, column, mut out)? }
+        }
+        .Less { yes, less, by } => {
+            if !(by >= 0.0 && by <= std.f32.MAX) { fail .Invalid { what: "what a score goes down by must be 0 or more" } }
+            add_rare_fields(schema, yes, column, mut out)?
+            add_rare_fields(schema, less, column, mut out)?
+        }
+        .Boolean { must, should, never } => {
+            if must.is_empty() && should.is_empty() { fail .Invalid { what: "a search for nothing but what must not be there" } }
+            for part in must { add_rare_fields(schema, part, column, mut out)? }
+            for part in should { add_rare_fields(schema, part, column, mut out)? }
+            for part in never { add_rare_fields(schema, part, column, mut out)? }
+        }
+    }
+}
+
+priv fn open_text(m: artery.storage.Mapped, field: u32) -> artery.text.Index from { m } fails { artery.core.Error } {
+    artery.text.Index.open(
+        m.part(.TextTerms, field)?,
+        m.part(.TextPostings, field)?,
+        m.part(.TextNorms, field)?,
+        m.head.docs,
+    )?
+}
+
+/// Every text index of `fields`, field by field.
+fn text_parts(t: Table, fields: [u64]) -> Vec<TextPart> from { t } fails { artery.core.Error } {
+    let segments = t.store.segments()
+    let out: Vec<TextPart> = []
+    for field in fields {
+        for i in 0..segments.len() {
+            let docs = segments[i].head.docs
+            out.push(TextPart { field, source: i, segment: segments[i].id, from: 0, docs, index: open_text(segments[i], field.to_u32())? })
+        }
+        for run in t.logged.texts[field] {
+            let index = artery.text.Index.open(run.index.terms, run.index.postings, run.index.norms, run.docs)?
+            out.push(TextPart { field, source: segments.len(), segment: artery.storage.LOG_SEGMENT, from: run.from, docs: run.docs, index })
+        }
+    }
+    out
+}
+
+/// The best `k` rows, best first.
+fn TextSearch.run(s: TextSearch, words: artery.core.Words, k: u32) -> Vec<(artery.core.RowId, f32)> fails { artery.core.Error } {
+    if k == 0 { return [] }
+    let hits: Vec<artery.core.Scored> = if words is .Match { .. } | .Phrase { .. } { s.find(words, .Some(k))? } else { s.combine(words)? }
+    let top: artery.core.TopK<artery.core.Scored> = artery.core.TopK.new(k.to_u64())
+    for hit in hits { top.push(hit) }
+    [(hit.row, hit.score) for hit in top.finish()]
+}
+
+/// Whether to put scores of two searches together, and how.
+@derive(Copy)
+priv enum Join {
+    /// Rows of either, with the better score.
+    Best
+    /// Rows of either, with the sum.
+    Either
+    /// Rows of both, with the sum.
+    Both
+    /// Rows of the first, with what the second adds times this.
+    With { by: f32 }
+    /// Rows of the first that are not in the second.
+    Never
+}
+
+/// Every row found, in order.
+@inline(never) priv fn TextSearch.combine(s: TextSearch, words: artery.core.Words) -> Vec<artery.core.Scored> fails { artery.core.Error } {
+    match words {
+        .Match { .. } | .Phrase { .. } => s.find(words, .None)?
+        .Best(of) => s.fold(of, .Best)?
+        .Less { yes, less, by } => join(s.combine(yes)?, s.combine(less)?, .With { by: -by })
+        .Boolean { must, should, never } => {
+            let out = if must.is_empty() { s.fold(should, .Either)? } else { s.fold(must, .Both)? }
+            if !must.is_empty() { for part in should { out = join(out, s.combine(part)?, .With { by: 1.0 }) } }
+            for part in never { out = join(out, s.combine(part)?, .Never) }
+            out
+        }
+    }
+}
+
+priv fn TextSearch.fold(s: TextSearch, of: Vec<artery.core.Words>, how: Join) -> Vec<artery.core.Scored> fails { artery.core.Error } {
+    let out = s.combine(of[0])?
+    for i in 1..of.len() { out = join(out, s.combine(of[i])?, how) }
+    out
+}
+
+/// Two lists of rows in order as one.
+priv fn join(a: [artery.core.Scored], b: [artery.core.Scored], how: Join) -> Vec<artery.core.Scored> {
+    let out: Vec<artery.core.Scored> = []
+    let (i, j): (u64, u64) = (0, 0)
+    while i < a.len() || j < b.len() {
+        let first = i < a.len() && (j == b.len() || a[i].row <= b[j].row)
+        let second = j < b.len() && (i == a.len() || b[j].row <= a[i].row)
+        let row = if first { a[i].row } else { b[j].row }
+        let x = if first { a[i].score } else { 0.0 }
+        let y = if second { b[j].score } else { 0.0 }
+        if first { i += 1 }
+        if second { j += 1 }
+        let score = match how {
+            .Best => if first && second { std.num.max(x, y) } else { x + y }
+            .Either => x + y
+            .Both => if first && second { x + y } else { continue }
+            .With { by } => if first { x + by * y } else { continue }
+            .Never => if first && !second { x } else { continue }
+        }
+        out.push(artery.core.Scored { row, score })
+    }
+    out
+}
+
+/// The rows that one part finds, in order, each once with the score of its best column. With a `k` some that
+/// are not among the best that many may be missing.
+priv fn TextSearch.find(s: TextSearch, words: artery.core.Words, k: Option<u32>) -> Vec<artery.core.Scored> fails { artery.core.Error } {
+    let (column, boost) = match words { .Match { column, boost, .. } => (column.clone(), boost), .Phrase { column, .. } => (column.clone(), 1.0f32), _ => return [] }
+    if !(boost >= 0.0 && boost <= std.f32.MAX) { fail .Invalid { what: "a boost must be 0 or more" } }
+    let fields = text_fields(s.schema, if column is .Some(_) { column } else { s.column.clone() })?
+    let hits: Vec<artery.core.Scored> = []
+    let start: u64 = 0
+    while start < s.parts.len() {
+        let end = start
+        while end < s.parts.len() && s.parts[end].field == s.parts[start].field { end += 1 }
+        if fields.contains(s.parts[start].field) { s.find_in(words, start, end, k, boost, mut hits)? }
+        start = end
+    }
+    let ordered = true
+    for i in 1..hits.len() { ordered = ordered && hits[i - 1].row < hits[i].row }
+    if ordered { return hits }
+    artery.core.sort_by(mut hits) { a, b => if a.row == b.row { a.cmp(b) } else { a.row.cmp(b.row) } }
+    [hits[i] for i in 0..hits.len() if i == 0 || hits[i].row != hits[i - 1].row]
+}
+
+/// [[TextSearch.find]] in `parts[start..end]`, which are all of one column.
+priv fn TextSearch.find_in(s: TextSearch, words: artery.core.Words, start: u64, end: u64, k: Option<u32>, boost: f32, mut hits: Vec<artery.core.Scored>) fails { artery.core.Error } {
+    let .Some(wanted) = s.terms_of(words, start, end)? else { return }
+    // A word is as rare as it is in the whole column.
+    let stats = artery.text.Stats { found: Vec.filled(wanted.terms.len(), 0) }
+    for i in start..end { s.parts[i].index.add_stats(wanted.terms, mut stats)? }
+    for i in start..end {
+        let TextPart { source, segment, from, docs, index, .. } = s.parts[i]
+        let found = match s.allowed[source] {
+            .Some(bits) => if docs == bits.len() {
+                matches_in(index, wanted, stats, .Some { bits }, k)?
+            } else {
+                let run = bits_in(bits, from, docs)
+                matches_in(index, wanted, stats, .Some { bits: run }, k)?
+            }
+            .None => matches_in(index, wanted, stats, .All { n: docs }, k)?
+        }
+        for x in found { hits.push(artery.core.Scored { row: artery.core.RowId { segment, doc: from + x.doc }, score: x.score * boost }) }
+    }
+}
+
+/// The terms to look for in one column. `.None` if there is nothing they could find.
+priv fn TextSearch.terms_of(s: TextSearch, words: artery.core.Words, start: u64, end: u64) -> Option<artery.text.Wanted> fails { artery.core.Error } {
+    if !is_plain(words) { return s.rare_terms_of(words, start, end)? }
+    let .Match { text, .. } = words else { return .None }
+    // A word that is there twice, or in two forms, counts twice, as in LanceDB.
+    let terms = artery.text.tokenize(text, s.schema.fields[s.parts[start].field].text, s.text_data)?
+    artery.core.sort(mut terms)
+    if terms.is_empty() { .None } else { .Some(artery.text.Wanted { places: Vec.filled(terms.len(), 0), terms, how: .Any }) }
+}
+
+@inline(never) priv fn TextSearch.rare_terms_of(s: TextSearch, words: artery.core.Words, start: u64, end: u64) -> Option<artery.text.Wanted> fails { artery.core.Error } {
+    let rules: view artery.core.TextRules = s.schema.fields[s.parts[start].field].text
+    let places: Vec<u32> = []
+    if words is .Phrase { text, slop, .. } {
+        let terms = artery.text.tokenize_at(text, rules, s.text_data, mut places)?
+        return if terms.is_empty() { .None } else { .Some(artery.text.Wanted { terms, places, how: .Phrase { slop } }) }
+    }
+    let .Match { text, all, fuzzy, .. } = words else { return .None }
+    let how: artery.text.How = if all { .All } else { .Any }
+    if fuzzy.edits == 0 {
+        // Only for all of them: see [[TextSearch.terms_of]].
+        let terms = artery.text.tokenize_at(text, rules, s.text_data, mut places)?
+        return if terms.is_empty() { .None } else { .Some(artery.text.Wanted { terms, places, how }) }
+    }
+    let as_is = artery.core.TextRules { lower_case: false, ..artery.core.TextRules.plain() }
+    let near = artery.text.tokenize_at(text, as_is, s.text_data, mut places)?
+    let out = artery.text.Wanted { terms: [], places: [], how }
+    let i: u64 = 0
+    while i < near.len() {
+        let room = fuzzy.most.to_u64() - out.terms.len()
+        let found: Vec<str> = []
+        let place = places[i]
+        while i < near.len() && places[i] == place {
+            for part in start..end { found.append_move(s.parts[part].index.near(near[i], fuzzy.edits, fuzzy.prefix, room)?) }
+            i += 1
+        }
+        artery.core.sort(mut found)
+        let had = out.terms.len()
+        for term in found {
+            if out.terms.len() - had == room { break }
+            if out.terms.len() > had && out.terms[out.terms.len() - 1] == term { continue }
+            out.terms.push(term.clone())
+            out.places.push(place)
+        }
+        if all && out.terms.len() == had { return .None }
+    }
+    if !all { artery.core.sort(mut out.terms) }
+    if out.terms.is_empty() { .None } else { .Some(out) }
+}
+
+/// The best `k` documents of one text index, or all.
+priv fn matches_in(index: artery.text.Index, wanted: artery.text.Wanted, stats: artery.text.Stats, docs: artery.core.AnyDocs, k: Option<u32>) -> Vec<artery.core.Match> fails { artery.core.Error } {
+    let bm25 = artery.text.Bm25 {}
+    if wanted.how is .Any && k is .Some(best) {
+        if SINGLE { return index.search(wanted.terms, stats, bm25, docs, best)? }
+        return match docs {
+            .All { n } => index.search(wanted.terms, stats, bm25, artery.core.AllDocs { n }, best)?
+            .Some { bits } => index.search(wanted.terms, stats, bm25, bits, best)?
+        }
+    }
+    index.matches(wanted, stats, bm25, docs, k)?
+}

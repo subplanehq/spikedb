@@ -87,6 +87,7 @@ class FTS:
     lower_case: bool = True
     stem: bool | None = None
     remove_stop_words: bool | None = None
+    custom_stop_words: list[str] | None = None
     ascii_folding: bool = True
     ngram_min_length: int = 3
     ngram_max_length: int = 3
@@ -113,6 +114,8 @@ def text_rules(
     lower_case: bool,
     stem: bool | None,
     remove_stop_words: bool | None,
+    custom_stop_words: list[str] | None,
+    with_position: bool,
     ascii_folding: bool,
     ngram_min_length: int,
     ngram_max_length: int,
@@ -141,6 +144,8 @@ def text_rules(
         "lower_case": lower_case,
         "stem": not plain if stem is None else stem,
         "drop_stop_words": not plain if remove_stop_words is None else remove_stop_words,
+        "stop_words": custom_stop_words,
+        "positions": with_position,
         "fold_accents": ascii_folding,
         # The engine's 0 means any length. LanceDB keeps words shorter than the limit, so with 0 none.
         "max_len": 0 if max_token_length is None or max_token_length > 65535 else max(max_token_length, 1),

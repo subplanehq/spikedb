@@ -1,6 +1,7 @@
 import type { RecordBatch, Table as ArrowTable } from "apache-arrow";
 import { type Pick, queryVector, toArrow, toObjects } from "./data.js";
 import { ArteryError } from "./errors.js";
+import { type FullTextQuery, textFor } from "./fulltext.js";
 import { decode, type Rows } from "./ipc.js";
 
 export type IntoVector = Float32Array | Float64Array | Uint8Array | number[] | Promise<Float32Array | Float64Array | Uint8Array | number[]>;
@@ -112,19 +113,17 @@ export class Query implements AsyncIterable<RecordBatch> {
     return this;
   }
 
-  /** Ranks by BM25 against one string column, or without `columns` against whichever fits best. */
-  fullTextSearch(query: string, options?: { columns?: string | string[] }): this {
+  /**
+   * Ranks by BM25 against string columns, by default all or those picked by `Index.fts`. A row has the score
+   * of its best one. A string in double quotes is a phrase.
+   */
+  fullTextSearch(query: string | FullTextQuery, options?: { columns?: string | string[] }): this {
     const columns = typeof options?.columns === "string" ? [options.columns] : (options?.columns ?? []);
-    if (columns.length > 1) {
-      throw new ArteryError("Unsupported", "Text search takes one column, or none to search them all");
-    }
-    if (typeof query !== "string") throw new ArteryError("Unsupported", "Text search takes a string");
-    this.params.text = query;
-    if (columns.length === 1) this.params.text_column = columns[0];
+    Object.assign(this.params, textFor(query, columns));
     return this;
   }
 
-  nearestToText(query: string, columns?: string[]): this {
+  nearestToText(query: string | FullTextQuery, columns?: string[]): this {
     return this.fullTextSearch(query, { columns });
   }
 

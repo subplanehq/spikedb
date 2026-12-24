@@ -15,7 +15,7 @@ priv fn sayings(from: u32, to: u32) -> artery.core.Batch {
 }
 
 priv fn found(mut t: Table, text: str, column: Option<str> = .None) -> Vec<i64> needs { std.sys.Fs, std.tasks.Tasks } fails { artery.core.Error } {
-    let out = ids(t.search(artery.core.Query { text: .Some(text.clone()), text_column: column.clone(), limit: 100_000, select: .Some(["id"]) })?)
+    let out = ids(t.search(artery.core.Query { text: .Some(artery.core.Words.any(text)), text_column: column.clone(), limit: 100_000, select: .Some(["id"]) })?)
     out.sort()
     out
 }
@@ -103,8 +103,8 @@ test "a word asked for in two forms counts twice" {
         defer std.r#test.TempDir.close_quiet(move dir)
         let t = connect(dir.join("db"))?.create_table("docs", sayings(0, 30))?
         defer t.close()?
-        let one = t.search(artery.core.Query { text: .Some("refund"), limit: 1 })?
-        let two = t.search(artery.core.Query { text: .Some("refund refunds"), limit: 1 })?
+        let one = t.search(artery.core.Query { text: .Some(artery.core.Words.any("refund")), limit: 1 })?
+        let two = t.search(artery.core.Query { text: .Some(artery.core.Words.any("refund refunds")), limit: 1 })?
         let .Some(i) = one.schema.index_of("_score") else { return }
         assert artery.core.Columns.float_at(two, i, 0) == artery.core.Columns.float_at(one, i, 0) * 2.0
     }

@@ -2,6 +2,7 @@ import type { DataType, Field, Schema, Table as ArrowTable } from "apache-arrow"
 import { type Data, moreRows, noRows, someRows, toArrow } from "./data.js";
 import type { Driver } from "./driver.js";
 import { ArteryError } from "./errors.js";
+import { FullTextQuery } from "./fulltext.js";
 import type { IndexOptions } from "./indices.js";
 import { type ColumnField, decode, encode } from "./ipc.js";
 import { MergeInsertBuilder } from "./merge.js";
@@ -254,11 +255,11 @@ export class Table implements AsyncDisposable {
     return new Query({ search: async (query, vector) => this.driver.search(this.live().handle, query, vector) });
   }
 
-  /** Searches by vector, or by text if `query` is a string. For both: `query().nearestTo(v).fullTextSearch(s)`. */
-  search(query: string, queryType?: "auto" | "fts", ftsColumns?: string | string[]): Query;
+  /** Searches by vector, or by text if `query` is a string or a full-text query. For both: `query().nearestTo(v).fullTextSearch(s)`. */
+  search(query: string | FullTextQuery, queryType?: "auto" | "fts", ftsColumns?: string | string[]): Query;
   search(query: IntoVector, queryType?: "auto" | "vector"): VectorQuery;
-  search(query: string | IntoVector, queryType = "auto", ftsColumns?: string | string[]): Query | VectorQuery {
-    if (typeof query !== "string") {
+  search(query: string | FullTextQuery | IntoVector, queryType = "auto", ftsColumns?: string | string[]): Query | VectorQuery {
+    if (typeof query !== "string" && !(query instanceof FullTextQuery)) {
       if (queryType === "fts") throw new ArteryError("Invalid", "Cannot perform full text search on a vector query");
       return this.vectorSearch(query);
     }

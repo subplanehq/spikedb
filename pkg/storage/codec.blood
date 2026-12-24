@@ -33,6 +33,9 @@ priv const DETAILED: u32 = 256
 priv fn version_for(schema: artery.core.Schema) -> u32 {
     let out: u32 = 1
     for field in schema.fields {
+        if field.kind is .Str && (field.text.tag() & 0xa000 != 0 || field.text.stop_words is .Some(_)) { return 6 }
+    }
+    for field in schema.fields {
         if field.kind is .Str && (field.text.tag() & 0xff80 != 0 || field.text.details() != 0) { return 4 }
         if field.kind is .Str && field.text.tag() != 0 { out = 3 }
         if field.kind is .Bytes | .Vector { encoding: .U8, .. } || !(field.meaning is .None) || !field.notes.is_empty() { out = std.num.max(out, 2) }
@@ -42,7 +45,8 @@ priv fn version_for(schema: artery.core.Schema) -> u32 {
 
 /// Field count, then for each field: type, nullable, dimension, encoding, metric and name length as
 /// `u32`, the name, and [[push_details]] if there are any. For text, the dimension is the tag of its rules
-/// and the encoding their details.
+/// and the encoding their details. The metric is 0, or one more than the number of its own stop words, which
+/// come right after the name.
 priv fn encode_schema(schema: artery.core.Schema) -> std.bytes.Bytes {
     let out = std.bytes.Bytes.new()
     push_fields(mut out, schema.fields, false)
@@ -56,7 +60,9 @@ priv fn push_fields(mut out: std.bytes.Bytes, fields: [artery.core.Field], in_li
             .Bool => (TYPE_BOOL, 0u32, 0u32, 0u32)
             .I64 => (TYPE_I64, 0u32, 0u32, 0u32)
             .F64 => (TYPE_F64, 0u32, 0u32, 0u32)
-            .Str => (TYPE_STR, if in_list { 0 } else { field.text.tag() }, if in_list { 0 } else { field.text.details() }, 0u32)
+            .Str => if in_list { (TYPE_STR, 0u32, 0u32, 0u32) } else {
+                (TYPE_STR, field.text.tag(), field.text.details(), match field.text.stop_words { .Some(words) => words.len().to_u32() + 1, .None => 0 })
+            }
             .Bytes => (TYPE_BYTES, 0u32, 0u32, 0u32)
             .Vector { dim, encoding, metric } => (TYPE_VECTOR, dim, encoding.tag(), metric.tag())
         }
@@ -68,6 +74,7 @@ priv fn push_fields(mut out: std.bytes.Bytes, fields: [artery.core.Field], in_li
         out.push_u32_le(metric)
         out.push_u32_le(field.name.len().to_u32())
         out.push_str(field.name)
+        if metric > 0 && field.kind is .Str && field.text.stop_words is .Some(words) { for word in words { push_name(mut out, word) } }
         if detailed { push_details(mut out, field) }
     }
 }
@@ -178,6 +185,11 @@ priv fn read_fields(mut r: std.bytes.Reader, depth: u32) -> Vec<artery.core.Fiel
         // What is in a list is not indexed, so it has no rules.
         if kind is .Str && depth == 0 {
             field.text = artery.core.TextRules.from_tag(dim, encoding) ?? fail corrupt("unknown text rules $dim")
+            if metric > 0 {
+                let words: Vec<str> = []
+                for _ in 1..metric { words.push(need_name(mut r)?) }
+                field.text.stop_words = .Some(words)
+            }
         }
         if tag & DETAILED != 0 {
             field.meaning = read_meaning(mut r, depth)?

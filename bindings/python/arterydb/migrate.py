@@ -9,7 +9,6 @@ import argparse
 import shutil
 import sys
 import tempfile
-import warnings
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -25,8 +24,8 @@ _SUFFIX = ".lance"
 _TEXT_SETTINGS = {
     name: name
     for name in (
-        "base_tokenizer", "language", "max_token_length", "lower_case", "stem", "remove_stop_words", "ascii_folding",
-        "prefix_only", "split_identifiers", "split_on_numerics", "preserve_original", "index_operators",
+        "base_tokenizer", "language", "max_token_length", "lower_case", "stem", "remove_stop_words",
+        "custom_stop_words", "with_position", "ascii_folding", "prefix_only", "split_identifiers", "split_on_numerics", "preserve_original", "index_operators",
     )
 } | {"min_ngram_length": "ngram_min_length", "max_ngram_length": "ngram_max_length"}
 _ENCODINGS = ("f32", "f16", "i8", "bit")
@@ -83,9 +82,6 @@ def _text_settings(dataset) -> dict[str, dict]:
             params = part.get("params", {})
             if "base_tokenizer" in params:
                 chosen = {ours: params[name] for name, ours in _TEXT_SETTINGS.items() if name in params}
-                if params.get("custom_stop_words") is not None:
-                    warnings.warn("ArteryDB has no custom stop words, so it keeps every word", stacklevel=2)
-                    chosen["remove_stop_words"] = False
                 settings[index["fields"][0]] = chosen
     return settings
 

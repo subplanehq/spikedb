@@ -10,10 +10,33 @@ import pyarrow as pa
 
 from . import _arrow
 from .exceptions import FilterError
+from .fulltext import (
+    BooleanQuery,
+    BoostQuery,
+    FullTextOperator,
+    FullTextQuery,
+    MatchQuery,
+    MultiMatchQuery,
+    Occur,
+    PhraseQuery,
+    engine_text,
+)
 from .rerankers import LinearCombinationReranker, RRFReranker
 
 if TYPE_CHECKING:
     from .table import Table
+
+__all__ = [
+    "BooleanQuery",
+    "BoostQuery",
+    "FullTextOperator",
+    "FullTextQuery",
+    "MatchQuery",
+    "MultiMatchQuery",
+    "Occur",
+    "PhraseQuery",
+    "QueryBuilder",
+]
 
 _DEFAULT_LIMIT = 10
 _MAX_LIMIT = 2**32 - 1
@@ -51,13 +74,10 @@ class QueryBuilder:
         vector_column: str | None,
         query_type: str,
         fts_columns: str | list[str] | None,
+        operator: str | None = None,
     ):
         if query_type not in _QUERY_TYPES:
             raise ValueError(f"query_type must be one of {', '.join(_QUERY_TYPES)}, not {query_type!r}")
-        if isinstance(fts_columns, list):
-            if len(fts_columns) != 1:
-                raise NotImplementedError("fts_columns takes one column")
-            fts_columns = fts_columns[0]
         self._table = table
         self._type = query_type
         self._options: dict[str, Any] = {}
@@ -70,19 +90,23 @@ class QueryBuilder:
         self._select: list[str] | None = None
         self._compute: dict[str, str] = {}
         self._row_id = False
+        self._text: str | FullTextQuery | None = None
+        self._text_columns = [fts_columns] if isinstance(fts_columns, str) else list(fts_columns or [])
+        self._operator: FullTextOperator | None = None
+        self._phrase = False
         if vector_column is not None:
             self._options["vector_column"] = vector_column
-        if fts_columns is not None:
-            self._options["text_column"] = fts_columns
+        if len(self._text_columns) == 1:
+            self._options["text_column"] = self._text_columns[0]
         if query is None:
             if query_type == "auto":
                 self._limit = None
-        elif isinstance(query, str):
+        elif isinstance(query, (str, FullTextQuery)):
             if query_type == "vector":
                 raise ValueError("a vector search needs a vector, not a string: ArteryDB runs no embedding functions")
-            self._options["text"] = query
+            self._text = query
         elif query_type == "fts":
-            raise TypeError(f"'fts' query must be a string: {type(query)}")
+            raise TypeError(f"'fts' query must be a string or a FullTextQuery: {type(query)}")
         elif _arrow.several_vectors(query):
             if query_type == "hybrid":
                 raise NotImplementedError("a hybrid search takes one vector")
@@ -90,6 +114,10 @@ class QueryBuilder:
             self._vector = self._vectors[0]
         else:
             self._vector = _arrow.query_vector(query)
+        if operator is not None:
+            if not isinstance(query, str) or query_type not in ("auto", "fts"):
+                raise ValueError("operator requires a string full-text query")
+            self.operator(operator)
 
     def vector(self, vector: Any) -> "QueryBuilder":
         """The vector half of a hybrid search."""
@@ -97,10 +125,23 @@ class QueryBuilder:
         self._vector = _arrow.query_vector(vector)
         return self
 
-    def text(self, text: str) -> "QueryBuilder":
+    def text(self, text: str | FullTextQuery) -> "QueryBuilder":
         """The text half of a hybrid search."""
         self._require_hybrid("text")
-        self._options["text"] = text
+        self._text = text
+        return self
+
+    def operator(self, operator: FullTextOperator | str | None) -> "QueryBuilder":
+        """`"AND"` finds rows with all words of a string, and `"OR"`, the default, those with any."""
+        if operator is not None and not isinstance(self._text, str):
+            raise ValueError("operator requires a string full-text query")
+        self._operator = None if operator is None else FullTextOperator(operator)
+        return self
+
+    def phrase_query(self, phrase_query: bool = True) -> "QueryBuilder":
+        """Takes a string for a phrase, as if it were in double quotes. The column has to be indexed with
+        `with_position=True`."""
+        self._phrase = phrase_query
         return self
 
     def _require_hybrid(self, method: str) -> None:
@@ -196,11 +237,13 @@ class QueryBuilder:
                     "a hybrid search needs a vector: ArteryDB runs no embedding functions, so use "
                     'search(query_type="hybrid").vector(v).text("words")'
                 )
-            if "text" not in self._options:
+            if self._text is None:
                 raise ValueError('a hybrid search needs text: add .text("words")')
-        elif self._type != "auto" and not (self._vector is not None or "text" in self._options):
+        elif self._type != "auto" and self._vector is None and self._text is None:
             raise ValueError(f"a {self._type!r} search needs a query")
         query = dict(self._options)
+        if self._text is not None:
+            query["text"] = engine_text(self._text, self._text_columns, self._operator, self._phrase)
         if self._filters:
             query["filter"] = _all_of(self._filters)
         query["limit"] = _MAX_LIMIT if self._limit is None else min(self._limit + self._offset, _MAX_LIMIT)

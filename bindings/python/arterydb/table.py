@@ -274,6 +274,7 @@ class Table:
         lower_case: bool = True,
         stem: bool | None = None,
         remove_stop_words: bool | None = None,
+        custom_stop_words: list[str] | None = None,
         ascii_folding: bool = True,
         ngram_min_length: int = 3,
         ngram_max_length: int = 3,
@@ -290,7 +291,10 @@ class Table:
 
         Text searches that name no column search the picked ones, or every string column while none is.
         Words are lower-cased, reduced to their stem in `language` and stripped of accents, and common ones
-        like "the" are left out, unless you turn that off. Calling this again replaces the settings.
+        like "the" are left out, unless you turn that off. `custom_stop_words` are left out in place of those of
+        the language; as in LanceDB they are compared with words that are lower-cased and stemmed already, so
+        it takes "run" to leave out "running". `with_position` stores where each word is, which searches for
+        phrases need, and takes about 60% more room. Calling this again replaces the settings.
 
         `base_tokenizer` says what a word is. `simple`: a run of letters and digits. `whitespace`: what is
         between spaces. `raw`: the whole text. `ngram`: every `ngram_min_length` to `ngram_max_length`
@@ -316,6 +320,8 @@ class Table:
             lower_case=lower_case,
             stem=stem,
             remove_stop_words=remove_stop_words,
+            custom_stop_words=custom_stop_words,
+            with_position=with_position,
             ascii_folding=ascii_folding,
             ngram_min_length=ngram_min_length,
             ngram_max_length=ngram_max_length,
@@ -361,14 +367,20 @@ class Table:
         vector_column_name: str | None = None,
         query_type: str = "auto",
         fts_columns: str | list[str] | None = None,
+        *,
+        operator: str | None = None,
     ) -> QueryBuilder:
         """Starts a search: by vector, by text, by both, or over all rows if `query` is `None`.
 
         `query_type` is `vector`, `fts`, `hybrid`, or `auto`, which takes a string as text and
         anything else as a vector. A hybrid search takes both parts from the builder:
         `table.search(query_type="hybrid").vector(v).text("words")`.
+
+        Text is a string, whose words are looked for, or as a phrase if it is in double quotes, or a query of
+        `arterydb.query` such as `MatchQuery("puppy", fuzziness=1)`. With several `fts_columns` a row has the
+        score of its best one. `operator="AND"` finds only rows with all words of a string.
         """
-        return QueryBuilder(self, query, vector_column_name, query_type, fts_columns)
+        return QueryBuilder(self, query, vector_column_name, query_type, fts_columns, operator)
 
     def head(self, n: int = 5) -> pa.Table:
         return self.search().limit(n).to_arrow() if n > 0 else self.schema.empty_table()
