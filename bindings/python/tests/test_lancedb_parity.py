@@ -1,5 +1,7 @@
 """One set of tests, run against LanceDB itself and against ArteryDB: the drop-in promise."""
 
+import asyncio
+import datetime
 import importlib
 import threading
 
@@ -216,3 +218,153 @@ def test_mistakes_raise_value_error(db, table):
 
 def test_exist_ok_opens_the_existing_table(db, table):
     assert db.create_table("t", schema=table.schema, exist_ok=True).count_rows() == 5
+
+
+def test_several_vectors_at_once(table):
+    found = table.search([[1.0, 1.0], [6.0, 1.0]]).where("id > 0").limit(2).to_arrow()
+    assert found.column_names[0] == "query_index" and found.schema.field(0).type == pa.int32()
+    assert found.select(["query_index", "id"]).to_pylist() == [
+        {"query_index": 0, "id": 1},
+        {"query_index": 0, "id": 2},
+        {"query_index": 1, "id": 4},
+        {"query_index": 1, "id": 3},
+    ]
+
+
+@pytest.mark.parametrize(
+    "bounds, expected", [((0.0, 2.25), [1, 0]), ((1.0, None), [0, 2, 3, 4]), ((None, 9.0), [1, 0, 2]), ((2, 2), [])]
+)
+def test_distance_range_includes_its_start_only(table, bounds, expected):
+    assert ids(table.search([1.0, 1.0]).distance_range(*bounds).limit(5)) == expected
+
+
+def test_distance_range_looks_past_the_limit(db):
+    table = db.create_table("many", data=[{"id": i, "vector": [float(i), 0.0]} for i in range(500)])
+    assert ids(table.search([0.0, 0.0]).distance_range(200.0**2, None).limit(3)) == [200, 201, 202]
+
+
+def test_select_renames(table):
+    [row] = table.search([1.0, 1.0]).select({"key": "id", "label": "tag"}).limit(1).to_list()
+    assert row == {"key": 1, "label": "a", "_distance": 0.0}
+
+
+def test_to_batches(table):
+    batches = table.search([1.0, 1.0]).limit(5).to_batches(2)
+    assert isinstance(batches, pa.RecordBatchReader)
+    assert batches.read_all().column("id").to_pylist() == [1, 0, 2, 3, 4]
+
+
+BAD = [
+    {"id": 0, "vector": [1.0, 2.0]},
+    {"id": 1, "vector": [3.0]},
+    {"id": 2, "vector": [float("nan"), 4.0]},
+    {"id": 3, "vector": [5.0, 6.0]},
+]
+
+
+@pytest.mark.parametrize(
+    "how, expected",
+    [
+        ("drop", [[1.0, 2.0], [5.0, 6.0]]),
+        ("fill", [[1.0, 2.0], [3.0, 9.0], [9.0, 4.0], [5.0, 6.0]]),
+        ("null", [[1.0, 2.0], None, None, [5.0, 6.0]]),
+    ],
+)
+def test_bad_vectors(db, how, expected):
+    table = db.create_table("bad", data=BAD, on_bad_vectors=how, fill_value=9.0)
+    assert table.to_arrow().column("vector").to_pylist() == expected
+    table.add(BAD, on_bad_vectors=how, fill_value=9.0)
+    assert table.to_arrow().column("vector").to_pylist() == expected * 2
+
+
+def test_bad_vectors_are_refused_by_default(db):
+    with pytest.raises(Exception):
+        db.create_table("bad", data=BAD)
+
+
+def test_table_names_by_page(db):
+    for name in ("c", "a", "b"):
+        db.create_table(name, data=ROWS)
+    assert list(db.table_names(limit=2)) == ["a", "b"]
+    assert list(db.table_names(page_token="b", limit=2)) == ["c"]
+
+
+def test_index_calls_of_existing_code(table):
+    table.create_scalar_index("tag")
+    table.create_fts_index("text", use_tantivy=False, with_position=True)
+    table.wait_for_index(["tag_idx", "text_idx"])
+    assert {"tag_idx", "text_idx"} <= {index.name for index in table.list_indices()}
+    table.optimize(cleanup_older_than=datetime.timedelta(days=1))
+    assert ids(table.search([1.0, 1.0]).where("tag = 'a'").limit(1)) == [1]
+    with pytest.raises(ValueError):
+        table.create_scalar_index("missing")
+
+
+def test_create_index_with_a_config(module, db):
+    index = importlib.import_module(f"{module.__name__}.index")
+    rows = [{"id": i, "text": f"word{i}", "vector": [float(i % 17), float(i % 23)]} for i in range(400)]
+    table = db.create_table("configured", data=rows)
+    table.create_index("vector", config=index.IvfFlat(distance_type="cosine", num_partitions=1))
+    table.create_index("id", config=index.BTree())
+    table.create_index("text", config=index.FTS(with_position=False))
+    assert ids(table.search("word7", query_type="fts")) == [7]
+    assert table.search([1.0, 1.0]).metric("cosine").limit(1).to_list()[0]["_distance"] == pytest.approx(0, abs=1e-6)
+
+
+def test_pydantic_models(module, db):
+    from typing import Optional
+
+    models = importlib.import_module(f"{module.__name__}.pydantic")
+
+    class Passage(models.LanceModel):
+        id: int
+        text: str
+        note: Optional[str] = None
+        score: float = 0.5
+        ok: bool = True
+        vector: models.Vector(2)
+
+    assert Passage.to_arrow_schema() == pa.schema(
+        [
+            pa.field("id", pa.int64(), False),
+            pa.field("text", pa.string(), False),
+            pa.field("note", pa.string(), True),
+            pa.field("score", pa.float64(), False),
+            pa.field("ok", pa.bool_(), False),
+            pa.field("vector", pa.list_(pa.float32(), 2), True),
+        ]
+    )
+    table = db.create_table("passages", schema=Passage)
+    table.add([Passage(id=1, text="tea", vector=[1.0, 2.0]), Passage(id=2, text="ink", note="n", vector=[5.0, 2.0])])
+    [found] = table.search([5.0, 2.0]).limit(1).to_pydantic(Passage)
+    assert isinstance(found, Passage) and (found.id, found.note, list(found.vector)) == (2, "n", [5.0, 2.0])
+    with pytest.raises(ValueError):
+        Passage(id=1, text="tea", vector=[1.0])
+
+
+def test_async(module, tmp_path):
+    async def run():
+        db = await module.connect_async(tmp_path / "async")
+        table = await db.create_table("t", data=ROWS)
+        assert await db.table_names() == ["t"] and await table.count_rows("ok") == 2
+        await table.create_index("text", config=importlib.import_module(f"{module.__name__}.index").FTS())
+
+        async def ids(query):
+            return [row["id"] for row in await query.to_list()]
+
+        assert await ids(table.query().where("id > 1").where("ok")) == [3]
+        assert await ids(table.query().nearest_to([1.0, 1.0]).limit(2)) == [1, 0]
+        assert await ids(table.vector_search([1.0, 1.0]).distance_range(1.0, 3.0)) == [0, 2]
+        assert sorted(await ids(table.query().nearest_to_text("fish"))) == [0, 1]
+        hybrid = table.query().nearest_to([1.0, 1.0]).nearest_to_text("blue").limit(1)
+        assert await ids(hybrid) == [1]
+        assert await ids((await table.search([6.0, 1.0])).limit(1)) == [4]
+        assert (await table.query().select({"key": "id"}).limit(1).to_arrow()).column_names == ["key"]
+        many = await asyncio.gather(*(ids(table.vector_search(row["vector"]).limit(1)) for row in ROWS))
+        assert many == [[row["id"]] for row in ROWS]
+        await table.delete("id = 0")
+        assert (await (await db.open_table("t")).to_arrow()).num_rows == 4
+        await db.drop_table("t")
+        assert await db.table_names() == []
+
+    asyncio.run(run())

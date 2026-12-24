@@ -201,8 +201,7 @@ def test_undoing_a_bad_import(small):
     assert small.count_rows() == 500
 
 
-@pytest.mark.gap("create_scalar_index does not exist")
 def test_code_that_makes_its_indexes_the_lancedb_way(small):
     small.create_scalar_index("category")
     small.create_fts_index("title", use_tantivy=False, with_position=True)
-    assert len(small.list_indices()) == 2
+    assert {"category_idx", "title_idx"} <= {index.name for index in small.list_indices()}
