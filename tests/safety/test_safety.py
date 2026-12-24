@@ -50,8 +50,8 @@ STEPS = [
 ]
 
 # Making and removing tables. No graph, so this is quick.
-TABLES = [["create", 0, 30], ["add", 30, 35], ["merge", 25, 40], ["optimize"], ["reopen"], ["merge", 38, 41],
-          ["replace", 32, 38], ["drop"], ["create", 100, 150], ["add", 200, 203]]
+TABLES = [["create", 0, 30], ["add", 30, 35], ["merge", 25, 40], ["optimize"], ["reopen"], ["restore", 0, 35],
+          ["merge", 38, 41], ["clean"], ["replace", 32, 38], ["drop"], ["create", 100, 150], ["add", 200, 203]]
 # Replacing them, with a segment and a log, just a log, or nothing there.
 OVERWRITES = [
     ["overwrite", 0, 30], ["add", 30, 35], ["optimize"], ["delete", 2, 4], ["overwrite", 100, 150], ["add", 200, 203],
@@ -240,7 +240,7 @@ def _damage_all(whole: Path, scratch: Path, trials: list[tuple[str, bytes, set[s
 def test_damage_to_any_file_is_reported_before_it_spreads(preload, scratch):
     whole = scratch / "whole"
     # Ends in one large write, the hardest to tell from an unfinished one.
-    run(PYTHON, preload, whole, [["create", 0, 1100], ["optimize"], ["delete", 3, 4], ["add", 1100, 1200]])
+    run(PYTHON, preload, whole, [["create", 0, 1100], ["optimize"], ["clean"], ["delete", 3, 4], ["add", 1100, 1200]])
     files = {p.name: p.read_bytes() for p in (whole / "t.artery").iterdir()}
     rng = random.Random(1)
 
@@ -265,6 +265,54 @@ def test_damage_to_any_file_is_reported_before_it_spreads(preload, scratch):
             size = len(raw) - 24 if name.startswith("wal") else len(raw)
             trials += [(name, flipped(raw, 0, size), {"refused to open"}, name) for _ in range(40)]
     assert spread(_damage_all, [(whole, scratch, trials[k::8]) for k in range(8)]) == []
+
+
+def _damage_old(whole: Path, root: Path, names: list[str]) -> list[str]:
+    """What goes wrong when files that only old versions use are damaged."""
+    from datetime import timedelta
+
+    from arterydb import connect
+    from arterydb.exceptions import ArteryError
+
+    bad, now = [], frozenset(range(5, 60))
+    for name in names:
+        for cut in (False, True):
+            shutil.copytree(whole, root)
+            path = root / "t.artery" / name
+            raw = bytearray(path.read_bytes())
+            raw[len(raw) // 2] ^= 1
+            path.write_bytes(raw[: len(raw) // 2] if cut else raw)
+            table, told = connect(root).open_table("t"), 0
+            if answers(table, now):
+                bad.append(f"{name}: the newest version is wrong")
+            for version in range(1, table.version):
+                try:
+                    table.checkout(version)
+                    table.verify()
+                    if answers(table, frozenset(table.to_arrow()["id"].to_pylist())):
+                        bad.append(f"{name}: version {version} is wrong")
+                except ArteryError:
+                    told += 1
+            table.checkout_latest()
+            table.optimize(cleanup_older_than=timedelta(0))
+            if told == 0 or answers(table, now) or len(table.list_versions()) != 1:
+                bad.append(f"{name}: told {told} times, then {answers(table, now)}")
+            table.close()
+            shutil.rmtree(root)
+    return bad
+
+
+def test_damage_to_old_versions_is_reported_and_stays_there(preload, scratch):
+    steps = [["create", 0, 30], ["optimize"], ["add", 30, 50], ["optimize"], ["delete", 0, 5], ["index", {}],
+             ["add", 50, 60], ["optimize"]]
+    run(PYTHON, preload, scratch / "whole", steps)
+    run(PYTHON, preload, scratch / "clean", [*steps, ["clean"]])
+    names = [{p.name for p in (scratch / at / "t.artery").iterdir()} for at in ("whole", "clean")]
+    # What the newest version uses until the clean-up replaces it.
+    newest = {(scratch / "whole/t.artery/CURRENT").read_text(), max(names[0] & {f"wal-{n}.log" for n in range(10)})}
+    old = sorted(name for name in names[0] - names[1] - newest if not name.endswith(".end"))
+    assert len(old) > 6
+    assert spread(_damage_old, [(scratch / "whole", scratch / str(k), old[k::4]) for k in range(4)]) == []
 
 
 def test_node_verify_finds_damage_that_searches_do_not(preload, scratch):

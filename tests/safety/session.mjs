@@ -17,6 +17,19 @@ const [root, steps] = process.argv.slice(2);
 const notes = openSync(`${root}/notes`, "a");
 const note = (text) => writeSync(notes, `${text}\n`);
 
+const versionWith = async (table, count) => {
+  const old = await db.openTable("t");
+  try {
+    for (const { version } of (await table.listVersions()).reverse()) {
+      await old.checkout(version);
+      if ((await old.countRows()) === count) return version;
+    }
+    return 0;
+  } finally {
+    await old.close();
+  }
+};
+
 let db, table;
 for (const [at, [what, ...args]] of JSON.parse(steps).entries()) {
   note(`begin ${at}`);
@@ -40,6 +53,8 @@ for (const [at, [what, ...args]] of JSON.parse(steps).entries()) {
       if (what === "replace") merge.whenNotMatchedBySourceDelete();
       await merge.execute(rows(...args));
     } else if (what === "optimize") await table.optimize();
+    else if (what === "restore") await table.restore(await versionWith(table, args[1] - args[0]));
+    else if (what === "clean") await table.optimize({ cleanupOlderThan: new Date(Date.now() + 1000) });
     else if (what === "index") {
       const { metric, encoding } = args[0];
       await table.createIndex("vector", { config: Index.graph({ distanceType: metric, encoding }) });

@@ -6,7 +6,7 @@ test "tables saved by every earlier version give the right rows, before and afte
         assert writers.len() >= 4
         for writer in writers {
             // Other tables: see `sample_tests.blood`, `text_index_tests.blood` and `word_rules_tests.blood`.
-            if ["links-", "types-", "texts-", "bytes-", "changes-", "words-", "columns-", "phrases-"].any({ p => writer.starts_with(p) }) { continue }
+            if ["links-", "types-", "texts-", "bytes-", "changes-", "words-", "columns-", "phrases-", "versions-"].any({ p => writer.starts_with(p) }) { continue }
             let dir = std.r#test.TempDir.with_prefix("artery")?
             defer std.r#test.TempDir.close_quiet(move dir)
             let from = "$SAMPLES/$writer/sample.artery"
@@ -97,6 +97,12 @@ test "a table from a later version is refused, and left as it is" {
         defer std.r#test.TempDir.close_quiet(move dir)
         let db = connect(dir.path())?
         write_sample(db)?
+        // Files that only old versions use are not looked at.
+        {
+            let t = db.open_table("sample")?
+            defer t.close()?
+            let _ = t.clean(1 << 62)?
+        }
         let table = dir.join("sample.artery")?
         for file in std.sys.Fs.list(table)? {
             // The others name a file, lock it, and hold a note that says nothing if it cannot be read.

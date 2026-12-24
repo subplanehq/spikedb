@@ -14,13 +14,15 @@ priv shareable extern service Shim {
     fn release_locks() = "artery_shim_release_locks"
     fn note_lane(lane: u32) = "artery_shim_note_lane"
     fn take_lane() -> u32 = "artery_shim_take_lane"
+    fn note_version(version: u64) = "artery_shim_note_version"
+    fn last_version() -> u64 = "artery_shim_last_version"
     fn can_run() -> i32 = "artery_shim_can_run"
     fn library_dir(mut out: [u8]) -> std.ffi.CSize = "artery_shim_library_dir"
 }
 
 /// The status for a handle that is zero, closed, of another kind, or in use on another thread.
 priv const BAD_HANDLE: i32 = 100
-/// `artery.core.Error.Unsupported`'s code, for when the processor may be unable to make one.
+/// `artery.core.Error.Unsupported`'s code, for when the processor may be unable to make one, or to save the space.
 priv const UNSUPPORTED: i32 = 11
 @derive(Copy)
 priv struct BadHandle {}
@@ -100,17 +102,22 @@ pub fn last_error(mut out: [u8]) -> std.ffi.CSize {
     provide { Shim } { Shim.get_error(mut out) }
 }
 
+/// How long `optimize` keeps old versions, in microseconds: 7 days, as LanceDB does.
+priv const KEEP: u64 = 604_800_000_000
+
 /// A call that uses files. Each answers with one number: a handle, a count, or 0.
 @derive(Copy, Eq)
 priv enum Op {
     Connect, TableNames, CreateTable, ReplaceTable, OpenTable, DropTable
     Close, Add, Delete, Update, Merge, Optimize, Verify, CreateIndex, Count, Schema, Search, SearchVector, Columns
+    Version, Versions, OpenVersion, Restore, Tag, Clean, OptimizeOnly
 }
 
 /// An operation crosses `shim.c` as its position here.
-priv const OPS: [Op; 19] = [
+priv const OPS: [Op; 26] = [
     .Connect, .TableNames, .CreateTable, .ReplaceTable, .OpenTable, .DropTable
     .Close, .Add, .Delete, .Update, .Merge, .Optimize, .Verify, .CreateIndex, .Count, .Schema, .Search, .SearchVector, .Columns
+    .Version, .Versions, .OpenVersion, .Restore, .Tag, .Clean, .OptimizeOnly
 ]
 
 /// An operation with its handle and its arguments, those it has.
@@ -158,6 +165,13 @@ pub fn run_call(op: u32, handle: u64, a: [u8], b: [u8], vector: [f32], mut out: 
     provide { NativeFiles, Shim } { provide { std.sys.Fs.NotingLocks } { run(Call { op, handle, a, b, vector }, mut out) } }
 }
 
+/// A number as an argument of a [[Call]].
+priv fn eight(n: u64) -> [u8; 8] {
+    let out: [u8; 8] = [0; 8]
+    std.bytes.store_u64_le_slice(mut out, 0, n)
+    out
+}
+
 priv fn run(call: Call, mut out: u64) -> i32 needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, Shim } {
     try {
         out = perform(call)?
@@ -183,7 +197,7 @@ priv fn library_dir() -> str needs { Shim } {
 
 priv fn perform(call: Call) -> u64 needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, Shim } fails { artery.core.Error, BadHandle } {
     let h = call.handle
-    if call.op is .ReplaceTable | .Update | .Merge | .Optimize | .CreateIndex | .Columns | .DropTable { artery.core.need_extras()? }
+    if call.op is .ReplaceTable | .Update | .Merge | .Optimize | .OptimizeOnly | .CreateIndex | .Columns | .DropTable { artery.core.need_extras()? }
     match call.op {
         .Connect => {
             let opened = artery.engine.connect(text(call.a, "path")?)?.with_data(library_dir())
@@ -196,16 +210,16 @@ priv fn perform(call: Call) -> u64 needs { std.sys.Fs, std.sys.Clock, std.tasks.
         .CreateTable => {
             let (db, name) = (database(h)?, text(call.a, "table name")?)
             db.set_time(time())
-            new_pool(db, name, db.create_table(name, read_arrow(call.b)?)?)?
+            new_pool(db, name, .None, db.create_table(name, read_arrow(call.b)?)?)?
         }
         .ReplaceTable => {
             let (db, name) = (database(h)?, text(call.a, "table name")?)
             db.set_time(time())
-            new_pool(db, name, db.replace_table(name, read_arrow(call.b)?)?)?
+            new_pool(db, name, .None, db.replace_table(name, read_arrow(call.b)?)?)?
         }
         .OpenTable => {
             let (db, name) = (database(h)?, text(call.a, "table name")?)
-            new_pool(db, name, db.open_table(name)?)?
+            new_pool(db, name, .None, db.open_table(name)?)?
         }
         .DropTable => {
             database(h)?.drop_table(text(call.a, "table name")?)?
@@ -221,6 +235,19 @@ priv fn perform(call: Call) -> u64 needs { std.sys.Fs, std.sys.Clock, std.tasks.
         .Merge => with_table(h, .Write, .Merge { how: read_merge_options(call.a)?, rows: read_arrow(call.b)? })?
         .Columns => with_table(h, .Write, .Columns(read_columns(call.a, call.b)?))?
         .Optimize => with_table(h, .Build, .Optimize)?
+        .Version => with_table(h, .Read, .Version)?
+        // In a browser no old versions are kept, and the exports for them say so themselves.
+        .Versions | .OpenVersion | .Restore | .Tag | .Clean | .OptimizeOnly if ONE_THREAD => fail .Unsupported { what: "" }
+        .OptimizeOnly => with_table(h, .Build, .OptimizeOnly)?
+        .Versions => with_table(h, .Read, .Versions)?
+        .OpenVersion => {
+            let (db, name) = with_table_name(h)?
+            let v = std.bytes.load_u64_le(call.a, 0)
+            new_pool(db, name, .Some(v), db.open_version(name, v)?)?
+        }
+        .Restore => with_table(h, .Write, .Restore(std.bytes.load_u64_le(call.a, 0)))?
+        .Tag => with_table(h, .Write, read_tag_options(call.a)?)?
+        .Clean => with_table(h, .Build, .Clean(std.bytes.load_u64_le(call.a, 0)))?
         .Verify => with_table(h, .Build, .Verify)?
         .CreateIndex => with_table(h, .Build, .Index(read_index_options(call.a)?))?
         .Count => with_table(h, .Read, .Count(if call.a.len() == 0 { .None } else { .Some(text(call.a, "filter")?) }))?
@@ -276,10 +303,17 @@ priv enum TableCall {
     Update { filter: Option<str>, values: artery.core.Batch, sets: Vec<artery.core.Expression> }
     Merge { how: artery.engine.Merge, rows: artery.core.Batch }
     Columns(ColumnsCall)
+    Version
+    Versions
+    Restore(u64)
+    Tag { name: str, version: Option<u64>, move_it: bool }
+    /// The versions older than this many microseconds.
+    Clean(u64)
     Count(Option<str>)
     Schema
     Search(artery.core.Query)
     Optimize
+    OptimizeOnly
     Verify
     Index(IndexOptions)
 }
@@ -331,6 +365,26 @@ priv fn run_on(mut t: artery.engine.Table, move call: TableCall) -> u64 needs { 
             change_columns(mut t, change)?
             0
         }
+        .Version => {
+            t.refresh()?
+            t.version()
+        }
+        .Versions => if ONE_THREAD { 0 } else { new_result(json_of_versions(t.versions()?, t.tags()))? }
+        .Restore(v) => {
+            if !ONE_THREAD { t.restore(v)? }
+            0
+        }
+        .Tag { name, version, move_it } => {
+            if !ONE_THREAD { t.set_tag(name, version, move_it)? }
+            0
+        }
+        .Clean(age) => {
+            if ONE_THREAD { return 0 }
+            let (versions, bytes) = t.clean(std.u64.saturating_sub(time(), age))?
+            let out = std.bytes.Bytes.new()
+            out.push_str("{\"versions\":$versions,\"bytes\":$bytes}")
+            new_result(move out)?
+        }
         .Count(filter) => {
             t.refresh()?
             t.count_rows(filter)?
@@ -344,6 +398,12 @@ priv fn run_on(mut t: artery.engine.Table, move call: TableCall) -> u64 needs { 
             new_result(batch_stream(t.search(query)?)?)?
         }
         .Optimize => {
+            // First, since that makes room.
+            if !ONE_THREAD { let _ = t.clean(std.u64.saturating_sub(time(), KEEP))? }
+            t.optimize()?
+            0
+        }
+        .OptimizeOnly => {
             t.optimize()?
             0
         }
@@ -409,6 +469,60 @@ pub fn table_optimize(table: u64) -> i32 {
     let none: u64 = 0
     provide { std.tasks.PoolTasks, Shim } { guarded(.Optimize, table, [], [], [], mut none) }
 }
+
+/// [[table_optimize]], but it leaves old versions alone.
+@export("artery_table_optimize_only")
+pub fn table_optimize_only(table: u64) -> i32 {
+    if ONE_THREAD { return UNSUPPORTED }
+    let none: u64 = 0
+    provide { std.tasks.PoolTasks, Shim } { guarded(.OptimizeOnly, table, [], [], [], mut none) }
+}
+
+/// Removes the versions older than `age` microseconds, but for the newest and those with a tag. The result is
+/// JSON with how many went and the bytes freed.
+@export("artery_table_clean")
+pub fn table_clean(table: u64, age: u64, mut result: u64) -> i32 {
+    if ONE_THREAD { return UNSUPPORTED }
+    provide { std.tasks.PoolTasks, Shim } { guarded(.Clean, table, eight(age), [], [], mut result) }
+}
+
+@export("artery_table_version")
+pub fn table_version(table: u64, mut version: u64) -> i32 {
+    provide { std.tasks.PoolTasks, Shim } { guarded(.Version, table, [], [], [], mut version) }
+}
+
+/// The versions there are and the tags, as JSON.
+@export("artery_table_versions")
+pub fn table_versions(table: u64, mut result: u64) -> i32 {
+    if ONE_THREAD { return UNSUPPORTED }
+    provide { std.tasks.PoolTasks, Shim } { guarded(.Versions, table, [], [], [], mut result) }
+}
+
+/// Opens an old version of the table, which can only be read. Close it like any table.
+@export("artery_table_open_version")
+pub fn table_open_version(table: u64, version: u64, mut old: u64) -> i32 {
+    if ONE_THREAD { return UNSUPPORTED }
+    provide { std.tasks.PoolTasks, Shim } { guarded(.OpenVersion, table, eight(version), [], [], mut old) }
+}
+
+/// Makes a new version that is like `version`.
+@export("artery_table_restore")
+pub fn table_restore(table: u64, version: u64) -> i32 {
+    if ONE_THREAD { return UNSUPPORTED }
+    let none: u64 = 0
+    provide { std.tasks.PoolTasks, Shim } { guarded(.Restore, table, eight(version), [], [], mut none) }
+}
+
+@export("artery_table_tag")
+pub fn table_tag(table: u64, options: [u8]) -> i32 {
+    if ONE_THREAD { return UNSUPPORTED }
+    let none: u64 = 0
+    provide { std.tasks.PoolTasks, Shim } { guarded(.Tag, table, options, [], [], mut none) }
+}
+
+/// The version that the table had after this thread's last call on one that went well.
+@export("artery_last_version")
+pub fn last_version() -> u64 { if ONE_THREAD { 0 } else { provide { Shim } { Shim.last_version() } } }
 
 @export("artery_table_verify")
 pub fn table_verify(table: u64) -> i32 {

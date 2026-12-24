@@ -1,0 +1,177 @@
+/// Old versions, against a list of what the table held after each write.
+namespace artery.engine
+
+/// Every version there is has the rows that `history` says, which lists what each held from version 1 on.
+priv fn check_history(db: Database, mut t: Table, history: [Vec<i64>]) needs { std.sys.Fs, std.tasks.Tasks } fails { artery.core.Error } {
+    t.refresh()?
+    assert t.version() == history.len()
+    let last: u64 = 0
+    for (v, _) in t.versions()? {
+        assert v > last && v <= history.len()
+        last = v
+        let old = db.open_version("docs", v)?
+        defer old.close()?
+        assert old.version() == v && all_ids(mut old)? == history[v - 1]
+        assert old.count_rows(.Some("id >= 0"))? == history[v - 1].len()
+        assert (try old.add(sample(0, 1))) is .Err(.Invalid { .. })
+        assert (try old.optimize()) is .Err(.Invalid { .. }) && (try old.clean(1 << 62)) is .Err(.Invalid { .. })
+    }
+    assert last == history.len()
+}
+
+test "every version keeps its rows whatever two tables do after it" (seed: u64) {
+    let rng = std.tape.fresh(seed)
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("artery")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let db = connect(dir.join("db"))?
+        let a = db.create_table("docs", sample(0, 30))?
+        defer a.close()?
+        let b = db.open_table("docs")?
+        defer b.close()?
+        // So that deletes write the log anew, too.
+        a.tidy_at = 20
+        b.tidy_at = 20
+        let history: Vec<Vec<i64>> = [span(0, 30)]
+        let (next, tagged) = (30u32, 0u64)
+        for round in 0..40u32 {
+            a.set_time(1000 + round.to_u64())
+            b.set_time(1000 + round.to_u64())
+            let now = history[history.len() - 1].clone()
+            let mine = rng.pick(2) == 0
+            let act = rng.pick(10)
+            if act < 4 {
+                let n = rng.pick(12).to_u32() + 1
+                if mine { a.add(sample(next, next + n))? } else { b.add(sample(next, next + n))? }
+                for i in next..next + n { now.push(i.to_i64()) }
+                next += n
+                history.push(now)
+            } else if act < 6 {
+                let m = rng.pick(4) + 2
+                let hit = [i for i in now if i % m.to_i64() == 0]
+                let gone = if mine { a.delete(either(hit))? } else { b.delete(either(hit))? }
+                assert gone == hit.len()
+                now = [i for i in now if !hit.contains(i)]
+                a.refresh()?
+                // Whether a delete of nothing counts is up to the table.
+                if a.version() > history.len() { history.push(now) } else { assert gone == 0 }
+            } else if act < 8 {
+                if mine { a.optimize()? } else { b.optimize()? }
+                a.refresh()?
+                if a.version() > history.len() { history.push(now) }
+            } else if act == 8 {
+                let there = a.versions()?
+                let v = there[rng.pick(there.len())].0
+                if mine { a.restore(v)? } else { b.restore(v)? }
+                history.push(history[v - 1].clone())
+                if rng.pick(3) == 0 {
+                    b.set_tag("kept", .Some(v), tagged > 0)?
+                    tagged = v
+                }
+            } else {
+                let before = 1000 + rng.pick(round.to_u64() + 1)
+                let _ = if mine { a.clean(before)? } else { b.clean(before)? }
+                let there = [x.0 for x in b.versions()?]
+                assert there[there.len() - 1] == history.len() && (tagged == 0 || there.contains(tagged))
+            }
+            b.refresh()?
+            assert "round $round act $act: ${b.version()}" == "round $round act $act: ${history.len()}"
+            if rng.pick(4) == 0 { check_history(db, mut b, history)? }
+        }
+        check_history(db, mut a, history)?
+        let _ = a.clean(1 << 62)?
+        assert a.versions()?.len() == 1 + (if tagged == 0 || tagged == history.len() { 0u64 } else { 1 })
+        check_history(db, mut b, history)?
+        b.optimize()?
+        if b.version() > history.len() { history.push(history[history.len() - 1].clone()) }
+        check_history(db, mut a, history)?
+        a.store.verify()?
+    }
+}
+
+test "an old version stays readable while it is open, also once it is cleaned up" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("artery")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let db = connect(dir.join("db"))?
+        let t = db.create_table("docs", sample(0, 90))?
+        defer t.close()?
+        t.optimize()?
+        t.add(sample(90, 100))?
+        let v = t.version()
+        let old = db.open_version("docs", v)?
+        defer old.close()?
+        let _ = t.delete("true")?
+        t.optimize()?
+        assert t.clean(1 << 62)?.0 > 0
+        match move (try db.open_version("docs", v)) {
+            .Ok(t) => { t.close()?; assert false }
+            .Err(e) => assert e is .NotFound { .. }
+        }
+        assert all_ids(mut old)? == span(0, 100)
+        check_answers(mut old, 100)?
+        assert all_ids(mut t)? == []
+    }
+}
+
+/// Leaves versions of every kind: in a log and in segments, with other columns, one restored and one with a name.
+priv fn write_versions(db: Database) needs { std.sys.Fs, std.tasks.Tasks } fails { artery.core.Error } {
+    let t = Database { now: 1_000_000, ..db.clone() }.create_table("docs", sample(0, 80))?
+    defer t.close()?
+    t.set_time(1_000_000)
+    t.add(sample(80, 90))?
+    t.optimize()?
+    t.set_time(2_000_000)
+    assert t.delete("id < 10")? == 10
+    t.set_tag("small", .Some(4), false)?
+    t.add_columns([artery.core.Expression { name: "twice", sql: "id * 2" }])?
+    t.restore(2)?
+    t.add(sample(90, 95))?
+}
+
+priv fn check_versions(db: Database) needs { std.sys.Fs, std.tasks.Tasks } fails { artery.core.Error } {
+    let t = db.open_table("docs")?
+    defer t.close()?
+    check_history(db, mut t, [span(0, 80), span(0, 90), span(0, 90), span(10, 90), span(10, 90), span(0, 90), span(0, 95)])?
+    let times = [x.1 for x in t.versions()?]
+    assert times[0] == 1_000_000 && times[3] == 2_000_000 && times.len() == 7
+    assert t.tags().len() == 1 && t.tags()[0].0 == "small" && t.tags()[0].1 == 4
+    let old = db.open_version("docs", 5)?
+    defer old.close()?
+    assert old.count_rows(.Some("twice = id * 2"))? == 80
+    check_answers(mut t, 95)?
+}
+
+/// Set `ARTERY_VERSIONS_SAMPLE` to a new directory to have this leave a sample there.
+test "a table with old versions passes the check that saved ones have to" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("artery")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let db = connect(std.sys.Env.var_non_empty("ARTERY_VERSIONS_SAMPLE") ?? dir.join("db")?)?
+        write_versions(db)?
+        check_versions(db)?
+    }
+}
+
+test "saved tables with old versions still pass" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let seen: u32 = 0
+        for writer in std.sys.Fs.list(SAMPLES)? {
+            if !writer.name.starts_with("versions-") { continue }
+            seen += 1
+            let dir = std.r#test.TempDir.with_prefix("artery")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            copy_table("$SAMPLES/${writer.name}/docs.artery", dir.join("docs.artery")?)?
+            let db = connect(dir.path())?
+            check_versions(db)?
+            let t = db.open_table("docs")?
+            defer t.close()?
+            t.optimize()?
+            t.restore(4)?
+            assert all_ids(mut t)? == span(10, 90)
+            assert t.clean(1 << 62)?.0 > 0 && t.versions()?.len() == 2
+            t.store.verify()?
+        }
+        assert seen >= 1
+    }
+}

@@ -101,6 +101,15 @@ manifest, and a computed one a further file for each segment (`Mapped.part`). Th
 log in the new layout. All of it is published in one step (`artery.storage.Table.change_columns`), under the
 write lock. `optimize` rewrites a segment once a fifth of its bytes belong to dropped columns.
 
+Old versions of a table are what publishing leaves behind (`pkg/storage/versions.blood`). Each operation in the
+log makes a version, and so does each publish that changes something, so a version is a manifest and a
+number of operations from its log. The new manifest lists the ones before it with their files, which `sweep`
+then leaves alone. `Table.open_version` opens one read-only, with the same code as the newest, and
+`Table.restore` publishes its manifest again, with its rows from the log in a new log.
+`Table.forget` publishes a manifest that lists fewer and then removes files: it writes before it frees, but only a
+few KB. Someone who has an old version open keeps its files through their mappings. In a browser nothing is kept
+(`Options.keep_old`).
+
 How a string column's text is split into words is part of the schema (`Field.text`), since a query has to
 be split the same way. `Table.create_text_index` changes it: it writes every segment again with new text
 indexes, copies the other sections as they are, and publishes both with one manifest. Stemmers for languages
@@ -165,7 +174,8 @@ the files a power loss might leave.
 
 A call that finds the disk full changes nothing. Deletes are logged, except those of 1,024 rows or more
 that leave a segment empty or free more of the log than is left: `Table.tidy` publishes these, which
-frees the space at once and takes less of it than logging every row id.
+takes less space than logging every row id. The space of the rows comes back when `Table.forget` removes the
+versions that have them, in a browser at once.
 
 The log, manifest and segment headers are checked on opening. The sections of a segment are not, because
 that means reading all of it: `optimize` and `create_index` check those that hold rows before they copy

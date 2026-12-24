@@ -29,6 +29,18 @@ test("a database moves between pages as files", async () => {
   assert.deepEqual(await (await arterydb.connect("my_db")).tableNames(), [], "storages are separate");
 });
 
+test("counts versions but keeps only the newest", async () => {
+  const table = await (await arterydb.connect("versions")).createTable("t", [{ id: 1 }]);
+  assert.equal((await table.add([{ id: 2 }])).version, 2);
+  assert.equal((await table.delete("id = 1")).version, 3);
+  await table.optimize({ cleanupOlderThan: new Date() });
+  assert.equal(await table.version(), 4);
+  for (const call of [table.checkout(1), table.restore(1), table.listVersions(), table.tags()]) {
+    await assert.rejects(call, { kind: "Unsupported" });
+  }
+  assert.equal(await table.countRows(), 1);
+});
+
 test("says that it has only English stems and stop words", async () => {
   const table = await (await arterydb.connect("languages")).createTable("t", [{ text: "les élèves" }]);
   await assert.rejects(table.createIndex("text", { config: arterydb.Index.fts({ language: "French" }) }), /English/);

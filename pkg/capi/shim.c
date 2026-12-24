@@ -72,6 +72,7 @@ HIDDEN int32_t artery_shim_call(uint32_t op, uint64_t handle, const uint8_t *a, 
 static _Thread_local int locks[LOCKS_MAX];
 static _Thread_local int lock_count;
 static _Thread_local uint32_t lane;
+static _Thread_local uint64_t version;
 
 HIDDEN void artery_shim_note_lock(int32_t fd) {
     if (lock_count < LOCKS_MAX) locks[lock_count++] = fd;
@@ -82,6 +83,10 @@ HIDDEN void artery_shim_forget_lock(int32_t fd) {
         if (locks[i] == fd) locks[i--] = locks[--lock_count];
     }
 }
+
+HIDDEN void artery_shim_note_version(uint64_t number) { version = number; }
+
+HIDDEN uint64_t artery_shim_last_version(void) { return version; }
 
 /* The descriptors belong to a table that nothing can reach any more, so they are closed too. On Windows
  * no lock is noted, because tables are not shared there. */

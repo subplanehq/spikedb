@@ -5,7 +5,10 @@ import os
 import subprocess
 import sys
 import threading
+import time
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
+from datetime import timedelta
 
 import pyarrow as pa
 import pytest
@@ -442,3 +445,70 @@ def test_overwriting_where_a_table_can_be_open_only_once(tmp_path, monkeypatch):
     monkeypatch.setattr(_native, "call_out", call_out_on_windows)
     new = db.create_table("t", batch(1, 0), mode="overwrite")
     assert ids(new) == ids(table) == [row["id"] for row in batch(1, 0)]
+
+
+def write_and_go_back(path, writer: int):
+    """Until killed. Every version has whole batches, those from a restore too."""
+    table = arterydb.connect(path).open_table("t")
+    number = 0
+    while True:
+        number += 1
+        assert table.add(batch(writer, number)).version > 1
+        if number % 3 == writer:
+            table.delete(f"batch = {writer * 1000 + number - 1}")
+        if number % 5 == writer:
+            table.optimize(cleanup_older_than=timedelta(milliseconds=50 * writer))
+        if number % 7 == writer:
+            try:
+                table.restore(table.list_versions()[-2]["version"])
+            except (IndexError, arterydb.exceptions.NotFoundError):
+                pass  # cleaned up by another one
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="one process at a time there")
+def test_processes_read_old_versions_that_others_make_and_clean_up(tmp_path):
+    table = arterydb.connect(tmp_path).create_table("t", batch(0, 0))
+    table.tags.create("first")
+    context = multiprocessing.get_context("spawn")
+    children = [context.Process(target=write_and_go_back, args=(tmp_path, w)) for w in (1, 2, 3)]
+    for child in children:
+        child.start()
+    read, last, end = 0, 0, time.monotonic() + 8
+    try:
+        while time.monotonic() < end or read < 30:
+            assert all(child.is_alive() for child in children)
+            versions = [v["version"] for v in table.list_versions()]
+            assert versions == sorted(set(versions)) and versions[0] == 1 and versions[-1] >= last
+            last = versions[-1]
+            for version in versions[-4:] + ["first"]:
+                try:
+                    table.checkout(version)
+                except arterydb.exceptions.NotFoundError:
+                    assert version != "first"
+                    continue
+                seen = Counter(i // BATCH for i in table.to_arrow()["id"].to_pylist())
+                assert set(seen.values()) == {BATCH}, version
+                read += 1
+            assert seen == {0: BATCH}
+            if len(children) == 3 and time.monotonic() > end - 4:
+                children.pop().kill()  # The others go on.
+    finally:
+        for child in children:
+            child.kill()
+            child.join()
+    table.checkout_latest()
+    table.verify()
+    table.optimize(cleanup_older_than=timedelta(0))
+    assert [v["version"] for v in table.list_versions()] == [1, table.version]
+    kept = {p.name.split("-")[0] for p in (tmp_path / "t.artery").iterdir()}
+    assert kept <= {"CURRENT", "LOCK", "MANIFEST", "wal", "seg"} and len(list((tmp_path / "t.artery").glob("wal-*.log"))) == 2
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="there is no fork")
+def test_an_old_version_is_checked_out_in_a_forked_child_too(tmp_path):
+    table = arterydb.connect(tmp_path).create_table("t", batch(0, 0))
+    table.add(batch(1, 0))
+    table.checkout(1)
+    assert in_child(lambda: (table.version, len(ids(table)))) == (1, BATCH)
+    table.close()
+    assert (table.version, len(ids(table))) == (1, BATCH)

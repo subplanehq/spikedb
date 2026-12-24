@@ -266,6 +266,33 @@ priv fn Json.expressions(mut j: Json) -> Vec<artery.core.Expression> fails { art
     out
 }
 
+/// `{"versions": [[1, 1766590000000000]], "tags": {"first": 1}}`, with the time of each version.
+priv fn json_of_versions(versions: [(u64, u64)], tags: [(str, u64)]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"versions\":[")
+    for i in 0..versions.len() { out.push_str("${if i == 0 { "" } else { "," }}[${versions[i].0},${versions[i].1}]") }
+    out.push_str("],\"tags\":{")
+    // Their names have nothing to escape.
+    for i in 0..tags.len() { out.push_str("${if i == 0 { "" } else { "," }}\"${tags[i].0}\":${tags[i].1}") }
+    out.push_str("}}")
+    out
+}
+
+/// `{"tag": "name", "version": 3, "move": true}`: without a version the tag goes.
+priv fn read_tag_options(json: [u8]) -> TableCall fails { artery.core.Error } {
+    let (name, version, move_it): (str, Option<u64>, bool) = ("", .None, false)
+    let j = Json.new(json, "tag options")
+    let first = true
+    while j.key(mut first)? is .Some(key) {
+        if key == "tag" { name = j.text()?
+        } else if key == "version" { version = .Some(j.whole()?.to_u64())
+        } else if key == "move" { move_it = j.flag()?
+        } else { fail unknown(j, key) }
+    }
+    j.end()?
+    .Tag { name, version, move_it }
+}
+
 /// `names` as an array of strings.
 priv fn json_of(names: [str]) -> std.bytes.Bytes {
     let out = std.bytes.Bytes.new()

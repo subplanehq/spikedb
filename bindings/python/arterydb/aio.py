@@ -6,6 +6,7 @@ Each call runs in a worker thread, so the event loop stays free while the librar
 import asyncio
 import os
 from collections.abc import Iterable
+from datetime import timedelta
 from typing import Any
 
 import pyarrow as pa
@@ -15,7 +16,17 @@ from .fulltext import FullTextQuery
 from .index import IndexConfig
 from .merge import MergeInsertBuilder, MergeResult
 from .query import QueryBuilder
-from .table import DeleteResult, Table, UpdateResult
+from .table import Table
+from .versions import (
+    AddColumnsResult,
+    AddResult,
+    AlterColumnsResult,
+    CleanupStats,
+    DeleteResult,
+    DropColumnsResult,
+    Tags,
+    UpdateResult,
+)
 
 
 async def connect_async(uri: str | os.PathLike) -> "AsyncConnection":
@@ -68,9 +79,9 @@ class AsyncTable:
     async def count_rows(self, filter: str | None = None) -> int:
         return await asyncio.to_thread(self._table.count_rows, filter)
 
-    async def add(self, data: Any, **options: Any) -> None:
+    async def add(self, data: Any, **options: Any) -> AddResult:
         """Takes what `Table.add` takes."""
-        await asyncio.to_thread(self._table.add, data, **options)
+        return await asyncio.to_thread(self._table.add, data, **options)
 
     async def delete(self, where: str) -> DeleteResult:
         return await asyncio.to_thread(self._table.delete, where)
@@ -85,16 +96,41 @@ class AsyncTable:
         """Takes what `Table.merge_insert` takes. Only `execute` is to be awaited."""
         return AsyncMergeInsertBuilder(self._table, on)
 
-    async def add_columns(self, transforms: Any) -> None:
+    async def add_columns(self, transforms: Any) -> AddColumnsResult:
         """Takes what `Table.add_columns` takes."""
-        await asyncio.to_thread(self._table.add_columns, transforms)
+        return await asyncio.to_thread(self._table.add_columns, transforms)
 
-    async def alter_columns(self, *alterations: dict[str, Any]) -> None:
+    async def alter_columns(self, *alterations: dict[str, Any]) -> AlterColumnsResult:
         """Takes what `Table.alter_columns` takes."""
-        await asyncio.to_thread(self._table.alter_columns, *alterations)
+        return await asyncio.to_thread(self._table.alter_columns, *alterations)
 
-    async def drop_columns(self, columns: list[str]) -> None:
-        await asyncio.to_thread(self._table.drop_columns, columns)
+    async def drop_columns(self, columns: list[str]) -> DropColumnsResult:
+        return await asyncio.to_thread(self._table.drop_columns, columns)
+
+    async def version(self) -> int:
+        return await asyncio.to_thread(lambda: self._table.version)
+
+    async def list_versions(self) -> list[dict[str, Any]]:
+        return await asyncio.to_thread(self._table.list_versions)
+
+    async def checkout(self, version: int | str) -> None:
+        """Takes what `Table.checkout` takes."""
+        await asyncio.to_thread(self._table.checkout, version)
+
+    async def checkout_latest(self) -> None:
+        self._table.checkout_latest()
+
+    async def restore(self, version: int | str | None = None) -> None:
+        """Takes what `Table.restore` takes."""
+        await asyncio.to_thread(self._table.restore, version)
+
+    async def cleanup_old_versions(self, older_than: timedelta | None = None) -> CleanupStats:
+        """Takes what `Table.cleanup_old_versions` takes."""
+        return await asyncio.to_thread(self._table.cleanup_old_versions, older_than)
+
+    @property
+    def tags(self) -> "AsyncTags":
+        return AsyncTags(self._table.tags)
 
     async def create_index(self, column: str, *, config: Any = None, **options: Any) -> None:
         """Indexes one column, with a configuration from `arterydb.index` if given."""
@@ -155,6 +191,28 @@ class AsyncTable:
 
     def __repr__(self) -> str:
         return f"AsyncTable(name={self.name!r})"
+
+
+class AsyncTags:
+    """`Tags`, whose calls are to be awaited."""
+
+    def __init__(self, tags: Tags):
+        self._tags = tags
+
+    async def list(self) -> dict[str, dict[str, int]]:
+        return await asyncio.to_thread(self._tags.list)
+
+    async def get_version(self, tag: str) -> int:
+        return await asyncio.to_thread(self._tags.get_version, tag)
+
+    async def create(self, tag: str, version: int | None = None) -> None:
+        await asyncio.to_thread(self._tags.create, tag, version)
+
+    async def update(self, tag: str, version: int) -> None:
+        await asyncio.to_thread(self._tags.update, tag, version)
+
+    async def delete(self, tag: str) -> None:
+        await asyncio.to_thread(self._tags.delete, tag)
 
 
 class AsyncMergeInsertBuilder(MergeInsertBuilder):

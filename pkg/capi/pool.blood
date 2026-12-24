@@ -27,7 +27,7 @@ priv linear struct Pool {
 
 /// What calls need while the handle is not claimed: which table to open, and how many more calls may
 /// start in each lane.
-priv struct Lanes { db: artery.engine.Database, name: str, read: std.sync.Semaphore, write: std.sync.Semaphore, build: std.sync.Semaphore }
+priv struct Lanes { db: artery.engine.Database, name: str, version: Option<u64>, read: std.sync.Semaphore, write: std.sync.Semaphore, build: std.sync.Semaphore }
 
 priv fn Lanes.of(l: Lanes, lane: Lane) -> view std.sync.Semaphore {
     if !artery.storage.CAN_SHARE { return l.read }
@@ -39,7 +39,7 @@ priv fn this_process() -> u32 { if ONE_THREAD { 0 } else { std.os.current_pid() 
 /// Whether `process` is another than this one. WebAssembly has no others.
 priv fn is_other(process: u32) -> bool { !ONE_THREAD && process != this_process() }
 
-priv fn new_pool(db: artery.engine.Database, name: str, move t: artery.engine.Table) -> u64 needs { std.sys.Fs, std.tasks.Tasks } fails { artery.core.Error } {
+priv fn new_pool(db: artery.engine.Database, name: str, version: Option<u64>, move t: artery.engine.Table) -> u64 needs { std.sys.Fs, std.tasks.Tasks } fails { artery.core.Error } {
     let idle: Vec<artery.engine.Table> = Vec.new_linear()
     // Room for all there can be: running out of memory with the handle claimed would lose it.
     // Where tables are not shared there is one, which every call waits for.
@@ -49,6 +49,7 @@ priv fn new_pool(db: artery.engine.Database, name: str, move t: artery.engine.Ta
     let lanes = std.sync.Shared.new(Lanes {
         db: db.clone()
         name: name.clone()
+        version
         // At least two, or one slow search would hold up all the others.
         read: std.sync.Semaphore.new(most)
         write: std.sync.Semaphore.new(1)
@@ -130,14 +131,23 @@ priv fn with_table(h: u64, lane: Lane, move call: TableCall) -> u64 needs { std.
         }
     }
     let done = try { run_on(mut t, move call)? }
+    if !ONE_THREAD && done is .Ok(_) { Shim.note_version(t.version()) }
     // A table whose last write failed part way refuses everything until it is opened again.
     if done is .Err(.Poisoned) { let _ = try t.close() } else { give_back(h, move t) }
     done?
 }
 
+/// What handle `h` is of.
+priv fn with_table_name(h: u64) -> (artery.engine.Database, str) needs { std.tasks.Tasks } fails { BadHandle } {
+    let (lease, p) = claim(h, TABLE)?
+    let out = std.sync.Shared.with(p.shared, { l => (l.db.clone(), l.name.clone()) })
+    std.hot.box_restore(move lease, move p)
+    out
+}
+
 priv fn open_another(lanes: std.sync.Shared<Lanes>) -> artery.engine.Table needs { std.sys.Fs } fails { artery.core.Error } {
-    let (db, name) = std.sync.Shared.with(lanes, { l => (l.db.clone(), l.name.clone()) })
-    db.open_table(name)?
+    let (db, name, version) = std.sync.Shared.with(lanes, { l => (l.db.clone(), l.name.clone(), l.version) })
+    if !ONE_THREAD && version is .Some(v) { db.open_version(name, v)? } else { db.open_table(name)? }
 }
 
 /// Ends a call's use of its lane, if the call was stopped before it could.

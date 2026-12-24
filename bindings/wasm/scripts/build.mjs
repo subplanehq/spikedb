@@ -41,8 +41,11 @@ binaryen(
   "-Oz", "--flatten", "--rereloop", "-Oz", "-Oz",
 );
 binaryen("wasm-dis", whole, text);
+// The C ABI has more, such as old versions of a table, which are not kept here.
+const script = readFileSync(at("../src/engine.ts"), "utf8");
+const isUsed = (name) => new RegExp(`^  ${name}\\b`, "m").test(script);
 const files = { core: "arterydb.wasm", text: "arterydb-text.wasm", extras: "arterydb-extras.wasm", regex: "arterydb-regex.wasm" };
-for (const [file, part] of Object.entries(split(readFileSync(text, "utf8"), ranges))) {
+for (const [file, part] of Object.entries(split(readFileSync(text, "utf8"), ranges, isUsed))) {
   const module = at(`../dist/${files[file]}`);
   writeFileSync(text, part);
   binaryen("wasm-as", text, module);
@@ -53,5 +56,5 @@ rmSync(whole);
 rmSync(text);
 
 const size = (file) => gzipSync(readFileSync(at(`../dist/${file}`)), { level: 9 }).length;
-const [script, engine, search, extras, regex] = ["index.js", ...Object.values(files)].map(size);
-console.log(`gzipped: ${engine} bytes of WebAssembly + ${script} of JavaScript = ${engine + script} (target ${TARGET}), and when needed ${search} for text search, ${extras} of extras and ${regex} for regular expressions`);
+const [bundle, engine, search, extras, regex] = ["index.js", ...Object.values(files)].map(size);
+console.log(`gzipped: ${engine} bytes of WebAssembly + ${bundle} of JavaScript = ${engine + bundle} (target ${TARGET}), and when needed ${search} for text search, ${extras} of extras and ${regex} for regular expressions`);

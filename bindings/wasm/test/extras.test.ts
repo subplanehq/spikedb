@@ -1,6 +1,6 @@
 /** The engine's other files: that calls fetch them when they need them, and what happens when they are not there. */
 import assert from "node:assert/strict";
-import { readFile } from "node:fs/promises";
+import { readdir, readFile } from "node:fs/promises";
 import { test } from "node:test";
 import * as arterydb from "arterydb-wasm";
 import { suite } from "../../node/test/suite.ts";
@@ -58,19 +58,13 @@ type Step = (db: arterydb.Connection) => Promise<unknown>;
 const rows = async (table: arterydb.Table) => JSON.stringify(await table.query().toArray(), (_, v) => (typeof v === "bigint" ? `${v}n` : v));
 const on = (name: string, step: (table: arterydb.Table) => Promise<unknown>): Step => async (db) => step(await db.openTable(name));
 
+const ANEW = "adding and deleting until the log is written anew";
+
 /** Calls that need only the core. */
 const PLAIN: Record<string, Step> = {
   "a new table": async (db) => rows(await db.createTable("more", DOCS)),
   "adding rows": on("docs", async (t) => { await t.add([DOCS[0]!]); return rows(t); }),
   "deleting rows": on("docs", async (t) => { await t.delete("id = 2"); return rows(t); }),
-  "adding and deleting until the log is written anew": on("indexed", async (t) => {
-    const many = Array.from({ length: 6000 }, (_, i) => ({ ...DOCS[i % 3]!, id: i }));
-    for (let round = 0; round < 3; round++) {
-      await t.add(many);
-      await t.delete("id >= 4");
-    }
-    return rows(t);
-  }),
   "deleting indexed rows": on("indexed", async (t) => { await t.delete("tag = 'systems'"); return rows(t); }),
   "counting": on("indexed", (t) => t.countRows("tag = 'systems' AND id > 1")),
   "filters without functions": on("indexed", async (t) => {
@@ -95,6 +89,14 @@ const TEXT: Record<string, Step> = {
 };
 /** Calls that need the extras. */
 const RARE: Record<string, Step> = {
+  [ANEW]: on("indexed", async (t) => {
+    const many = Array.from({ length: 6000 }, (_, i) => ({ ...DOCS[i % 3]!, id: i }));
+    for (let round = 0; round < 3; round++) {
+      await t.add(many);
+      await t.delete("id >= 4");
+    }
+    return rows(t);
+  }),
   "dropping": async (db) => { await db.dropTable("docs"); return db.tableNames(); },
   "adding a column": on("indexed", async (t) => { await t.addColumns([{ name: "twice", valueSql: "id * 2" }]); return rows(t); }),
   "renaming a column": on("docs", async (t) => { await t.alterColumns([{ path: "tag", rename: "label" }]); return rows(t); }),
@@ -184,7 +186,7 @@ for (const [what, [source, why]] of Object.entries(BAD)) {
           await assert.rejects(step(db), (error: arterydb.ArteryError) =>
             error.kind === "Io" && error.message.includes(`arterydb-${name}.wasm`) && why.test(error.message), call);
           // These add rows first, which works without the files.
-          if (!["optimizing again", "text search in new rows"].includes(call)) assert.deepEqual(storage.entries(), before, call);
+          if (!["optimizing again", "text search in new rows", ANEW].includes(call)) assert.deepEqual(storage.entries(), before, call);
           assert.deepEqual(await db.tableNames(), ["docs", "hard", "indexed", "placed"], call);
         }
         // Once it can be loaded, the same engine goes on with it.
@@ -233,7 +235,7 @@ test("calls keep their order while a file is on its way", async () => {
     assert.equal(done, 1, "only the first did not need them");
     arrive();
     const answers = await Promise.all(calls);
-    assert.deepEqual([0, 1, 2, 4, 5, 7].map((i) => answers[i]), [3, { rowsUpdated: 3 }, 3, { rowsUpdated: 2 }, 2, 0]);
+    assert.deepEqual([0, 1, 2, 4, 5, 7].map((i) => answers[i]), [3, { version: 2, rowsUpdated: 3 }, 3, { version: 4, rowsUpdated: 2 }, 2, 0]);
   } finally {
     await arterydb.init(core, all);
   }
@@ -249,4 +251,45 @@ test("preload gets every file", async () => {
   await arterydb.init(core, { extras: new URL("file:///nowhere") });
   await assert.rejects(arterydb.preload(), /nowhere/);
   await arterydb.init(core, all);
+});
+
+/** A saved table as other builds left it. */
+async function saved(sample: string, table: string): Promise<arterydb.MemoryStorage> {
+  const from = new URL(`../../../pkg/engine/samples/${sample}/${table}.artery/`, import.meta.url);
+  const to = new arterydb.MemoryStorage();
+  for (const name of await readdir(from)) to.write(`db/${table}.artery/${name}`, await readFile(new URL(name, from)));
+  return to;
+}
+
+test("writes to a table with an old log, also when the extras come late", async () => {
+  const storage = await saved("2-rules", "sample");
+  await arterydb.init(core, { ...all, extras: new URL("file:///nowhere") });
+  try {
+    const before = storage.entries();
+    const table = await (await arterydb.connect("db", { storage })).openTable("sample");
+    const [rows, version] = [await table.countRows(), await table.version()];
+    await assert.rejects(table.delete("true"), { kind: "Io" });
+    assert.deepEqual([...storage.entries()].map(([path]) => path), [...before].map(([path]) => path));
+    await arterydb.init(core, all);
+    assert.equal(await table.countRows(), rows);
+    assert.equal((await table.delete("true")).version, version + 1);
+    assert.equal(await (await (await arterydb.connect("db", { storage })).openTable("sample")).countRows(), 0);
+  } finally {
+    await arterydb.init(core, all);
+  }
+});
+
+test("a table with old versions from elsewhere loses them at the next publish", async () => {
+  const storage = await saved("versions-2", "docs");
+  const files = () => [...storage.entries()].map(([path]) => path).filter((path) => path.includes("wal-"));
+  const table = await (await arterydb.connect("db", { storage })).openTable("docs");
+  const [rows, version] = [await table.countRows(), await table.version()];
+  assert.equal(files().filter((path) => path.endsWith(".log")).length, 4);
+  await table.optimize();
+  assert.equal(await table.countRows(), rows);
+  assert.equal(await table.version(), version + 1);
+  await table.close();
+  const again = await (await arterydb.connect("db", { storage })).openTable("docs");
+  assert.equal(await again.countRows(), rows);
+  assert.equal(files().filter((path) => path.endsWith(".log")).length, 1);
 });
