@@ -27,7 +27,8 @@ pub fn Database.table_names(db: Database) -> Vec<str> needs { std.sys.Fs } fails
     artery.storage.list_tables(db.dir)?
 }
 
-/// Creates a table holding `rows`, which may be empty: its schema is the table's.
+/// Creates a table holding `rows`, which may be empty: its schema is the table's. After a crash there is
+/// a table with all of them or no table.
 pub fn Database.create_table(db: Database, name: str, move rows: artery.core.Batch) -> Table needs { std.sys.Fs } fails { artery.core.Error } {
     check_name(name)?
     rows.validate()?
@@ -36,25 +37,19 @@ pub fn Database.create_table(db: Database, name: str, move rows: artery.core.Bat
     }
     check_vectors(rows, rows.schema)?
     check_texts(rows, artery.text.MAX_TEXT)?
-    let store = artery.storage.Table.create(artery.storage.table_dir(db.dir, name), rows.schema, artery.storage.Options {})?
-    let t = Table.load(move store)?
-    if rows.rows > 0 {
-        try { t.add(move rows)? } catch {
-            e => {
-                close_quiet(move t)
-                let _ = try artery.storage.drop_table(db.dir, name)
-                fail e
-            }
-        }
-    }
-    t
+    let dir = artery.storage.table_dir(db.dir, name)?
+    let schema = rows.schema.clone()
+    check_room(new_rows(schema.clone()), rows)?
+    let first: Option<artery.storage.Op> = if rows.rows == 0 { .None } else { .Some(.Insert(move rows)) }
+    let store = artery.storage.Table.create_with(dir, schema, first, artery.storage.Options {})?
+    Table.load(move store, first)?
 }
 
 /// Opens a table and replays its log.
 pub fn Database.open_table(db: Database, name: str) -> Table needs { std.sys.Fs } fails { artery.core.Error } {
     check_name(name)?
     let store = artery.storage.Table.open(artery.storage.table_dir(db.dir, name), artery.storage.Options {})?
-    Table.load(move store)?
+    Table.load(move store, .None)?
 }
 
 pub fn Database.drop_table(db: Database, name: str) needs { std.sys.Fs } fails { artery.core.Error } {
@@ -98,25 +93,24 @@ priv fn close_store(move store: artery.storage.Table) needs { std.sys.Fs } {
     let _ = try artery.storage.Table.close(move store)
 }
 
-priv fn close_quiet(move t: Table) needs { std.sys.Fs } {
-    let _ = try t.close()
-}
-
-priv fn Table.load(move store: artery.storage.Table) -> Table needs { std.sys.Fs } fails { artery.core.Error } {
+/// `known` is the only operation in the log, if the caller has it already.
+priv fn Table.load(move store: artery.storage.Table, known: Option<artery.storage.Op>) -> Table needs { std.sys.Fs } fails { artery.core.Error } {
     errdefer close_store(move store)
     let schema = indexed_schema(store)?
     let logged = new_logged(schema)?
     let live = live_rows(store)
     let present = present_rows(store, schema)?
     let upgrades = find_upgrades(store, schema)?
-    let log = store.read_log()?
-    while log.next()? is .Some(op) {
-        match op {
-            .Insert(rows) => {
-                check_room(logged.rows, rows)?
-                logged.push(rows)?
+    if known is .Some(.Insert(rows)) { logged.push(rows)? } else {
+        let log = store.read_log()?
+        while log.next()? is .Some(op) {
+            match op {
+                .Insert(rows) => {
+                    check_room(logged.rows, rows)?
+                    logged.push(rows)?
+                }
+                .Delete(ids) => mark_deleted(store, logged.rows.len, ids, mut live, mut logged.gone)?
             }
-            .Delete(ids) => mark_deleted(store, logged.rows.len, ids, mut live, mut logged.gone)?
         }
     }
     Table {
@@ -343,7 +337,8 @@ priv fn deleted_rows(t: Table, skip: [u64]) -> Vec<(u32, artery.core.DocBits)> {
 }
 
 /// Writes logged rows out as an indexed segment and merges small ones. Segments whose indexes an earlier
-/// version wrote in a way this one cannot use are rebuilt from their rows.
+/// version wrote in a way this one cannot use are rebuilt from their rows. Fails `Corrupt`, and changes
+/// nothing, if a segment to be merged has damaged rows.
 pub fn Table.optimize(mut t: Table) needs { std.sys.Fs, std.tasks.Tasks } fails { artery.core.Error } {
     let sizes: Vec<SegmentSize> = []
     for i in 0..t.live.len() {

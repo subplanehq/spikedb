@@ -1,0 +1,91 @@
+"""Runs a session through the Python package, noting what it was told: `python session.py ROOT STEPS`.
+
+`session.mjs` does the same through the Node package. `STEPS` is JSON: see `STEPS` in test_safety.py.
+"""
+
+import json
+import os
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).parents[2] / "bindings/python"))
+
+import pyarrow as pa
+
+import arterydb
+from arterydb.exceptions import PoisonedError
+
+DIM = 8
+
+
+def vector(i: int) -> list[float]:
+    return [i * (i * (31 + j * j) + 7919 + 104729 * j) % 10007 / 10007 - 0.5 for j in range(DIM)]
+
+
+def row(i: int) -> dict:
+    return {
+        "id": i,
+        "tag": None if i % 7 == 0 else ["red", "green", "blue"][i % 3],
+        "text": f"word{i} common w{i % 50}",
+        "score": i / 4,
+        "even": i % 2 == 0,
+        "vector": vector(i),
+    }
+
+
+SCHEMA = pa.schema([
+    ("id", pa.int64()), ("tag", pa.string()), ("text", pa.string()), ("score", pa.float64()),
+    ("even", pa.bool_()), ("vector", pa.list_(pa.float32(), DIM)),
+])
+
+
+def rows(first: int, end: int) -> pa.Table:
+    return pa.Table.from_pylist([row(i) for i in range(first, end)], schema=SCHEMA)
+
+
+def main(root: str, steps: list) -> None:
+    notes = os.open(f"{root}/notes", os.O_WRONLY | os.O_CREAT | os.O_APPEND)
+
+    def note(text: str) -> None:
+        os.write(notes, f"{text}\n".encode())
+
+    db, table = None, None
+    for at, (what, *arguments) in enumerate(steps):
+        note(f"begin {at}")
+        try:
+            if what == "heal":
+                os.write(notes, b"heal\n")
+            db = db or arterydb.connect(root)
+            if what == "create":
+                table = db.create_table("t", rows(*arguments))
+            elif what == "drop":
+                table = None
+                db.drop_table("t")
+            elif what in ("reopen", "heal"):
+                if table is not None:
+                    table.close()
+                table = None
+                table = db.open_table("t")
+            elif what == "add":
+                table.add(rows(*arguments))
+            elif what == "delete":
+                table.delete("id >= {} and id < {}".format(*arguments))
+            elif what == "optimize":
+                table.optimize()
+            elif what == "index":
+                table.create_index(**arguments[0])
+            note(f"done {at}")
+        except PoisonedError:
+            note(f"unknown {at}")
+        except (arterydb.exceptions.ArteryError, AttributeError) as e:
+            # A drop that fails may have got as far as removing the table.
+            note(f"{'unknown' if what == 'drop' else 'failed'} {at} {type(e).__name__}: {e}")
+        if table is not None:
+            try:
+                note(f"rows {table.count_rows()}")
+            except arterydb.exceptions.ArteryError as e:
+                note(f"uncounted {type(e).__name__}: {e}")
+
+
+if __name__ == "__main__":
+    main(sys.argv[1], json.loads(sys.argv[2]))

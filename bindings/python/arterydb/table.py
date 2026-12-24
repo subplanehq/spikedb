@@ -34,7 +34,7 @@ class Table:
     @property
     def schema(self) -> pa.Schema:
         with self._shared.use() as table:
-            result = _native.call_handle("artery_table_schema", table)
+            result = _native.call_out("artery_table_schema", table)
         return _native.take_table(result).schema
 
     def count_rows(self, filter: str | None = None) -> int:
@@ -125,9 +125,9 @@ class Table:
     def _search(self, query: bytes, vector: array | None) -> pa.Table:
         with self._shared.use() as table:
             if vector is None:
-                result = _native.call_handle("artery_table_search", table, query, len(query))
+                result = _native.call_out("artery_table_search", table, query, len(query))
             else:
-                result = _native.call_handle(
+                result = _native.call_out(
                     "artery_table_search_vector", table, query, len(query), *vector.buffer_info()
                 )
         return _native.take_table(result)

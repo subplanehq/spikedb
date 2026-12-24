@@ -122,3 +122,30 @@ def test_to_pydantic(table):
         text: str
 
     assert table.search([3.0, 1.0]).limit(1).to_pydantic(Row) == [Row(id=3, text="word3 shared")]
+
+
+def test_refuses_two_columns_with_one_name(table):
+    twice = pa.table([pa.array([1]), pa.array([2]), pa.array([[1.0, 2.0]])], names=["id", "id", "vector"])
+    with pytest.raises(InvalidInputError, match="same name"):
+        table.add(twice)
+    assert table.count_rows() == 20
+
+
+def test_refuses_bytes_as_a_vector(table):
+    with pytest.raises(TypeError):
+        table.search(b"12345678")
+
+
+def test_one_filter_cannot_undo_another(table):
+    escaping = table.search().where("id = 1").where("id = 1) OR (id = 2")
+    with pytest.raises(FilterError, match="parentheses"):
+        escaping.to_list()
+    assert table.search().where("text != ')'").where("(id = 1 OR id = 2)").to_arrow().num_rows == 2
+
+
+def test_returns_every_row_without_a_limit(table):
+    table.add([{"id": i, "text": "more", "vector": [0.0, 0.0]} for i in range(5000)])
+    assert table.to_arrow().num_rows == 5020
+    assert table.search("more").limit(None).to_arrow().num_rows == 5000
+    table.optimize()
+    assert table.search().where("text = 'more'").to_arrow().num_rows == 5000

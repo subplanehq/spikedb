@@ -1,12 +1,14 @@
 """The chained search builder: `table.search(v).where("tag = 'a'").limit(10).to_list()`."""
 
 import json
+import re
 from array import array
 from typing import TYPE_CHECKING, Any
 
 import pyarrow as pa
 
 from . import _arrow
+from .exceptions import FilterError
 from .rerankers import LinearCombinationReranker, RRFReranker
 
 if TYPE_CHECKING:
@@ -18,6 +20,24 @@ METRICS = ("l2", "cosine", "dot")
 _QUERY_TYPES = ("auto", "vector", "fts", "hybrid")
 _ROW_ID = "_rowid"
 _COMPUTED = (_ROW_ID, "_distance", "_score", "_relevance_score")
+
+
+_QUOTED = re.compile(r"'(?:[^']|'')*'|\"[^\"]*\"|`[^`]*`")
+
+
+def _all_of(filters: list[str]) -> str:
+    if len(filters) == 1:
+        return filters[0]
+    for text in filters:
+        # A stray parenthesis would close the one added here, and let this filter undo the others.
+        depth = 0
+        for character in _QUOTED.sub("", text):
+            depth += (character == "(") - (character == ")")
+            if depth < 0:
+                break
+        if depth != 0:
+            raise FilterError(f"unbalanced parentheses in {text!r}")
+    return " AND ".join(f"({text})" for text in filters)
 
 
 class QueryBuilder:
@@ -154,9 +174,8 @@ class QueryBuilder:
             raise ValueError(f"a {self._type!r} search needs a query")
         query = dict(self._options)
         if self._filters:
-            query["filter"] = " AND ".join(f"({f})" for f in self._filters) if len(self._filters) > 1 else self._filters[0]
-        limit = self._table.count_rows(query.get("filter")) if self._limit is None else self._limit + self._offset
-        query["limit"] = min(max(limit, 1), _MAX_LIMIT)
+            query["filter"] = _all_of(self._filters)
+        query["limit"] = _MAX_LIMIT if self._limit is None else min(self._limit + self._offset, _MAX_LIMIT)
         if self._select is not None:
             query["select"] = self._select
         return query

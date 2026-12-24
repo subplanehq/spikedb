@@ -101,6 +101,19 @@ whose codes are too large to store. A query for another metric than the graph wa
 query takes the best `max(limit, ef)` of each side into fusion. From 400,000 rows on, the two sides
 are searched on two threads.
 
+## Crashes and damage
+
+A write is safe once the call returns: `add` and `delete` flush the log, and creating a table, `optimize`
+and `create_index` build everything beside what is there and then replace `CURRENT`. `artery.storage`
+tests this on a simulated disk and as a model (`protocol_tests.blood`). `tests/safety` tests it from
+outside: it runs sessions through the Python and Node packages with `disk.c` preloaded, which kills the
+process or fails the call at any change to a file, and writes the changes down so that `disk.py` can make
+the files a power loss might leave.
+
+The log, manifest and segment headers are checked on opening. The sections of a segment are not, because
+that means reading all of it: `optimize` and `create_index` check those that hold rows before they copy
+them, and `Table.verify` checks everything.
+
 ## The C library
 
 Large scans, index builds and `optimize` use every core through `std.tasks`. The exports provide the
