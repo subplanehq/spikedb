@@ -262,3 +262,32 @@ test "int8 and float16 keep the ten nearest, and one bit finds them among a hund
     assert recall(mut rng, .I8, 10)? >= 0.95
     assert recall(mut rng, .Bit, 100)? >= 0.95
 }
+
+/// Long vectors close together: any mismatch between the stored lengths and the dot product of the
+/// rounded rows grows with length and swamps these distances.
+test "long vectors near each other keep their int8 distances" {
+    let values: Vec<f32> = []
+    for i in 0..300u64 {
+        let x = i.to_f32()
+        values.push(x)
+        values.push(1.0)
+        values.push(-x / 2.0)
+    }
+    for metric in METRICS {
+        let e = artery.vector.encode(values, 3, .I8, metric)?
+        let v = artery.vector.Vectors.open(e.rows, e.side, 300)?
+        for d in 0..300u32 {
+            let at = d.to_u64() * 3
+            let own = v.query(values[at..at + 3], metric)?
+            if !(metric is .Dot) { assert own.dist(d) == 0.0 && v.dist_between(d, d) == 0.0 }
+            if metric is .L2 {
+                let best = artery.core.flat_search(own, artery.core.AllDocs { n: 300 }, 1)[0]
+                assert best.dist == 0.0 && best.doc + 2 >= d
+                // Each side moves by at most half a step in three dimensions.
+                let far = v.query(values[0..3], metric)?.dist(d).sqrt()
+                let step = std.num.max(d, 1).to_f32() / 127.0
+                assert (far - exact(.L2, values[0..3], values[at..at + 3]).sqrt()).abs() <= step + 0.01
+            }
+        }
+    }
+}

@@ -77,8 +77,10 @@ header and table. Section checksums are checked on request, so readers bounds-ch
 
 A 64-byte header (encoding, metric, dimension and stride as `u32`, then zeros), then one row per
 document. The stride rounds the row up to 64 bytes when that adds at most an eighth, otherwise to 4.
-Side data is 8 bytes a row: `scale: f32`, `norm2: f32`. `norm2` is the squared length of the original
-`f32` vector.
+Side data is 8 bytes a row: `scale: f32`, `norm2: f32`. `norm2` is the squared length of
+the row as stored: the sum of squares of the `F32` or `F16` values, `scale * scale * dot_i8(row, row)`
+for `I8`, and for `Bit`, which has no length of its own, that of the original vector. Using the original
+length for `I8` would leave L2 off by a share of the vectors' lengths, not of their distance.
 
 | Tag | Encoding | Row |
 |---|---|---|
