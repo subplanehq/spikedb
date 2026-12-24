@@ -147,7 +147,7 @@ priv fn close_quiet(move t: Table) needs { std.sys.Fs } {
     let _ = try t.close()
 }
 
-/// `known` is everything in the log, if the caller has it already.
+/// `known` is everything in the log, inserts only, if the caller has it already.
 priv fn Table.load(move store: artery.storage.Table, known: [artery.storage.Op]) -> Table needs { std.sys.Fs } fails { artery.core.Error } {
     let schema = store.schema().to_owned()
     let logged = match (try new_logged(schema)) {
@@ -187,7 +187,8 @@ priv fn Table.reload(mut t: Table, known: [artery.storage.Op]) needs { std.sys.F
     t.live = live_rows(t.store)
     t.present = present_rows(t.store, t.schema)?
     t.upgrades = find_upgrades(t.store, t.schema)?
-    if known.len() == 1 && known[0] is .Insert(rows) { t.logged.push(rows)? } else {
+    for op in known { if op is .Insert(rows) { t.logged.push(rows)? } }
+    if known.is_empty() {
         let log = t.store.read_log()?
         let _ = t.replay(mut log)?
     }
@@ -431,9 +432,12 @@ pub fn Table.delete(mut t: Table, filter: str) -> u64 needs { std.sys.Fs } fails
         if n > 0 {
             t.stale = true
             mark_deleted(t.store, t.logged.rows.len, ids, mut t.live, mut t.logged.gone)?
-            let _ = t.store.append(.Delete(move ids))?
-            t.stale = false
-            tidy_if_worn(mut t)
+            // Logging a delete takes 8 bytes a row, which a full disk may not have.
+            if !(n >= TIDY_MIN_ROWS && t.frees_space() && t.tidy()?) {
+                let _ = t.store.append(.Delete(move ids))?
+                t.stale = false
+                tidy_if_worn(mut t)
+            }
         }
         n
     }
@@ -452,20 +456,38 @@ priv fn tidy_if_worn(mut t: Table) needs { std.sys.Fs } {
     if gone < t.tidy_at || gone * 2 < t.logged.rows.len.to_u64() { return }
     // The rows are deleted whether or not this works. If it does not, say for want of space, it is
     // tried again when there is twice as much to gain.
-    t.tidy_at = if (try t.tidy()) is .Ok(_) { TIDY_MIN_ROWS } else { gone * 2 }
+    t.tidy_at = if (try t.tidy()) is .Ok(true) { TIDY_MIN_ROWS } else { gone * 2 }
 }
 
-/// Drops deleted rows from the log and from memory, so that a table that is written to and deleted
-/// from but never optimized stays in proportion to the rows it holds. Costs no more than logging
-/// the remaining rows again, which there are at most as many of as were deleted since the last time.
-priv fn Table.tidy(mut t: Table) needs { std.sys.Fs } fails { artery.core.Error } {
+/// Positions of the segments that have no rows left.
+priv fn Table.dead_segments(t: Table) -> Vec<u64> {
+    [i for i in 0..t.live.len() if t.live[i] is .Some(bits) && artery.core.DocBits.count(bits) == 0]
+}
+
+/// Whether [[Table.tidy]] would drop at least as many rows as it has to write again.
+priv fn Table.frees_space(t: Table) -> bool {
+    let freed = t.logged.gone.len()
+    for i in t.dead_segments() { freed += t.store.segments()[i].head.docs.to_u64() }
+    freed >= t.logged.rows.len.to_u64() - t.logged.gone.len()
+}
+
+/// Drops deleted rows from the log and from memory, and segments that have no others, so that a table
+/// that is written to and deleted from but never optimized stays in proportion to the rows it holds.
+/// Deletes that are only marked in memory are stored too. Costs no more than logging the remaining rows
+/// again, which there are at most as many of as were deleted since the last time.
+///
+/// False, and nothing has changed, if the rows cannot be written.
+priv fn Table.tidy(mut t: Table) -> bool needs { std.sys.Fs } fails { artery.core.Error } {
     let docs = docs_of(t.logged.live())
-    let fresh = new_logged(t.schema)?
+    let dead = t.dead_segments()
+    // The segments know how vectors are indexed. When none is left the table's schema has to.
+    let empty = dead.len() == t.live.len()
+    let schema = if empty { t.schema.clone() } else { t.store.schema().to_owned() }
     let ops: Vec<artery.storage.Op> = []
     let at: u64 = 0
     while at < docs.len() {
         let some = docs.view_of()[at..std.num.min(at + TIDY_BATCH, docs.len())]
-        let rows = new_rows(t.store.schema().to_owned())
+        let rows = new_rows(schema.clone())
         for f in 0..rows.columns.len() {
             push_column(mut rows, f, in_memory(t.logged.rows), f.to_u32(), some)?
             if t.schema.fields[f].kind is .Vector { .. } {
@@ -474,13 +496,17 @@ priv fn Table.tidy(mut t: Table) needs { std.sys.Fs } fails { artery.core.Error 
             }
         }
         rows.len = some.len().to_u32()
-        let batch = into_batch(move rows)
-        fresh.push(batch)?
-        ops.push(.Insert(move batch))
+        ops.push(.Insert(into_batch(move rows)))
         at += some.len()
     }
-    t.store.replace_log(ops, deleted_rows(t, []))?
-    t.logged = move fresh
+    let drop = [t.store.segments()[i].id for i in dead]
+    let done = try { if empty { t.store.replace_all(schema, ops)? } else { t.store.replace_log(ops, drop, deleted_rows(t, dead))? } }
+    if done is .Err(.Io { .. }) { return false }
+    done?
+    // The deletes are stored by now, so failing here would mislead. If this does, the next call tries it
+    // again and says so.
+    let _ = try t.reload(ops)
+    true
 }
 
 /// For each segment that has deleted rows, which they are. Leaves out the segments at positions `skip`.
@@ -706,7 +732,10 @@ priv fn publish_rewrite(mut t: Table, move plan: Rewrite, schema: artery.core.Sc
             deleted.push((t.store.next_segment_id() + at.to_u32(), move dead))
         }
     }
-    t.store.publish_moved(files, drop, deleted, through, moved, stored_schema(t, schema))?
+    // The segments know how vectors are indexed. When none is left the table's schema has to.
+    let empty = files.is_empty() && drop.len() == t.live.len() && later.is_empty()
+    let stored = if empty { schema.clone() } else { stored_schema(t, schema) }
+    t.store.publish_moved(files, drop, deleted, through, moved, stored)?
     t.reload([])?
     true
 }

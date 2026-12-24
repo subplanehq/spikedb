@@ -757,13 +757,13 @@ pub fn Table.publish_moved(
     t.commit(m, add, [], moved)?
 }
 
-/// Atomically replaces everything logged with `ops`, which must leave the table with the same rows,
-/// and replaces deleted-row bitmaps as [[Table.publish]] does. For a log that is mostly rows deleted
-/// again. The new operations are numbered on from the last one. Fails as `publish` does.
-pub fn Table.replace_log(mut t: Table, ops: [Op], deleted: [(u32, artery.core.DocBits)]) needs { std.sys.Fs } fails { artery.core.Error } {
+/// Atomically replaces everything logged with `ops`, and drops segments and replaces deleted-row
+/// bitmaps as [[Table.publish]] does. `ops` must insert whatever logged rows are to stay, and delete
+/// nothing. For a log that is mostly rows deleted again. The new operations are numbered on from the last
+/// one. Fails as `publish` does.
+pub fn Table.replace_log(mut t: Table, ops: [Op], drop: [u32], deleted: [(u32, artery.core.DocBits)]) needs { std.sys.Fs } fails { artery.core.Error } {
     for op in ops { check_op(t.schema, op)? }
-    if t.last_seq() == t.published { fail .Invalid { what: "there is no log to replace" } }
-    let m = t.plan([], [], deleted, t.last_seq(), t.schema, true)?
+    let m = t.plan([], drop, deleted, t.last_seq(), t.schema, true)?
     t.commit(m, [], ops, [])?
 }
 

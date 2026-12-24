@@ -178,3 +178,33 @@ test "rows that come and go do not pile up in a table that is never optimized" {
         assert t.count_rows(.None)? == 10
     }
 }
+
+test "deleting all the rows of a segment frees its space at once, and keeps how vectors are indexed" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("artery")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let db = connect(dir.join("db"))?
+        let t = db.create_table("t", points(0, 4000, .F32))?
+        defer t.close()?
+        t.create_index(.None, .Some(.Cosine), .Some(.I8), .None)?
+        t.add(points(4000, 5000, .F32))?
+        let other = db.open_table("t")?
+        defer other.close()?
+        assert t.delete("id = 4500")? == 1
+        // Every row of the segment, and some of the logged ones.
+        assert t.delete("id < 4100")? == 4100
+        assert t.store.segments().is_empty() && t.logged.rows.len == 899
+        let kind: artery.core.ColumnType = .Vector { dim: 4, encoding: .I8, metric: .Cosine }
+        assert t.schema().fields[1].kind == kind
+        let left = span(4100, 5000).filter { id => id != 4500 }
+        assert all_ids(mut other)? == left && other.schema().fields[1].kind == kind
+        other.add(points(5000, 7000, .F32))?
+        t.optimize()?
+        assert t.store.segments().len() == 1 && t.schema().fields[1].kind == kind
+        // A few rows are logged instead, until this.
+        assert t.delete("id < 6000")? == 1899 && t.delete("id >= 6000")? == 1000
+        assert t.store.segments().len() == 1
+        t.optimize()?
+        assert t.store.segments().is_empty() && t.schema().fields[1].kind == kind && all_ids(mut other)? == []
+    }
+}
