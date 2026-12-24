@@ -26,7 +26,7 @@ priv fn allowed_rows(t: Table, filter: Option<str>) -> Vec<Option<artery.core.Do
     let live: Option<artery.core.DocBits> = if t.logged.gone.is_empty() { .None } else { .Some(t.logged.live()) }
     match expr {
         .Some(e) => {
-            let bits = artery.filter.eval(e, t.logged.rows)?
+            let bits = if SINGLE { artery.filter.eval(e, in_memory(t.logged.rows))? } else { artery.filter.eval(e, t.logged.rows)? }
             if live is .Some(l) { bits.intersect(l) }
             out.push(.Some(move bits))
         }
@@ -42,7 +42,8 @@ priv fn filter_segment(m: artery.storage.Mapped, schema: artery.core.Schema, exp
             indexes.push(artery.filter.Index.open(m.head.bytes(m.bytes(), .ColumnIndex, f)?, f, m.head.docs)?)
         }
     }
-    artery.filter.eval_indexed(expr, m.columns()?, indexes)?
+    let columns = m.columns()?
+    if SINGLE { artery.filter.eval_indexed(expr, AnyColumns.Stored { columns }, indexes)? } else { artery.filter.eval_indexed(expr, columns, indexes)? }
 }
 
 /// The id of source `i`, as [[allowed_rows]] orders them.
@@ -211,9 +212,12 @@ priv fn search_vectors(
             if cold && !(std.os.target() is .Wasm) && allowed[i] is .None { if graph is .Some(g) { warm_up(segments[i], f, g, vectors, scorer, place, codes, std.num.max(k, ef))? } }
         }
         let found = match (allowed[i], t.present[i][field]) {
-            (.Some(a), .Some(b)) => nearest(scorer, graph, codes, both(a, b), k, ef, mut scratch)?
-            (.Some(bits), .None) | (.None, .Some(bits)) => nearest(scorer, graph, codes, bits, k, ef, mut scratch)?
-            (.None, .None) => nearest(scorer, graph, codes, artery.core.AllDocs { n: segments[i].head.docs }, k, ef, mut scratch)?
+            (.Some(a), .Some(b)) => {
+                let bits = both(a, b)
+                nearest(move scorer, graph, move codes, .Some { bits }, k, ef, mut scratch)?
+            }
+            (.Some(bits), .None) | (.None, .Some(bits)) => nearest(move scorer, graph, move codes, .Some { bits }, k, ef, mut scratch)?
+            (.None, .None) => nearest(move scorer, graph, move codes, .All { n: segments[i].head.docs }, k, ef, mut scratch)?
         }
         for x in found { best.push(nearer(segments[i].id, x)) }
     }
@@ -224,8 +228,8 @@ priv fn search_vectors(
         }
         let log = t.logged.vectors[field]
         let found = match kept {
-            .Some(bits) => log.nearest(query, by, bits, k)?
-            .None => log.nearest(query, by, artery.core.AllDocs { n: t.logged.rows.len }, k)?
+            .Some(bits) => log.nearest(query, by, .Some { bits }, k)?
+            .None => log.nearest(query, by, .All { n: t.logged.rows.len }, k)?
         }
         for x in found { best.push(nearer(artery.storage.LOG_SEGMENT, x)) }
     }
@@ -245,10 +249,29 @@ priv fn both(a: artery.core.DocBits, b: artery.core.DocBits) -> artery.core.DocB
 
 /// The best `k` of `docs`, through the graph when there is one. The graph scans by itself when that
 /// is cheaper. With `codes` it finds candidates by those and only scores the finalists.
-priv fn nearest<S: artery.core.Scorer, D: artery.core.DocSet>(
+priv fn nearest(
+    move scorer: artery.vector.QueryScorer,
+    graph: Option<artery.graph.Graph>,
+    move codes: Option<artery.vector.CodeScorer>,
+    docs: artery.core.AnyDocs,
+    k: u32,
+    ef: u32,
+    mut scratch: artery.graph.Scratch,
+) -> Vec<artery.core.Near> fails { artery.core.Error } {
+    if SINGLE {
+        let coarse: Option<AnyScorer> = match move codes { .Some(c) => .Some(AnyScorer.Coarse { scorer: move c }), .None => .None }
+        return nearest_of(AnyScorer.Exact { scorer: move scorer }, graph, coarse, docs, k, ef, mut scratch)?
+    }
+    match docs {
+        .All { n } => nearest_of(scorer, graph, codes, artery.core.AllDocs { n }, k, ef, mut scratch)?
+        .Some { bits } => nearest_of(scorer, graph, codes, bits, k, ef, mut scratch)?
+    }
+}
+
+priv fn nearest_of<S: artery.core.Scorer, C: artery.core.Scorer, D: artery.core.DocSet>(
     scorer: S,
     graph: Option<artery.graph.Graph>,
-    codes: Option<artery.vector.CodeScorer>,
+    codes: Option<C>,
     docs: D,
     k: u32,
     ef: u32,
@@ -259,6 +282,15 @@ priv fn nearest<S: artery.core.Scorer, D: artery.core.DocSet>(
         return artery.graph.search(g, scorer, docs, k, ef, mut scratch)?
     }
     artery.core.flat_search(scorer, docs, k.to_u64())
+}
+
+/// The best `k` documents of one text index.
+priv fn best_matches(index: artery.text.Index, terms: [str], stats: artery.text.Stats, docs: artery.core.AnyDocs, k: u32) -> Vec<artery.core.Match> fails { artery.core.Error } {
+    if SINGLE { return index.search(terms, stats, artery.text.Bm25 {}, docs, k)? }
+    match docs {
+        .All { n } => index.search(terms, stats, artery.text.Bm25 {}, artery.core.AllDocs { n }, k)?
+        .Some { bits } => index.search(terms, stats, artery.text.Bm25 {}, bits, k)?
+    }
 }
 
 priv fn open_text(m: artery.storage.Mapped, field: u32) -> artery.text.Index from { m } fails { artery.core.Error } {
@@ -317,11 +349,12 @@ priv fn search_text(
             let TextPart { source, segment, from, docs, index, .. } = parts[i]
             let found = match allowed[source] {
                 .Some(bits) => if docs == bits.len() {
-                    index.search(terms, stats, artery.text.Bm25 {}, bits, k)?
+                    best_matches(index, terms, stats, .Some { bits }, k)?
                 } else {
-                    index.search(terms, stats, artery.text.Bm25 {}, bits_in(bits, from, docs), k)?
+                    let run = bits_in(bits, from, docs)
+                    best_matches(index, terms, stats, .Some { bits: run }, k)?
                 }
-                .None => index.search(terms, stats, artery.text.Bm25 {}, artery.core.AllDocs { n: docs }, k)?
+                .None => best_matches(index, terms, stats, .All { n: docs }, k)?
             }
             for x in found { hits.push(artery.core.Scored { row: artery.core.RowId { segment, doc: from + x.doc }, score: x.score }) }
         }
@@ -367,7 +400,7 @@ priv fn gather(t: Table, picked: [u64], hits: [(artery.core.RowId, f32)], score:
         }
         if segment == artery.storage.LOG_SEGMENT {
             for c in 0..picked.len() {
-                push_column(mut rows, c, t.logged.rows, picked[c].to_u32(), docs)?
+                push_column(mut rows, c, in_memory(t.logged.rows), picked[c].to_u32(), docs)?
                 if t.schema.fields[picked[c]].kind is .Vector { .. } {
                     let vectors = t.logged.vectors[picked[c]].open()?
                     for doc in docs { vectors.decode(doc, mut rows.columns[c].values) }
@@ -377,7 +410,7 @@ priv fn gather(t: Table, picked: [u64], hits: [(artery.core.RowId, f32)], score:
             let .Some(i) = segments.find_index({ m => m.id == segment }) else { fail .NotFound { what: "segment $segment" } }
             let columns = segments[i].columns()?
             for c in 0..picked.len() {
-                push_column(mut rows, c, columns, picked[c].to_u32(), docs)?
+                push_column(mut rows, c, .Stored { columns }, picked[c].to_u32(), docs)?
                 if t.schema.fields[picked[c]].kind is .Vector { .. } {
                     let vectors = open_vectors(segments[i], picked[c].to_u32())?
                     for doc in docs { vectors.decode(doc, mut rows.columns[c].values) }

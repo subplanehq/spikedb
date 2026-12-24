@@ -7,6 +7,8 @@ clang write bitcode, so that the linker optimizes the whole module at once:
 - Everything is built for the least size, and inlined only where that makes it smaller, except the
   functions in HOT and what they call in their loops. Larger functions stay apart even when only one
   place calls them: joined, they need more local variables, whose numbers compress worse.
+- Blood writes out the common steps of appending to text and of growing, copying and freeing a buffer at
+  every place that takes them, a few hundred each. Outside hot functions they become calls to one copy.
 - A failed check stops the module without recording where. JavaScript never sees that record. To find
   a trap, build without this script.
 """
@@ -23,7 +25,7 @@ HOT = re.compile(
     r"|artery\.graph\.(beam|search|checked_neighbor|key_|Scratch\.|Links_for)"
     r"|artery\.vector\.(artery_core_|cosine|from_dot|i8_dot|bit_dot|Vectors\.(row|side_of|packed)|Codes\.row|plane_bytes)"
     r"|artery\.text\.(add_up|first_from|over|pick2|score_of|unpack_|Cursor\.|Page\.|Search\.)"
-    r"|artery\.core\.(flat_search|Ord_for|TopK)"
+    r"|artery\.core\.(flat_search|Ord_for|DocSet_for|TopK)"
 )
 
 DEFINE = re.compile(r'define [^@]*@("[^"]+"|[\w$.]+)\(')
@@ -33,6 +35,154 @@ TRAP = re.compile(r"  call void @__blood_(trap_\w+|rt_trap)\(")
 LARGE = 200
 # Blood numbers its own attributes from 0.
 SPEED, STOP, INLINE = "#9000", "#9001", "#9002"
+
+# What Blood keeps of a string and of a buffer: where it is, its length and its room. A room of 0 means
+# that the bytes are borrowed.
+STR, BUF = "{ ptr, i32, i64, i64 }", "{ ptr, i64, i64 }"
+ANY = r"(?:.*\n)*?"
+# The steps to share. In each, group 1 is the number Blood gave the place.
+PUSH = re.compile(
+    r"  %sp_ng_(\d+) = getelementptr inbounds \{ ptr, i32, i64, i64 \}, ptr (?P<at>\S+), i64 0, i32 2\n" + ANY
+    + r"  call void @llvm\.memcpy\.p0\.p0\.i64\(ptr align 1 %sp_tail_\1, ptr align 1 (?P<text>\S+), i64 (?P<len>\S+), i1 false\)\n" + ANY
+    + r"  %sp_new_\d+ = call fastcc [^@]*(?P<slow>@\S+?)\(" + ANY + r"  br label %sp_done_\1\n"
+)
+OWN = re.compile(
+    r"  store i64 0, ptr %(b\w+)ct, align 8\n  %\1ci_v0 = " + ANY
+    + r"  %\1cc = call ptr (?P<copy>@\S+?)\(ptr nonnull %\1ct, i64 (\S+), i64 \3, .*\)\n" + ANY
+    + r"  store i64 0, ptr (?P<at>\S+), align 8\n  store .* %\1cv, ptr (?P=at), align 8\n"
+)
+GROW = re.compile(
+    r"bp_grow_(\d+):\n" + ANY + r"bp_alloc_\1:\n" + ANY
+    + r"  %bpv_\1 = call fastcc \{ i64, i64 \} (?P<grow>@\S+?)\(i64 \S+, i64 \S+, i64 \S+, (?P<sizes>(?:i64 \d+, )+)i64 \S+\) noinline\n" + ANY
+    + r"  store i64 0, ptr (?P<at>\S+), align 8\n" + ANY + r"  store i64 %bpc_\1, ptr %bpcg_\1, align 8\n"
+)
+FREE = re.compile(
+    r"  %bdcp_(\d+) = getelementptr inbounds \{ ptr, i64, i64 \}, ptr (?P<at>\S+), i64 0, i32 2\n(?:.*\n){3}bdfr_\1:\n(?:.*\n){2}"
+    r"  call fastcc i8 (?P<free>@\S+?)\(i64 \S+, i64 \S+, i64 (?P<size>\d+)\) noinline\n  br label %bddn_\1\n"
+)
+DROP = re.compile(
+    r"  %sdcp_(\d+) = getelementptr inbounds \{ ptr, i32, i64, i64 \}, ptr (?P<at>\S+), i64 0, i32 3\n(?:.*\n){3}sdfr_\1:\n"
+    r"  call void (?P<drop>@\S+?)\(ptr nonnull (?P=at)\)\n  br label %sddn_\1\n"
+)
+FUNCTION = re.compile(r"^define .*?^}$", re.S | re.M)
+# Names a place in the source, for reports that JavaScript never sees.
+SITE = re.compile(r"inttoptr \(i32 \d+ to ptr\)")
+
+
+def share(ir: str, hot: set[str]) -> str:
+    """Replaces the steps above with calls, and adds the functions called. The linker keeps one of each."""
+    shared = {}
+
+    def call(result: str, name: str, takes: str, gives: str, body: str) -> str:
+        """A call of the shared function `name`, whose parameters, in order, are given `gives`."""
+        kind = "ptr" if result else "void"
+        shared[name] = f"define linkonce_odr hidden {kind} @{name}({takes}) noinline minsize optsize nounwind {{{body}}}"
+        return f"  {result}call {kind} @{name}({gives})\n"
+
+    def push(m: re.Match) -> str:
+        return call("", "wasm_push", "ptr %at, ptr %text, i64 %more", f"ptr {m['at']}, ptr {m['text']}, i64 {m['len']}", f"""
+  %len.at = getelementptr inbounds {STR}, ptr %at, i64 0, i32 2
+  %len = load i64, ptr %len.at, align 8
+  %room.at = getelementptr inbounds {STR}, ptr %at, i64 0, i32 3
+  %room = load i64, ptr %room.at, align 8
+  %want = add i64 %len, %more
+  %fits = icmp sle i64 %want, %room
+  br i1 %fits, label %fast, label %slow
+fast:
+  %bytes = load ptr, ptr %at, align 4
+  %skip = trunc i64 %len to i32
+  %end = getelementptr i8, ptr %bytes, i32 %skip
+  call void @llvm.memcpy.p0.p0.i64(ptr align 1 %end, ptr align 1 %text, i64 %more, i1 false)
+  store i64 %want, ptr %len.at, align 8
+  ret void
+slow:
+  %old = alloca {STR}, align 8
+  %value = load {STR}, ptr %at, align 8
+  store {STR} %value, ptr %old, align 8
+  %old.int = ptrtoint ptr %old to i64
+  %text.int = ptrtoint ptr %text to i64
+  %new = call fastcc {STR} {m['slow']}(i64 %old.int, i64 %text.int, i64 %more, i64 0)
+  store {STR} %new, ptr %at, align 8
+  ret void
+""") + f"  br label %sp_done_{m[1]}\n"
+
+    def own(m: re.Match) -> str:
+        return call(f"%{m[1]}cd = ", f"wasm_own.{m['copy'][1:]}", "ptr %at", f"ptr {m['at']}", f"""
+  %old = alloca {BUF}, align 8
+  %value = load {BUF}, ptr %at, align 8
+  store {BUF} %value, ptr %old, align 8
+  %len = extractvalue {BUF} %value, 1
+  %done = call ptr {m['copy']}(ptr nonnull %old, i64 %len, i64 %len, ptr null)
+  %new = load {BUF}, ptr %old, align 8
+  store {BUF} %new, ptr %at, align 8
+  %items = extractvalue {BUF} %new, 0
+  ret ptr %items
+""")
+
+    def grow(m: re.Match) -> str:
+        sizes = m["sizes"].removesuffix(", ")
+        names = ", ".join(f"i64 %size{i}" for i in range(sizes.count("i64")))
+        return f"bp_grow_{m[1]}:\n  br label %bp_alloc_{m[1]}\nbp_alloc_{m[1]}:\n" + call(
+            f"%bpgrh_{m[1]} = ", f"wasm_grow{sizes.count('i64')}", f"ptr %at, {names}", f"ptr {m['at']}, {sizes}", f"""
+  %value = load {BUF}, ptr %at, align 8
+  %items = extractvalue {BUF} %value, 0
+  %len = extractvalue {BUF} %value, 1
+  %room = extractvalue {BUF} %value, 2
+  %full = icmp eq i64 %len, -1
+  br i1 %full, label %stop, label %go
+stop:
+  call void @llvm.trap() {STOP}
+  unreachable
+go:
+  %items.int = ptrtoint ptr %items to i64
+  %new = call fastcc {{ i64, i64 }} {m['grow']}(i64 %items.int, i64 %len, i64 %room, {names}, i64 0)
+  %new.int = extractvalue {{ i64, i64 }} %new, 0
+  %new.room = extractvalue {{ i64, i64 }} %new, 1
+  %new.items = inttoptr i64 %new.int to ptr
+  store ptr %new.items, ptr %at, align 4
+  %room.at = getelementptr inbounds {BUF}, ptr %at, i64 0, i32 2
+  store i64 %new.room, ptr %room.at, align 8
+  ret ptr %new.items
+""")
+
+    def free(m: re.Match) -> str:
+        return call("", "wasm_free", "ptr %at, i64 %size", f"ptr {m['at']}, i64 {m['size']}", f"""
+  %room.at = getelementptr inbounds {BUF}, ptr %at, i64 0, i32 2
+  %room = load i64, ptr %room.at, align 8
+  %lent = icmp eq i64 %room, 0
+  br i1 %lent, label %done, label %go
+go:
+  %items = load ptr, ptr %at, align 8
+  %items.int = ptrtoint ptr %items to i64
+  %x = call fastcc i8 {m['free']}(i64 %items.int, i64 %room, i64 %size)
+  br label %done
+done:
+  ret void
+""") + f"  br label %bddn_{m[1]}\n"
+
+    def drop(m: re.Match) -> str:
+        return call("", "wasm_drop", "ptr %at", f"ptr {m['at']}", f"""
+  %room.at = getelementptr inbounds {STR}, ptr %at, i64 0, i32 3
+  %room = load i64, ptr %room.at, align 8
+  %lent = icmp sle i64 %room, 0
+  br i1 %lent, label %done, label %go
+go:
+  call void {m['drop']}(ptr nonnull %at)
+  br label %done
+done:
+  ret void
+""") + f"  br label %sddn_{m[1]}\n"
+
+    def function(m: re.Match) -> str:
+        text = m[0]
+        if DEFINE.match(text)[1] in hot:
+            return text
+        for step, by in (PUSH, push), (OWN, own), (GROW, grow), (FREE, free), (DROP, drop):
+            text = step.sub(by, text)
+        return text
+
+    ir = SITE.sub("null", FUNCTION.sub(function, ir))
+    return "\n".join([ir, *shared.values()])
 
 
 def rewrite(ir: str) -> str:
@@ -58,7 +208,7 @@ def rewrite(ir: str) -> str:
         todo += found
 
     out, fast = [], False
-    for line in lines:
+    for line in share(ir, hot).split("\n"):
         if line.startswith("define "):
             name = DEFINE.match(line)[1]
             fast = name in hot

@@ -208,7 +208,15 @@ priv fn Scan.error(s: Scan, m: Mark) -> f32 {
 }
 
 /// The best `k` logged rows in `docs`, exactly.
-fn VectorLog.nearest<D: artery.core.DocSet + std.Shareable>(
+fn VectorLog.nearest(v: VectorLog, query: [f32], metric: artery.core.Metric, docs: artery.core.AnyDocs, k: u32) -> Vec<artery.core.Near> needs { std.tasks.Tasks } fails { artery.core.Error } {
+    if SINGLE { return v.nearest_of(query, metric, docs, k)? }
+    match docs {
+        .All { n } => v.nearest_of(query, metric, artery.core.AllDocs { n }, k)?
+        .Some { bits } => v.nearest_of(query, metric, bits, k)?
+    }
+}
+
+priv fn VectorLog.nearest_of<D: artery.core.DocSet + std.Shareable>(
     v: VectorLog,
     query: [f32],
     metric: artery.core.Metric,

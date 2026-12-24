@@ -1,0 +1,120 @@
+/// Generic code is compiled again for every type it is used with, which is fast to run and slow to
+/// download. For WebAssembly these types stand in for all the others, so there is one of each.
+namespace artery.engine
+
+/// Whether to use them.
+const SINGLE: bool = std.os.target() is .Wasm
+
+/// Columns being put together, given by a caller, or in a mapped segment.
+@derive(Copy)
+priv enum AnyColumns { Logged { span: Span }, Given { batch: view artery.core.Batch }, Stored { columns: view artery.storage.SegmentColumns } }
+
+priv fn in_memory(r: Rows) -> AnyColumns { .Logged { span: Span { rows: r, from: 0, docs: r.len } } }
+
+impl artery.core.Columns for AnyColumns {
+    fn len(s: Self) -> u32 {
+        match s {
+            .Logged { span } => span.len()
+            .Given { batch } => batch.len()
+            .Stored { columns } => columns.len()
+        }
+    }
+    fn is_null(s: Self, field: u32, doc: u32) -> bool {
+        match s {
+            .Logged { span } => span.is_null(field, doc)
+            .Given { batch } => batch.is_null(field, doc)
+            .Stored { columns } => columns.is_null(field, doc)
+        }
+    }
+    fn bool_at(s: Self, field: u32, doc: u32) -> bool {
+        match s {
+            .Logged { span } => span.bool_at(field, doc)
+            .Given { batch } => batch.bool_at(field, doc)
+            .Stored { columns } => columns.bool_at(field, doc)
+        }
+    }
+    fn int_at(s: Self, field: u32, doc: u32) -> i64 {
+        match s {
+            .Logged { span } => span.int_at(field, doc)
+            .Given { batch } => batch.int_at(field, doc)
+            .Stored { columns } => columns.int_at(field, doc)
+        }
+    }
+    fn float_at(s: Self, field: u32, doc: u32) -> f64 {
+        match s {
+            .Logged { span } => span.float_at(field, doc)
+            .Given { batch } => batch.float_at(field, doc)
+            .Stored { columns } => columns.float_at(field, doc)
+        }
+    }
+    fn bytes_at(s: Self, field: u32, doc: u32) -> [u8] {
+        match s {
+            .Logged { span } => span.rows.bytes_at(field, span.from + doc)
+            .Given { batch } => batch.bytes_at(field, doc)
+            .Stored { columns } => columns.bytes_at(field, doc)
+        }
+    }
+    fn null_word(s: Self, field: u32, i: u32) -> u64 {
+        match s {
+            .Logged { span } => span.null_word(field, i)
+            .Given { batch } => batch.null_word(field, i)
+            .Stored { columns } => columns.null_word(field, i)
+        }
+    }
+    fn true_word(s: Self, field: u32, i: u32) -> u64 {
+        match s {
+            .Logged { span } => span.true_word(field, i)
+            .Given { batch } => batch.true_word(field, i)
+            .Stored { columns } => columns.true_word(field, i)
+        }
+    }
+    fn read_ints(s: Self, field: u32, from: u32, mut out: [i64]) {
+        match s {
+            .Logged { span } => span.read_ints(field, from, mut out)
+            .Given { batch } => batch.read_ints(field, from, mut out)
+            .Stored { columns } => columns.read_ints(field, from, mut out)
+        }
+    }
+    fn read_floats(s: Self, field: u32, from: u32, mut out: [f64]) {
+        match s {
+            .Logged { span } => span.read_floats(field, from, mut out)
+            .Given { batch } => batch.read_floats(field, from, mut out)
+            .Stored { columns } => columns.read_floats(field, from, mut out)
+        }
+    }
+}
+
+/// Distances from a query, from its code, or from a stored row.
+priv enum AnyScorer {
+    Exact { scorer: artery.vector.QueryScorer }
+    Coarse { scorer: artery.vector.CodeScorer }
+    Row { vectors: artery.vector.Vectors, doc: u32 }
+}
+
+impl artery.core.Scorer for AnyScorer {
+    fn len(s: Self) -> u32 {
+        match s { .Exact { scorer } => scorer.len(), .Coarse { scorer } => scorer.len(), .Row { vectors, .. } => vectors.len() }
+    }
+    fn dist(s: Self, doc: u32) -> f32 {
+        match s { .Exact { scorer } => scorer.dist(doc), .Coarse { scorer } => scorer.dist(doc), .Row { vectors, doc: from } => vectors.dist_between(from, doc) }
+    }
+    fn dist_many(s: Self, docs: [u32], mut out: [f32]) {
+        match s {
+            .Exact { scorer } => scorer.dist_many(docs, mut out)
+            .Coarse { scorer } => scorer.dist_many(docs, mut out)
+            .Row { vectors, doc } => vectors.dist_from(doc, docs, mut out)
+        }
+    }
+}
+
+/// Finds a stored row's neighbors by the codes of its column if there are any, or by the row.
+priv struct AnyProbes { codes: Option<artery.vector.Codes>, vectors: artery.vector.Vectors }
+
+impl artery.graph.Probes<AnyScorer> for AnyProbes {
+    fn probe(s: Self, doc: u32) -> AnyScorer {
+        match s.codes {
+            .Some(codes) => .Coarse { scorer: codes.query_row(s.vectors, doc) }
+            .None => .Row { vectors: s.vectors, doc }
+        }
+    }
+}
