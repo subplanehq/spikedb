@@ -1,0 +1,382 @@
+namespace artery.filter
+
+@derive(Copy, Eq) priv enum Sign { Open, Close, Comma, Minus, Plus }
+
+@derive(Eq)
+priv enum Token {
+    /// A keyword or a bare column name.
+    Word(str)
+    /// A column name in backticks.
+    Name(str)
+    Text(str)
+    Number(str)
+    Op(Compare)
+    Sign(Sign)
+    End
+}
+
+priv struct Spanned { token: Token, at: u64 }
+
+/// Parentheses and `NOT`s may nest this deep, so hostile input cannot exhaust the stack.
+priv const MAX_DEPTH: u32 = 100
+
+priv const RESERVED: [str; 10] = ["AND", "OR", "NOT", "IN", "IS", "LIKE", "BETWEEN", "NULL", "TRUE", "FALSE"]
+
+priv struct Parser { tokens: Vec<Spanned>, pos: u64, depth: u32 }
+
+/// Parses the subset of SQL that LanceDB's `where` takes: comparisons, `AND`, `OR`, `NOT`, `IN`,
+/// `BETWEEN`, `LIKE`, `IS [NOT] NULL`, `IS [NOT] TRUE` or `FALSE`, and parentheses. A boolean column
+/// stands for itself, and `true` keeps every row.
+///
+/// Strings take single or double quotes, doubled to escape one. Column names that are keywords, or
+/// hold anything but ASCII letters, digits and `_`, take backticks. A name that matches no field
+/// exactly may match the one that differs only in case. `CAST`, functions, arithmetic and comparing
+/// two columns are not supported.
+pub fn parse(text: str, schema: artery.core.Schema) -> Expr fails { artery.core.Error } {
+    let p = Parser { tokens: tokenize(text)?, pos: 0, depth: 0 }
+    let e = parse_or(mut p, schema)?
+    if !(p.peek() is .End) { fail p.unexpected("AND, OR or the end") }
+    e
+}
+
+priv fn bad(what: str, at: u64) -> artery.core.Error { .Parse { what: what.clone(), at } }
+
+priv fn is_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+
+priv fn is_word(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_' || is_digit(b)
+}
+
+priv fn tokenize(text: str) -> Vec<Spanned> fails { artery.core.Error } {
+    let src: [u8] = text
+    let out: Vec<Spanned> = []
+    let i: u64 = 0
+    while i < src.len() {
+        let at = i
+        let b = src[i]
+        let next = if i + 1 < src.len() { src[i + 1] } else { 0u8 }
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' {
+            i += 1
+            continue
+        }
+        let token: Token = if b == '\'' || b == '"' || b == '`' {
+            let body = quoted(src, mut i)?
+            if b == '`' { .Name(body) } else { .Text(body) }
+        } else if is_digit(b) || (b == '.' && is_digit(next)) {
+            i = number_end(src, i)
+            if i < src.len() && (is_word(src[i]) || src[i] == '.') { fail bad("malformed number", at) }
+            .Number(text[at..i].clone())
+        } else if is_word(b) {
+            while i < src.len() && is_word(src[i]) { i += 1 }
+            .Word(text[at..i].clone())
+        } else {
+            let (token, len): (Token, u64) = match b {
+                '=' => (.Op(.Eq), if next == '=' { 2 } else { 1 })
+                '!' if next == '=' => (.Op(.Ne), 2)
+                '<' if next == '>' => (.Op(.Ne), 2)
+                '<' if next == '=' => (.Op(.Le), 2)
+                '<' => (.Op(.Lt), 1)
+                '>' if next == '=' => (.Op(.Ge), 2)
+                '>' => (.Op(.Gt), 1)
+                '(' => (.Sign(.Open), 1)
+                ')' => (.Sign(.Close), 1)
+                ',' => (.Sign(.Comma), 1)
+                '-' => (.Sign(.Minus), 1)
+                '+' => (.Sign(.Plus), 1)
+                _ => fail bad("unexpected character", at)
+            }
+            i += len
+            token
+        }
+        out.push(Spanned { token, at })
+    }
+    out.push(Spanned { token: .End, at: src.len() })
+    out
+}
+
+/// Reads the quoted run starting at `i` and leaves `i` past it.
+priv fn quoted(src: [u8], mut i: u64) -> str fails { artery.core.Error } {
+    let start = i
+    let quote = src[i]
+    let body: Vec<u8> = []
+    i += 1
+    while i < src.len() {
+        if src[i] == quote {
+            i += 1
+            if i >= src.len() || src[i] != quote {
+                // Quotes are ASCII, so cutting valid UTF-8 at them leaves valid UTF-8.
+                return try { std.text.from_utf8(body)? } catch { std.Malformed { .. } => fail bad("not UTF-8", start) }
+            }
+        }
+        body.push(src[i])
+        i += 1
+    }
+    fail bad("unclosed quote", start)
+}
+
+priv fn number_end(src: [u8], from: u64) -> u64 {
+    let i = from
+    while i < src.len() && is_digit(src[i]) { i += 1 }
+    if i < src.len() && src[i] == '.' {
+        i += 1
+        while i < src.len() && is_digit(src[i]) { i += 1 }
+    }
+    if i < src.len() && (src[i] == 'e' || src[i] == 'E') {
+        let j = i + 1
+        if j < src.len() && (src[j] == '+' || src[j] == '-') { j += 1 }
+        if j < src.len() && is_digit(src[j]) {
+            while j < src.len() && is_digit(src[j]) { j += 1 }
+            i = j
+        }
+    }
+    i
+}
+
+/// `word` is upper case.
+priv fn same_word(s: str, word: str) -> bool { s.eq_ignore_ascii_case(word) }
+
+priv fn Parser.peek(p: Parser) -> view Token { p.tokens[p.pos].token }
+
+priv fn Parser.at(p: Parser) -> u64 { p.tokens[p.pos].at }
+
+/// Stays on `End`, so `peek` always has a token.
+priv fn Parser.advance(mut p: Parser) { if p.pos + 1 < p.tokens.len() { p.pos += 1 } }
+
+priv fn Parser.eat_word(mut p: Parser, word: str) -> bool {
+    let hit = p.peek() is .Word(w) && same_word(w, word)
+    if hit { p.advance() }
+    hit
+}
+
+priv fn Parser.eat_sign(mut p: Parser, sign: Sign) -> bool {
+    let hit = p.peek() is .Sign(s) && s == sign
+    if hit { p.advance() }
+    hit
+}
+
+priv fn Parser.eat_op(mut p: Parser) -> Option<Compare> {
+    let op: Option<Compare> = if p.peek() is .Op(op) { .Some(op) } else { .None }
+    if op.is_some() { p.advance() }
+    op
+}
+
+priv fn Parser.unexpected(p: Parser, wanted: str) -> artery.core.Error { bad("expected $wanted", p.at()) }
+
+priv fn Parser.enter(mut p: Parser, at: u64) fails { artery.core.Error } {
+    if p.depth == MAX_DEPTH { fail bad("nested too deeply", at) }
+    p.depth += 1
+}
+
+priv fn one_or(move parts: Vec<Expr>, all: bool) -> Expr {
+    if parts.len() == 1 && parts.try_pop() is .Some(only) { return only }
+    if all { .And(move parts) } else { .Or(move parts) }
+}
+
+priv fn parse_or(mut p: Parser, schema: artery.core.Schema) -> Expr fails { artery.core.Error } {
+    let parts: Vec<Expr> = [parse_and(mut p, schema)?]
+    while p.eat_word("OR") { parts.push(parse_and(mut p, schema)?) }
+    one_or(move parts, false)
+}
+
+priv fn parse_and(mut p: Parser, schema: artery.core.Schema) -> Expr fails { artery.core.Error } {
+    let parts: Vec<Expr> = [parse_not(mut p, schema)?]
+    while p.eat_word("AND") { parts.push(parse_not(mut p, schema)?) }
+    one_or(move parts, true)
+}
+
+priv fn negate(move e: Expr) -> Expr { .Not(Box.new(move e)) }
+
+priv fn parse_not(mut p: Parser, schema: artery.core.Schema) -> Expr fails { artery.core.Error } {
+    let at = p.at()
+    if p.eat_word("NOT") {
+        p.enter(at)?
+        let e = parse_not(mut p, schema)?
+        p.depth -= 1
+        return negate(move e)
+    }
+    if p.eat_sign(.Open) {
+        p.enter(at)?
+        let e = parse_or(mut p, schema)?
+        if !p.eat_sign(.Close) { fail p.unexpected("')'") }
+        p.depth -= 1
+        return e
+    }
+    parse_predicate(mut p, schema)?
+}
+
+priv fn parse_predicate(mut p: Parser, schema: artery.core.Schema) -> Expr fails { artery.core.Error } {
+    let at = p.at()
+    if parse_literal(mut p)? is .Some(value) {
+        if p.eat_op() is .Some(op) {
+            let field = parse_column(mut p, schema)?
+            return compare(schema, field, flip(op), value, at)?
+        }
+        // An empty AND is true for every row, an empty OR for none.
+        if value is .Bool(keep) { return if keep { .And([]) } else { .Or([]) } }
+        fail bad("expected a column name; names that are not plain words go in backticks", at)
+    }
+    let field = parse_column(mut p, schema)?
+    let kind = schema.fields[field.to_u64()].kind
+    if p.eat_op() is .Some(op) {
+        let value_at = p.at()
+        let value = p.literal()?
+        return compare(schema, field, op, value, value_at)?
+    }
+    if p.eat_word("IS") { return parse_is(mut p, field, kind, at)? }
+    let not = p.eat_word("NOT")
+    let e: Expr = if p.eat_word("IN") {
+        parse_in(mut p, schema, field)?
+    } else if p.eat_word("BETWEEN") {
+        let lo_at = p.at()
+        let lo = p.literal()?
+        if !p.eat_word("AND") { fail p.unexpected("AND") }
+        let hi_at = p.at()
+        let hi = p.literal()?
+        .And([compare(schema, field, .Ge, lo, lo_at)?, compare(schema, field, .Le, hi, hi_at)?])
+    } else if p.eat_word("LIKE") {
+        if !(kind is .Str) { fail bad("LIKE needs a text column", at) }
+        let pattern_at = p.at()
+        let .Str(pattern) = p.literal()? else { fail bad("LIKE needs a quoted pattern", pattern_at) }
+        .Like { field, pattern: pattern.clone() }
+    } else if not {
+        fail p.unexpected("IN, BETWEEN or LIKE")
+    } else if kind is .Bool {
+        .Compare { op: .Eq, field, value: .Bool(true) }
+    } else {
+        fail p.unexpected("a comparison")
+    }
+    if not { negate(move e) } else { e }
+}
+
+/// After `IS`. `x IS NOT TRUE` keeps nulls, unlike `x != TRUE`.
+priv fn parse_is(mut p: Parser, field: u32, kind: artery.core.ColumnType, at: u64) -> Expr fails { artery.core.Error } {
+    let not = p.eat_word("NOT")
+    if p.eat_word("NULL") {
+        return if not { negate(.IsNull { field }) } else { .IsNull { field } }
+    }
+    let want = p.eat_word("TRUE")
+    if !want && !p.eat_word("FALSE") { fail p.unexpected("NULL, TRUE or FALSE") }
+    if !(kind is .Bool) { fail bad("IS TRUE and IS FALSE need a boolean column", at) }
+    if not {
+        .Or([.IsNull { field }, .Compare { op: .Eq, field, value: .Bool(!want) }])
+    } else {
+        .And([negate(.IsNull { field }), .Compare { op: .Eq, field, value: .Bool(want) }])
+    }
+}
+
+priv fn parse_in(mut p: Parser, schema: artery.core.Schema, field: u32) -> Expr fails { artery.core.Error } {
+    if !p.eat_sign(.Open) { fail p.unexpected("'('") }
+    let values: Vec<Literal> = []
+    loop {
+        let at = p.at()
+        let value = p.literal()?
+        if to_kind(schema, field, value, at)? is .Some(v) { values.push(v) }
+        if p.eat_sign(.Close) { break }
+        if !p.eat_sign(.Comma) { fail p.unexpected("',' or ')'") }
+    }
+    .In { field, values }
+}
+
+priv fn parse_column(mut p: Parser, schema: artery.core.Schema) -> u32 fails { artery.core.Error } {
+    let at = p.at()
+    let name: str = match p.peek() {
+        .Name(n) => n.clone()
+        .Word(w) => {
+            for word in RESERVED { if same_word(w, word) { fail p.unexpected("a column name") } }
+            w.clone()
+        }
+        _ => fail p.unexpected("a column name")
+    }
+    p.advance()
+    if schema.index_of(name) is .Some(field) { return field }
+    let found: Option<u32> = .None
+    for i in 0..schema.fields.len() {
+        if schema.fields[i].name.eq_ignore_ascii_case(name) {
+            if found.is_some() { fail bad("'$name' matches several columns", at) }
+            found = .Some(i.to_u32())
+        }
+    }
+    let .Some(field) = found else { fail bad("no column named '$name'", at) }
+    field
+}
+
+/// `.None`, having read nothing, when the next token cannot start a literal.
+priv fn parse_literal(mut p: Parser) -> Option<Literal> fails { artery.core.Error } {
+    let at = p.at()
+    let minus = p.eat_sign(.Minus)
+    let signed = minus || p.eat_sign(.Plus)
+    let value: Literal = match p.peek() {
+        .Number(digits) => number(digits, minus, at)?
+        _ if signed => fail p.unexpected("a number")
+        .Text(s) => .Str(s.clone())
+        .Word(w) if same_word(w, "TRUE") => .Bool(true)
+        .Word(w) if same_word(w, "FALSE") => .Bool(false)
+        .Word(w) if same_word(w, "NULL") => fail bad("nothing equals NULL; use IS NULL", at)
+        _ => return .None
+    }
+    p.advance()
+    .Some(value)
+}
+
+priv fn Parser.literal(mut p: Parser) -> Literal fails { artery.core.Error } {
+    let .Some(value) = parse_literal(mut p)? else { fail p.unexpected("a value") }
+    value
+}
+
+/// Whole numbers too big for an `i64` become an `f64`, which still compares correctly.
+priv fn number(digits: str, minus: bool, at: u64) -> Literal fails { artery.core.Error } {
+    let text = if minus { "-$digits" } else { digits.clone() }
+    let whole: Option<i64> = try std.num.parse_i64(text)
+    if whole is .Some(n) { return .I64(n) }
+    try { .F64(std.num.parse_f64(text)?) } catch { std.Malformed { .. } => fail bad("malformed number", at) }
+}
+
+/// The operator with its sides swapped.
+priv fn flip(op: Compare) -> Compare {
+    match op { .Eq => .Eq, .Ne => .Ne, .Lt => .Gt, .Le => .Ge, .Gt => .Lt, .Ge => .Le }
+}
+
+priv const TWO_63: f64 = 9223372036854775808.0
+
+/// `value` as `field`'s type, or `.None` when it is a number no row of that type can equal.
+priv fn to_kind(schema: artery.core.Schema, field: u32, value: Literal, at: u64) -> Option<Literal> fails { artery.core.Error } {
+    let f = schema.fields[field.to_u64()]
+    match f.kind {
+        .Bool if value is .Bool(_) => .Some(value.clone())
+        .Str if value is .Str(_) => .Some(value.clone())
+        .I64 if value is .I64(_) => .Some(value.clone())
+        .I64 if value is .F64(_) => {
+            let .F64(x) = value else { return .None }
+            if x.floor() == x && x >= -TWO_63 && x < TWO_63 { .Some(.I64(x.to_i64())) } else { .None }
+        }
+        .F64 if value is .F64(_) => .Some(value.clone())
+        .F64 if value is .I64(_) => {
+            let .I64(n) = value else { return .None }
+            .Some(.F64(n.to_f64()))
+        }
+        .Vector { .. } => fail bad("'${f.name}' is a vector column; only IS NULL applies", at)
+        _ => fail bad("'${f.name}' holds ${f.kind}, which does not compare with this value", at)
+    }
+}
+
+priv fn compare(schema: artery.core.Schema, field: u32, op: Compare, value: Literal, at: u64) -> Expr fails { artery.core.Error } {
+    if to_kind(schema, field, value, at)? is .Some(v) { return .Compare { op, field, value: v } }
+    // An i64 column against a number that is fractional or out of range: round it towards the rows
+    // that match, so no precision is lost by comparing as floats.
+    let .F64(x) = value else { fail bad("unsupported value", at) }
+    if op is .Eq | .Ne {
+        let none: Expr = .In { field, values: [] }
+        return if op is .Eq { none } else { negate(move none) }
+    }
+    let below = op is .Lt | .Le
+    let (rounded, n): (Compare, i64) = if x >= TWO_63 {
+        (if below { .Le } else { .Gt }, std.i64.MAX)
+    } else if x < -TWO_63 {
+        (if below { .Lt } else { .Ge }, std.i64.MIN)
+    } else if below {
+        (.Le, x.floor().to_i64())
+    } else {
+        (.Ge, x.ceil().to_i64())
+    }
+    .Compare { op: rounded, field, value: .I64(n) }
+}

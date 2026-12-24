@@ -69,6 +69,14 @@ test "intersect and union keep the count right" {
     assert a.count() == 87 && a.contains(129) && !a.contains(1)
 }
 
+test "document bits can be built from words" {
+    let bits = artery.core.DocBits.from_words([~0u64, ~0u64].to_vec(), 70)
+    assert bits.len() == 70 && bits.count() == 70 && bits.contains(69) && !bits.contains(70)
+    bits.invert()
+    assert bits.count() == 0
+    assert artery.core.DocBits.from_words([], 0).count() == 0
+}
+
 /// Distance to document `d` is `d`'s gap from `at`.
 @derive(Copy) struct Line { n: u32, at: u32 }
 
@@ -151,4 +159,30 @@ test "a batch that breaks its schema is refused" {
     let twice = sample()
     twice.schema.fields[1].name = "id"
     assert (try twice.validate()) is .Err(.Invalid { .. })
+}
+
+/// Every third document, with the default `word`.
+@derive(Copy) struct Thirds { n: u32 }
+
+impl artery.core.DocSet for Thirds {
+    fn contains(s: Self, doc: u32) -> bool { doc < s.n && doc % 3 == 0 }
+    fn count(s: Self) -> u32 { (s.n + 2) / 3 }
+}
+
+test "document sets read back a word at a time" {
+    for n in [0u32, 1, 63, 64, 65, 200] {
+        let all = artery.core.AllDocs { n }
+        let thirds = Thirds { n }
+        let bits = artery.core.DocBits.none(n)
+        for doc in 0..n { if thirds.contains(doc) { bits.insert(doc) } }
+        for i in 0..5u32 {
+            for bit in 0..64u32 {
+                let doc = i * 64 + bit
+                assert (all.word(i) >> bit) & 1 == if all.contains(doc) { 1 } else { 0 }
+                assert (bits.word(i) >> bit) & 1 == if bits.contains(doc) { 1 } else { 0 }
+            }
+            assert thirds.word(i) == bits.word(i)
+        }
+        assert all.word(0x3ff_ffff) == 0 && bits.word(0x3ff_ffff) == 0 && thirds.word(0x3ff_ffff) == 0
+    }
 }

@@ -46,7 +46,7 @@ header and table. Section checksums are checked on request, so readers bounds-ch
 
 `field` is the column's position in the schema, 0 for the schema itself.
 
-## Vectors (*header and `F32` built*)
+## Vectors (*built*)
 
 A 64-byte header (encoding, metric, dimension and stride as `u32`, then zeros), then one row per
 document. The stride rounds the row up to 64 bytes when that adds at most an eighth, otherwise to 4.
@@ -57,11 +57,14 @@ Side data is 8 bytes a row: `scale: f32`, `norm2: f32`. `norm2` is the squared l
 |---|---|---|
 | 0 | `F32` | values; scale is 1 |
 | 1 | `F16` | values; scale is 1 |
-| 2 | `I8` | `round(x / scale)`, where `scale = max(abs(x)) / 127`, or 1 for a zero vector |
+| 2 | `I8` | `round(x / scale)`, where `scale = max(abs(x)) / 127`, or 1 if that is zero |
 | 3 | `Bit` | bit `i % 8` of byte `i / 8` is set when `x[i] >= 0`; scale is 1 |
 
 For `I8`, `dot(a, b)` is about `scale_a * scale_b * dot_i8(a, b)`, and L2 is
-`norm2_a + norm2_b - 2 * dot(a, b)`, clamped at 0. `Bit` distances only rank candidates.
+`norm2_a + norm2_b - 2 * dot(a, b)`, clamped at 0.
+For `Bit`, `dot(a, b)` is about `sqrt(norm2_a * norm2_b) * cos(pi * hamming(a, b) / dim)`, which is good
+for ranking candidates but not for reporting. NaN, infinities and, for `F16`, values that round past
+65,504 cannot be stored as `F16` or `I8`.
 
 ## Scalar columns
 
@@ -69,6 +72,30 @@ For `I8`, `dot(a, b)` is about `scale_a * scale_b * dot_i8(a, b)`, and L2 is
 - `I64`, `F64`: eight bytes a row.
 - `Str`: a `u32` end offset a row, then the UTF-8 bytes.
 - Validity: a bit a row in `u64` words, low bit first, as in `DocBits`. No section means no nulls.
+
+## Column value index (*built*)
+
+Which rows hold which values, so that a filter need not read the column. Version `u32` (1), key type
+`u32` (0 `Bool`, 1 `I64`, 2 `F64`, 3 `Str`), documents `u32`, bins `u32`, then a table of 40-byte
+entries:
+
+| Bytes | Field |
+|---|---|
+| 0..8 | offset in the section of a bitmap of rows |
+| 8..12 | its length in bytes |
+| 12..16 | number of rows in it |
+| 16..24, 24..32 | the entry's lowest and highest value |
+| 32..36, 36..40 | for `Str`, their lengths in bytes; otherwise 0 |
+
+The first entry is the null rows. Then comes a bin for each distinct value, in order, or for each run
+of neighboring values once there are more than 1,024. When there are more than 64 bins, an entry for
+every 64 of them follows, the last perhaps fewer, holding all their rows. The first and those last
+entries have no values.
+
+Bitmaps are in the portable [Roaring format](https://github.com/RoaringBitmap/RoaringFormatSpec). A
+`Str` value is the offset of its text in the section. A number is an `i64` key that sorts as the value
+does: `Bool` is 0 or 1; `F64` is 0 for either zero, the largest `i64` for NaN, and otherwise the bits
+without the sign, negated if the value is negative.
 
 ## Log frame (*built*)
 

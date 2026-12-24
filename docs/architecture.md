@@ -35,10 +35,13 @@ against today:
 
 | Trait | Implemented by | Used by | Works now |
 |---|---|---|---|
-| `Scorer`: query to document distance | `artery.vector` | `artery.graph`, `flat_search` | `artery.vector`, `F32` only |
-| `Points`: document to document distance | `artery.vector` | `artery.graph.build` | write a small one in your test |
+| `Scorer`: query to document distance | `artery.vector` | `artery.graph`, `flat_search` | yes |
+| `Points`: document to document distance | `artery.vector` | `artery.graph.build` | yes |
 | `DocSet`: which documents may be returned | `DocBits`, `AllDocs` | `artery.graph`, `artery.text` | yes |
 | `Columns`: typed values by field and document | `Batch`, `artery.storage` | `artery.filter`, `artery.text` | `Batch` |
+
+Score lists of documents through `Scorer.dist_many`: rows in a large segment are cache misses, and it
+overlaps them, which roughly halves the time per row.
 
 Indexes see `u32` document numbers inside one segment. Only the engine and fusion see `RowId`.
 
@@ -58,6 +61,8 @@ Indexes see `u32` document numbers inside one segment. Only the engine and fusio
 into one immutable segment with its indexes and publishes it, which atomically replaces the manifest
 and trims the log. Deletes are a bitmap per segment.
 
-`Table.search` runs the filter to a `DocBits` for each segment and removes deleted rows. It then
+`Table.search` runs the filter to a `DocBits` for each segment and removes deleted rows. In a segment
+`artery.filter.eval_indexed` reads the `ColumnIndex` sections that `build_index` made at `optimize`; rows
+not yet in one are scanned with `eval`. It then
 searches the graph, or scans when few rows are left, runs BM25 with table-wide statistics, scans rows
 not yet in a segment, and merges by `RowId`.
