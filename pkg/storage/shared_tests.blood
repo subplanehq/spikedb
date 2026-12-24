@@ -99,20 +99,19 @@ test "a write that was read and then cut off again is taken back" {
         let b = artery.storage.Table.create(DIR, schema(), SHARED)?
         defer b.close()?
         write_once(1, 1)?
-        let log = "$DIR/wal-1.log"
-        let before = std.sys.Fs.read(log)?.len()
+        let before = std.sys.Fs.read(log_file())?.len() - NOTE
         write_once(2, 1)?
         assert news(b.refresh()?)? == .Some([1, 2])
-        cut_log(log, before)?
+        cut_log(before)?
         assert news(b.refresh()?)? == .None && log_of(mut b)? == [1]
         // Again, but by the time `b` looks there is another write in its place, as long or longer.
         for (seen, instead, n) in [(3i64, 4i64, 1u32), (5, 6, 90)] {
             write_once(seen, 1)?
             assert news(b.refresh()?)? == .Some([seen])
-            cut_log(log, before)?
+            cut_log(before)?
             write_once(instead, n)?
             assert news(b.refresh()?)? == .None && log_of(mut b)? == [1, instead]
-            cut_log(log, before)?
+            cut_log(before)?
             assert news(b.refresh()?)? == .None
         }
     }
@@ -124,10 +123,44 @@ priv fn write_once(start: i64, n: u32) needs { std.sys.Fs } fails { artery.core.
     write(mut t, start, n)?
 }
 
-priv fn cut_log(path: str, len: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
-    let fd = std.sys.Fs.open(path, .ReadWrite)?
+/// What a writer whose flush failed does, which never got to note or seal anything.
+priv fn cut_log(len: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(log_file(), .ReadWrite)?
     defer std.sys.Fs.close_quiet(move fd)
     std.sys.Fs.truncate(fd, len)?
+    if std.sys.Fs.exists(seal_file())? { std.sys.Fs.remove(seal_file())? }
+}
+
+test "whoever closes a shared table seals the live log only" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let sealed: Vec<u8> = []
+        {
+            let a = artery.storage.Table.create(DIR, schema(), SHARED)?
+            defer a.close()?
+            write(mut a, 1, 1)?
+            write_once(2, 1)?
+            sealed = std.sys.Fs.read(seal_file())?
+        }
+        // `a` knew of less than the seal says.
+        assert std.sys.Fs.read(seal_file())? == sealed
+        let c = artery.storage.Table.open(DIR, SHARED)?
+        defer c.close()?
+        {
+            let b = artery.storage.Table.open(DIR, SHARED)?
+            defer b.close()?
+            let _ = c.begin()?
+            c.publish([segment(0, 5)?], [], [], 2)?
+            c.end()
+        }
+        // And `b` of another log than the live one.
+        assert !std.sys.Fs.exists(seal_file())?
+        write_once(3, 1)?
+        // Damage to the last write, which the seal gives away though the note is gone too.
+        let log = std.sys.Fs.read("$DIR/wal-2.log")?
+        log.truncate(log.len() - NOTE - 8)
+        std.sys.Fs.write("$DIR/wal-2.log", log)?
+        assert open_error(DIR) is .Some(.Corrupt { .. })
+    }
 }
 
 test "the next writer clears away what one that died left behind" {

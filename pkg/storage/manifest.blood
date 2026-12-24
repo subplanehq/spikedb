@@ -96,6 +96,8 @@ priv fn current_path(dir: str) -> str { "$dir/CURRENT" }
 priv fn lock_path(dir: str) -> str { "$dir/LOCK" }
 priv fn manifest_path(dir: str, number: u64) -> str { "$dir/MANIFEST-$number" }
 priv fn log_path(dir: str, number: u64) -> str { "$dir/wal-$number.log" }
+/// How many operations the log beside it had when it was closed: see [[Table.seal]].
+priv fn seal_path(dir: str, number: u64) -> str { "$dir/wal-$number.end" }
 priv fn segment_path(dir: str, id: u32) -> str { "$dir/seg-$id.art" }
 
 /// The manifest `CURRENT` names.
@@ -116,7 +118,7 @@ priv fn named_manifest(dir: str, current: std.bytes.Bytes) -> Manifest needs { s
 
 /// The names of the files a manifest needs, itself included.
 priv fn live_files(m: Manifest) -> Vec<str> {
-    let names: Vec<str> = ["MANIFEST-${m.number}", "wal-${m.log}.log"]
+    let names: Vec<str> = ["MANIFEST-${m.number}", "wal-${m.log}.log", "wal-${m.log}.end"]
     for s in m.segments { names.push("seg-${s.id}.art") }
     names
 }
@@ -135,6 +137,6 @@ priv fn sweep(dir: str, live: Vec<str>, is_new: bool) needs { std.sys.Fs } fails
 
 priv fn is_table_file(name: str) -> bool {
     name.starts_with("MANIFEST-") || name.starts_with(".CURRENT.")
-        || (name.starts_with("wal-") && name.ends_with(".log"))
+        || (name.starts_with("wal-") && (name.ends_with(".log") || name.ends_with(".end")))
         || (name.starts_with("seg-") && name.ends_with(".art"))
 }

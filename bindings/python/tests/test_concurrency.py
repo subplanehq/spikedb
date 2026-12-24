@@ -2,14 +2,17 @@
 
 import multiprocessing
 import os
+import resource
 import subprocess
 import sys
 import threading
 from concurrent.futures import ThreadPoolExecutor
 
+import pyarrow as pa
 import pytest
 
 import arterydb
+from arterydb import _handles, _native
 
 BATCH = 5
 
@@ -81,15 +84,88 @@ quiet_fork = pytest.mark.filterwarnings("ignore:.*use of fork.*:DeprecationWarni
 
 @needs_fork
 @quiet_fork
-def test_a_forked_child_cannot_write_over_its_parents_rows(tmp_path):
+def test_a_forked_child_writes_beside_its_parent(tmp_path):
     db = arterydb.connect(tmp_path)
-    table = db.create_table("t", batch(0, 0))
-    for work in (lambda: table.add(batch(1, 0)), lambda: table.delete("true"), table.optimize, table.count_rows):
-        assert "forked" in in_child(work)
+    table = db.create_table("t", batch(0, 0) + batch(0, 1))
+
+    def write():
+        table.add(batch(1, 0))
+        table.delete("batch = 0")
+        table.optimize()
+        return ids(table)
+
+    assert in_child(write) == ids(table) == [row["id"] for row in batch(0, 1) + batch(1, 0)]
     table.add(batch(2, 0))
     table.close()
-    want = sorted(row["id"] for row in batch(0, 0) + batch(2, 0))
-    assert ids(db.open_table("t")) == want
+    assert ids(db.open_table("t")) == [row["id"] for row in batch(0, 1) + batch(1, 0) + batch(2, 0)]
+
+
+@needs_fork
+@quiet_fork
+def test_forking_while_other_threads_hold_locks_does_not_hang_the_child(tmp_path):
+    db = arterydb.connect(tmp_path)
+    table = db.create_table("t", batch(0, 0))
+    with table._shared._table.lock, table._db._db.lock:
+        assert in_child(table.count_rows) == BATCH
+        assert in_child(lambda: arterydb.connect(tmp_path).create_table("u", batch(0, 0)).count_rows()) == BATCH
+
+
+def test_overwrites_at_once_leave_one_whole_table(tmp_path):
+    db = arterydb.connect(tmp_path)
+    table = db.create_table("t", batch(0, 0))
+    writing = threading.Event()
+    writing.set()
+
+    def overwrite(writer: int):
+        for number in range(30):
+            db.create_table("t", batch(writer, number), mode="overwrite")
+
+    def read():
+        while writing.is_set():
+            assert table.count_rows() == BATCH
+
+    with ThreadPoolExecutor(5) as pool:
+        readers = [pool.submit(read) for _ in range(2)]
+        try:
+            for job in [pool.submit(overwrite, writer) for writer in range(1, 4)]:
+                job.result()
+        finally:
+            writing.clear()
+        for job in readers:
+            job.result()
+
+
+def test_closed_tables_leave_nothing_behind(tmp_path):
+    db = arterydb.connect(tmp_path)
+    for number in range(20):
+        db.create_table(f"t{number}", batch(0, 0))
+        db.drop_table(f"t{number}")
+        db.create_table(f"u{number}", batch(0, 0)).close()
+    assert not [key for key in _handles._closing if key[0] == db._db.path]
+
+
+@needs_fork
+@quiet_fork
+def test_a_write_that_ran_out_of_memory_is_an_error(tmp_path):
+    db = arterydb.connect(tmp_path)
+    rows = pa.table({"id": pa.array(range(200_000)), "text": pa.array(["some text " * 20] * 200_000)})
+    table = db.create_table("t", schema=rows.schema)
+    table.close()
+
+    def add_with_little_memory():
+        buffer, arguments = _native.rows(rows)
+        with table._shared.use() as raw:
+            used = int(open("/proc/self/statm").read().split()[0]) * resource.getpagesize()
+            resource.setrlimit(resource.RLIMIT_AS, (used + 8_000_000, resource.RLIM_INFINITY))
+            try:
+                _native.call("artery_table_add", raw, *arguments)
+            finally:
+                resource.setrlimit(resource.RLIMIT_AS, (resource.RLIM_INFINITY, resource.RLIM_INFINITY))
+        return "reported success"
+
+    if not os.path.exists("/proc/self/statm"):
+        pytest.skip("needs /proc")
+    assert "ArteryError: the call ran out of memory" in in_child(add_with_little_memory)
 
 
 @needs_fork

@@ -3,7 +3,9 @@
 /// The hard part is the end of the file after a crash. Unflushed bytes may be missing, zero, or
 /// present out of order, and dropping them is right. Flushed bytes that no longer check out are
 /// damage, and dropping those would silently lose rows someone was told are safe. So every frame says
-/// how much of the log was durable when it was written, and ends in a mark no unwritten sector has.
+/// how much of the log was durable when it was written, and ends in a mark no unwritten sector has. For
+/// the last frame, which has none after it, a note after the log's end says so, and once the log is
+/// closed a file beside it does too.
 namespace artery.storage
 
 priv const LOG_MAGIC: [u8; 8] = b"ARTERYW\0"
@@ -18,6 +20,11 @@ priv const OP_DELETE: u32 = 2
 priv const FRAME_MARK: [u8; 8] = b"ARTERYOP"
 /// Around the operation in a payload: the durable sequence before it, the mark after it.
 priv const FRAME_EXTRA: u64 = 16
+
+/// Starts a note: these bytes, a sequence known to be durable, and XXH64 of both. After a log's end it is
+/// not a frame, so whoever looks for one there finds an unfinished write.
+priv const NOTE_MAGIC: [u8; 8] = b"ARTERYOK"
+priv const NOTE_SIZE: u64 = 24
 
 /// Disks write whole sectors: a crash keeps or loses each one.
 priv const SECTOR: u64 = 512
@@ -34,6 +41,22 @@ priv fn log_header(base: u64, sealed: u64) -> std.bytes.Bytes {
     let sum = std.hash.xxh64(out, 0)
     out.push_u64_le(sum)
     out
+}
+
+priv fn durable_note(durable: u64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(NOTE_SIZE)
+    out.push_bytes(NOTE_MAGIC)
+    out.push_u64_le(durable)
+    let sum = std.hash.xxh64(out, 0)
+    out.push_u64_le(sum)
+    out
+}
+
+/// The sequence a note at `at` calls durable, or 0 if there is no note.
+priv fn read_note(log: [u8], at: u64) -> u64 {
+    if at + NOTE_SIZE > log.len() || log[at..at + 8] != NOTE_MAGIC[..] { return 0 }
+    if std.hash.xxh64(log[at..at + 16], 0) != std.bytes.load_u64_le(log, at + 16) { return 0 }
+    std.bytes.load_u64_le(log, at + 8)
 }
 
 /// Makes `out` one operation as a frame. `durable` is the last sequence known to be on stable storage.
@@ -136,8 +159,13 @@ priv fn scan_log(log: [u8]) -> LogScan fails { artery.core.Error } {
 
 /// Whether a crash can explain the bad bytes at `at`, where operation `seq` should be.
 priv fn is_unfinished(log: [u8], at: u64, seq: u64) -> bool {
-    // A later operation that was written once this one was durable proves damage.
-    let p = at + 8
+    // A later operation, or a note, that was written once this one was durable proves damage.
+    let p = at
+    while p + NOTE_SIZE <= log.len() {
+        if read_note(log, p) >= seq { return false }
+        p += 8
+    }
+    p = at + 8
     while p + artery.format.FRAME_HEADER <= log.len() {
         let kind = std.bytes.load_u32_le(log, p + 4)
         let found = std.bytes.load_u64_le(log, p + 8)

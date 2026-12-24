@@ -12,6 +12,7 @@ to its own. A higher one fails `Version` (status 7) before anything else in the 
 | What | Version | Written since | Change |
 |---|---|---|---|
 | Manifest, log | 1 | the start | |
+| | 1 | PR 59 | notes after a log's end and in `wal-<n>.end`; older builds cut off the first and skip the second |
 | Segment file | 1 | the start | see below |
 | | 2 | PR 56 | none in the layout: it marks files free of what version 1 may hold |
 | Column value index | 1, 2 | the start, PR 23 | cuts in place of a bitmap for every 64 bins |
@@ -58,6 +59,7 @@ was written, then does so again after `optimize` and after rebuilding all indexe
   CURRENT             name of the live manifest, replaced atomically
   MANIFEST-<n>        schema, live segments, deleted-row bitmaps, first live log sequence
   wal-<n>.log         log frames
+  wal-<n>.end         how much of that log there was when it was closed, optional
   seg-<id>.art        segments, immutable
   LOCK                locked with flock by whoever is writing
 ```
@@ -269,3 +271,12 @@ At the first bad frame, where sequence `s` should be, the log is damaged and doe
 frame has `durable >= s`, if `s <= sealed`, or if nothing is missing: the file ends in the mark and no
 512-byte sector of what is left ends in a zero byte. Otherwise a crash cut the write short, and the log
 ends there.
+
+A note is 24 bytes: `ARTERYOK`, a sequence `u64`, and XXH64 of those 16. It says that every operation up
+to the sequence was flushed, and is written once that is true. It is never flushed itself, and one that
+is missing or damaged says nothing. There is one after the last frame, where the next frame goes over
+it, and closing a table leaves one in `wal-<n>.end`.
+
+So a log is also damaged at sequence `s` if a note with `s` or more lies anywhere after the bad frame, or
+in `wal-<n>.end`. The damage that can still pass for an unfinished write is to the last frame when the
+process or the power went before its note was written, or before the note reached the disk.

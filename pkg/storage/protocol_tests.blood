@@ -39,7 +39,7 @@ priv enum Tail {
 }
 
 @derive(Copy, Eq, Hash, Show)
-priv enum Broken { No, TableLost, OperationLost, OperationRevived }
+priv enum Broken { No, TableLost, NoteWrong, OperationLost, OperationRevived }
 
 @derive(Copy, Eq, Hash, Show)
 priv struct Disk {
@@ -54,6 +54,8 @@ priv struct Disk {
     /// The state `CURRENT` led to before: whether its files are there, and the operations in them.
     old: bool
     old_known: u8
+    /// How many operations a note calls durable. It is never flushed, so it may survive or not.
+    noted: u8
     broken: Broken
 }
 
@@ -79,6 +81,7 @@ priv enum Act {
 priv enum Mistake {
     None
     AppendWithoutFlush
+    NoteBeforeFlush
     RollBackWithoutFlush
     PublishUnflushedFiles
     PublishUnflushedNames
@@ -99,7 +102,7 @@ impl verify.Model<Disk, Act> for Protocol {
     fn init(_m: Self, mut out: Vec<Disk>) {
         out.push(Disk {
             phase: .Idle, known: 0, tail: .Clean, current: true, files: true, names: true
-            old: false, old_known: 0, broken: .No
+            old: false, old_known: 0, noted: 0, broken: .No
         })
     }
 
@@ -128,7 +131,9 @@ impl verify.Model<Disk, Act> for Protocol {
 
     fn step(m: Self, s: Disk, a: Act) -> Option<Disk> {
         match a {
-            .Append => if s.phase is .Idle { .Some(Disk { phase: .Written, tail: .Pending, ..s }) } else { .None }
+            .Append => if s.phase is .Idle {
+                .Some(Disk { phase: .Written, tail: .Pending, noted: if m.mistake == .NoteBeforeFlush { s.known + 1 } else { s.noted }, ..s })
+            } else { .None }
             .Publish => if s.phase is .Idle { .Some(Disk { phase: .Staged, ..s }) } else { .None }
             .Fail => match s.phase {
                 .Written => .Some(Disk { phase: .CutOff, tail: .CutPending, ..s })
@@ -156,7 +161,7 @@ priv fn Protocol.advance(m: Protocol, s: Disk) -> Option<Disk> {
     match s.phase {
         // The flush returns, so the caller hears that the operation is safe.
         .Written => .Some(Disk {
-            phase: .Idle, known: s.known + 1
+            phase: .Idle, known: s.known + 1, noted: s.known + 1
             tail: if bug == .AppendWithoutFlush { .Claimed } else { .Clean }, ..s
         })
         // The cut is flushed, so the caller hears that the operation failed.
@@ -201,6 +206,8 @@ priv fn power_loss(s: Disk, tail: bool, current: bool, files: bool, names: bool)
         return after
     }
     if !(s.files || files) || !(s.names || names) { return Disk { broken: .TableLost, ..after } }
+    // A note for more than the log holds makes the table refuse to open.
+    if s.noted > s.known && !(s.tail is .Pending && tail) { return Disk { broken: .NoteWrong, ..after } }
     match s.tail {
         .Clean => after
         .Pending | .CutPending => if tail { Disk { known: s.known + 1, ..after } } else { after }
@@ -218,6 +225,7 @@ test "verify: no order of steps, failures and power losses breaks the commit pro
 test "verify: the model catches each flush left out" {
     for (mistake, kind) in [
         (Mistake.AppendWithoutFlush, Broken.OperationLost)
+        (Mistake.NoteBeforeFlush, Broken.NoteWrong)
         (Mistake.RollBackWithoutFlush, Broken.OperationRevived)
         (Mistake.PublishUnflushedFiles, Broken.TableLost)
         (Mistake.PublishUnflushedNames, Broken.TableLost)

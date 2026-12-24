@@ -30,7 +30,8 @@ pub fn Database.table_names(db: Database) -> Vec<str> needs { std.sys.Fs } fails
     artery.storage.list_tables(db.dir)?
 }
 
-/// Creates a table holding `rows`, which may be empty: its schema is the table's.
+/// Creates a table holding `rows`, which may be empty: its schema is the table's. After a crash there is
+/// a table with all of them or no table.
 pub fn Database.create_table(db: Database, name: str, move rows: artery.core.Batch) -> Table needs { std.sys.Fs } fails { artery.core.Error } {
     check_name(name)?
     rows.validate()?
@@ -39,25 +40,19 @@ pub fn Database.create_table(db: Database, name: str, move rows: artery.core.Bat
     }
     check_vectors(rows, rows.schema)?
     check_texts(rows, artery.text.MAX_TEXT)?
-    let store = artery.storage.Table.create(artery.storage.table_dir(db.dir, name), rows.schema, OPEN)?
-    let t = Table.load(move store)?
-    if rows.rows > 0 {
-        try { t.add(move rows)? } catch {
-            e => {
-                close_quiet(move t)
-                let _ = try artery.storage.drop_table(db.dir, name, !SINGLE)
-                fail e
-            }
-        }
-    }
-    t
+    let dir = artery.storage.table_dir(db.dir, name)?
+    let schema = rows.schema.clone()
+    check_room(new_rows(schema.clone()), rows)?
+    let first: Option<artery.storage.Op> = if rows.rows == 0 { .None } else { .Some(.Insert(move rows)) }
+    let store = artery.storage.Table.create_with(dir, schema, first, OPEN)?
+    Table.load(move store, first)?
 }
 
 /// Opens a table and replays its log.
 pub fn Database.open_table(db: Database, name: str) -> Table needs { std.sys.Fs } fails { artery.core.Error } {
     check_name(name)?
     let store = artery.storage.Table.open(artery.storage.table_dir(db.dir, name), OPEN)?
-    Table.load(move store)?
+    Table.load(move store, .None)?
 }
 
 pub fn Database.drop_table(db: Database, name: str) needs { std.sys.Fs } fails { artery.core.Error } {
@@ -105,7 +100,8 @@ priv fn close_quiet(move t: Table) needs { std.sys.Fs } {
     let _ = try t.close()
 }
 
-priv fn Table.load(move store: artery.storage.Table) -> Table needs { std.sys.Fs } fails { artery.core.Error } {
+/// `known` is the only operation in the log, if the caller has it already.
+priv fn Table.load(move store: artery.storage.Table, known: Option<artery.storage.Op>) -> Table needs { std.sys.Fs } fails { artery.core.Error } {
     let schema = store.schema().to_owned()
     let logged = match (try new_logged(schema)) {
         .Ok(l) => l
@@ -127,20 +123,22 @@ priv fn Table.load(move store: artery.storage.Table) -> Table needs { std.sys.Fs
         stale: true
     }
     errdefer close_quiet(move t)
-    t.reload()?
+    t.reload(known)?
     t
 }
 
-/// Reads everything kept in memory from the store again.
-priv fn Table.reload(mut t: Table) needs { std.sys.Fs } fails { artery.core.Error } {
+/// Reads everything kept in memory from the store again. `known` is as for [[Table.load]].
+priv fn Table.reload(mut t: Table, known: Option<artery.storage.Op> = .None) needs { std.sys.Fs } fails { artery.core.Error } {
     t.stale = true
     t.schema = indexed_schema(t.store)?
     t.logged = new_logged(t.schema)?
     t.live = live_rows(t.store)
     t.present = present_rows(t.store, t.schema)?
     t.upgrades = find_upgrades(t.store, t.schema)?
-    let log = t.store.read_log()?
-    let _ = t.replay(mut log)?
+    if known is .Some(.Insert(rows)) { t.logged.push(rows)? } else {
+        let log = t.store.read_log()?
+        let _ = t.replay(mut log)?
+    }
     t.stale = false
 }
 
@@ -372,7 +370,7 @@ pub fn Table.delete(mut t: Table, filter: str) -> u64 needs { std.sys.Fs } fails
 
 /// Writes logged rows out as an indexed segment and merges small ones. Segments whose indexes an earlier
 /// version wrote in a way this one cannot use are rebuilt from their rows. Others can go on writing until
-/// it is built.
+/// it is built. Fails `Corrupt`, and changes nothing, if a segment to be merged has damaged rows.
 pub fn Table.optimize(mut t: Table) needs { std.sys.Fs, std.tasks.Tasks } fails { artery.core.Error } {
     rebuild(mut t, .Fold)?
 }
