@@ -6,13 +6,14 @@ its last user. The library takes calls on it from several threads at once.
 """
 
 import contextlib
+import functools
 import os
 import threading
 import weakref
 from collections.abc import Iterator
 
 from . import _native
-from .exceptions import AlreadyExistsError, ArteryError
+from .exceptions import ArteryError, LockedError
 
 
 class Database:
@@ -96,22 +97,34 @@ def _current(key: _Key) -> OpenTable | None:
     return None
 
 
-def _create(db: Database, name: str, arguments: tuple[int, int]) -> OpenTable:
-    raw = _native.call_out("artery_create_table", db.raw, *_native.text(name), *arguments)
-    table = _open[db.path, name] = OpenTable((db.path, name), raw)
-    return table
-
-
-def create(db: Database, name: str, arguments: tuple[int, int], overwrite: bool) -> OpenTable:
-    # One hold over drop and create, so no thread here finds the table missing in between.
+def create(db: Database, name: str, arguments: tuple[int, int]) -> OpenTable:
     with _registry:
+        raw = _native.call_out("artery_create_table", db.raw, *_native.text(name), *arguments)
+        table = _open[db.path, name] = OpenTable((db.path, name), raw)
+        return table
+
+
+def replace(db: Database, name: str, arguments: tuple[int, int]) -> OpenTable:
+    """Creates a table, in place of the one with this name if there is one.
+
+    The table is the old one or the new one at any moment, whatever crashes.
+    """
+    key = (db.path, name)
+    make = functools.partial(_native.call_out, "artery_replace_table", db.raw, *_native.text(name), *arguments)
+    with _registry:
+        table = _current(key)
         try:
-            return _create(db, name, arguments)
-        except AlreadyExistsError:
-            if not overwrite:
+            raw = make()
+        except LockedError:
+            if table is None:
                 raise
-        drop(db, name)
-        return _create(db, name, arguments)
+            table.close()  # on Windows a table is open once, so ours has to go first
+            table, raw = None, make()
+        if table is not None and not table.closed:
+            _native.call("artery_table_close", raw)  # the open one shows the new rows by itself
+            return table
+        table = _open[key] = OpenTable(key, raw)
+        return table
 
 
 def open_table(db: Database, name: str) -> OpenTable:
