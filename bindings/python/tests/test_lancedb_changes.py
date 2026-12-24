@@ -146,6 +146,75 @@ def test_bad_updates_change_nothing(table, arguments):
     assert held(table) == START
 
 
+@pytest.mark.parametrize(
+    "where, expressions, stored",
+    [
+        ("id = 2", {"price": "price * 10 + id"}, (2, "y", 22.0, [0.0, 1.0])),
+        ("id = 2", {"price": "id", "id": "price + 40"}, (42, "y", 2.0, [0.0, 1.0])),
+        ("id = 2", {"name": "upper(name)"}, (2, "Y", 2.0, [0.0, 1.0])),
+        ("id = 2", {"name": '"id"'}, (2, "id", 2.0, [0.0, 1.0])),
+        ("id = 2", {"name": "id"}, (2, "2", 2.0, [0.0, 1.0])),
+        ("id = 2", {"id": "2.7"}, (2, "y", 2.0, [0.0, 1.0])),
+        ("id = 2", {"price": "'1.5'"}, (2, "y", 1.5, [0.0, 1.0])),
+        ("id = 2", {"name": "NULL"}, (2, None, 2.0, [0.0, 1.0])),
+        ("id = 2", {"vector": "vector", "price": "price"}, (2, "y", 2.0, [0.0, 1.0])),
+        ("id = 2", {"vector": "NULL"}, (2, "y", 2.0, None)),
+        ("id = 2", {"price": "1 / (id - 1)"}, (2, "y", 1.0, [0.0, 1.0])),
+        ("id = 77", {"id": "1 / (id - id)"}, (2, "y", 2.0, [0.0, 1.0])),
+    ],
+)
+def test_update_with_expressions(table, where, expressions, stored):
+    result = table.update(where=where, values_sql=expressions)
+    assert result.rows_updated == (where == "id = 2")
+    assert held(table) == sorted(changed(r2=stored), key=lambda r: r[0])
+
+
+@pytest.mark.parametrize(
+    "expressions",
+    [{"id": "1 / 0"}, {"id": "'x'"}, {"nope": "1"}, {"ID": "1"}, {"id": "id +"}, {"id": ""}, {"id": "nope"}, {"vector": "id"}, {}],
+)
+def test_bad_expressions_change_nothing(table, expressions):
+    with pytest.raises((ValueError, RuntimeError)):
+        table.update(values_sql=expressions)
+    assert held(table) == START
+
+
+@pytest.mark.parametrize(
+    "where, updated",
+    [
+        ("target.price < source.price", [1, 3]),
+        ("source.price > 100", []),
+        ("target.name = 'y' or source.price = 9", [1, 2, 3]),
+        ("target.name is null", [3]),
+        ("name = 'x'", [1]),
+        ("target.price * 2 < source.price and not source.id = 3", [1]),
+    ],
+)
+def test_update_matches_with_a_condition(table, where, updated):
+    prices = {1: 9.0, 2: 0.5, 3: 9.0, 5: 9.0}
+    new = pa.table({"id": list(prices), "price": list(prices.values())})
+    builder = table.merge_insert("id").when_matched_update_all(where=where).when_not_matched_insert_all()
+    assert counts(builder.execute(new)) == (1, len(updated), 0)
+    want = [(*r[:2], prices[r[0]] if r[0] in updated else r[2], r[3]) for r in START]
+    assert held(table) == [*want, (5, None, 9.0, None)]
+
+
+def test_a_condition_can_settle_which_of_two_rows_matches(table):
+    new = pa.table({"id": [1, 1], "price": [0.0, 7.0]})
+    assert counts(table.merge_insert("id").when_matched_update_all(where="source.price > 0").execute(new)) == (0, 1, 0)
+    assert held(table) == changed(r1=(1, "x", 7.0, [1.0, 0.0]))
+    with pytest.raises(ValueError):
+        table.merge_insert("id").when_matched_update_all(where="source.price >= 0").execute(new)
+
+
+@pytest.mark.parametrize("where", ["price = 1", "target.nope = 1", "source.name = 'x'", "target.price <"])
+def test_bad_conditions_change_nothing(table, where):
+    new = pa.table({"id": [1], "price": [7.0]})
+    with pytest.raises(ValueError):
+        table.merge_insert("id").when_matched_update_all(where=where).execute(new)
+    assert held(table) == START
+
+
 def test_upsert(table):
     result = upsert(table).execute(rows((3, "n", 0.0, [9.0, 9.0]), (5, "m", 0.5, [8.0, 8.0])))
     assert counts(result) == (1, 1, 0)

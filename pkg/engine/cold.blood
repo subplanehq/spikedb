@@ -9,8 +9,7 @@ priv const COLD_SEARCHES: u32 = 16
 
 /// Asks for parts of a section, each a start and a length.
 priv fn read_parts(m: artery.storage.Mapped, kind: artery.format.SectionKind, field: u32, parts: [(u64, u64)]) needs { std.sys.Fs } {
-    let .Some(section) = m.head.find(kind, field) else { return }
-    for part in parts { m.read_ahead(section.offset + part.0, part.1) }
+    for part in parts { m.read_part_ahead(kind, field, part.0, part.1) }
 }
 
 /// Brings into memory what a search of `graph` keeping `ef` candidates will read.
@@ -43,6 +42,7 @@ priv fn warm_up(
 }
 
 priv fn read_rows(m: artery.storage.Mapped, field: u32, vectors: artery.vector.Vectors, docs: [u32]) needs { std.sys.Fs } {
+    if is_hollow(vectors) { return }
     let places = [vectors.places(doc) for doc in docs]
     read_parts(m, .Vectors, field, [p.0 for p in places])
     read_parts(m, .VectorSide, field, [p.1 for p in places])

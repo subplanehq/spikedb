@@ -38,6 +38,7 @@ _STATUS_FUNCTIONS = {
     "artery_table_delete": (_U64, *_TEXT, _OUT),
     "artery_table_update": (_U64, *_TEXT, *_ROWS, _OUT),
     "artery_table_merge": (_U64, *_TEXT, *_ROWS, _OUT),
+    "artery_table_change_columns": (_U64, *_TEXT, *_ROWS),
     "artery_table_count": (_U64, *_TEXT, _OUT),
     "artery_table_optimize": (_U64,),
     "artery_table_verify": (_U64,),

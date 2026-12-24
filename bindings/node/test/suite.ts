@@ -163,7 +163,12 @@ export function suite({ Index, rerankers, Vector }: Package, connect: (name: str
     assert.deepEqual((await table.query().toArray()).map((r) => [r.text, ...r.vector]), Array(3).fill([null, 9, 9]));
     await assert.rejects(table.update({ values: {} }), { kind: "Invalid" });
     await assert.rejects(table.update({ values: { nope: 1 } }), /nope/);
-    await assert.rejects(table.update({ valuesSql: { id: "id + 1" } } as never), { kind: "Unsupported" });
+    assert.deepEqual(await table.update({ valuesSql: { id: "id * 10", tag: "upper(tag)" }, where: "tag = 'new'" }), { rowsUpdated: 1 });
+    assert.equal((await table.query().where("id = 20").toArray())[0].tag, "NEW");
+    assert.deepEqual(await table.update({ id: "id + 1" }, { where: "id = 20" }), { rowsUpdated: 1 });
+    assert.equal(await table.countRows("id = 21"), 1);
+    await assert.rejects(table.update({ valuesSql: { id: "id +" } }), { kind: "Parse" });
+    await assert.rejects(table.update({ values: { id: 1 }, valuesSql: { id: "1" } } as never), { kind: "Invalid" });
   });
 
   test("merges rows by key", async () => {
@@ -180,10 +185,38 @@ export function suite({ Index, rerankers, Vector }: Package, connect: (name: str
     const sync = table.mergeInsert(["id"]).whenNotMatchedBySourceDelete({ where: "id < 7" });
     assert.deepEqual(await sync.execute([{ id: 2 }]), { numUpdatedRows: 0, numInsertedRows: 0, numDeletedRows: 2 });
     assert.deepEqual((await table.query().toArray()).map((r) => r.id).sort(), [2, 7]);
+    const newer = table.mergeInsert("id").whenMatchedUpdateAll({ where: "target.tag = 'new' and source.tag <> 'old'" });
+    assert.equal((await newer.execute([{ id: 2, tag: "old" }])).numUpdatedRows, 0);
+    assert.equal((await newer.execute([{ id: 2, tag: "newest" }])).numUpdatedRows, 1);
     await assert.rejects(upsert.execute([{ id: 2 }, { id: 2 }]), /ambiguous/i);
     await assert.rejects(table.mergeInsert("id").execute([{ id: 2 }]), { kind: "Invalid" });
     await assert.rejects(table.mergeInsert([]).whenMatchedUpdateAll().execute([{ id: 2 }]), { kind: "Invalid" });
     assert.equal(await table.countRows(), 2);
+  });
+
+  test("adds, alters and drops columns", async () => {
+    const { table } = await withDocs();
+    const before = await table.query().toArray();
+    await table.addColumns([{ name: "twice", valueSql: "id * 2" }, { name: "kind", valueSql: "'doc'" }]);
+    await table.addColumns(new Field("later", new Int32(), true));
+    await table.addColumns(new Schema([new Field("more", new Utf8(), true)]));
+    const rows = await table.query().toArray();
+    assert.deepEqual(rows.map((r) => r.twice), before.map((r) => r.id * 2));
+    assert.deepEqual(rows.map((r) => [r.kind, r.later, r.more]), before.map(() => ["doc", null, null]));
+    await table.alterColumns([{ path: "twice", rename: "double", dataType: new Float32() }, { path: "later", rename: "soon" }]);
+    await table.alterColumns([{ path: "vector", dataType: new FixedSizeList(2, new Field("item", new Float16(), true)) }]);
+    await table.dropColumns(["kind", "more"]);
+    const names = (await table.schema()).fields.map((f) => f.name);
+    assert.deepEqual(names.slice(-2), ["double", "soon"]);
+    assert.equal((await table.schema()).fields.find((f) => f.name === "double")!.type.toString(), "Float32");
+    const vectors = async () => (await table.query().toArray()).map((r) => r.vector && [...r.vector]);
+    assert.deepEqual(await vectors(), before.map((r) => r.vector && [...r.vector]));
+    await table.add([{ id: 9, double: 1 }]);
+    assert.equal(await table.countRows("double = 1"), 1);
+    await assert.rejects(table.addColumns([{ name: "id", valueSql: "1" }]), { kind: "Invalid" });
+    await assert.rejects(table.alterColumns([{ path: "id" }]), { kind: "Invalid" });
+    await assert.rejects(table.alterColumns([{ path: "id", dataType: new Utf8() }]), { kind: "Invalid" });
+    await assert.rejects(table.dropColumns(["nope"]), /nope/);
   });
 
   test("keeps answers the same once indexed", async () => {

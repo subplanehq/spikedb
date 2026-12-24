@@ -6,10 +6,19 @@ priv const GRAPH_MIN_DOCS: u32 = 1024
 /// The `Vectors` a segment stores for column `field`, as they are in the file. Use [[column_vectors]]
 /// for anything that reads a row.
 priv fn stored_vectors(m: artery.storage.Mapped, field: u32) -> artery.vector.Vectors from { m } fails { artery.core.Error } {
-    let file = m.bytes()
-    let rows = m.head.bytes(file, .Vectors, field)?
-    let side = m.head.bytes(file, .VectorSide, field)?
-    artery.vector.Vectors.open(rows, side, m.head.docs)?
+    let rows = m.part(.Vectors, field)?
+    let side = m.part(.VectorSide, field)?
+    let hollow = m.is_pieced() && rows.len() == artery.format.VECTOR_HEADER_BYTES
+    artery.vector.Vectors.open(rows, side, if hollow { 0 } else { m.head.docs })?
+}
+
+/// Whether these are the vectors of a column that was added without values, for which no rows are stored:
+/// all are null. A segment with no documents at all is never written.
+priv fn is_hollow(v: artery.vector.Vectors) -> bool { v.len() == 0 }
+
+/// Appends the vectors of `docs`, zeros where [[is_hollow]].
+priv fn decode_rows(v: artery.vector.Vectors, docs: [u32], mut out: Vec<f32>) {
+    if is_hollow(v) { for _ in 0..docs.len() * v.header.dim.to_u64() { out.push(0.0) } } else { for doc in docs { v.decode(doc, mut out) } }
 }
 
 /// `text` is the most bytes any string column takes.
@@ -20,7 +29,7 @@ priv fn stored_text(m: artery.storage.Mapped, schema: artery.core.Schema) -> u64
     let most: u64 = 0
     for f in 0..schema.fields.len() {
         if !(schema.fields[f].kind is .Str | .Bytes) { continue }
-        if m.head.find(.ColumnData, f.to_u32()) is .Some(section) { most = std.num.max(most, section.len) }
+        if (try m.part(.ColumnData, f.to_u32())) is .Ok(bytes) { most = std.num.max(most, bytes.len()) }
     }
     most
 }
@@ -32,10 +41,11 @@ priv fn segment_sizes(t: Table) -> Vec<SegmentSize> {
     let sizes: Vec<SegmentSize> = []
     for i in 0..t.live.len() {
         let docs = t.store.segments()[i].head.docs
+        let (bytes, dropped) = t.store.segments()[i].dropped_bytes()
         sizes.push(SegmentSize {
             docs
             live: match t.live[i] { .Some(bits) => artery.core.DocBits.count(bits), .None => docs }
-            outdated: is_outdated(t.upgrades[i])
+            outdated: is_outdated(t.upgrades[i]) || (dropped > 0 && dropped * 5 >= bytes)
             text: stored_text(t.store.segments()[i], t.schema)
         })
     }
@@ -74,7 +84,8 @@ priv fn group_all(sizes: [SegmentSize], fresh_text: u64, most: u64) -> Vec<Vec<u
 /// A segment joins when it is at most twice what has been gathered so far, smallest first. Segment
 /// sizes then grow geometrically, so there are only ever a few to search and each row is rewritten
 /// a logarithmic number of times. One that is a fifth deleted is always rewritten, since searches
-/// still walk through its deleted rows, and so is one whose indexes an earlier version left unusable.
+/// still walk through its deleted rows, and so is one whose indexes an earlier version left unusable, or a
+/// fifth of which is columns that the table no longer has.
 ///
 /// None joins that could take a string column past the 4 GB one segment can hold.
 priv fn choose_merge(fresh: u64, fresh_text: u64, sizes: [SegmentSize]) -> Vec<u64> {
@@ -183,14 +194,14 @@ priv fn build_segment(t: Table, merge: [u64], with_logged: bool, schema: artery.
 /// Appends stored vectors. Those already in the right encoding are copied as they are, so merging
 /// never loses precision.
 priv fn push_stored(mut to: VectorColumn, from: artery.vector.Vectors, docs: [u32]) fails { artery.core.Error } {
-    if from.header.encoding == to.encoding {
+    if from.header.encoding == to.encoding && !is_hollow(from) {
         for doc in docs { to.data.push_row(from, doc)? }
         return
     }
     let values: Vec<f32> = []
     for doc in docs {
         values.clear()
-        from.decode(doc, mut values)
+        decode_rows(from, [doc], mut values)
         to.data.push(values)?
     }
 }
@@ -198,9 +209,15 @@ priv fn push_stored(mut to: VectorColumn, from: artery.vector.Vectors, docs: [u3
 /// The segment records `stored`, the schema the table was created with, whatever the vectors are now
 /// encoded as: their own headers say that. `text_data` is what [[Table.text_data]] has.
 priv fn encode_rows(move rows: Rows, stored: artery.core.Schema, move vectors: Vec<VectorColumn>, text_data: [u8]) -> std.bytes.Bytes needs { std.tasks.Tasks } fails { artery.core.Error } {
-    let docs = rows.len
     let batch = into_batch(move rows)
     batch.schema = stored.clone()
+    encode_batch(move batch, move vectors, text_data)?
+}
+
+/// The same for a batch whose vector columns have only their nulls. One of `vectors` may be empty, if all of
+/// the column is null.
+priv fn encode_batch(move batch: artery.core.Batch, move vectors: Vec<VectorColumn>, text_data: [u8]) -> std.bytes.Bytes needs { std.tasks.Tasks } fails { artery.core.Error } {
+    let docs = batch.rows
     let parts = artery.storage.encode_columns(batch)?
     let fields = [f.to_u32() for f in 0..batch.columns.len()]
     let built = if std.os.target() is .Wasm { [try index_column(batch, f, text_data) for f in fields] } else {
@@ -214,7 +231,7 @@ priv fn encode_rows(move rows: Rows, stored: artery.core.Schema, move vectors: V
     }
     for column in move vectors {
         let VectorColumn { field, data, .. } = move column
-        if docs >= GRAPH_MIN_DOCS {
+        if docs >= GRAPH_MIN_DOCS && data.len() > 0 {
             let encoded = artery.vector.Vectors.open(data.rows, data.side, docs)?
             let groups: Vec<u32> = match encoded.header.filter_field { .Some(f) => value_groups(batch.columns[f.to_u64()], docs), .None => [] }
             if codes_speed_builds(encoded.header) {

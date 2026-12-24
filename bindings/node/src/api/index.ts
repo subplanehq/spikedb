@@ -4,5 +4,5 @@ export { ArteryError, type ErrorKind } from "./errors.js";
 export { type Encoding, type FtsOptions, Index, type IndexOptions, type VectorIndexOptions } from "./indices.js";
 export { MergeInsertBuilder, type MergeResult } from "./merge.js";
 export { type DistanceType, type IntoVector, Query, type Reranker, VectorQuery } from "./query.js";
-export { Table, type UpdateOptions, type UpdateResult } from "./table.js";
+export { type AddColumnsSql, type ColumnAlteration, Table, type UpdateOptions, type UpdateResult } from "./table.js";
 export * as rerankers from "./rerankers.js";

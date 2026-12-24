@@ -17,6 +17,7 @@ to its own. A higher one fails `Version` (status 7) before anything else in the 
 | | 2 | vectors of bytes | encoding 4 and metric 3, which builds of PR 74 take for damage |
 | | 3 | PR 78: text rules | the third number of a `Str` field, 0 before, says how its text is split; still 1 or 2 when that is 0 in all |
 | | 4 | PR 85: languages, runs of characters, code, icu | more bits of that number, and the fourth one; still 3 or less for a table without these |
+| | 5 | changed columns | after each segment, further files and where each column is; still 4 or less when every segment holds its columns itself |
 | Log | 2 | `update` and `merge_insert` | operation 3, and a time in every operation |
 | Segment file | 1 | the start | see below |
 | | 2 | PR 56 | none in the layout: it marks files free of what version 1 may hold |
@@ -54,7 +55,8 @@ change to the bytes of a file or to what they mean, including how words are spli
    something the sample table lacks, add that to a new table of its own in `sample_tests.blood`, as
    those with links by tag (`samples/links-*`), of every type (`samples/types-*`), with text rules
    (`samples/texts-*`), with vectors of bytes (`samples/bytes-*`), with changed rows
-   (`samples/changes-*`) and with other languages and tokenizers (`samples/words-*`) are.
+   (`samples/changes-*`), with other languages and tokenizers (`samples/words-*`) and with changed
+   columns (`samples/columns-*`) are.
 6. Add a line to the table above.
 
 `blood test pkg/engine/` opens every saved table, compares every row and every kind of query with what
@@ -86,7 +88,7 @@ Dropping a table removes `CURRENT`, then every file but `LOCK`, and moves the di
 | Bytes | Field |
 |---|---|
 | 0..8 | `ARTERYM\0` |
-| 8..12 | version, 1 to 3 |
+| 8..12 | version, 1 to 5 |
 | 12..16 | zero |
 | 16..24 | file length |
 | 24..32 | XXH64 of the file without this field |
@@ -100,6 +102,14 @@ Dropping a table removes `CURRENT`, then every file but `LOCK`, and moves the di
 After the schema, for each segment: id `u32`, documents `u32`, file length `u64`, the checksum in the
 segment's header `u64`, and a `u32` that is 1 when a bitmap of deleted rows follows, laid out like
 column validity.
+
+From version 5 on, two lists end each segment, for a table whose columns have changed since it was
+written. First its further files: their number, and for each the id `u32`, file length `u64` and header
+checksum `u64`. They are segment files of the same documents, with only the columns made later. Then
+the number of places, 0 or one for each field of the schema: file `u32`, 0 for the segment's own and from
+1 on for a further one, and field `u32` in that file. So dropping, renaming or copying a column writes a
+manifest and no rows. Two columns may have the same place. A vector column whose file has no rows for it, only a header, is
+null in every row.
 
 A schema is the number of fields as `u32`, then for each field six `u32`s and its name: type (0 `Bool`,
 1 `I64`, 2 `F64`, 3 `Str`, 4 vector, 5 `Bytes`), nullable, dimension, encoding tag, metric tag, name
@@ -170,7 +180,8 @@ header and table. Section checksums are checked on request, so readers bounds-ch
 | 10 | Column value index | filter |
 | 11 | Vector codes, optional | vector |
 
-`field` is the column's position in the schema, 0 for the schema itself.
+`field` is the column's position in the file's own schema, 0 for the schema itself. Which column of the
+table that is, the manifest says.
 
 ## Vectors (*built*)
 

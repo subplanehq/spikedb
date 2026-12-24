@@ -24,6 +24,8 @@ export interface Driver {
   /** `options` is the JSON from `docs/abi.md`, and `arrow` one row with the new values. */
   update(table: bigint, options: string, arrow: Uint8Array): Promise<Changes>;
   merge(table: bigint, options: string, arrow: Uint8Array): Promise<Changes>;
+  /** `options` is the JSON from `docs/abi.md`, and `arrow` has fields only. Either may be empty. */
+  changeColumns(table: bigint, options: string, arrow: Uint8Array): Promise<void>;
   count(table: bigint, where: string): Promise<number>;
   optimize(table: bigint): Promise<void>;
   verify(table: bigint): Promise<void>;

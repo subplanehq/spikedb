@@ -50,11 +50,14 @@ int32_t artery_table_close(uint64_t table);
 int32_t artery_table_schema(uint64_t table, uint64_t *result);        /* Arrow, no batches */
 int32_t artery_table_add(uint64_t table, const uint8_t *arrow, size_t arrow_len);
 int32_t artery_table_delete(uint64_t table, const uint8_t *where, size_t where_len, uint64_t *deleted);
-/* `arrow` is one row with a value for each column to set. Results are JSON, as below. */
+/* `arrow` is one row with a value for each column to set, or empty. Results are JSON, as below. */
 int32_t artery_table_update(uint64_t table, const uint8_t *options, size_t options_len,
                             const uint8_t *arrow, size_t arrow_len, uint64_t *result);
 int32_t artery_table_merge(uint64_t table, const uint8_t *options, size_t options_len,
                            const uint8_t *arrow, size_t arrow_len, uint64_t *result);
+/* `arrow` has no rows, only fields, or is empty. */
+int32_t artery_table_change_columns(uint64_t table, const uint8_t *options, size_t options_len,
+                                    const uint8_t *arrow, size_t arrow_len);
 int32_t artery_table_count(uint64_t table, const uint8_t *where, size_t where_len, uint64_t *rows);
 int32_t artery_table_optimize(uint64_t table);
 int32_t artery_table_verify(uint64_t table);
@@ -107,7 +110,8 @@ A search result's `_rowid` is `UInt64` and its score column `Float32`. A `_rowid
 ## Changing rows
 
 `artery_table_update` takes `{"where": "id = 3"}`, and changes every row without one. It answers
-`{"updated": 1}`.
+`{"updated": 1}`. In place of the Arrow row, which is then empty, `"set": {"price": "price * 0.9"}` gives SQL
+expressions for the columns to set. They see each row as it was.
 
 `artery_table_merge` compares the rows it is given with those of the table, on the columns `on`:
 
@@ -122,12 +126,31 @@ A search result's `_rowid` is `UInt64` and its score column `Float32`. A `_rowid
 ```
 
 `update` replaces the rows of the table that match a new one, except in columns the new rows lack.
-Several new rows that match one row fail `1` then. `insert` adds the new rows that match nothing, with
+`update_where` says which of them, as in `"target.version < source.version"`: `target` is the row in the
+table and `source` the new one. Several new rows left for one row of the table fail `1`. `insert` adds the new rows that match nothing, with
 nulls in columns they lack. `delete` deletes the rows of the table that match no new one, or those of
 them that `delete_where` keeps. All three are off when left out, and one has to be on. Nulls match nothing.
 It answers `{"updated": 2, "inserted": 1, "deleted": 0}`.
 
 Each call happens completely or not at all, also in a crash. A changed row gets another `_rowid`.
+
+## Changing columns
+
+`artery_table_change_columns` takes one of these, and leaves the rows, their order and their `_rowid` as they are:
+
+- `{"add": {"total": "price * amount"}}` adds columns worked out by SQL expressions, which see the columns
+  from before the call. An existing name fails `1`.
+- Empty options and an Arrow schema add its fields, null in every row, so they must be nullable.
+- `{"drop": ["tag", "address.city"]}` drops columns, or parts of a struct.
+- `{"alter": [{"path": "id", "rename": "key", "nullable": false, "type": "0"}]}` changes columns. All but `path` may
+  be left out, though not all three. `type` is the name of the field in the Arrow schema that has the new type.
+
+A type can change to another width of integer or of float, a vector to another `artery.encoding`, and a time to
+another unit, or between date and timestamp. Floats are rounded. Anything else that does not fit, such as a
+number too large or a timestamp with a time of day that is to become a date, fails `1` and changes nothing.
+
+Stored rows are not written again: only a new column is, in a file of its own. The space of dropped columns
+comes back when they are a fifth of a segment and `optimize` runs.
 
 ## Index options
 

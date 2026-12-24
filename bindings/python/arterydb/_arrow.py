@@ -283,6 +283,19 @@ def _check_vectors(column: pa.ChunkedArray, field: pa.Field) -> None:
         raise InvalidInputError(f"Vector column '{field.name}' has null values")
 
 
+def altered(schema: pa.Schema, path: str, field: pa.Field) -> pa.Field:
+    """`field` as the library takes it for the new type of column `path`."""
+    half = pa.types.is_fixed_size_list(field.type) and pa.types.is_float16(field.type.value_type)
+    stored = _stored_field(field)
+    if is_vector(stored.type):
+        if half:
+            return stored.with_metadata({"artery.encoding": "f16"})
+        if path in schema.names and schema.field(path).type == stored.type:
+            # It may be stored in a smaller encoding, which is not what this is about.
+            return stored.with_metadata({k: v for k, v in (schema.field(path).metadata or {}).items() if k.startswith(b"artery.")})
+    return stored
+
+
 def assignment(values: Mapping[str, Any], schema: pa.Schema) -> pa.Table:
     """One row holding `values`, each converted to the type of its column as SQL would."""
     fields, columns = [], []

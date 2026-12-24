@@ -43,8 +43,9 @@ pub fn encode_columns(rows: artery.core.Batch) -> Vec<artery.format.Part> fails 
 
 /// The file of segment `m` with `schema`, which may differ from its own only in text rules, and with
 /// `parts` in place of the sections of the same kind and field. Every document keeps its number. Fails
-/// `Corrupt` if anything it copies is damaged.
+/// `Corrupt` if anything it copies is damaged. Not for a segment that [[Mapped.is_pieced]].
 pub fn Mapped.with_parts(m: Mapped, schema: artery.core.Schema, move parts: Vec<artery.format.Part>) -> std.bytes.Bytes fails { artery.core.Error } {
+    if m.is_pieced() { fail .Invalid { what: "segment ${m.id} is more than one file" } }
     parts.push(artery.format.Part { kind: .Schema, field: 0, bytes: encode_schema(schema) })
     let file = m.bytes()
     for s in m.head.sections {
@@ -70,13 +71,16 @@ priv struct StoredColumn { kind: artery.core.ColumnType, data: [u8], valid: [u8]
 /// below leaves its section whatever the bytes are.
 pub struct SegmentColumns { priv docs: u32, priv columns: Vec<StoredColumn> }
 
-/// Where a column's data and validity are in the file, each as start and end.
+/// Where a column's data and validity are in file `file` of the segment, each as start and end.
 @derive(Copy)
-priv struct ColumnPlace { kind: artery.core.ColumnType, data: (u64, u64), valid: (u64, u64) }
+priv struct ColumnPlace { file: u32, kind: artery.core.ColumnType, data: (u64, u64), valid: (u64, u64) }
 
 /// Opens the columns of the segment `head` was read from; `file` is its bytes.
 pub fn SegmentColumns.open(head: artery.format.Segment, file: [u8]) -> SegmentColumns from { file } fails { artery.core.Error } {
-    place_columns(head.docs, find_columns(head, file)?, file)?
+    let places = find_columns(head, file)?
+    let columns: Vec<StoredColumn> = Vec.with_capacity(places.len())
+    for i in 0..places.len() { columns.push(open_column(head.docs, places[i], i, file)?) }
+    SegmentColumns { docs: head.docs, columns }
 }
 
 /// Reads the schema and looks up each column's sections, which lie in the file: `head` was checked.
@@ -87,7 +91,7 @@ priv fn find_columns(head: artery.format.Segment, file: [u8]) -> Vec<ColumnPlace
         let kind = schema.fields[i].kind
         let data = if kind is .Vector { .. } { (0u64, 0u64) } else { place(head, .ColumnData, i.to_u32())? }
         let valid = if head.find(.ColumnValid, i.to_u32()) is .None { (0u64, 0u64) } else { place(head, .ColumnValid, i.to_u32())? }
-        out.push(ColumnPlace { kind, data, valid })
+        out.push(ColumnPlace { file: 0, kind, data, valid })
     }
     out
 }
@@ -97,26 +101,42 @@ priv fn place(head: artery.format.Segment, kind: artery.format.SectionKind, fiel
     (s.offset, s.offset + s.len)
 }
 
-/// Checks that every column has the size `docs` rows take.
-priv fn place_columns(docs: u32, places: [ColumnPlace], file: [u8]) -> SegmentColumns from { file } fails { artery.core.Error } {
-    let columns: Vec<StoredColumn> = Vec.with_capacity(places.len())
-    for i in 0..places.len() {
-        let p = places[i]
-        let (data, valid) = (file[p.data.0..p.data.1], file[p.valid.0..p.valid.1])
-        let sized = match p.kind {
-            .Vector { .. } => true
-            .Str | .Bytes => {
-                let ends = docs.to_u64() * 4
-                data.len() >= ends
-                    && (if docs == 0 { 0 } else { std.bytes.load_u32_le(data, ends - 4).to_u64() }) == data.len() - ends
-            }
-            _ => data_len(p.kind, docs) == .Some(data.len())
+/// Checks that column `i` has the size `docs` rows take.
+priv fn open_column(docs: u32, p: ColumnPlace, i: u64, file: [u8]) -> StoredColumn from { file } fails { artery.core.Error } {
+    let (data, valid) = (file[p.data.0..p.data.1], file[p.valid.0..p.valid.1])
+    let sized = match p.kind {
+        .Vector { .. } => true
+        .Str | .Bytes => {
+            let ends = docs.to_u64() * 4
+            data.len() >= ends
+                && (if docs == 0 { 0 } else { std.bytes.load_u32_le(data, ends - 4).to_u64() }) == data.len() - ends
         }
-        if !sized { fail corrupt("column $i does not hold $docs rows") }
-        if valid.len() != 0 && valid.len() != bits_len(docs) { fail corrupt("column $i has validity of the wrong length") }
-        columns.push(StoredColumn { kind: p.kind, data, valid })
+        _ => data_len(p.kind, docs) == .Some(data.len())
     }
-    SegmentColumns { docs, columns }
+    if !sized { fail corrupt("column $i does not hold $docs rows") }
+    if valid.len() != 0 && valid.len() != bits_len(docs) { fail corrupt("column $i has validity of the wrong length") }
+    StoredColumn { kind: p.kind, data, valid }
+}
+
+/// Where each of the table's columns is.
+priv fn find_layout(m: Mapped, schema: artery.core.Schema) -> Vec<ColumnPlace> fails { artery.core.Error } {
+    let own = find_columns(m.head, m.bytes())?
+    if m.places.is_empty() { return own }
+    let files: Vec<Vec<ColumnPlace>> = [move own]
+    for x in m.extras.view_linear() { files.push(find_columns(x.head, x.map.view_of())?) }
+    let out: Vec<ColumnPlace> = Vec.with_capacity(m.places.len())
+    for i in 0..m.places.len() {
+        let (which, field) = (m.places[i].file, m.places[i].field.to_u64())
+        let columns = files[which.to_u64()]
+        if field >= columns.len() || !same_layout(columns[field].kind, schema.fields[i].kind) { fail corrupt("column $i is not where the manifest places it") }
+        out.push(ColumnPlace { file: which, ..columns[field] })
+    }
+    out
+}
+
+/// Whether columns of the two types are stored alike, but for vectors, whose header says how they are.
+priv fn same_layout(a: artery.core.ColumnType, b: artery.core.ColumnType) -> bool {
+    match a { .Vector { dim, .. } => b is .Vector { dim: other, .. } && dim == other, _ => a == b }
 }
 
 impl artery.core.Columns for SegmentColumns {

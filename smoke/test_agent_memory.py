@@ -109,7 +109,6 @@ def test_quotes_and_emoji_in_what_users_say(table, embed):
     assert row["text"] == text
 
 
-@pytest.mark.gap("update takes no expressions")
 def test_a_memory_gains_weight_when_used(table):
     table.update(where="id = 5", values={"weight": 2.0})
     table.update(where="user = 'bo'", values_sql={"weight": "weight * 0.5"})

@@ -5,20 +5,31 @@ namespace artery.engine
 /// Rows to an operation when there are more than one operation takes comfortably. See [[write_change]].
 priv const CHANGE_BATCH: u64 = 65_536
 
-/// Sets the columns of `values`, a batch of one row, in the rows matching `filter`, and returns how many
-/// there were. Fails `Invalid`, and changes nothing, if a value does not fit its column.
-pub fn Table.update(mut t: Table, filter: Option<str>, move values: artery.core.Batch) -> u64 needs { std.sys.Fs } fails { artery.core.Error } {
-    if values.rows != 1 || values.columns.is_empty() { fail .Invalid { what: "an update needs one value for at least one column" } }
+/// Changes the rows matching `filter`, and returns how many there were. They take the values of `values`, a
+/// batch of one row, or if that has no columns those of the expressions in `sets`, which see each row as it
+/// was. Fails `Invalid`, and changes nothing, if a value does not fit its column.
+pub fn Table.update(mut t: Table, filter: Option<str>, move values: artery.core.Batch, sets: [artery.core.Expression]) -> u64 needs { std.sys.Fs } fails { artery.core.Error } {
+    if values.columns.is_empty() == sets.is_empty() || (sets.is_empty() && values.rows != 1) {
+        fail .Invalid { what: "an update needs one value or one expression for each column to set" }
+    }
     let _ = begin_write(mut t)?
     let done = try {
         let given = fit_some(move values, t.store.schema())?
         check_values(t, given)?
+        let making = [plan_set(t.store.schema(), s)? for s in sets]
+        for i in 0..sets.len() {
+            for j in 0..i { if sets[i].name == sets[j].name { fail .Invalid { what: "'${sets[i].name}' is set twice" } } }
+        }
         let ids = matching_rows(t, filter)?
         let batches: Vec<artery.core.Batch> = []
         let at: u64 = 0
         while at < ids.len() {
             let some = ids.view_of()[at..std.num.min(at + CHANGE_BATCH, ids.len())]
-            batches.push(changed_rows(t, some, given, Vec.filled(some.len(), 0u32))?)
+            batches.push(if making.is_empty() { changed_rows(t, some, given, Vec.filled(some.len(), 0u32))? } else {
+                let made = make_values(t, making, some)?
+                check_values(t, made)?
+                changed_rows(t, some, made, [row for row in 0..some.len().to_u32()])?
+            })
             at += some.len()
         }
         let n = ids.len()
@@ -29,12 +40,89 @@ pub fn Table.update(mut t: Table, filter: Option<str>, move values: artery.core.
     done?
 }
 
+/// How to set the column `field` of the table.
+priv struct Set { field: u64, from: SetFrom }
+
+priv enum SetFrom { Nulls, Column(u64), Value(artery.filter.Value) }
+
+priv fn plan_set(schema: artery.core.Schema, set: artery.core.Expression) -> Set fails { artery.core.Error } {
+    let name = set.name.clone()
+    let .Some(f) = schema.index_of(name) else { fail .Invalid { what: "the table has no column '$name'" } }
+    let field = schema.fields[f.to_u64()]
+    let i: u64 = 0
+    while i < f.to_u64() {
+        let end = i + artery.core.field_span(schema.fields, i)
+        if end > f.to_u64() { fail .Unsupported { what: "setting '$name', which is part of the struct '${schema.fields[i].name}'" } }
+        i = end
+    }
+    let value = value_of(set, schema)?
+    if value.column() is .Some(c) {
+        let given = schema.fields[c.to_u64()]
+        let span = artery.core.field_span(schema.fields, c.to_u64())
+        let same = given.kind == field.kind && given.meaning == field.meaning
+        // The parts of a struct go by its name, so only the same one is sure to have the same.
+        if same && (span == 1 || c == f) { return Set { field: f.to_u64(), from: .Column(c.to_u64()) } }
+    }
+    let from: SetFrom = if value.field(name).meaning is .Some(.Null) { .Nulls } else { .Value(value.cast(field)?) }
+    Set { field: f.to_u64(), from }
+}
+
+priv fn value_of(set: artery.core.Expression, schema: artery.core.Schema) -> artery.filter.Value fails { artery.core.Error } {
+    match (try expression(set.sql, schema)) {
+        .Ok(v) => v
+        .Err(.Parse { what, at }) => fail .Parse { what: "in the value of '${set.name}': $what", at }
+        .Err(e) => fail e
+    }
+}
+
+/// The columns of `sets` for the rows `ids`.
+priv fn make_values(t: Table, sets: [Set], ids: [artery.core.RowId]) -> artery.core.Batch fails { artery.core.Error } {
+    let schema = t.store.schema().to_owned()
+    let used: Vec<u32> = []
+    for s in sets { if s.from is .Value(v) { v.add_columns(mut used) } }
+    let read = sparse_rows(t, schema, [(f.to_u64(), f.to_u64()) for f in used], ids)?
+    let n = ids.len().to_u32()
+    let docs = [doc for doc in 0..n]
+    let (fields, columns): (Vec<artery.core.Field>, Vec<artery.core.Column>) = ([], [])
+    for s in sets {
+        for i in 0..artery.core.field_span(schema.fields, s.field) {
+            let field = schema.fields[s.field + i].clone()
+            let column = match s.from {
+                .Nulls => null_column(field.kind, n)
+                .Column(c) => {
+                    let one = sparse_rows(t, artery.core.Schema { fields: [field.clone()] }, [(0, c + i)], ids)?
+                    taken(mut one.columns[0])
+                }
+                .Value(v) => if SINGLE { v.eval(AnyColumns.Given { batch: read }, docs)? } else { v.eval(read, docs)? }
+            }
+            column.validate(field, n)?
+            fields.push(move field)
+            columns.push(move column)
+        }
+    }
+    artery.core.Batch { schema: artery.core.Schema { fields }, rows: n, columns }
+}
+
+/// The rows `ids` of the table as a batch of `schema`, in which only the columns of `picked` are filled:
+/// each a position in the batch and one in the table.
+priv fn sparse_rows(t: Table, schema: artery.core.Schema, picked: [(u64, u64)], ids: [artery.core.RowId]) -> artery.core.Batch fails { artery.core.Error } {
+    let read = new_rows(artery.core.Schema { fields: [schema.fields[p.0].clone() for p in picked] })
+    gather_rows(t, [p.1 for p in picked], ids, mut read)?
+    let out = new_rows(schema.clone())
+    for i in 0..picked.len() { std.mem.swap(mut out.columns[picked[i].0], mut read.columns[i]) }
+    out.len = ids.len().to_u32()
+    into_batch(move out)
+}
+
 /// What [[Table.merge]] does with the rows that match and the ones that do not.
 pub struct Merge {
     /// The columns to compare. Rows match if all of them are equal. Nulls equal nothing.
     pub on: Vec<str> = []
     /// Replace rows of the table that match a new one, except in columns the new rows do not have.
     pub update: bool = false
+    /// Only where this is true of the two rows. It calls the columns of the table's row `target.name` and
+    /// those of the new one `source.name`. A row that matches is never added, whatever this says.
+    pub update_where: Option<str> = .None
     /// Add new rows that match nothing.
     pub insert: bool = false
     /// Delete rows of the table that match no new one, or those of them that `delete_where` keeps.
@@ -61,6 +149,12 @@ priv fn Table.merge_locked(mut t: Table, how: Merge, move rows: artery.core.Batc
     let keys = merge_keys(t.schema, source.schema, how.on)?
     let index = KeyIndex.new(source, keys)
     let found = find_matches(t, how, source, keys, index)?
+    if how.update_where is .Some(text) && how.update { found.pairs = pairs_where(t, source, found.pairs, text)? }
+    if how.update {
+        for i in 1..found.pairs.len() {
+            if found.pairs[i].0 == found.pairs[i - 1].0 { fail .Invalid { what: "ambiguous merge: several new rows match the same row of the table, by ${key_names(source.schema, keys)}" } }
+        }
+    }
     if how.insert { check_insertable(source.schema, t.schema)? }
 
     let gone: Vec<artery.core.RowId> = []
@@ -88,6 +182,66 @@ priv fn Table.merge_locked(mut t: Table, how: Merge, move rows: artery.core.Batc
     gone.append_copy(found.others)
     write_change(mut t, move gone, move batches)?
     out
+}
+
+/// Those of `pairs`, rows of the table with new ones, that `text` is true of.
+priv fn pairs_where(t: Table, source: artery.core.Batch, pairs: [(artery.core.RowId, u32)], text: str) -> Vec<(artery.core.RowId, u32)> fails { artery.core.Error } {
+    let stored = t.store.schema().to_owned()
+    let fields: Vec<artery.core.Field> = []
+    for f in stored.fields { fields.push(artery.core.Field { name: "target.${f.name}", ..f.clone() }) }
+    for f in source.schema.fields { fields.push(artery.core.Field { name: "source.${f.name}", ..f.clone() }) }
+    // A name that only the table has can stand by itself.
+    let alone = [i for i in 0..stored.fields.len() if source.schema.index_of(stored.fields[i].name) is .None]
+    for i in alone { fields.push(stored.fields[i].clone()) }
+    let schema = artery.core.Schema { fields }
+    let expr = match (try artery.filter.parse(text, schema)) {
+        .Ok(e) => e
+        .Err(.Parse { what, at }) => fail .Parse { what: "in the condition for updating, where columns go by target.name and source.name: $what", at }
+        .Err(e) => fail e
+    }
+    let used: Vec<u32> = []
+    fields_of(expr, mut used)
+    let (first, last) = (stored.fields.len(), stored.fields.len() + source.schema.fields.len())
+    let picked = [(f.to_u64(), if f.to_u64() < first { f.to_u64() } else { alone[f.to_u64() - last] }) for f in used if f.to_u64() < first || f.to_u64() >= last]
+    let out: Vec<(artery.core.RowId, u32)> = []
+    let at: u64 = 0
+    while at < pairs.len() {
+        let some = pairs[at..std.num.min(at + CHANGE_BATCH, pairs.len())]
+        let both = sparse_rows(t, schema, picked, [p.0 for p in some])?
+        for f in used {
+            if f.to_u64() < first || f.to_u64() >= last { continue }
+            let one = new_rows(artery.core.Schema { fields: [schema.fields[f.to_u64()].clone()] })
+            push_given(mut one, 0, source, f - first.to_u32(), [p.1 for p in some])?
+            one.len = both.rows
+            let made = into_batch(move one)
+            both.columns[f.to_u64()] = taken(mut made.columns[0])
+        }
+        let none: Vec<artery.filter.Index> = []
+        let yes = if SINGLE { artery.filter.eval_indexed(expr, AnyColumns.Given { batch: both }, none, .None)? } else { artery.filter.eval_indexed(expr, both, none, .None)? }
+        for doc in docs_of(yes) { out.push(some[doc.to_u64()]) }
+        at += some.len()
+    }
+    out
+}
+
+/// Adds the columns that `e` reads to `out`, each once.
+priv fn fields_of(e: artery.filter.Expr, mut out: Vec<u32>) {
+    match e {
+        .Compare { field, .. } | .In { field, .. } | .IsNull { field } | .Like { field, .. } => { if !out.contains(field) { out.push(field) } }
+        .And(parts) | .Or(parts) => { for part in parts { fields_of(part, mut out) } }
+        .Not(part) => fields_of(part.view(), mut out)
+        .Test(value) => value.view().add_columns(mut out)
+    }
+}
+
+/// Appends column `from` of rows `docs` of `given` to column `to`, with its vectors.
+priv fn push_given(mut r: Rows, to: u64, given: artery.core.Batch, from: u32, docs: [u32]) fails { artery.core.Error } {
+    push_column(mut r, to, .Given { batch: given }, from, docs)?
+    if given.columns[from.to_u64()].data is .Vector { dim, values } {
+        let n = dim.to_u64()
+        r.columns[to].values.reserve(docs.len() * n)
+        for row in docs { r.columns[to].values.append_copy(values.slice(row.to_u64() * n, (row.to_u64() + 1) * n)) }
+    }
 }
 
 /// Rows of the table that match a new one, with that one, and rows to delete because none does.
@@ -162,12 +316,7 @@ priv fn changed_rows(t: Table, old: [artery.core.RowId], given: artery.core.Batc
     }
     for f in 0..out.columns.len() {
         let .Some(g) = given.schema.index_of(out.schema.fields[f].name) else { continue }
-        push_column(mut out, f, .Given { batch: given }, g, from)?
-        if given.columns[g.to_u64()].data is .Vector { dim, values } {
-            let n = dim.to_u64()
-            out.columns[f].values.reserve(from.len() * n)
-            for row in from { out.columns[f].values.append_copy(values.slice(row.to_u64() * n, (row.to_u64() + 1) * n)) }
-        }
+        push_given(mut out, f, given, g, from)?
     }
     out.len = from.len().to_u32()
     into_batch(move out)
@@ -324,8 +473,8 @@ priv fn match_rows<C: artery.core.Columns>(
             let row = index.heads[hash & mask]
             while row != NO_ROW {
                 if index.hashes[row.to_u64()] == hash && same_key(c, doc, source, row, keys) {
-                    if matched && update { fail .Invalid { what: "ambiguous merge: several new rows match the same row of the table, by ${key_names(source.schema, keys)}" } }
-                    if !matched { out.pairs.push((id, row)) }
+                    // If rows are updated, several matches may be an error: that is for the caller.
+                    if !matched || update { out.pairs.push((id, row)) }
                     matched = true
                     out.known.insert(row)
                 }

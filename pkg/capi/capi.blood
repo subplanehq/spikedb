@@ -104,13 +104,13 @@ pub fn last_error(mut out: [u8]) -> std.ffi.CSize {
 @derive(Copy, Eq)
 priv enum Op {
     Connect, TableNames, CreateTable, ReplaceTable, OpenTable, DropTable
-    Close, Add, Delete, Update, Merge, Optimize, Verify, CreateIndex, Count, Schema, Search, SearchVector
+    Close, Add, Delete, Update, Merge, Optimize, Verify, CreateIndex, Count, Schema, Search, SearchVector, Columns
 }
 
 /// An operation crosses `shim.c` as its position here.
-priv const OPS: [Op; 18] = [
+priv const OPS: [Op; 19] = [
     .Connect, .TableNames, .CreateTable, .ReplaceTable, .OpenTable, .DropTable
-    .Close, .Add, .Delete, .Update, .Merge, .Optimize, .Verify, .CreateIndex, .Count, .Schema, .Search, .SearchVector
+    .Close, .Add, .Delete, .Update, .Merge, .Optimize, .Verify, .CreateIndex, .Count, .Schema, .Search, .SearchVector, .Columns
 ]
 
 /// An operation with its handle and its arguments, those it has.
@@ -216,8 +216,9 @@ priv fn perform(call: Call) -> u64 needs { std.sys.Fs, std.sys.Clock, std.tasks.
         }
         .Add => with_table(h, .Write, .Add(read_arrow(call.a)?))?
         .Delete => with_table(h, .Write, .Delete(text(call.a, "filter")?))?
-        .Update => with_table(h, .Write, .Update { filter: read_update_options(call.a)?, values: read_arrow(call.b)? })?
+        .Update => with_table(h, .Write, read_update(call.a, call.b)?)?
         .Merge => with_table(h, .Write, .Merge { how: read_merge_options(call.a)?, rows: read_arrow(call.b)? })?
+        .Columns => with_table(h, .Write, .Columns(read_columns(call.a, call.b)?))?
         .Optimize => with_table(h, .Build, .Optimize)?
         .Verify => with_table(h, .Build, .Verify)?
         .CreateIndex => with_table(h, .Build, .Index(read_index_options(call.a)?))?
@@ -271,14 +272,31 @@ pub fn drop_table(db: u64, name: [u8]) -> i32 {
 priv enum TableCall {
     Add(artery.core.Batch)
     Delete(str)
-    Update { filter: Option<str>, values: artery.core.Batch }
+    Update { filter: Option<str>, values: artery.core.Batch, sets: Vec<artery.core.Expression> }
     Merge { how: artery.engine.Merge, rows: artery.core.Batch }
+    Columns(ColumnsCall)
     Count(Option<str>)
     Schema
     Search(artery.core.Query)
     Optimize
     Verify
     Index(IndexOptions)
+}
+
+/// What `artery_table_change_columns` is asked for.
+priv enum ColumnsCall { Add(Vec<artery.core.Expression>), AddNulls(Vec<artery.core.Field>), Drop(Vec<str>), Alter(Vec<artery.engine.ColumnChange>) }
+
+priv fn read_columns(options: [u8], arrow: [u8]) -> ColumnsCall fails { artery.core.Error } {
+    let given = if arrow.len() == 0 { artery.core.Schema { fields: [] } } else { read_arrow(arrow)?.schema.clone() }
+    if options.len() > 0 { return read_column_options(options, given)? }
+    if given.fields.is_empty() { fail .Invalid { what: "there are no columns to add" } }
+    .AddNulls([f.clone() for f in given.fields])
+}
+
+priv fn read_update(options: [u8], arrow: [u8]) -> TableCall fails { artery.core.Error } {
+    let (filter, sets) = read_update_options(options)?
+    let values = if arrow.len() == 0 { artery.core.Batch { schema: artery.core.Schema { fields: [] }, rows: 0, columns: [] } } else { read_arrow(arrow)? }
+    .Update { filter, values, sets }
 }
 
 /// Answers a number of rows, or the handle of a result. Whatever reads catches up with other writers
@@ -291,13 +309,22 @@ priv fn run_on(mut t: artery.engine.Table, move call: TableCall) -> u64 needs { 
             0
         }
         .Delete(filter) => t.delete(filter)?
-        .Update { filter, values } => {
-            let updated = t.update(filter, move values)?
+        .Update { filter, values, sets } => {
+            let updated = t.update(filter, move values, sets)?
             new_result(bytes_of("{\"updated\":$updated}"))?
         }
         .Merge { how, rows } => {
             let done = t.merge(how, move rows)?
             new_result(bytes_of("{\"updated\":${done.updated},\"inserted\":${done.inserted},\"deleted\":${done.deleted}}"))?
+        }
+        .Columns(change) => {
+            match change {
+                .Add(sets) => t.add_columns(sets)?
+                .AddNulls(fields) => t.add_null_columns(fields)?
+                .Drop(names) => t.drop_columns(names)?
+                .Alter(changes) => t.alter_columns(changes)?
+            }
+            0
         }
         .Count(filter) => {
             t.refresh()?
@@ -347,7 +374,7 @@ pub fn table_delete(table: u64, filter: [u8], mut deleted: u64) -> i32 {
     provide { std.tasks.PoolTasks, Shim } { guarded(.Delete, table, filter, [], [], mut deleted) }
 }
 
-/// `arrow` is one row with a value for each column to set.
+/// `arrow` is one row with a value for each column to set, or empty if the options have expressions.
 @export("artery_table_update")
 pub fn table_update(table: u64, options: [u8], arrow: [u8], mut result: u64) -> i32 {
     provide { std.tasks.PoolTasks, Shim } { guarded(.Update, table, options, arrow, [], mut result) }
@@ -356,6 +383,14 @@ pub fn table_update(table: u64, options: [u8], arrow: [u8], mut result: u64) -> 
 @export("artery_table_merge")
 pub fn table_merge(table: u64, options: [u8], arrow: [u8], mut result: u64) -> i32 {
     provide { std.tasks.PoolTasks, Shim } { guarded(.Merge, table, options, arrow, [], mut result) }
+}
+
+/// Adds, drops or alters columns. `arrow` has no rows, only the fields of columns to add or the types that
+/// the options name, and is empty where there are none.
+@export("artery_table_change_columns")
+pub fn table_change_columns(table: u64, options: [u8], arrow: [u8]) -> i32 {
+    let none: u64 = 0
+    provide { std.tasks.PoolTasks, Shim } { guarded(.Columns, table, options, arrow, [], mut none) }
 }
 
 /// An empty filter counts every row.

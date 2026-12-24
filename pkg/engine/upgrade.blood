@@ -42,8 +42,8 @@ priv fn find_upgrade(m: artery.storage.Mapped, schema: artery.core.Schema) -> Up
 /// Whether the graph is of a layout this version does not read. Version 1 has two under one name, so
 /// there any graph that does not open counts. In later versions that is damage, for searches to report.
 priv fn has_old_graph(m: artery.storage.Mapped, field: u32) -> bool fails { artery.core.Error } {
-    if m.head.find(.Graph, field) is .None { return false }
-    match (try artery.graph.Graph.open(m.head.bytes(m.bytes(), .Graph, field)?, m.head.docs)) {
+    if !m.has(.Graph, field) { return false }
+    match (try artery.graph.Graph.open(m.part(.Graph, field)?, m.head.docs)) {
         .Ok(_) => false
         .Err(.Version { .. }) => true
         .Err(_) => m.head.version == 1
@@ -54,7 +54,7 @@ priv fn has_old_graph(m: artery.storage.Mapped, field: u32) -> bool fails { arte
 priv fn column_vectors(t: Table, i: u64, field: u32) -> artery.vector.Vectors from { t } fails { artery.core.Error } {
     let segments = t.store.segments()
     if is_outdated(t.upgrades[i]) && t.upgrades[i].sides[field.to_u64()] is .Some(side) {
-        return artery.vector.Vectors.open(segments[i].head.bytes(segments[i].bytes(), .Vectors, field)?, side, segments[i].head.docs)?
+        return artery.vector.Vectors.open(segments[i].part(.Vectors, field)?, side, segments[i].head.docs)?
     }
     stored_vectors(segments[i], field)?
 }

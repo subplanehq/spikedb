@@ -382,7 +382,7 @@ priv fn write_changed(db: Database) needs { std.sys.Fs, std.tasks.Tasks } fails 
     t.optimize()?
     t.add(plain_batch([changed_row(i, 0) for i in 20i64..30], ALL_PLAIN))?
     t.set_time(1_700_000_000_000_000)
-    let _ = t.update(.Some("id < 5 OR id >= 25"), plain_batch([changed_row(0, 100)], ["mark", "vector"]))?
+    let _ = t.update(.Some("id < 5 OR id >= 25"), plain_batch([changed_row(0, 100)], ["mark", "vector"]), [])?
     let _ = t.merge(Merge { on: ["id"], update: true, insert: true, delete: true, delete_where: .Some("id = 12") }, plain_batch([changed_row(i, 200) for i in 27i64..33], ["id", "text", "mark", "vector"]))?
 }
 
@@ -422,6 +422,99 @@ test "saved tables with changed rows still pass" {
             check_changed(mut t)?
             t.optimize()?
             check_changed(mut t)?
+        }
+        assert seen >= 1
+    }
+}
+
+/// Segments whose columns have been added to, dropped, renamed and given other types, and a logged row.
+priv fn write_columns(db: Database) needs { std.sys.Fs, std.tasks.Tasks } fails { artery.core.Error } {
+    let t = db.create_table("columns", plain_batch(changed_start(), ALL_PLAIN))?
+    defer t.close()?
+    t.optimize()?
+    let _ = t.delete("id = 3")?
+    t.add_columns([
+        artery.core.Expression { name: "twice", sql: "id * 2" }
+        artery.core.Expression { name: "name", sql: "concat('row', cast(id as string))" }
+        artery.core.Expression { name: "same", sql: "vector" }
+    ])?
+    t.add_null_columns([artery.core.Field { name: "later", kind: .Vector { dim: 3, encoding: .F16, metric: .Cosine }, nullable: true }])?
+    t.alter_columns([
+        ColumnChange { path: "id", rename: .Some("key"), to: .Some(field_of("", .I64, .Int { bits: 16, signed: true })) }
+        ColumnChange { path: "same", to: .Some(artery.core.Field { name: "", kind: .Vector { dim: 4, encoding: .F16, metric: .L2 }, nullable: true }) }
+    ])?
+    t.drop_columns(["mark"])?
+    t.add(ints_and_text(20, "row20"))?
+}
+
+priv fn ints_and_text(key: i64, name: str) -> artery.core.Batch {
+    let (ends, bytes): (Vec<u32>, Vec<u8>) = ([name.len().to_u32()], std.bytes.of_str(name))
+    artery.core.Batch {
+        schema: artery.core.Schema { fields: [
+            artery.core.Field { name: "key", kind: .I64, nullable: true }
+            artery.core.Field { name: "twice", kind: .I64, nullable: true }
+            artery.core.Field { name: "name", kind: .Str, nullable: true }
+        ] }
+        rows: 1
+        columns: [
+            artery.core.Column { data: .I64([key]) }
+            artery.core.Column { data: .I64([key * 2]) }
+            artery.core.Column { data: .Str { ends, bytes } }
+        ]
+    }
+}
+
+priv fn check_columns(mut t: Table) needs { std.sys.Fs, std.tasks.Tasks } fails { artery.core.Error } {
+    let names = [f.name.clone() for f in t.schema().fields]
+    assert !names.contains("mark") && !names.contains("id")
+    assert t.schema().fields[0].name == "key" && t.schema().fields[0].meaning is .Some(.Int { bits: 16, signed: true })
+    let rows = t.search(artery.core.Query { select: .Some(["key", "twice", "name", "same", "vector", "later"]), limit: 100 })?
+    assert rows.rows == 20
+    for row in 0..rows.rows {
+        let key = artery.core.Columns.int_at(rows, 0, row)
+        assert key != 3 && artery.core.Columns.int_at(rows, 1, row) == key * 2
+        assert artery.core.Columns.bytes_at(rows, 2, row) == std.bytes.of_str("row$key")
+        assert !artery.core.Columns.is_null(rows, 3, row) == !artery.core.Columns.is_null(rows, 4, row)
+        assert artery.core.Columns.is_null(rows, 5, row)
+        if key == 20 { continue }
+        let (half, full) = (sample_vector(rows, 3, row), sample_vector(rows, 4, row))
+        for j in 0..4u64 { assert (half[j] - full[j]).abs() < 0.001 }
+    }
+    assert t.search(artery.core.Query { filter: .Some("name = 'row7' AND twice = 14") })?.rows == 1
+    let found = t.search(artery.core.Query { text: .Some("row20"), limit: 3 })?
+    assert found.rows == 1
+}
+
+/// Set `ARTERY_COLUMNS_SAMPLE` to a new directory to have this leave a sample there.
+test "a table with changed columns passes the check that saved ones have to" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("artery")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let db = connect(std.sys.Env.var_non_empty("ARTERY_COLUMNS_SAMPLE") ?? dir.join("db")?)?
+        write_columns(db)?
+        let t = db.open_table("columns")?
+        defer t.close()?
+        check_columns(mut t)?
+    }
+}
+
+test "saved tables with changed columns still pass" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let seen: u32 = 0
+        for writer in std.sys.Fs.list(SAMPLES)? {
+            if !writer.name.starts_with("columns-") { continue }
+            seen += 1
+            let dir = std.r#test.TempDir.with_prefix("artery")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            copy_table("$SAMPLES/${writer.name}/columns.artery", dir.join("columns.artery")?)?
+            let t = connect(dir.path())?.open_table("columns")?
+            defer t.close()?
+            t.store.verify()?
+            check_columns(mut t)?
+            t.optimize()?
+            check_columns(mut t)?
+            t.create_index(.None, .None, .None, .None)?
+            check_columns(mut t)?
         }
         assert seen >= 1
     }
