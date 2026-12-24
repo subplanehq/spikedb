@@ -1,26 +1,225 @@
 /// Distance kernels. Stored rows are little-endian bytes, because a mapped file is `[u8]` and Blood
 /// has no safe cast to `[f32]`; `std.simd.*.load` reads lanes straight from them. Queries stay `f32`
-/// except for `dot_i8` and `hamming`, where both sides are encoded.
+/// except for `dot_i8` and `hamming`, where both sides are encoded. The `_rows` kernels compare two
+/// stored rows, which building a graph needs, and give exactly what the query form would.
 ///
-/// Every kernel traps if `row` is too short, and must agree with `artery.kernel.scalar`: exactly
-/// for the integer kernels, within rounding for the float ones.
+/// The first argument sets the length: a kernel traps if the second is shorter, and ignores what
+/// follows if it is longer. Every kernel must agree with `artery.kernel.scalar`: exactly for the
+/// integer kernels, within rounding for the float ones.
 namespace artery.kernel
 
 /// `sum(q[i] * row[i])` over `f32` rows.
-pub fn dot_f32(q: [f32], row: [u8]) -> f32 { artery.kernel.scalar.dot_f32(q, row) }
+pub fn dot_f32(q: [f32], row: [u8]) -> f32 { dot(Floats { xs: q }, Row32 { bytes: row }, q.len()) }
 
 /// `sum((q[i] - row[i])^2)` over `f32` rows.
-pub fn l2_f32(q: [f32], row: [u8]) -> f32 { artery.kernel.scalar.l2_f32(q, row) }
+pub fn l2_f32(q: [f32], row: [u8]) -> f32 { l2(Floats { xs: q }, Row32 { bytes: row }, q.len()) }
 
 /// `sum(q[i] * row[i])` over `f16` rows.
-pub fn dot_f16(q: [f32], row: [u8]) -> f32 { artery.kernel.scalar.dot_f16(q, row) }
+pub fn dot_f16(q: [f32], row: [u8]) -> f32 { dot(Floats { xs: q }, Row16 { bytes: row }, q.len()) }
 
 /// `sum((q[i] - row[i])^2)` over `f16` rows.
-pub fn l2_f16(q: [f32], row: [u8]) -> f32 { artery.kernel.scalar.l2_f16(q, row) }
+pub fn l2_f16(q: [f32], row: [u8]) -> f32 { l2(Floats { xs: q }, Row16 { bytes: row }, q.len()) }
+
+/// `sum(a[i] * b[i])` where both sides are `f32` rows.
+pub fn dot_f32_rows(a: [u8], b: [u8]) -> f32 { dot(Row32 { bytes: a }, Row32 { bytes: b }, a.len() / 4) }
+
+/// `sum((a[i] - b[i])^2)` where both sides are `f32` rows.
+pub fn l2_f32_rows(a: [u8], b: [u8]) -> f32 { l2(Row32 { bytes: a }, Row32 { bytes: b }, a.len() / 4) }
+
+/// `sum(a[i] * b[i])` where both sides are `f16` rows.
+pub fn dot_f16_rows(a: [u8], b: [u8]) -> f32 { dot(Row16 { bytes: a }, Row16 { bytes: b }, a.len() / 2) }
+
+/// `sum((a[i] - b[i])^2)` where both sides are `f16` rows.
+pub fn l2_f16_rows(a: [u8], b: [u8]) -> f32 { l2(Row16 { bytes: a }, Row16 { bytes: b }, a.len() / 2) }
+
+/// Element `i` of an `f16` row.
+@inline
+pub fn f16_at(row: [u8], i: u64) -> f32 {
+    let bits = std.bytes.load_u16_le(row, i * 2)
+    if std.os.target_os() == 3u8 { widen_f16(bits) } else { std.f16.from_bits(bits).to_f32() }
+}
+
+/// The bits of `x` as an `f16`, rounded to nearest with ties to even. Plain arithmetic, like
+/// `widen_f16`, because WebAssembly has no `f16` instructions and Blood 0.0.22 leaves the library
+/// calls that stand in for them unresolved when the module links.
+pub fn narrow_f16(x: f32) -> u16 {
+    let bits = x.to_bits()
+    let sign = (bits >> 16) & 0x8000
+    let size = bits & 0x7fff_ffff
+    let half: u32 = if size > 0x7f80_0000 {
+        0x7e00
+    } else if size >= 0x477f_f000 {
+        // 65,520 and up rounds past the largest `f16`.
+        0x7c00
+    } else if size >= 0x3880_0000 {
+        let moved = size - 0x3800_0000
+        let (kept, lost) = (moved >> 13, moved & 0x1fff)
+        if lost > 0x1000 || (lost == 0x1000 && kept & 1 == 1) { kept + 1 } else { kept }
+    } else {
+        // Subnormal: a count of 2^-24 steps.
+        (x.abs() * 16_777_216.0).round_ties_even().to_u32()
+    }
+    (sign | half).to_u16()
+}
+
+/// `f16` bits to `f32` in plain arithmetic. `f16_at` uses the hardware where there is some.
+@inline
+pub fn widen_f16(bits: u16) -> f32 {
+    // Moving the exponent field over leaves it 112 too small, which a multiply corrects even for
+    // subnormals. Infinities and NaN come out at 65,536 or more, and need the exponent filled.
+    let size = std.f32.from_bits((bits & 0x7fff).to_u32() << 13) * std.f32.from_bits(0x7780_0000)
+    let fill: u32 = if size >= 65_536.0 { 0x7f80_0000 } else { 0 }
+    std.f32.from_bits(size.to_bits() | fill | (bits & 0x8000).to_u32() << 16)
+}
+
+/// `sum(xs[i]^2)`: exactly `dot_f32` of a vector with its own row, so an exact match is at cosine
+/// distance zero and not merely near it.
+pub fn norm2(xs: [f32]) -> f32 { dot(Floats { xs }, Floats { xs }, xs.len()) }
+
+/// Reads one byte in every 64 of `row`. Blood has no prefetch, but the processor runs loads that do
+/// not depend on each other side by side, so warming a handful of scattered rows and then scoring
+/// them waits for memory about once instead of once a row.
+@inline
+pub fn warm(row: [u8]) {
+    let seen: u8 = 0
+    let i: u64 = 0
+    while i < row.len() {
+        seen |= row[i]
+        i += 64
+    }
+    let _ = seen.black_box()
+}
 
 /// `sum(a[i] * b[i])` over signed bytes. Exact: 65,535 elements cannot overflow an `i32`. L2 and
 /// cosine over `i8` come from this and the stored norms.
-pub fn dot_i8(a: [u8], b: [u8]) -> i32 { artery.kernel.scalar.dot_i8(a, b) }
+pub fn dot_i8(a: [u8], b: [u8]) -> i32 {
+    let n = a.len()
+    let y = b[0..n]
+    let zero = std.simd.i32x8.splat(0)
+    let (s0, s1) = (zero, zero)
+    let i: u64 = 0
+    while i + 32 <= n {
+        s0 = s0.wrapping_add(products(a, y, i))
+        s1 = s1.wrapping_add(products(a, y, i + 16))
+        i += 32
+    }
+    let sum = s0.wrapping_add(s1).reduce_add()
+    while i < n {
+        sum += a[i].to_i8().to_i32() * y[i].to_i8().to_i32()
+        i += 1
+    }
+    sum
+}
 
 /// Bits that differ.
-pub fn hamming(a: [u8], b: [u8]) -> u32 { artery.kernel.scalar.hamming(a, b) }
+pub fn hamming(a: [u8], b: [u8]) -> u32 {
+    let n = a.len()
+    let y = b[0..n]
+    let sum: u64 = 0
+    let i: u64 = 0
+    while i + 8 <= n {
+        sum += (std.bytes.load_u64_le(a, i) ^ std.bytes.load_u64_le(y, i)).popcount()
+        i += 8
+    }
+    while i < n {
+        sum += (a[i] ^ y[i]).popcount().to_u64()
+        i += 1
+    }
+    sum.to_u32()
+}
+
+@inline(always)
+priv fn products(a: [u8], b: [u8], at: u64) -> simd<i32, 8> {
+    let x = std.simd.i16x16.widen_i8(std.simd.i8x16.load(a, at))
+    x.madd(std.simd.i16x16.widen_i8(std.simd.i8x16.load(b, at)))
+}
+
+/// A vector the float loops can read eight lanes at a time.
+priv trait Lanes {
+    fn eight(s: Self, i: u64) -> simd<f32, 8>;
+    fn one(s: Self, i: u64) -> f32;
+}
+
+@derive(Copy) priv struct Floats { xs: [f32] }
+@derive(Copy) priv struct Row32 { bytes: [u8] }
+@derive(Copy) priv struct Row16 { bytes: [u8] }
+
+impl Lanes for Floats {
+    @inline(always) fn eight(s: Self, i: u64) -> simd<f32, 8> { std.simd.f32x8.load_slice(s.xs, i) }
+    @inline(always) fn one(s: Self, i: u64) -> f32 { s.xs[i] }
+}
+
+impl Lanes for Row32 {
+    @inline(always) fn eight(s: Self, i: u64) -> simd<f32, 8> { std.simd.f32x8.load(s.bytes, i * 4) }
+    @inline(always) fn one(s: Self, i: u64) -> f32 { std.f32.from_bits(std.bytes.load_u32_le(s.bytes, i * 4)) }
+}
+
+impl Lanes for Row16 {
+    @inline(always) fn eight(s: Self, i: u64) -> simd<f32, 8> {
+        if std.os.target_os() != 3u8 { return std.simd.f16x8.load(s.bytes, i * 2).to_f32() }
+        let b = s.bytes
+        std.simd.f32x8.from_array([
+            f16_at(b, i), f16_at(b, i + 1), f16_at(b, i + 2), f16_at(b, i + 3)
+            f16_at(b, i + 4), f16_at(b, i + 5), f16_at(b, i + 6), f16_at(b, i + 7)
+        ])
+    }
+    @inline(always) fn one(s: Self, i: u64) -> f32 { f16_at(s.bytes, i) }
+}
+
+/// `a * b + c`. WebAssembly has no fused form, and emulating one is far slower.
+@inline(always)
+priv fn mul_add(a: simd<f32, 8>, b: simd<f32, 8>, c: simd<f32, 8>) -> simd<f32, 8> {
+    if std.os.target_os() == 3u8 { a * b + c } else { a.fma(b, c) }
+}
+
+@inline(always)
+priv fn dot<A: Lanes, B: Lanes>(a: A, b: B, n: u64) -> f32 {
+    let zero = std.simd.f32x8.splat(0.0)
+    let (s0, s1, s2, s3) = (zero, zero, zero, zero)
+    let i: u64 = 0
+    while i + 32 <= n {
+        s0 = mul_add(a.eight(i), b.eight(i), s0)
+        s1 = mul_add(a.eight(i + 8), b.eight(i + 8), s1)
+        s2 = mul_add(a.eight(i + 16), b.eight(i + 16), s2)
+        s3 = mul_add(a.eight(i + 24), b.eight(i + 24), s3)
+        i += 32
+    }
+    while i + 8 <= n {
+        s0 = mul_add(a.eight(i), b.eight(i), s0)
+        i += 8
+    }
+    let sum = ((s0 + s1) + (s2 + s3)).reduce_add()
+    while i < n {
+        sum += a.one(i) * b.one(i)
+        i += 1
+    }
+    sum
+}
+
+@inline(always)
+priv fn l2<A: Lanes, B: Lanes>(a: A, b: B, n: u64) -> f32 {
+    let zero = std.simd.f32x8.splat(0.0)
+    let (s0, s1, s2, s3) = (zero, zero, zero, zero)
+    let i: u64 = 0
+    while i + 32 <= n {
+        let (d0, d1) = (a.eight(i) - b.eight(i), a.eight(i + 8) - b.eight(i + 8))
+        let (d2, d3) = (a.eight(i + 16) - b.eight(i + 16), a.eight(i + 24) - b.eight(i + 24))
+        s0 = mul_add(d0, d0, s0)
+        s1 = mul_add(d1, d1, s1)
+        s2 = mul_add(d2, d2, s2)
+        s3 = mul_add(d3, d3, s3)
+        i += 32
+    }
+    while i + 8 <= n {
+        let d = a.eight(i) - b.eight(i)
+        s0 = mul_add(d, d, s0)
+        i += 8
+    }
+    let sum = ((s0 + s1) + (s2 + s3)).reduce_add()
+    while i < n {
+        let d = a.one(i) - b.one(i)
+        sum += d * d
+        i += 1
+    }
+    sum
+}

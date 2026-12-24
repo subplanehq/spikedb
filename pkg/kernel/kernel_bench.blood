@@ -1,0 +1,68 @@
+/// `blood bench pkg/kernel/`: one distance between two 768-element vectors.
+namespace artery.kernel.bench
+
+priv const DIM: u64 = 768
+
+priv fn floats() -> Vec<f32> { [(i % 17).to_f32() / 8.0 - 1.0 for i in 0..DIM] }
+
+priv fn row(width: u64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    for x in floats() {
+        match width {
+            4 => out.push_u32_le(x.to_bits())
+            2 => out.push_u16_le(x.to_f16().to_bits())
+            _ => out.push_byte((x * 100.0).to_i8().to_u8())
+        }
+    }
+    out
+}
+
+pub fn bench_dot_f32(mut b: std.perf.Bencher) -> u64 {
+    let (q, r) = (floats(), row(4))
+    while b.step() { let _ = artery.kernel.dot_f32(q, r).black_box() }
+    DIM
+}
+
+pub fn bench_l2_f32(mut b: std.perf.Bencher) -> u64 {
+    let (q, r) = (floats(), row(4))
+    while b.step() { let _ = artery.kernel.l2_f32(q, r).black_box() }
+    DIM
+}
+
+pub fn bench_dot_f16(mut b: std.perf.Bencher) -> u64 {
+    let (q, r) = (floats(), row(2))
+    while b.step() { let _ = artery.kernel.dot_f16(q, r).black_box() }
+    DIM
+}
+
+pub fn bench_l2_f16(mut b: std.perf.Bencher) -> u64 {
+    let (q, r) = (floats(), row(2))
+    while b.step() { let _ = artery.kernel.l2_f16(q, r).black_box() }
+    DIM
+}
+
+pub fn bench_dot_i8(mut b: std.perf.Bencher) -> u64 {
+    let (x, y) = (row(1), row(1))
+    while b.step() { let _ = artery.kernel.dot_i8(x, y).black_box() }
+    DIM
+}
+
+pub fn bench_hamming_768_bits(mut b: std.perf.Bencher) -> u64 {
+    let (x, y) = (row(1), row(1))
+    x.truncate(DIM / 8)
+    y.truncate(DIM / 8)
+    while b.step() { let _ = artery.kernel.hamming(x, y).black_box() }
+    DIM
+}
+
+pub fn bench_scalar_dot_f32(mut b: std.perf.Bencher) -> u64 {
+    let (q, r) = (floats(), row(4))
+    while b.step() { let _ = artery.kernel.scalar.dot_f32(q, r).black_box() }
+    DIM
+}
+
+pub fn bench_scalar_dot_i8(mut b: std.perf.Bencher) -> u64 {
+    let (x, y) = (row(1), row(1))
+    while b.step() { let _ = artery.kernel.scalar.dot_i8(x, y).black_box() }
+    DIM
+}
