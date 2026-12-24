@@ -14,7 +14,34 @@ Pre-alpha: this may still change without a migration. All integers and floats ar
   LOCK                held by the writer
 ```
 
-`artery.storage` owns the manifest encoding. It must carry its own version and checksum.
+Files are written and flushed before anything names them, so renaming `CURRENT` is the only step that
+changes the table. Numbers and segment ids are never used again, and segment `0xffffffff` never
+exists: row ids of logged rows use it. A writer that finds files no manifest names removes them.
+
+`CURRENT` holds `MANIFEST-<n>` and nothing else.
+
+## Manifest (*built*)
+
+| Bytes | Field |
+|---|---|
+| 0..8 | `ARTERYM\0` |
+| 8..12 | version, 1 |
+| 12..16 | zero |
+| 16..24 | file length |
+| 24..32 | XXH64 of the file without this field |
+| 32..40 | `n`, as in the file's name |
+| 40..48 | number of the live log |
+| 48..56 | last operation the segments include |
+| 56..60 | id the next segment gets |
+| 60..64 | number of segments |
+| 64..72 | length of the schema, which follows |
+
+After the schema, for each segment: id `u32`, documents `u32`, file length `u64`, the checksum in the
+segment's header `u64`, and a `u32` that is 1 when a bitmap of deleted rows follows, laid out like
+column validity.
+
+A schema is the number of fields as `u32`, then for each field six `u32`s and its name: type (0 `Bool`,
+1 `I64`, 2 `F64`, 3 `Str`, 4 vector), nullable, dimension, encoding tag, metric tag, name length.
 
 ## Segment file (*built*)
 
@@ -121,5 +148,23 @@ without the sign, negated if the value is negative.
 ## Log frame (*built*)
 
 Payload length `u32`, kind `u32`, sequence `u64`, XXH64 `u64` over the first 16 bytes and the payload,
-then the payload, zero-padded to 8 bytes. `artery.storage` owns the kinds and payloads, and decides
-whether a bad frame is a torn tail or damage.
+then the payload, zero-padded to 8 bytes.
+## Log (*built*)
+
+A 40-byte header: `ARTERYW\0`, version `u32` (1), zero `u32`, `base` `u64`, `sealed` `u64`, and XXH64 of
+those 32 bytes. Frames follow. The first has sequence `base + 1` and the rest count up from there;
+those up to `sealed` were flushed before the file was published.
+
+| Kind | Operation | Body |
+|---|---|---|
+| 1 | Insert | rows `u32`, then for each column: 1 and its validity or 0 (`u32`), data length `u64`, data |
+| 2 | Delete | count `u64`, then row ids `u64` |
+
+A payload is `durable` `u64`, the body, zeros to a multiple of 8, and the mark `ARTERYOP`. `durable` is
+the last sequence that was on stable storage when the frame was written. Columns are laid out as in
+segments, except that vectors are always `f32` values with no padding.
+
+At the first bad frame, where sequence `s` should be, the log is damaged and does not open if any later
+frame has `durable >= s`, if `s <= sealed`, or if nothing is missing: the file ends in the mark and no
+512-byte sector of what is left ends in a zero byte. Otherwise a crash cut the write short, and the log
+ends there.

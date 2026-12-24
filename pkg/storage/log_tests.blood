@@ -1,0 +1,83 @@
+/// What opening makes of a log whose bytes are cut short or damaged.
+namespace artery.storage.tests
+
+/// A committed table of three inserts, closed; answers its log's bytes.
+priv fn three_inserts() -> Vec<u8> needs { std.sys.Fs } fails { artery.core.Error, std.sys.IoError } {
+    let t = artery.storage.Table.create(DIR, schema(), .{})?
+    defer t.close()?
+    for start in [1i64, 2, 3] { let _ = t.append(.Insert(rows(start, 12)))? }
+    std.sys.Fs.read(log_file())?
+}
+
+priv fn log_file() -> str { "$DIR/wal-1.log" }
+
+priv fn logged() -> Vec<i64> needs { std.sys.Fs } fails { artery.core.Error } {
+    let t = artery.storage.Table.open(DIR, .{})?
+    defer t.close()?
+    log_of(t)?
+}
+
+test "a log cut short anywhere keeps the operations before the cut" {
+    provide { std.sys.MemFs } {
+        let whole = three_inserts()?
+        let kept: u64 = 0
+        for len in 40..=whole.len() {
+            std.sys.Fs.write(log_file(), whole.view_of()[0..len].to_vec())?
+            let found = logged()?
+            assert found == [i.to_i64() + 1 for i in 0..found.len()] && found.len() >= kept
+            kept = found.len()
+        }
+        assert kept == 3
+        std.sys.Fs.write(log_file(), whole.view_of()[0..39].to_vec())?
+        assert open_error(DIR) is .Some(.Corrupt { .. })
+    }
+}
+
+test "damage to flushed operations is reported, never dropped" {
+    provide { std.sys.MemFs } {
+        let whole = three_inserts()?
+        let third = whole.len() - (whole.len() - 40) / 3
+        let caught: u64 = 0
+        for at in 0..whole.len() {
+            let bad = whole.clone()
+            bad[at] ^= 0x10
+            std.sys.Fs.write(log_file(), bad)?
+            match open_error(DIR) {
+                .Some(e) => {
+                    assert e is .Corrupt { .. } | .Version { .. }
+                    caught += 1
+                }
+                // Only the last operation can be mistaken for an unfinished write.
+                .None => assert at >= third && logged()? == [1, 2]
+            }
+        }
+        assert caught > third
+    }
+}
+
+test "what an unfinished write left does not mix with later writes" {
+    provide { std.sys.MemFs } {
+        let whole = three_inserts()?
+        let size = (whole.len() - 40) / 3
+        // A lazy log can lose the sector where the second operation starts and keep the third, which
+        // does not claim that the second was durable.
+        std.sys.Fs.remove_tree(DIR)?
+        {
+            let t = artery.storage.Table.create(DIR, schema(), .{ durability: .Lazy })?
+            defer t.close()?
+            for start in [1i64, 2, 3] { let _ = t.append(.Insert(rows(start, 12)))? }
+        }
+        let torn = std.sys.Fs.read(log_file())?
+        assert 40 + size > 512 && 40 + size < 1024 && 40 + 2 * size > 1024
+        for at in 40 + size..1024 { torn[at] = 0 }
+        std.sys.Fs.write(log_file(), torn)?
+        {
+            let t = artery.storage.Table.open(DIR, .{})?
+            defer t.close()?
+            assert log_of(t)? == [1]
+            // As long as the lost one, so the old third operation would follow it in place.
+            let _ = t.append(.Insert(rows(4, 12)))?
+        }
+        assert logged()? == [1, 4]
+    }
+}
