@@ -7,7 +7,7 @@ pub enum Compare { Eq, Ne, Lt, Le, Gt, Ge }
 pub enum Literal { Bool(bool), I64(i64), F64(f64), Str(str) }
 
 /// A parsed `where` expression. Fields are schema positions: [[parse]] has already resolved names
-/// and checked types, so evaluating cannot fail.
+/// and checked types, so only a [[Value]] in it can fail to evaluate.
 ///
 /// Nulls follow SQL: a comparison with one is unknown, unknown passes through `Not`, and only rows
 /// that are true are kept. NaN sorts above every number and equals itself, and -0 equals 0.
@@ -22,4 +22,7 @@ pub enum Expr {
     And(Vec<Expr>)
     Or(Vec<Expr>)
     Not(Box<Expr>)
+    /// Anything the others cannot say, such as `price < list_price`. No index helps with it, so it is
+    /// worked out for the rows that the rest leaves.
+    Test(Box<Value>)
 }

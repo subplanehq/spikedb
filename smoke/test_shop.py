@@ -172,17 +172,14 @@ def test_a_feed_that_updates_and_adds(small, catalog):
     assert small.count_rows() == 510
 
 
-@pytest.mark.gap("filters cannot compare two columns")
 def test_products_on_sale(small, catalog):
     assert small.count_rows("price < list_price") == (catalog["price"][:500] < catalog["list_price"][:500]).sum()
 
 
-@pytest.mark.gap("filters have no functions")
 def test_a_brand_in_any_case(small, catalog):
     assert small.count_rows("lower(brand) = 'acme'") == sum(b.lower() == "acme" for b in catalog["brand"][:500])
 
 
-@pytest.mark.gap("filters have no arithmetic")
 def test_a_discount_of_a_fifth(small):
     assert small.count_rows("price * 1.2 <= list_price") > 0
 

@@ -118,6 +118,13 @@ export function suite({ Index, rerankers, Vector }: Package, connect: (name: str
   test("selects, renames, limits and skips", async () => {
     const { table } = await withDocs();
     assert.deepEqual(await table.query().select({ x: "id" }).limit(1).toArray(), [{ x: 1 }]);
+    assert.deepEqual(await table.query().where("id + 1 = 2 AND upper(tag) IS NOT NULL").select({ b: "id * 2", id: "id + 1", l: "'text'" }).toArray(), [{ b: 2, id: 2, l: "text" }]);
+    const [near] = await table.search([1, 0]).select({ closeness: "1 - _distance", vector: "vector" }).limit(1).toArray();
+    assert.deepEqual(Object.keys(near), ["closeness", "vector", "_distance"]);
+    assert.equal(near.closeness, 1);
+    await assert.rejects(table.query().select({ x: "id +" }).toArray(), { kind: "Parse" });
+    assert.throws(() => table.query().select({ x: 1 } as never), { kind: "Invalid" });
+    assert.throws(() => table.query().select({ _distance: "id" }), { kind: "Invalid" });
     assert.deepEqual(await table.query().select(["id"]).limit(1).offset(1).toArray(), [{ id: 2 }]);
     assert.deepEqual(await table.query().select(["id"]).limit(0).toArray(), []);
     assert.deepEqual((await table.search([1, 0]).offset(1).limit(1).toArray()).map((row) => row.id), [3]);
