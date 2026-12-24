@@ -199,6 +199,49 @@ test "a large table finds through its graph what a scan finds" {
     }
 }
 
+/// Rows of 256 random elements, long enough for `F32` columns to keep codes.
+priv fn noise(n: u64) -> artery.core.Batch {
+    let rng = std.rand.seeded(5)
+    let fields: Vec<artery.core.Field> = [
+        artery.core.Field { name: "id", kind: .I64 }
+        artery.core.Field { name: "vector", kind: .Vector { dim: 256, encoding: .F32, metric: .L2 } }
+    ]
+    artery.core.Batch {
+        schema: artery.core.Schema { fields }
+        rows: n.to_u32()
+        columns: [
+            artery.core.Column { data: .I64([i.to_i64() for i in 0..n]) }
+            artery.core.Column { data: .Vector { dim: 256, values: [rng.normal_f32() for _ in 0..n * 256] } }
+        ]
+    }
+}
+
+test "a column with codes gives the distances and nearly all the rows a scan does" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("artery")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let db = connect(dir.join("db"))?
+        let t = db.create_table("noise", noise(3000))?
+        defer t.close()?
+        let rng = std.rand.seeded(6)
+        let queries = [artery.core.Query { vector: .Some([rng.normal_f32() for _ in 0..256u64]), limit: 10, ef: 400 } for _ in 0..10u64]
+        let scanned = [t.search(q)? for q in queries]
+        t.optimize()?
+        assert t.store.segments()[0].head.find(.VectorCodes, 1) is .Some(_)
+        let same: u64 = 0
+        for i in 0..queries.len() {
+            let got = t.search(queries[i])?
+            assert ids(got).len() == 10
+            for id in ids(got) { if ids(scanned[i]).contains(id) { same += 1 } }
+        }
+        assert same >= 95
+        // Deleted rows stay out of the finalists.
+        let gone = ids(t.search(queries[0])?)[0]
+        assert t.delete("id = $gone")? == 1
+        assert !ids(t.search(queries[0])?).contains(gone)
+    }
+}
+
 priv fn index_points(db: Database) needs { std.sys.Fs, std.tasks.Tasks } fails { artery.core.Error } {
     let t = db.create_table("points", points(0, 50, .F32))?
     defer t.close()?

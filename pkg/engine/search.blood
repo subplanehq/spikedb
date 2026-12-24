@@ -156,13 +156,17 @@ priv fn search_vectors(
         let vectors = open_vectors(segments[i], f)?
         let scorer = vectors.query(query, by)?
         let graph: Option<artery.graph.Graph> = .None
+        let codes: Option<artery.vector.CodeScorer> = .None
         if by == vectors.header.metric && segments[i].head.find(.Graph, f) is .Some(_) {
             graph = .Some(artery.graph.Graph.open(segments[i].head.bytes(segments[i].bytes(), .Graph, f)?, segments[i].head.docs)?)
+            if segments[i].head.find(.VectorCodes, f) is .Some(_) {
+                codes = .Some(artery.vector.Codes.open(segments[i].head.bytes(segments[i].bytes(), .VectorCodes, f)?, dim, segments[i].head.docs)?.query(query)?)
+            }
         }
         let found = match (allowed[i], t.present[i][field]) {
-            (.Some(a), .Some(b)) => nearest(scorer, graph, both(a, b), k, ef, mut t.scratch)?
-            (.Some(bits), .None) | (.None, .Some(bits)) => nearest(scorer, graph, bits, k, ef, mut t.scratch)?
-            (.None, .None) => nearest(scorer, graph, artery.core.AllDocs { n: segments[i].head.docs }, k, ef, mut t.scratch)?
+            (.Some(a), .Some(b)) => nearest(scorer, graph, codes, both(a, b), k, ef, mut t.scratch)?
+            (.Some(bits), .None) | (.None, .Some(bits)) => nearest(scorer, graph, codes, bits, k, ef, mut t.scratch)?
+            (.None, .None) => nearest(scorer, graph, codes, artery.core.AllDocs { n: segments[i].head.docs }, k, ef, mut t.scratch)?
         }
         for x in found { best.push(nearer(segments[i].id, x)) }
     }
@@ -194,16 +198,20 @@ priv fn both(a: artery.core.DocBits, b: artery.core.DocBits) -> artery.core.DocB
 }
 
 /// The best `k` of `docs`, through the graph when there is one. The graph scans by itself when that
-/// is cheaper.
+/// is cheaper. With `codes` it finds candidates by those and only scores the finalists.
 priv fn nearest<S: artery.core.Scorer, D: artery.core.DocSet>(
     scorer: S,
     graph: Option<artery.graph.Graph>,
+    codes: Option<artery.vector.CodeScorer>,
     docs: D,
     k: u32,
     ef: u32,
     mut scratch: artery.graph.Scratch,
 ) -> Vec<artery.core.Near> fails { artery.core.Error } {
-    if graph is .Some(g) { return artery.graph.search(g, scorer, docs, k, ef, mut scratch)? }
+    if graph is .Some(g) {
+        if codes is .Some(coarse) { return artery.graph.search_coarse(g, coarse, scorer, docs, k, ef, mut scratch)? }
+        return artery.graph.search(g, scorer, docs, k, ef, mut scratch)?
+    }
     artery.core.flat_search(scorer, docs, k.to_u64())
 }
 

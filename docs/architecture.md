@@ -84,7 +84,9 @@ changes them: it rewrites the whole table.
 `artery.filter.eval_indexed` reads the `ColumnIndex` sections that `build_index` made at `optimize`;
 rows not yet in one are scanned with `eval`. It then searches the graph, which scans instead when few
 rows are left, runs BM25 with table-wide statistics, scans rows not yet in a segment, and merges by
-`RowId`. A query for another metric than the graph was built for is answered by scanning. A hybrid
+`RowId`. Where a segment has vector codes, the graph is walked by those and only the finalists are
+scored from their rows. `artery.graph.build_coarse` builds with codes in the same way, even for columns
+whose codes are too large to store. A query for another metric than the graph was built for is answered by scanning. A hybrid
 query takes the best `max(limit, ef)` of each side into fusion.
 
 ## The C library
