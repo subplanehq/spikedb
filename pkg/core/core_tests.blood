@@ -262,3 +262,41 @@ test "either set answers as the one it stands for" {
         assert some.word(i) == bits.word(i)
     }
 }
+
+priv fn list_of(item: artery.core.Field, size: u32) -> artery.core.Field { artery.core.Field { name: "l", kind: .Bytes, meaning: .Some(.List { size, items: [item.clone()] }) } }
+
+priv fn is_cell(field: artery.core.Field, cell: [u8]) -> bool {
+    let column = artery.core.Column { data: .Str { ends: [cell.len().to_u32()], bytes: cell.to_vec() } }
+    (try column.validate(field, 1)) is .Ok(_)
+}
+
+priv fn marker(n: u32) -> artery.core.Field { artery.core.Field { name: "a", kind: .Bool, meaning: .Some(.Struct { fields: n }) } }
+
+test "a cell is read only if it is whole and nothing is left over" {
+    let small = artery.core.Field { name: "item", kind: .I64, nullable: true, meaning: .Some(.Int { bits: 16, signed: true }) }
+    let good = b"\x02\0\0\0\x01\x01\x05\0\0"
+    assert is_cell(list_of(small, 0), good)
+    assert is_cell(list_of(small, 2), good[4..])
+    for cut in 0..good.len() { assert !is_cell(list_of(small, 0), good[..cut]) }
+    assert !is_cell(list_of(small, 0), b"\x02\0\0\0\x01\x01\x05\0\0\0")
+    // Two items that are there take four bytes, and a null needs a list that says it may have some.
+    assert is_cell(list_of(small, 0), b"\x02\0\0\0\0\x05\0\x06\0")
+    assert !is_cell(list_of(artery.core.Field { name: "item", kind: .I64, meaning: small.meaning }, 0), good)
+    // Nothing takes no bytes, so this could go on for ever.
+    let nothing = artery.core.Field { name: "item", kind: .Bool, nullable: true, meaning: .Some(.Null) }
+    assert !is_cell(list_of(nothing, 0), b"\xff\xff\xff\xff\0")
+    assert is_cell(list_of(nothing, 0), b"\x02\0\0\0\x01\0\0")
+    let text = artery.core.Field { name: "item", kind: .Str }
+    assert is_cell(list_of(text, 0), b"\x01\0\0\0\0\x02\0\0\0hi")
+    assert !is_cell(list_of(text, 0), b"\x01\0\0\0\0\x01\0\0\0\xff")
+}
+
+test "a schema says how its structs and lists fit together" {
+    let x = artery.core.Field { name: "a.x", kind: .I64 }
+    assert (try artery.core.Schema { fields: [marker(1), x.clone()] }.validate()) is .Ok(_)
+    assert (try artery.core.Schema { fields: [marker(2), x.clone()] }.validate()) is .Err(_)
+    assert (try artery.core.Schema { fields: [marker(1), artery.core.Field { name: "b", kind: .I64 }] }.validate()) is .Err(_)
+    assert (try artery.core.Schema { fields: [artery.core.Field { name: "f", kind: .Str, meaning: .Some(.Date { bits: 32 }) }] }.validate()) is .Err(_)
+    assert (try artery.core.Schema { fields: [list_of(artery.core.Field { name: "v", kind: .Vector { dim: 2, encoding: .F32, metric: .L2 } }, 0)] }.validate()) is .Err(_)
+    assert artery.core.field_span([marker(1), x], 0) == 2
+}

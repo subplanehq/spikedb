@@ -8,25 +8,48 @@ priv const METRIC_KEY: str = "artery.metric"
 /// Arrow's numbers for the types, messages and layouts used here. `arrow_out.blood` writes the same.
 priv const SCHEMA: u64 = 1
 priv const RECORD_BATCH: u64 = 3
+priv const NULL: u64 = 1
 priv const INT: u64 = 2
 priv const FLOAT: u64 = 3
 priv const UTF8: u64 = 5
 priv const BOOL: u64 = 6
+priv const BINARY: u64 = 4
+priv const DECIMAL: u64 = 7
+priv const DATE: u64 = 8
+priv const TIME: u64 = 9
+priv const TIMESTAMP: u64 = 10
+priv const LIST: u64 = 12
+priv const STRUCT: u64 = 13
+priv const FIXED_SIZE_BINARY: u64 = 15
 priv const FIXED_SIZE_LIST: u64 = 16
+priv const DURATION: u64 = 18
+priv const LARGE_BINARY: u64 = 19
 priv const LARGE_UTF8: u64 = 20
+priv const LARGE_LIST: u64 = 21
+priv const HALF: u64 = 0
 priv const SINGLE: u64 = 1
 priv const DOUBLE: u64 = 2
 
-/// How a column is laid out in the stream. [[artery.core.ColumnType]] is what it becomes.
-@derive(Copy)
+/// How a column is laid out in the stream. [[artery.core.Field]] is what it becomes.
 priv enum Layout {
+    /// No buffers at all, not even which values are null: they all are.
+    Null
     Bits
     Int { width: u64, signed: bool }
     Float { width: u64 }
-    /// `width` is that of the offsets.
+    /// Text or bytes. `width` is that of the offsets.
     Text { width: u64 }
+    /// Bytes, as many in every value.
+    Fixed { width: u64 }
     Vector { dim: u64 }
+    Struct { inside: Vec<Layout> }
+    List { width: u64, item: Box<Layout> }
+    FixedList { size: u64, item: Box<Layout> }
 }
+
+/// More fields than this, at all depths, and a schema is taken to be damaged: one whose fields share their
+/// children can be tiny and never end.
+priv const MAX_FIELDS: u32 = 1_000_000
 
 /// Reads a whole stream into one batch.
 priv fn read_arrow(bytes: [u8]) -> artery.core.Batch fails { artery.core.Error } {
@@ -35,6 +58,7 @@ priv fn read_arrow(bytes: [u8]) -> artery.core.Batch fails { artery.core.Error }
     let sinks: Vec<Sink> = []
     let rows: u64 = 0
     let started = false
+    let left = MAX_FIELDS
     let at: u64 = 0
     while at < bytes.len() {
         let size = u32_in(bytes, at)?
@@ -57,11 +81,9 @@ priv fn read_arrow(bytes: [u8]) -> artery.core.Batch fails { artery.core.Error }
             if number(meta, header, 0, 2)? != 0 { fail .Unsupported { what: "big-endian Arrow data" } }
             let (start, n) = vector_in(meta, header, 1, 4)?
             for i in 0..n {
-                let (field, layout) = read_field(meta, follow(meta, start + i * 4)?)?
-                fields.push(move field)
-                layouts.push(move layout)
-                sinks.push(Sink {})
+                layouts.push(read_field(meta, follow(meta, start + i * 4)?, "", false, mut fields, 0, mut left)?)
             }
+            sinks = [Sink {} for _ in fields]
         } else if kind == RECORD_BATCH && started {
             rows += read_rows(meta, header, body, fields, layouts, mut sinks, rows)?
         } else if started && kind != SCHEMA {
@@ -81,69 +103,136 @@ priv fn read_arrow(bytes: [u8]) -> artery.core.Batch fails { artery.core.Error }
     artery.core.Batch { schema: artery.core.Schema { fields }, rows: n, columns }
 }
 
-priv fn read_field(meta: [u8], f: u64) -> (artery.core.Field, Layout) fails { artery.core.Error } {
-    let name = text(string_in(meta, f, 0)?, "name of a column")?
+/// Appends the field at `f`, and after a struct the fields in it, to `to`. `parent` goes before its name.
+priv fn read_field(meta: [u8], f: u64, parent: str, in_list: bool, mut to: Vec<artery.core.Field>, depth: u32, mut left: u32) -> Layout fails { artery.core.Error } {
+    if left == 0 { fail damaged() }
+    left -= 1
+    if depth > artery.core.MAX_NESTING { fail .Unsupported { what: "columns nested more than ${artery.core.MAX_NESTING} deep" } }
+    let name = "$parent${text(string_in(meta, f, 0)?, "name of a column")?}"
     let nullable = number(meta, f, 1, 1)? != 0
     if slot_at(meta, f, 4)? is .Some(_) { fail .Unsupported { what: "dictionary-encoded column '$name'" } }
-    let layout = read_layout(meta, f, name)?
-    let kind: artery.core.ColumnType = match layout {
-        .Bits => .Bool
-        .Int { .. } => .I64
-        .Float { .. } => .F64
-        .Text { .. } => .Str
-        .Vector { dim } => read_vector_type(meta, f, dim.to_u32())?
+    let notes = read_notes(meta, f)?
+    let at = to.len()
+    to.push(artery.core.Field { name: name.clone(), kind: .Bool, nullable, notes })
+    let tag = number(meta, f, 2, 1)?
+    let (start, n) = vector_in(meta, f, 5, 4)?
+    if tag == STRUCT {
+        let inside: Vec<Layout> = []
+        for i in 0..n { inside.push(read_field(meta, follow(meta, start + i * 4)?, "$name.", in_list, mut to, depth + 1, mut left)?) }
+        // A field that is always there is still missing where the struct is.
+        if nullable && !in_list { for i in at + 1..to.len() { to[i].nullable = true } }
+        to[at].meaning = .Some(.Struct { fields: (to.len() - at - 1).to_u32() })
+        return .Struct { inside }
     }
-    (artery.core.Field { name, kind, nullable }, layout)
+    let kind = subtable(meta, f, 3)?
+    if tag == LIST || tag == LARGE_LIST || tag == FIXED_SIZE_LIST {
+        if n != 1 { fail damaged() }
+        let item = follow(meta, start)?
+        let size = if tag == FIXED_SIZE_LIST { number(meta, kind, 0, 4)? } else { 0 }
+        if tag == FIXED_SIZE_LIST && !in_list {
+            let single = number(meta, item, 2, 1)? == FLOAT && number(meta, subtable(meta, item, 3)?, 0, 2)? == SINGLE
+            if single {
+                if size == 0 || size > artery.core.MAX_DIM.to_u64() {
+                    fail .Invalid { what: "'$name' has ${size.to_u32().to_i32()} dimensions" }
+                }
+                to[at].kind = read_vector_type(meta, f, size.to_u32())?
+                return .Vector { dim: size }
+            }
+        }
+        if tag == FIXED_SIZE_LIST && (size == 0 || size > std.i32.MAX.to_u64()) { fail .Unsupported { what: "lists of length ${size.to_u32().to_i32()} in '$name'" } }
+        let items: Vec<artery.core.Field> = []
+        let inside = Box.new(read_field(meta, item, "", true, mut items, depth + 1, mut left)?)
+        to[at].kind = .Bytes
+        to[at].meaning = .Some(.List { size: size.to_u32(), items })
+        if size != 0 { return .FixedList { size, item: move inside } }
+        return .List { width: if tag == LIST { 4 } else { 8 }, item: move inside }
+    }
+    let (layout, kind, meaning) = read_type(meta, tag, kind, name)?
+    to[at].kind = kind
+    to[at].meaning = move meaning
+    layout
 }
 
-priv fn read_layout(meta: [u8], f: u64, name: str) -> Layout fails { artery.core.Error } {
-    let tag = number(meta, f, 2, 1)?
-    let kind = subtable(meta, f, 3)?
-    if tag == BOOL { return .Bits }
-    if tag == UTF8 { return .Text { width: 4 } }
-    if tag == LARGE_UTF8 { return .Text { width: 8 } }
+priv fn read_type(meta: [u8], tag: u64, kind: u64, name: str) -> (Layout, artery.core.ColumnType, Option<artery.core.Meaning>) fails { artery.core.Error } {
+    if tag == BOOL { return (.Bits, .Bool, .None) }
+    if tag == NULL { return (.Null, .Bool, .Some(.Null)) }
+    if tag == UTF8 { return (.Text { width: 4 }, .Str, .None) }
+    if tag == LARGE_UTF8 { return (.Text { width: 8 }, .Str, .None) }
+    if tag == BINARY { return (.Text { width: 4 }, .Bytes, .None) }
+    if tag == LARGE_BINARY { return (.Text { width: 8 }, .Bytes, .None) }
     if tag == INT {
         let bits = number(meta, kind, 0, 4)?
         let signed = number(meta, kind, 1, 1)? != 0
         if bits == 64 && !signed { fail .Unsupported { what: "Arrow type UInt64 in column '$name'" } }
         if bits != 8 && bits != 16 && bits != 32 && bits != 64 { fail damaged() }
-        return .Int { width: bits / 8, signed }
+        return (.Int { width: bits / 8, signed }, .I64, if bits == 64 { .None } else { .Some(.Int { bits: bits.to_u32(), signed }) })
     }
     if tag == FLOAT {
-        let precision = number(meta, kind, 0, 2)?
-        if precision == SINGLE { return .Float { width: 4 } }
-        if precision == DOUBLE { return .Float { width: 8 } }
-        fail .Unsupported { what: "Arrow type Float16 in column '$name'" }
-    }
-    if tag == FIXED_SIZE_LIST {
-        let (start, n) = vector_in(meta, f, 5, 4)?
-        if n != 1 { fail damaged() }
-        let item = follow(meta, start)?
-        let single = number(meta, item, 2, 1)? == FLOAT && number(meta, subtable(meta, item, 3)?, 0, 2)? == SINGLE
-        if !single { fail .Unsupported { what: "the items of '$name', which are not Float32" } }
-        let dim = number(meta, kind, 0, 4)?
-        if dim == 0 || dim > artery.core.MAX_DIM.to_u64() {
-            fail .Invalid { what: "'$name' has ${dim.to_u32().to_i32()} dimensions" }
+        return match number(meta, kind, 0, 2)? {
+            HALF => (.Float { width: 2 }, .F64, .Some(.Float { bits: 16 }))
+            SINGLE => (.Float { width: 4 }, .F64, .Some(.Float { bits: 32 }))
+            DOUBLE => (.Float { width: 8 }, .F64, .None)
+            _ => fail damaged()
         }
-        return .Vector { dim }
+    }
+    if tag == DATE {
+        let bits = if read_unit(meta, kind, 0, 1)? is .Second { 32u32 } else { 64u32 }
+        return (.Int { width: bits.to_u64() / 8, signed: true }, .I64, .Some(.Date { bits }))
+    }
+    if tag == TIME {
+        let unit = read_unit(meta, kind, 0, 1)?
+        let width: u64 = if unit is .Second | .Milli { 4 } else { 8 }
+        return (.Int { width, signed: true }, .I64, .Some(.Time { unit }))
+    }
+    if tag == TIMESTAMP {
+        let zone = text(string_in(meta, kind, 1)?, "time zone")?
+        return (.Int { width: 8, signed: true }, .I64, .Some(.Timestamp { unit: read_unit(meta, kind, 0, 0)?, zone }))
+    }
+    if tag == DURATION { return (.Int { width: 8, signed: true }, .I64, .Some(.Duration { unit: read_unit(meta, kind, 0, 1)? })) }
+    if tag == DECIMAL {
+        let bits = if slot_at(meta, kind, 2)? is .Some(_) { number(meta, kind, 2, 4)?.to_u32() } else { 128 }
+        if bits != 128 && bits != 256 { fail .Unsupported { what: "Arrow type Decimal$bits in column '$name'" } }
+        let meaning: artery.core.Meaning = .Decimal { bits, precision: number(meta, kind, 0, 4)?.to_u32(), scale: number(meta, kind, 1, 4)?.to_u32().cast_signed() }
+        return (.Fixed { width: bits.to_u64() / 8 }, .Bytes, .Some(move meaning))
+    }
+    if tag == FIXED_SIZE_BINARY {
+        let size = number(meta, kind, 0, 4)?
+        if size > std.i32.MAX.to_u64() { fail damaged() }
+        return (.Fixed { width: size }, .Bytes, .Some(.Fixed { size: size.to_u32() }))
     }
     fail .Unsupported { what: "Arrow type ${type_name(tag)} in column '$name'" }
+}
+
+/// `absent` is the unit that Arrow leaves out. For a date, whose units are days and milliseconds, a day
+/// comes back as a second.
+priv fn read_unit(meta: [u8], kind: u64, slot: u64, absent: u32) -> artery.core.TimeUnit fails { artery.core.Error } {
+    let tag = if slot_at(meta, kind, slot)? is .Some(_) { number(meta, kind, slot, 2)?.to_u32() } else { absent }
+    let .Some(unit) = artery.core.TimeUnit.from_tag(tag) else { fail damaged() }
+    unit
+}
+
+/// What the caller noted on a field, without the keys that [[read_vector_type]] reads.
+priv fn read_notes(meta: [u8], f: u64) -> Vec<(str, str)> fails { artery.core.Error } {
+    let out: Vec<(str, str)> = []
+    let (start, n) = vector_in(meta, f, 6, 4)?
+    for i in 0..n {
+        let entry = follow(meta, start + i * 4)?
+        let key = text(string_in(meta, entry, 0)?, "key in a column's metadata")?
+        if key == ENCODING_KEY || key == METRIC_KEY { continue }
+        out.push((key, text(string_in(meta, entry, 1)?, "value in a column's metadata")?))
+    }
+    out
 }
 
 /// For error messages only.
 priv fn type_name(tag: u64) -> str {
     match tag {
-        1 => "Null"
-        4 | 19 => "Binary"
-        7 => "Decimal"
-        8 => "Date"
-        9 => "Time"
-        10 => "Timestamp"
-        12 | 21 => "List"
-        13 => "Struct"
-        15 => "FixedSizeBinary"
+        11 => "Interval"
         17 => "Map"
+        22 => "RunEndEncoded"
+        23 => "BinaryView"
         24 => "Utf8View"
+        25 | 26 => "ListView"
         _ => "number $tag"
     }
 }
@@ -201,7 +290,7 @@ priv fn finish_sink(move s: Sink, kind: artery.core.ColumnType, rows: u32) -> ar
         .Bool => .Bool(move bools)
         .I64 => .I64(move ints)
         .F64 => .F64(move floats)
-        .Str => .Str { ends: move ends, bytes: move bytes }
+        .Str | .Bytes => .Str { ends: move ends, bytes: move bytes }
         .Vector { dim, .. } => .Vector { dim, values: move values }
     }
     let valid: Option<artery.core.DocBits> = .None
@@ -238,9 +327,8 @@ priv fn read_rows(meta: [u8], header: u64, body: [u8], fields: [artery.core.Fiel
     let (node, nodes) = vector_in(meta, header, 1, 16)?
     let (buffer, buffers) = vector_in(meta, header, 2, 16)?
     let c = Cursor { node, nodes_end: node + nodes * 16, buffer, buffers_end: buffer + buffers * 16 }
-    for i in 0..fields.len() {
-        read_column(meta, mut c, body, fields[i].name, layouts[i], rows, base, mut sinks[i])?
-    }
+    let at: u64 = 0
+    for layout in layouts { read_column(meta, mut c, body, fields, layout, rows, base, [], mut sinks, mut at)? }
     rows
 }
 
@@ -256,8 +344,42 @@ priv fn has(valid: [u8], i: u64) -> bool { valid.is_empty() || bit_at(valid, i) 
 
 priv fn bit_at(bits: [u8], i: u64) -> bool { (bits[i / 8] >> (i % 8).to_u8()) & 1 == 1 }
 
-priv fn read_column(meta: [u8], mut c: Cursor, body: [u8], name: str, layout: Layout, rows: u64, base: u64, mut to: Sink) fails { artery.core.Error } {
-    let valid = next_valid(meta, mut c, body, rows)?
+/// Which values are there in both of two bitmaps, of which `inner` may be empty.
+priv fn both(outer: [u8], inner: [u8]) -> Vec<u8> {
+    if inner.is_empty() { return outer.to_vec() }
+    [outer[i] & inner[i] for i in 0..outer.len()]
+}
+
+/// Reads the column at `at`, and what is in it if it is a struct, and moves `at` past them. `outer` is the
+/// bitmap of the struct around it, if that has nulls.
+priv fn read_column(meta: [u8], mut c: Cursor, body: [u8], fields: [artery.core.Field], layout: Layout, rows: u64, base: u64, outer: [u8], mut sinks: Vec<Sink>, mut at: u64) fails { artery.core.Error } {
+    let i = at
+    at += 1
+    let name = fields[i].name
+    if layout is .Null {
+        let (got, _) = next_pair(meta, mut c.node, c.nodes_end)?
+        if got != rows { fail damaged() }
+        for row in 0..rows {
+            sinks[i].nulls.push((base + row).to_u32())
+            sinks[i].bools.push(false)
+        }
+        return
+    }
+    let own = next_valid(meta, mut c, body, rows)?
+    let joined = if outer.is_empty() { [] } else { both(outer, own) }
+    let valid = if joined.is_empty() { own } else { joined.view_of() }
+    if layout is .Struct { inside } {
+        for row in 0..rows {
+            sinks[i].bools.push(true)
+            if !has(valid, row) { sinks[i].nulls.push((base + row).to_u32()) }
+        }
+        for one in inside { read_column(meta, mut c, body, fields, one, rows, base, valid, mut sinks, mut at)? }
+        return
+    }
+    read_values(meta, mut c, body, name, layout, rows, base, valid, mut sinks[i])?
+}
+
+priv fn read_values(meta: [u8], mut c: Cursor, body: [u8], name: str, layout: Layout, rows: u64, base: u64, valid: [u8], mut to: Sink) fails { artery.core.Error } {
     if !valid.is_empty() {
         for i in 0..rows {
             if !bit_at(valid, i) { to.nulls.push((base + i).to_u32()) }
@@ -277,7 +399,11 @@ priv fn read_column(meta: [u8], mut c: Cursor, body: [u8], name: str, layout: La
             let data = part(next_buffer(meta, mut c, body)?, 0, rows * width)?
             to.floats.reserve(rows)
             for i in 0..rows {
-                to.floats.push(if width == 4 { f32_at(data, i * 4).to_f64() } else { std.f64.from_bits(std.bytes.load_u64_le(data, i * 8)) })
+                to.floats.push(match width {
+                    2 => artery.kernel.f16_at(data, i).to_f64()
+                    4 => f32_at(data, i * 4).to_f64()
+                    _ => std.f64.from_bits(std.bytes.load_u64_le(data, i * 8))
+                })
             }
         }
         .Text { width } => {
@@ -287,6 +413,21 @@ priv fn read_column(meta: [u8], mut c: Cursor, body: [u8], name: str, layout: La
             if rows == 0 { return }
             read_text(part(offsets, 0, (rows + 1) * width)?, data, width, valid, name, mut to)?
         }
+        .Fixed { width } => {
+            let data = part(next_buffer(meta, mut c, body)?, 0, rows * width)?
+            for i in 0..rows {
+                if has(valid, i) { to.bytes.push_bytes(data[i * width..(i + 1) * width]) }
+                end_value(mut to, name)?
+            }
+        }
+        .List { .. } | .FixedList { .. } => {
+            let list = read_array(meta, mut c, body, layout, rows, valid)?
+            for i in 0..rows {
+                if has(valid, i) { put_cell(mut to.bytes, body, list, i) }
+                end_value(mut to, name)?
+            }
+        }
+        .Null | .Struct { .. } => ()
         .Vector { dim } => {
             let present = next_valid(meta, mut c, body, rows * dim)?
             let data = part(next_buffer(meta, mut c, body)?, 0, rows * dim * 4)?
@@ -347,8 +488,12 @@ priv fn read_text(offsets: [u8], data: [u8], width: u64, valid: [u8], name: str,
         if end < from { fail .Invalid { what: "'$name' has offsets that go backwards" } }
         let value = part(data, from, end - from)?
         if has(valid, i) { to.bytes.push_bytes(value) }
-        if to.bytes.len() > std.u32.MAX.to_u64() { fail .Invalid { what: "more than 4 GB of text in '$name'" } }
-        to.ends.push(to.bytes.len().to_u32())
+        end_value(mut to, name)?
         from = end
     }
+}
+
+priv fn end_value(mut to: Sink, name: str) fails { artery.core.Error } {
+    if to.bytes.len() > std.u32.MAX.to_u64() { fail .Invalid { what: "more than 4 GB of text in '$name'" } }
+    to.ends.push(to.bytes.len().to_u32())
 }

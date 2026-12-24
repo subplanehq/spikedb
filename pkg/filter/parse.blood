@@ -67,7 +67,8 @@ priv fn tokenize(text: str) -> Vec<Spanned> fails { artery.core.Error } {
             if i < src.len() && (is_word(src[i]) || src[i] == '.') { fail bad("malformed number", at) }
             .Number(text[at..i].clone())
         } else if is_word(b) {
-            while i < src.len() && is_word(src[i]) { i += 1 }
+            // A field of a struct goes by its path, as in `address.city`.
+            while i < src.len() && (is_word(src[i]) || (src[i] == '.' && i + 1 < src.len() && is_word(src[i + 1]))) { i += 1 }
             .Word(text[at..i].clone())
         } else {
             let (token, len): (Token, u64) = match b {
@@ -230,7 +231,7 @@ priv fn parse_predicate(mut p: Parser, schema: artery.core.Schema) -> Expr fails
         let value = p.literal()?
         return compare(schema, field, op, value, value_at)?
     }
-    if p.eat_word("IS") { return parse_is(mut p, field, kind, at)? }
+    if p.eat_word("IS") { return parse_is(mut p, schema, field, kind, at)? }
     let not = p.eat_word("NOT")
     let e: Expr = if p.eat_word("IN") {
         parse_in(mut p, schema, field)?
@@ -249,6 +250,7 @@ priv fn parse_predicate(mut p: Parser, schema: artery.core.Schema) -> Expr fails
     } else if not {
         fail p.unexpected("IN, BETWEEN or LIKE")
     } else if kind is .Bool {
+        comparable(schema.fields[field.to_u64()], at)?
         .Compare { op: .Eq, field, value: .Bool(true) }
     } else {
         fail p.unexpected("a comparison")
@@ -257,7 +259,7 @@ priv fn parse_predicate(mut p: Parser, schema: artery.core.Schema) -> Expr fails
 }
 
 /// After `IS`. `x IS NOT TRUE` keeps nulls, unlike `x != TRUE`.
-priv fn parse_is(mut p: Parser, field: u32, kind: artery.core.ColumnType, at: u64) -> Expr fails { artery.core.Error } {
+priv fn parse_is(mut p: Parser, schema: artery.core.Schema, field: u32, kind: artery.core.ColumnType, at: u64) -> Expr fails { artery.core.Error } {
     let not = p.eat_word("NOT")
     if p.eat_word("NULL") {
         return if not { negate(.IsNull { field }) } else { .IsNull { field } }
@@ -265,6 +267,7 @@ priv fn parse_is(mut p: Parser, field: u32, kind: artery.core.ColumnType, at: u6
     let want = p.eat_word("TRUE")
     if !want && !p.eat_word("FALSE") { fail p.unexpected("NULL, TRUE or FALSE") }
     if !(kind is .Bool) { fail bad("IS TRUE and IS FALSE need a boolean column", at) }
+    comparable(schema.fields[field.to_u64()], at)?
     if not {
         .Or([.IsNull { field }, .Compare { op: .Eq, field, value: .Bool(!want) }])
     } else {
@@ -343,7 +346,7 @@ priv fn number(digits: str, minus: bool, at: u64) -> Literal fails { artery.core
 
 /// What a column has in it, for messages.
 priv fn holds(kind: artery.core.ColumnType) -> str {
-    match kind { .Bool => "true or false", .I64 => "whole numbers", .F64 => "numbers", .Str => "text", .Vector { .. } => "vectors" }
+    match kind { .Bool => "true or false", .I64 => "whole numbers", .F64 => "numbers", .Str => "text", .Bytes => "bytes or lists", .Vector { .. } => "vectors" }
 }
 
 /// The operator with its sides swapped.
@@ -353,9 +356,21 @@ priv fn flip(op: Compare) -> Compare {
 
 priv const TWO_63: f64 = 9223372036854775808.0
 
+/// Fails for a column that only `IS NULL` applies to, though its values are held as numbers or booleans.
+priv fn comparable(f: artery.core.Field, at: u64) fails { artery.core.Error } {
+    let what = match f.meaning {
+        .None | .Some(.Int { .. } | .Float { .. } | .Fixed { .. } | .Decimal { .. } | .List { .. }) => return
+        .Some(.Struct { .. }) => "a struct: compare a field of it, as in ${f.name}.field"
+        .Some(.Null) => "a column of nulls"
+        .Some(_) => "a column of dates or times, which filters cannot compare yet"
+    }
+    fail bad("'${f.name}' is $what", at)
+}
+
 /// `value` as `field`'s type, or `.None` when it is a number no row of that type can equal.
 priv fn to_kind(schema: artery.core.Schema, field: u32, value: Literal, at: u64) -> Option<Literal> fails { artery.core.Error } {
     let f = schema.fields[field.to_u64()]
+    comparable(f, at)?
     match f.kind {
         .Bool if value is .Bool(_) => .Some(value.clone())
         .Str if value is .Str(_) => .Some(value.clone())
@@ -364,10 +379,10 @@ priv fn to_kind(schema: artery.core.Schema, field: u32, value: Literal, at: u64)
             let .F64(x) = value else { return .None }
             if x.floor() == x && x >= -TWO_63 && x < TWO_63 { .Some(.I64(x.to_i64())) } else { .None }
         }
-        .F64 if value is .F64(_) => .Some(value.clone())
-        .F64 if value is .I64(_) => {
-            let .I64(n) = value else { return .None }
-            .Some(.F64(n.to_f64()))
+        .F64 if value is .F64(_) | .I64(_) => {
+            let x = match value { .F64(x) => x, .I64(n) => n.to_f64(), _ => return .None }
+            // 1.1 is not what a 32-bit column holds for 1.1, so it has to be rounded the same way.
+            .Some(.F64(if f.meaning is .Some(.Float { bits: 32 }) { x.to_f32().to_f64() } else { x }))
         }
         .Vector { .. } => fail bad("'${f.name}' is a vector column; only IS NULL applies", at)
         _ => fail bad("'${f.name}' holds ${holds(f.kind)}, which does not compare with this value", at)

@@ -195,12 +195,16 @@ class Table:
         self.optimize()
 
     def list_indices(self) -> list[IndexConfig]:
-        """One index for each column, because every column is indexed whether asked for or not."""
+        """One index for each column but bytes and nested ones: a column is indexed whether asked for or not."""
 
         def kind(type: pa.DataType) -> str:
             return "Graph" if _arrow.is_vector(type) else "FTS" if pa.types.is_string(type) else "BTree"
 
-        return [IndexConfig(f"{field.name}_idx", kind(field.type), [field.name]) for field in self.schema]
+        return [
+            IndexConfig(f"{field.name}_idx", kind(field.type), [field.name])
+            for field in self.schema
+            if not _arrow.is_unindexed(field.type)
+        ]
 
     def wait_for_index(self, index_names: Any = None, timeout: timedelta | None = None) -> None:
         """Returns at once: indexes are ready when the call that builds them returns."""

@@ -44,9 +44,10 @@ This writes a `<name>.artery` beside each `<name>.lance`, keeps the metric of ea
 
 ## What is different
 
-- Columns hold booleans, integers, floats, strings and vectors. Integers are stored as 64-bit and floats as 64-bit. Timestamps, binary, lists and structs are refused by name.
+- Columns keep their Arrow types, with four exceptions: vectors are always `float32`, unsigned 64-bit integers become signed, the large and view layouts of strings, bytes and lists become the plain ones, and dictionaries become their values. Maps and unions are refused by name.
+- Filters compare numbers, strings and booleans, also inside a struct (`metadata.page = 3`). On dates, bytes and lists they can only ask `IS NULL` so far.
 - There are no embedding functions: pass vectors, not strings, to a vector or hybrid search.
-- Every column is indexed, so `create_fts_index` and `create_scalar_index` only index the newest rows, and `list_indices` lists every column.
+- Every column but bytes, lists and structs is indexed, so `create_fts_index` and `create_scalar_index` only index the newest rows, and `list_indices` lists every such column.
 - There is one tokenizer. It lower-cases and does not stem; asking `create_fts_index` for another one warns.
 - `select` picks and renames columns. It does not compute new ones.
 - Rows added since the last `optimize()` are found by scanning, so call it after a large `add`.
