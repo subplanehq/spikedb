@@ -240,6 +240,42 @@ test "the same points, options and seed give the same bytes on any number of thr
 }
 
 /// Damage may be reported or give wrong neighbors, but never a trap or a document out of range.
+/// The documents a step-by-step walk ends with, in order, after checking that all it asks for is in
+/// the section.
+priv fn explored<S: artery.core.Scorer>(g: artery.graph.Graph, scorer: S, ef: u32, section: u64) -> Vec<u32> fails { artery.core.Error } {
+    for part in artery.graph.Explorer.prelude(g) { assert part.0 + part.1 <= section }
+    let walk = artery.graph.Explorer.new(g, ef)
+    loop {
+        for doc in walk.documents(g)? { assert doc < scorer.len() }
+        walk.score(g, scorer)?
+        let .Some(part) = walk.links(g) else { break }
+        assert part.0 + part.1 <= section
+        walk.follow(g)?
+    }
+    let out = walk.found()
+    out.sort()
+    out
+}
+
+test "a walk in steps ends where a search does" {
+    let cloud = clustered(1, 3000, 16, 20)
+    let lent: view Cloud = cloud
+    let scratch = artery.graph.Scratch.new()
+    for layout in LAYOUTS {
+        let section = provide { std.tasks.PoolTasks } { artery.graph.build(cloud, artery.graph.BuildOptions { m: 8, ef: 64, layout })? }
+        let g = artery.graph.Graph.open(section, 3000)?
+        let rng = std.rand.seeded(99)
+        for _ in 0..50 {
+            let scorer = FromPoint { cloud: lent, query: query_near(cloud, mut rng) }
+            for ef in [1u32, 10, 40] {
+                let want = [near.doc for near in artery.graph.search(g, scorer, artery.core.AllDocs { n: 3000 }, ef, ef, mut scratch)?]
+                want.sort()
+                assert explored(g, scorer, ef, section.len())? == want
+            }
+        }
+    }
+}
+
 test "a damaged section never traps" {
     let cloud = clustered(4, 60, 2, 3)
     let docs = artery.core.AllDocs { n: 60 }
@@ -261,6 +297,7 @@ test "a damaged section never traps" {
                     let g = artery.graph.Graph.open(bad, 60)?
                     let hits = artery.graph.search(g, scorer, docs, 5, 20, mut scratch)?
                     hits.append_copy(artery.graph.search(g, scorer, third, 2, 2, mut scratch)?)
+                    for doc in explored(g, scorer, 20, section.len())? { assert doc < 60 }
                     hits
                 }
                 match found {
@@ -306,6 +343,7 @@ test "empty and tiny graphs, and empty answers" {
             assert artery.graph.search(g, scorer, docs, 10, 0, mut scratch)? == artery.core.flat_search(scorer, docs, 10)
             assert artery.graph.search(g, scorer, docs, 1, 1, mut scratch)? == artery.core.flat_search(scorer, docs, 1)
             assert artery.graph.search(g, scorer, docs, 0, 10, mut scratch)?.is_empty()
+            assert explored(g, scorer, 10, section.len())?.len() == n.to_u64()
             assert artery.graph.search(g, scorer, artery.core.DocBits.none(n), 10, 10, mut scratch)?.is_empty()
         }
     }
