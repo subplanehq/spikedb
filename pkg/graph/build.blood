@@ -332,7 +332,8 @@ priv fn walk_built<S: artery.core.Scorer>(from: S, layer: Layer, start: u32, ef:
 @inline priv fn doc_at(docs: [u32], slot: u32) -> u32 { if docs.is_empty() { slot } else { docs[slot.to_u64()] } }
 
 /// Picks up to `keep` of `found` (best first) that spread around the point they are measured from:
-/// one is skipped when a closer pick is nearer to it, by a factor of `alpha`, than the point is.
+/// one is skipped when a closer pick is nearer to it, by a factor of `alpha`, than the point is, or
+/// is a copy of it: links to many copies would leave none to anywhere else.
 priv fn choose<P: artery.core.Points>(points: P, docs: [u32], found: [u64], keep: u64, alpha: f32, mut out: Vec<u64>) {
     out.clear()
     for key in found {
@@ -343,6 +344,8 @@ priv fn choose<P: artery.core.Points>(points: P, docs: [u32], found: [u64], keep
             // Dot distances can be negative, where slack has to shrink the gap instead.
             let slack = if gap >= 0.0 { gap * alpha } else { gap / alpha }
             if slack < dist { break true }
+            // Copies are equally far from everything, and as near each other as to themselves.
+            if key_dist(picked) == dist && gap <= points.dist_between(doc, doc) { break true }
         } else { false }
         if !covered { out.push(key) }
     }
