@@ -106,6 +106,41 @@ HIDDEN uint32_t artery_shim_take_lane(void) {
 }
 #endif
 
+/* The directory this library was loaded from, without the last separator: files that come with it are there.
+ * Returns the length in bytes, or 0 if that is unknown or does not fit. */
+HIDDEN size_t artery_shim_library_dir(uint8_t *out, size_t cap) {
+    size_t len = 0;
+#if defined(__wasm__)
+    (void)out, (void)cap;
+#elif defined(_WIN32)
+    __declspec(dllimport) int __stdcall GetModuleHandleExW(unsigned long, const unsigned short *, void **);
+    __declspec(dllimport) unsigned long __stdcall GetModuleFileNameW(void *, unsigned short *, unsigned long);
+    __declspec(dllimport) int __stdcall WideCharToMultiByte(unsigned, unsigned long, const unsigned short *, int, char *,
+                                                            int, const char *, int *);
+    static const char here;
+    unsigned short wide[1024];
+    void *module;
+    /* By an address in it, without holding on to it. */
+    if (!GetModuleHandleExW(4 | 2, (const unsigned short *)&here, &module)) return 0;
+    unsigned long wide_len = GetModuleFileNameW(module, wide, 1024);
+    if (wide_len == 0 || wide_len >= 1024) return 0;
+    int n = WideCharToMultiByte(65001 /* UTF-8 */, 0, wide, (int)wide_len, (char *)out, (int)cap, NULL, NULL);
+    len = n > 0 ? (size_t)n : 0;
+#else
+    struct { const char *file; void *base; const char *symbol; void *address; } info;
+    extern int dladdr(const void *, void *);
+    static const char here;
+    if (!dladdr(&here, &info) || !info.file) return 0;
+    while (info.file[len]) {
+        if (len == cap) return 0;
+        ((volatile uint8_t *)out)[len] = (uint8_t)info.file[len];
+        len++;
+    }
+#endif
+    while (len > 0 && out[len - 1] != '/' && out[len - 1] != '\\') len--;
+    return len > 0 ? len - 1 : 0;
+}
+
 /* What this library was compiled for and the processor lacks, or NULL. */
 static const char *lacking(void) {
 #if defined(__x86_64__) && defined(__AVX2__)

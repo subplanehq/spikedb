@@ -1,0 +1,306 @@
+/// Runs the stemmers in `languages.blood`. Snowball, https://snowballstem.org, is a language for writing
+/// stemmers, and `tools/snowball.py` compiles what is written in it to programs for the machine below. A
+/// word is stemmed once for each segment it is in, so what matters is that they are small.
+///
+/// A program starts with how many functions, lists and groups it has, a byte each, and then where each of
+/// them starts, a `u16` each. The first function is the stemmer. Positions are from the start of the program.
+///
+/// A list is a `u16` of how many endings it has and then the endings, longest first: a length, the bytes,
+/// what finding it gives, and a function that has to agree, or 0. A group is the first and the last
+/// character that may be in it, a `u16` each, and a bit for each character from one to the other.
+///
+/// The word is worked on between `limit_backward` and `limit`, from `cursor` on or back. `bra` and `ket` mark
+/// the part that is replaced. These five and all other numbers are in registers. An instruction is a byte
+/// and its arguments: `r` stands for a register, `n` for a number, `g` for a group, `l` for a list and `f` for
+/// a function, a byte each, `to` for a position to go on from, a `u16`, and `text` for a length and that many
+/// bytes. Tests set a flag.
+namespace artery.text
+
+/// Ends the function, with the flag clear or set.
+priv const FAIL: u8 = 0
+priv const OK: u8 = 1
+/// r = r; r = r + r; r = r - r; r = n.
+priv const MOVE: u8 = 2
+priv const ADD: u8 = 3
+priv const SUB: u8 = 4
+priv const NUMBER: u8 = 5
+/// Goes on at `to`: always, or by the flag.
+priv const JUMP: u8 = 6
+priv const IF_NOT: u8 = 7
+priv const IF: u8 = 8
+/// r r to: if the first is less, no more, equal or not equal.
+priv const IF_LESS: u8 = 9
+priv const IF_MOST: u8 = 10
+priv const IF_EQUAL: u8 = 11
+priv const IF_OTHER: u8 = 12
+/// f.
+priv const CALL: u8 = 13
+/// r l: moves past the longest text of the list that is next, and sets r to what it gives, or to 0.
+priv const FIND: u8 = 14
+priv const FIND_BACK: u8 = 15
+/// text: moves past it if it is next.
+priv const MATCH: u8 = 16
+priv const MATCH_BACK: u8 = 17
+/// g: moves past the next character if it is in the group, or if it is not.
+priv const IN: u8 = 18
+priv const IN_BACK: u8 = 19
+priv const OUT: u8 = 20
+priv const OUT_BACK: u8 = 21
+/// g: moves to the next character that is not in the group, or that is.
+priv const PAST: u8 = 22
+priv const PAST_BACK: u8 = 23
+priv const UNTIL: u8 = 24
+priv const UNTIL_BACK: u8 = 25
+/// n: moves that many characters, if there are.
+priv const HOP: u8 = 26
+priv const HOP_BACK: u8 = 27
+/// Moves one character.
+priv const NEXT: u8 = 28
+priv const BACK: u8 = 29
+/// text: puts it between `bra` and `ket`, or at the cursor.
+priv const REPLACE: u8 = 30
+priv const INSERT: u8 = 31
+/// Keeps what is between `bra` and `ket` aside, for the three that follow.
+priv const KEEP: u8 = 32
+priv const INSERT_KEPT: u8 = 33
+priv const REPLACE_KEPT: u8 = 34
+/// r = characters in the word.
+priv const COUNT: u8 = 35
+priv const MATCH_KEPT_BACK: u8 = 36
+
+/// Registers with a meaning of their own.
+priv const CURSOR: u64 = 0
+priv const LIMIT: u64 = 1
+priv const LIMIT_BACKWARD: u64 = 2
+priv const BRA: u64 = 3
+priv const KET: u64 = 4
+
+/// Replaces `word`, in lower case, with its stem. English has [[stem]].
+fn stem_in(language: artery.core.Language, mut word: std.bytes.Bytes) {
+    let at = language.tag().to_u64()
+    if at == 0 || word.is_empty() { return }
+    let from = if at == 1 { 0 } else { LANGUAGE_ENDS[at - 2].0.to_u64() }
+    let m = Machine { word: std.bytes.Bytes.new(), kept: std.bytes.Bytes.new(), r: [0; 128] }
+    m.word.push_bytes(word.view_of())
+    m.r[LIMIT] = word.len().to_i32()
+    let _ = m.run(PROGRAMS[from..LANGUAGE_ENDS[at - 1].0.to_u64()], 0)
+    word.clear()
+    word.push_bytes(m.word.view_of())
+}
+
+/// Whether LanceDB leaves `word`, once stemmed, out of texts in this language.
+fn is_stop_word_in(language: artery.core.Language, word: [u8]) -> bool {
+    let at = language.tag().to_u64()
+    if at == 0 { return is_stop_word(word) }
+    let from = if at == 1 { 0 } else { LANGUAGE_ENDS[at - 2].1.to_u64() }
+    has_word(STOP_WORDS_OF[from..LANGUAGE_ENDS[at - 1].1.to_u64()], word)
+}
+
+priv struct Machine { word: std.bytes.Bytes, kept: std.bytes.Bytes, r: [i32; 128] }
+
+/// A `u16` of the program.
+@inline
+priv fn short(p: [u8], at: u64) -> u64 { p[at].to_u64() | (p[at + 1].to_u64() << 8) }
+
+/// Runs a function and returns the flag it ends with.
+priv fn Machine.run(mut m: Machine, p: [u8], function: u64) -> bool {
+    let at = short(p, 3 + 2 * function)
+    let flag = false
+    loop {
+        let op = p[at]
+        at += 1
+        if op <= OK { return op == OK }
+        if op <= SUB {
+            let to = p[at].to_u64()
+            let a = m.r[p[at + 1].to_u64()]
+            at += 2
+            if op != MOVE {
+                let b = m.r[p[at].to_u64()]
+                at += 1
+                a = if op == ADD { a + b } else { a - b }
+            }
+            m.r[to] = a
+        } else if op == NUMBER {
+            m.r[p[at].to_u64()] = p[at + 1].to_i32()
+            at += 2
+        } else if op <= IF {
+            at = if op == JUMP || flag == (op == IF) { short(p, at) } else { at + 2 }
+        } else if op <= IF_OTHER {
+            let (a, b) = (m.r[p[at].to_u64()], m.r[p[at + 1].to_u64()])
+            let go = match op { IF_LESS => a < b, IF_MOST => a <= b, IF_EQUAL => a == b, _ => a != b }
+            at = if go { short(p, at + 2) } else { at + 4 }
+        } else if op == CALL {
+            flag = m.run(p, p[at].to_u64())
+            at += 1
+        } else if op <= FIND_BACK {
+            let found = m.find(p, p[at + 1].to_u64(), op == FIND_BACK)
+            m.r[p[at].to_u64()] = found
+            at += 2
+        } else if op <= MATCH_BACK || op == REPLACE || op == INSERT {
+            let text = p[at + 1..at + 1 + p[at].to_u64()]
+            at += 1 + text.len()
+            match op {
+                REPLACE => m.replace(text)
+                INSERT => m.insert(text)
+                _ => { flag = m.matches(text, op == MATCH_BACK) }
+            }
+        } else if op <= UNTIL_BACK {
+            flag = m.group(p, op, p[at].to_u64())
+            at += 1
+        } else if op <= HOP_BACK {
+            flag = m.hop(p[at].to_u32(), op == HOP_BACK)
+            at += 1
+        } else {
+            match op {
+                NEXT => { let _ = m.step(false) }
+                BACK => { let _ = m.step(true) }
+                KEEP => {
+                    let (from, to) = m.part()
+                    m.kept.clear()
+                    m.kept.push_bytes(m.word.view_of()[from..to])
+                }
+                COUNT => {
+                    let count: i32 = 0
+                    for b in m.word.view_of() { if b & 0xc0 != 0x80 { count += 1 } }
+                    m.r[p[at].to_u64()] = count
+                    at += 1
+                }
+                _ => {
+                    let kept = std.bytes.Bytes.new()
+                    kept.push_bytes(m.kept.view_of())
+                    match op {
+                        INSERT_KEPT => m.insert(kept.view_of())
+                        REPLACE_KEPT => m.replace(kept.view_of())
+                        _ => { flag = m.matches(kept.view_of(), true) }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Moves one character, past the end of the word if need be: a program looks where it is before.
+@inline
+priv fn Machine.step(mut m: Machine, back: bool) -> i32 {
+    let by: i32 = if back { -1 } else { 1 }
+    let at = m.r[CURSOR] + by
+    while at > 0 && at < m.word.len().to_i32() && m.word.byte(at.to_u64()) & 0xc0 == 0x80 { at += by }
+    m.r[CURSOR] = at
+    at
+}
+
+priv fn Machine.at_end(m: Machine, back: bool) -> bool {
+    if back { m.r[CURSOR] <= m.r[LIMIT_BACKWARD] } else { m.r[CURSOR] >= m.r[LIMIT] }
+}
+
+priv fn Machine.hop(mut m: Machine, count: u32, back: bool) -> bool {
+    let from = m.r[CURSOR]
+    for _ in 0..count {
+        if m.at_end(back) {
+            m.r[CURSOR] = from
+            return false
+        }
+        let _ = m.step(back)
+    }
+    true
+}
+
+priv fn Machine.matches(mut m: Machine, text: [u8], back: bool) -> bool {
+    if !m.has(text, back) { return false }
+    let n = text.len().to_i32()
+    m.r[CURSOR] += if back { 0 - n } else { n }
+    true
+}
+
+/// Whether `text` is next.
+@inline
+priv fn Machine.has(m: Machine, text: [u8], back: bool) -> bool {
+    let n = text.len().to_i32()
+    let from = if back { m.r[CURSOR] - n } else { m.r[CURSOR] }
+    let fits = if back { from >= m.r[LIMIT_BACKWARD] } else { from + n <= m.r[LIMIT] }
+    if !fits { return false }
+    let start = from.to_u64()
+    for i in 0..text.len() { if m.word.byte(start + i) != text[i] { return false } }
+    true
+}
+
+priv fn Machine.find(mut m: Machine, p: [u8], list: u64, back: bool) -> i32 {
+    let at = short(p, 3 + 2 * (p[0].to_u64() + list))
+    let count = short(p, at)
+    at += 2
+    let from = m.r[CURSOR]
+    for _ in 0..count {
+        let text = p[at + 1..at + 1 + p[at].to_u64()]
+        at += 3 + text.len()
+        let cursor = m.r[CURSOR]
+        m.r[CURSOR] = from
+        let found = m.has(text, back)
+        m.r[CURSOR] = cursor
+        if !found { continue }
+        let past = from + if back { 0 - text.len().to_i32() } else { text.len().to_i32() }
+        m.r[CURSOR] = past
+        if p[at - 1] != 0 {
+            if !m.run(p, p[at - 1].to_u64()) { continue }
+            m.r[CURSOR] = past
+        }
+        return p[at - 2].to_i32()
+    }
+    0
+}
+
+/// The instructions from `IN` to `UNTIL_BACK`.
+priv fn Machine.group(mut m: Machine, p: [u8], op: u8, group: u64) -> bool {
+    let back = (op - IN) & 1 == 1
+    let many = op >= PAST
+    // Whether to move past those that are in the group.
+    let wanted = if many { op < UNTIL } else { op < OUT }
+    let at = short(p, 3 + 2 * (p[0].to_u64() + p[1].to_u64() + group))
+    let (low, high) = (short(p, at), short(p, at + 2))
+    while !m.at_end(back) {
+        let from = m.r[CURSOR]
+        let moved = m.step(back)
+        let c: u64 = match try std.bytes.decode_utf8_at(m.word.view_of(), (if back { moved } else { from }).to_u64()) {
+            .Ok(d) => d.c.to_u64()
+            _ => 0
+        }
+        let inside = c >= low && c <= high && (p[at + 4 + (c - low) / 8] >> ((c - low) % 8).to_u8()) & 1 == 1
+        if inside != wanted {
+            m.r[CURSOR] = from
+            return many
+        }
+        if !many { return true }
+    }
+    false
+}
+
+/// Where the part between `bra` and `ket` starts and ends.
+priv fn Machine.part(m: Machine) -> (u64, u64) {
+    let to = std.num.clamp(m.r[KET], 0, m.word.len().to_i32())
+    (std.num.clamp(m.r[BRA], 0, to).to_u64(), to.to_u64())
+}
+
+priv fn Machine.replace(mut m: Machine, text: [u8]) {
+    let (from, to) = m.part()
+    m.put(from, to, text)
+    m.r[KET] = (from + text.len()).to_i32()
+}
+
+priv fn Machine.insert(mut m: Machine, text: [u8]) {
+    let at = m.r[CURSOR]
+    m.put(at.to_u64(), at.to_u64(), text)
+    let n = text.len().to_i32()
+    if at <= m.r[BRA] { m.r[BRA] += n }
+    if at <= m.r[KET] { m.r[KET] += n }
+}
+
+/// Puts `text` in place of what is from `from` to `to`.
+priv fn Machine.put(mut m: Machine, from: u64, to: u64, text: [u8]) {
+    let rest = std.bytes.Bytes.new()
+    rest.push_bytes(m.word.view_of()[to..])
+    m.word.truncate(from)
+    m.word.push_bytes(text)
+    m.word.push_bytes(rest.view_of())
+    let by = text.len().to_i32() - (to - from).to_i32()
+    m.r[LIMIT] += by
+    if m.r[CURSOR] >= to.to_i32() { m.r[CURSOR] += by } else if m.r[CURSOR] > from.to_i32() { m.r[CURSOR] = from.to_i32() }
+}

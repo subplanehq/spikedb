@@ -1,0 +1,271 @@
+/// Words as ICU finds them, by Unicode's rules and, in the scripts written without spaces, by dictionaries.
+///
+/// It does what `WordSegmenter::new_dictionary` of ICU4X 2.2 does, step for step, as LanceDB finds its words
+/// with that. The rules and dictionaries are 4 MB, so they are not compiled in: callers pass the bytes of a
+/// file that `tools/icu_words.py` writes, which [[check_icu_data]] has accepted.
+namespace artery.text
+
+/// The file's name. Stored terms depend on what is in it, so other data gets another name.
+pub const ICU_DATA: str = "arterydb-icu-1.dat"
+priv const ICU_DATA_LEN: u64 = 4_240_320
+priv const ICU_DATA_HASH: u64 = 10_935_190_034_798_320_280
+
+/// Whether splitting text by these rules takes [[ICU_DATA]].
+pub fn needs_icu_data(rules: artery.core.TextRules) -> bool { !(std.os.target() is .Wasm) && rules.words is .Icu { .. } }
+
+/// Fails unless `bytes` are those of [[ICU_DATA]], every one.
+pub fn check_icu_data(bytes: [u8]) fails { artery.core.Error } {
+    if bytes.len() != ICU_DATA_LEN || std.hash.xxh64(bytes, 0) != ICU_DATA_HASH {
+        fail .Invalid { what: "$ICU_DATA is damaged or from another version of ArteryDB" }
+    }
+}
+
+/// The parts of the file, in order: two sets of rules, five dictionaries and the stop words. It starts with
+/// 8 bytes of magic and where each part ends, as `u32`.
+priv const WORDS: u64 = 0
+priv const CLUSTERS: u64 = 1
+priv const ANY_STOP_WORDS: u64 = 7
+
+priv fn part_of(data: [u8], part: u64) -> [u8] {
+    let start = if part == 0 { 40 } else { std.bytes.load_u32_le(data, 4 + 4 * part).to_u64() }
+    data[start..std.bytes.load_u32_le(data, 8 + 4 * part).to_u64()]
+}
+
+/// Which dictionary a character is looked up in, or 0.
+priv fn dictionary_of(c: u32) -> u64 {
+    if (c >= 0x4e00 && c <= 0x9fff) || (c >= 0x3040 && c <= 0x30ff) { return 2 }
+    if c >= 0xe01 && c <= 0xe7f { return 3 }
+    if c >= 0xe80 && c <= 0xeff { return 4 }
+    if (c >= 0x1780 && c <= 0x17ff) || (c >= 0x19e0 && c <= 0x19ff) { return 5 }
+    if (c >= 0x1000 && c <= 0x109f) || (c >= 0xa9e0 && c <= 0xa9ff) || (c >= 0xaa60 && c <= 0xaa7f) { return 6 }
+    let chinese = (c >= 0x2e80 && c <= 0x2fdf) || (c >= 0x31f0 && c <= 0x31ff) || (c >= 0x32d0 && c <= 0x32fe) || (c >= 0x3400 && c <= 0x4dbf)
+        || (c >= 0xf900 && c <= 0xfaff) || (c >= 0xff66 && c <= 0xff9d) || (c >= 0x16fe2 && c <= 0x16fe3) || (c >= 0x16ff0 && c <= 0x16ff1)
+        || (c >= 0x1aff0 && c <= 0x1b16f) || c == 0x1f200 || (c >= 0x20000 && c <= 0x2fa1f) || (c >= 0x30000 && c <= 0x3134f)
+    if chinese { 2 } else { 0 }
+}
+
+/// The character at `at` of valid UTF-8, and where the next one starts.
+@inline
+priv fn char_at(text: [u8], at: u64) -> (u32, u64) {
+    if text[at] < 0x80 { return (text[at].to_u32(), at + 1) }
+    let .Ok(d) = (try std.bytes.decode_utf8_at(text, at)) else { return (0xfffd, at + 1) }
+    let c: u32 = d.c
+    (c, at + d.len)
+}
+
+/// A machine that finds where to break. Every character has a kind, and a table says what two kinds in a row
+/// mean, or a state and a kind: one of the constants below, or a state to go on in.
+///
+/// It is stored as five bytes, how many kinds and states there are, the last that is a kind, the states for
+/// the start and the end of the text, and the kind `complex`, padded to 8; then for every 64 characters which
+/// block has their kinds, as `u16`; the blocks; and the table.
+@derive(Copy)
+priv struct Breaks { data: view [u8], table: u64, count: u64, last_kind: u8, end: u8, complex: u8 }
+
+priv const BREAK: u8 = 253
+priv const NO_MATCH: u8 = 254
+priv const GO_ON: u8 = 255
+/// Added to a state that also moves the place to go back to, if what follows does not match.
+priv const MARKED: u8 = 120
+/// Where the blocks start.
+priv const BLOCKS: u64 = 8 + 2 * (0x11_0000 / 64)
+
+priv fn Breaks.open(data: [u8]) -> Breaks from { data } {
+    let count = data[0].to_u64()
+    Breaks { data, table: data.len() - count * count, count, last_kind: data[1], end: data[3], complex: data[4] }
+}
+
+@inline
+priv fn Breaks.kind(b: Breaks, c: u32) -> u8 {
+    b.data[BLOCKS + std.bytes.load_u16_le(b.data, 8 + 2 * (c >> 6).to_u64()).to_u64() * 64 + (c & 63).to_u64()]
+}
+
+@inline
+priv fn Breaks.step(b: Breaks, state: u8, kind: u8) -> u8 { b.data[b.table + state.to_u64() * b.count + kind.to_u64()] }
+
+/// The first break after `from` in text that ends at `to`, which is the last one. From `stop` on, also returns
+/// at the second of two characters of the complex kind, and says so.
+priv fn Breaks.next(b: Breaks, text: [u8], from: u64, to: u64, stop: u64) -> (u64, bool) {
+    let at = from
+    loop {
+        let (c, next) = char_at(text, at)
+        let left = b.kind(c)
+        at = next
+        if at >= to { return (to, false) }
+        let right = b.kind(char_at(text, at).0)
+        if right == b.complex {
+            if left != right { return (at, false) }
+            if at >= stop { return (at, true) }
+        }
+        let state = b.step(left, right)
+        if state == GO_ON { continue }
+        if state >= BREAK { return (at, false) }
+        if state >= MARKED { state -= MARKED }
+        // Where to break if what comes next does not fit.
+        let back = at
+        loop {
+            at = char_at(text, at).1
+            if at >= to { return (if b.step(state, b.end) == NO_MATCH { back } else { to }, false) }
+            let found = b.step(state, b.kind(char_at(text, at).0))
+            if found == GO_ON { break }
+            if found == NO_MATCH { return (back, false) }
+            if found == BREAK { return (at, false) }
+            if found >= MARKED || state <= b.last_kind { back = at }
+            state = if found >= MARKED { found - MARKED } else { found }
+        }
+    }
+}
+
+/// Pushes to `ends` where each word of `text` ends, or whatever is between two words.
+priv fn icu_breaks(text: [u8], data: [u8], mut ends: Vec<u32>) {
+    let b = Breaks.open(part_of(data, WORDS))
+    let at: u64 = 0
+    // Where to look again for two characters of the complex kind, which no dictionary has words for before.
+    let stop: u64 = 0
+    while at < text.len() {
+        let (next, complex) = b.next(text, at, text.len(), stop)
+        if !complex {
+            at = next
+            ends.push(at.to_u32())
+            continue
+        }
+        // Everything up to `next` but its last character is one word with what comes before it.
+        let start = next - 1
+        while text[start] & 0xc0 == 0x80 { start -= 1 }
+        let end = next
+        while end < text.len() {
+            let (c, after) = char_at(text, end)
+            if b.kind(c) != b.complex { break }
+            end = after
+        }
+        let before = ends.len()
+        while start < end {
+            let which = dictionary_of(char_at(text, start).0)
+            let to = start
+            while to < end {
+                let (c, after) = char_at(text, to)
+                if dictionary_of(c) != which { break }
+                to = after
+            }
+            if which == 0 { ends.push(to.to_u32()) } else { dictionary_breaks(text[start..to], start, part_of(data, which), data, mut ends) }
+            start = to
+        }
+        if ends.len() == before { stop = next + 1 } else { at = ends[ends.len() - 1].to_u64() }
+    }
+}
+
+/// Cuts text of one script into the longest words of its dictionary, from the left. It may stop before the
+/// end, if no word ends there.
+///
+/// The dictionary is a graph, which starts with where its first state is, in three bytes. A state is a `u16` of
+/// how many characters can follow, and for each, ascending, three bytes of the character times two, plus
+/// one if it ends a word, and three of where the next state is, or 0 if there is none.
+priv fn dictionary_breaks(text: [u8], base: u64, words: [u8], data: [u8], mut ends: Vec<u32>) {
+    let clusters = Breaks.open(part_of(data, CLUSTERS))
+    // How many clusters of characters have been passed, by where the last ends. A word ends only where one
+    // does. This never goes back, even when the words do.
+    let cluster: Option<u64> = .None
+    let first = three(words, 0)
+    let at: u64 = 0
+    while at < text.len() {
+        let state = first
+        // The end of the longest word so far.
+        let found: u64 = 0
+        let any = false
+        let passed: u64 = 0
+        let end: Option<u64> = .None
+        while at < text.len() {
+            let (c, next) = char_at(text, at)
+            at = next
+            let (ends_word, after) = follow(words, state, c)
+            state = after
+            if after == 0 {
+                end = .Some(if ends_word || found == 0 { next } else { found })
+                break
+            }
+            if !ends_word {
+                any = true
+                continue
+            }
+            while passed < next {
+                passed = match cluster {
+                    .None => 0
+                    .Some(last) => if last >= text.len() { text.len() } else { clusters.next(text, last, text.len(), std.u64.MAX).0 }
+                }
+                cluster = .Some(passed)
+            }
+            if passed == next { found = next }
+        }
+        if end is .None {
+            if found > 0 { end = .Some(found) } else if any { end = .Some(text.len()) } else { return }
+            // Whatever is left after `found` started a longer word, and is not looked up by itself here.
+            ends.push((base + end.unwrap_or(0)).to_u32())
+            return
+        }
+        at = end.unwrap_or(at)
+        ends.push((base + at).to_u32())
+    }
+}
+
+@inline
+priv fn three(bytes: [u8], at: u64) -> u32 { bytes[at].to_u32() | (bytes[at + 1].to_u32() << 8) | (bytes[at + 2].to_u32() << 16) }
+
+/// Whether a word ends with `c` after `state`, and the state after it, or 0.
+priv fn follow(words: [u8], state: u32, c: u32) -> (bool, u32) {
+    let at = state.to_u64()
+    let (low, high) = (0u64, std.bytes.load_u16_le(words, at).to_u64())
+    while low < high {
+        let middle = (low + high) / 2
+        let entry = at + 2 + 6 * middle
+        let key = three(words, entry)
+        if key >> 1 == c { return (key & 1 == 1, three(words, entry + 3)) }
+        if key >> 1 < c { low = middle + 1 } else { high = middle }
+    }
+    (false, 0)
+}
+
+/// Whether a word is a stop word of any language that has them.
+///
+/// They are stored as how many there are and where each ends, as `u32`, and then the words, sorted.
+fn is_any_stop_word(word: [u8], data: [u8]) -> bool {
+    let all = part_of(data, ANY_STOP_WORDS)
+    let count = std.bytes.load_u32_le(all, 0).to_u64()
+    let base = 4 + 4 * count
+    let (low, high) = (0u64, count)
+    while low < high {
+        let middle = (low + high) / 2
+        let start = if middle == 0 { 0 } else { std.bytes.load_u32_le(all, 4 * middle).to_u64() }
+        let here = all[base + start..base + std.bytes.load_u32_le(all, 4 + 4 * middle).to_u64()]
+        match std.bytes.cmp(here, word) {
+            .Equal => return true
+            .Less => { low = middle + 1 }
+            .Greater => { high = middle }
+        }
+    }
+    false
+}
+
+/// Words as ICU finds them that have a letter or digit, and with `split` those cut again at everything that
+/// is neither.
+fn Row.split_icu(mut row: Row, text: [u8], split: bool, lower_case: bool, most: u64, data: [u8]) {
+    let ends: Vec<u32> = []
+    icu_breaks(text, data, mut ends)
+    let at: u64 = 0
+    let from: u64 = 0
+    for end in ends {
+        let any = false
+        while at < end.to_u64() {
+            let (c, next) = char_at(text, at)
+            at = next
+            let letter = run_of(c).letter(c)
+            if letter is .Letter { .. } { any = true }
+            if split && letter is .Break {
+                if any { row.cut(mut from, most) } else { from = row.text.len() }
+                any = false
+                continue
+            }
+            let _ = row.text.push_scalar(match letter { .Letter { folded } if lower_case => folded, _ => c })
+        }
+        if any { row.cut(mut from, most) } else { from = row.text.len() }
+    }
+}

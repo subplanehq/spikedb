@@ -1,0 +1,16 @@
+namespace artery.storage
+
+/// A file that comes with ArteryDB, mapped, so that its pages are in memory once however many tables use it.
+pub linear struct DataFile { priv map: std.ReadMap }
+
+pub fn DataFile.open(path: str) -> DataFile needs { std.sys.Fs } fails { artery.core.Error } { DataFile { map: map_file(path)? } }
+
+/// Stands in for a file that nothing has needed yet.
+pub fn DataFile.none() -> DataFile { DataFile { map: std.ReadMap.from_vec([]) } }
+
+pub fn DataFile.bytes(f: DataFile) -> [u8] { f.map.view_of() }
+
+pub fn DataFile.close(move f: DataFile) {
+    let DataFile { map } = move f
+    let _ = unmap(move map)
+}
