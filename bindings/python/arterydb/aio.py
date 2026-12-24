@@ -12,8 +12,9 @@ import pyarrow as pa
 
 from .db import DBConnection, connect
 from .index import IndexConfig
+from .merge import MergeInsertBuilder, MergeResult
 from .query import QueryBuilder
-from .table import DeleteResult, Table
+from .table import DeleteResult, Table, UpdateResult
 
 
 async def connect_async(uri: str | os.PathLike) -> "AsyncConnection":
@@ -73,6 +74,16 @@ class AsyncTable:
     async def delete(self, where: str) -> DeleteResult:
         return await asyncio.to_thread(self._table.delete, where)
 
+    async def update(
+        self, updates: dict[str, Any] | None = None, *, where: str | None = None, updates_sql: dict[str, str] | None = None
+    ) -> UpdateResult:
+        """Takes what `Table.update` takes, with the values first."""
+        return await asyncio.to_thread(self._table.update, where, updates, values_sql=updates_sql)
+
+    def merge_insert(self, on: str | list[str]) -> "AsyncMergeInsertBuilder":
+        """Takes what `Table.merge_insert` takes. Only `execute` is to be awaited."""
+        return AsyncMergeInsertBuilder(self._table, on)
+
     async def create_index(self, column: str, *, config: Any = None, **options: Any) -> None:
         """Indexes one column, with a configuration from `arterydb.index` if given."""
         await asyncio.to_thread(self._table.create_index, column, config=config, **options)
@@ -130,6 +141,11 @@ class AsyncTable:
 
     def __repr__(self) -> str:
         return f"AsyncTable(name={self.name!r})"
+
+
+class AsyncMergeInsertBuilder(MergeInsertBuilder):
+    async def execute(self, new_data: Any, *arguments: Any, **options: Any) -> MergeResult:
+        return await asyncio.to_thread(super().execute, new_data, *arguments, **options)
 
 
 class AsyncQuery:

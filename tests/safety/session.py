@@ -72,6 +72,12 @@ def main(root: str, steps: list) -> None:
                 table.add(rows(*arguments))
             elif what == "delete":
                 table.delete("id >= {} and id < {}".format(*arguments))
+            elif what == "merge":
+                merge = table.merge_insert("id").when_matched_update_all().when_not_matched_insert_all()
+                merge.execute(rows(*arguments))
+            elif what == "replace":
+                merge = table.merge_insert("id").when_matched_update_all().when_not_matched_insert_all()
+                merge.when_not_matched_by_source_delete().execute(rows(*arguments))
             elif what == "optimize":
                 table.optimize()
             elif what == "index":

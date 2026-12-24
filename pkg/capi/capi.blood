@@ -78,6 +78,12 @@ priv fn new_result(move bytes: std.bytes.Bytes) -> u64 fails { artery.core.Error
     }
 }
 
+priv fn bytes_of(text: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_str(text)
+    out
+}
+
 priv fn database(h: u64) -> artery.engine.Database needs { std.tasks.Tasks } fails { BadHandle } {
     let (lease, db) = claim(h, DATABASE)?
     let copy = db.clone()
@@ -97,13 +103,13 @@ pub fn last_error(mut out: [u8]) -> std.ffi.CSize {
 @derive(Copy, Eq)
 priv enum Op {
     Connect, TableNames, CreateTable, ReplaceTable, OpenTable, DropTable
-    Close, Add, Delete, Optimize, Verify, CreateIndex, Count, Schema, Search, SearchVector
+    Close, Add, Delete, Update, Merge, Optimize, Verify, CreateIndex, Count, Schema, Search, SearchVector
 }
 
 /// An operation crosses `shim.c` as its position here.
-priv const OPS: [Op; 16] = [
+priv const OPS: [Op; 18] = [
     .Connect, .TableNames, .CreateTable, .ReplaceTable, .OpenTable, .DropTable
-    .Close, .Add, .Delete, .Optimize, .Verify, .CreateIndex, .Count, .Schema, .Search, .SearchVector
+    .Close, .Add, .Delete, .Update, .Merge, .Optimize, .Verify, .CreateIndex, .Count, .Schema, .Search, .SearchVector
 ]
 
 /// An operation with its handle and its arguments, those it has.
@@ -111,9 +117,9 @@ priv const OPS: [Op; 16] = [
 priv struct Call { op: Op, handle: u64, a: [u8], b: [u8], vector: [f32] }
 
 /// Where each target keeps its files: WebAssembly asks JavaScript for them. Only an export may choose
-/// a file system. Large work is spread over the machine's cores, which for WebAssembly is one.
-priv bundle NativeFiles = { std.sys.SystemFs, std.tasks.PoolTasks }
-priv bundle WebFiles = { artery.webfs.Host, artery.webfs.WebFs, std.tasks.PoolTasks }
+/// a file system. There is no clock in WebAssembly. Large work is spread over the machine's cores, which for WebAssembly is one.
+priv bundle NativeFiles = { std.sys.SystemFs, std.tasks.PoolTasks, std.sys.Clock.Live }
+priv bundle WebFiles = { artery.webfs.Host, artery.webfs.WebFs, std.tasks.PoolTasks, std.sys.Clock.Fixed }
 
 /// Has the shim remember which file locks this thread holds, for [[guarded]].
 priv layer std.sys.Fs.NotingLocks: std.sys.Fs needs { std.sys.Fs, Shim } {
@@ -151,7 +157,7 @@ pub fn run_call(op: u32, handle: u64, a: [u8], b: [u8], vector: [f32], mut out: 
     provide { NativeFiles, Shim } { provide { std.sys.Fs.NotingLocks } { run(Call { op, handle, a, b, vector }, mut out) } }
 }
 
-priv fn run(call: Call, mut out: u64) -> i32 needs { std.sys.Fs, std.tasks.Tasks, Shim } {
+priv fn run(call: Call, mut out: u64) -> i32 needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, Shim } {
     try {
         out = perform(call)?
         0
@@ -161,7 +167,12 @@ priv fn run(call: Call, mut out: u64) -> i32 needs { std.sys.Fs, std.tasks.Tasks
     }
 }
 
-priv fn perform(call: Call) -> u64 needs { std.sys.Fs, std.tasks.Tasks, Shim } fails { artery.core.Error, BadHandle } {
+/// Microseconds since 1970, or 0 where there is no clock.
+priv fn time() -> u64 needs { std.sys.Clock } {
+    if ONE_THREAD { 0 } else { (std.num.max(std.sys.Clock.wall().ns, 0) / 1000).cast_unsigned() }
+}
+
+priv fn perform(call: Call) -> u64 needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, Shim } fails { artery.core.Error, BadHandle } {
     let h = call.handle
     match call.op {
         .Connect => {
@@ -174,10 +185,12 @@ priv fn perform(call: Call) -> u64 needs { std.sys.Fs, std.tasks.Tasks, Shim } f
         .TableNames => new_result(json_of(database(h)?.table_names()?))?
         .CreateTable => {
             let (db, name) = (database(h)?, text(call.a, "table name")?)
+            db.set_time(time())
             new_pool(db, name, db.create_table(name, read_arrow(call.b)?)?)?
         }
         .ReplaceTable => {
             let (db, name) = (database(h)?, text(call.a, "table name")?)
+            db.set_time(time())
             new_pool(db, name, db.replace_table(name, read_arrow(call.b)?)?)?
         }
         .OpenTable => {
@@ -194,6 +207,8 @@ priv fn perform(call: Call) -> u64 needs { std.sys.Fs, std.tasks.Tasks, Shim } f
         }
         .Add => with_table(h, .Write, .Add(read_arrow(call.a)?))?
         .Delete => with_table(h, .Write, .Delete(text(call.a, "filter")?))?
+        .Update => with_table(h, .Write, .Update { filter: read_update_options(call.a)?, values: read_arrow(call.b)? })?
+        .Merge => with_table(h, .Write, .Merge { how: read_merge_options(call.a)?, rows: read_arrow(call.b)? })?
         .Optimize => with_table(h, .Build, .Optimize)?
         .Verify => with_table(h, .Build, .Verify)?
         .CreateIndex => with_table(h, .Build, .Index(read_index_options(call.a)?))?
@@ -247,6 +262,8 @@ pub fn drop_table(db: u64, name: [u8]) -> i32 {
 priv enum TableCall {
     Add(artery.core.Batch)
     Delete(str)
+    Update { filter: Option<str>, values: artery.core.Batch }
+    Merge { how: artery.engine.Merge, rows: artery.core.Batch }
     Count(Option<str>)
     Schema
     Search(artery.core.Query)
@@ -257,13 +274,22 @@ priv enum TableCall {
 
 /// Answers a number of rows, or the handle of a result. Whatever reads catches up with other writers
 /// first; whatever writes does so by itself.
-priv fn run_on(mut t: artery.engine.Table, move call: TableCall) -> u64 needs { std.sys.Fs, std.tasks.Tasks } fails { artery.core.Error } {
+priv fn run_on(mut t: artery.engine.Table, move call: TableCall) -> u64 needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { artery.core.Error } {
+    t.set_time(time())
     match move call {
         .Add(rows) => {
             t.add(move rows)?
             0
         }
         .Delete(filter) => t.delete(filter)?
+        .Update { filter, values } => {
+            let updated = t.update(filter, move values)?
+            new_result(bytes_of("{\"updated\":$updated}"))?
+        }
+        .Merge { how, rows } => {
+            let done = t.merge(how, move rows)?
+            new_result(bytes_of("{\"updated\":${done.updated},\"inserted\":${done.inserted},\"deleted\":${done.deleted}}"))?
+        }
         .Count(filter) => {
             t.refresh()?
             t.count_rows(filter)?
@@ -310,6 +336,17 @@ pub fn table_add(table: u64, arrow: [u8]) -> i32 {
 @export("artery_table_delete")
 pub fn table_delete(table: u64, filter: [u8], mut deleted: u64) -> i32 {
     provide { std.tasks.PoolTasks, Shim } { guarded(.Delete, table, filter, [], [], mut deleted) }
+}
+
+/// `arrow` is one row with a value for each column to set.
+@export("artery_table_update")
+pub fn table_update(table: u64, options: [u8], arrow: [u8], mut result: u64) -> i32 {
+    provide { std.tasks.PoolTasks, Shim } { guarded(.Update, table, options, arrow, [], mut result) }
+}
+
+@export("artery_table_merge")
+pub fn table_merge(table: u64, options: [u8], arrow: [u8], mut result: u64) -> i32 {
+    provide { std.tasks.PoolTasks, Shim } { guarded(.Merge, table, options, arrow, [], mut result) }
 }
 
 /// An empty filter counts every row.

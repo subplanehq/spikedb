@@ -142,6 +142,19 @@ test "query options are read, and misspelt ones refused" {
     for w in wrong { assert (try read_query(std.bytes.of_str(w), .None)) is .Err(.Invalid { .. }) }
 }
 
+test "options for changing rows are read, and wrong ones refused" {
+    let m = read_merge_options(std.bytes.of_str(r#"{"on": ["a", "b"], "update": true, "update_where": "", "insert":false, "delete": true, "delete_where": "a = 1"}"#))?
+    assert m.on == ["a", "b"] && m.update && !m.insert && m.delete && m.delete_where == .Some("a = 1")
+    assert read_merge_options(std.bytes.of_str(r#"{"on": [], "delete_where": ""}"#))?.delete_where is .None
+    for w in ["", "{\"update\": 1}", "{\"update\": \"true\"}", "{\"update\": truth}", "{\"update\": t", "{\"on\": \"a\"}", "{\"upsert\": true}"] {
+        assert (try read_merge_options(std.bytes.of_str(w))) is .Err(.Invalid { .. })
+    }
+    assert (try read_merge_options(std.bytes.of_str("{\"update_where\": \"a = 1\"}"))) is .Err(.Unsupported { .. })
+    assert read_update_options([])? is .None && read_update_options(std.bytes.of_str("{\"where\": \"\"}"))? is .None
+    assert read_update_options(std.bytes.of_str("{\"where\": \"a = 1\"}"))? == .Some("a = 1")
+    assert (try read_update_options(std.bytes.of_str("{\"filter\": \"a = 1\"}"))) is .Err(.Invalid { .. })
+}
+
 test "text index options are read, and refused where they mean nothing" {
     let o = read_index_options(std.bytes.of_str(r#"{"column": "t", "text": {"words": "spaces", "stem": false, "fold_accents": true, "lower_case": null, "max_len": 0}}"#))?
     assert o.text == .Some(artery.core.TextRules { words: .Spaces, stem: false, max_len: 0 })

@@ -14,7 +14,7 @@ priv fn is_reserved(name: str) -> bool {
 }
 
 /// A directory of tables. Holds no open files, so it needs no closing.
-pub struct Database { priv dir: str }
+pub struct Database { priv dir: str, priv now: u64 = 0 }
 
 /// Opens the database at `path`, creating the directory if it is missing.
 pub fn connect(path: str) -> Database needs { std.sys.Fs } fails { artery.core.Error } {
@@ -25,6 +25,11 @@ pub fn connect(path: str) -> Database needs { std.sys.Fs } fails { artery.core.E
     Database { dir: path.clone() }
 }
 
+/// The time that tables are created with from now on, as in [[Table.set_time]].
+pub fn Database.set_time(mut db: Database, now: u64) { db.now = now }
+
+priv fn Database.options(db: Database) -> artery.storage.Options { artery.storage.Options { now: db.now, ..OPEN } }
+
 /// Table names, sorted.
 pub fn Database.table_names(db: Database) -> Vec<str> needs { std.sys.Fs } fails { artery.core.Error } {
     artery.storage.list_tables(db.dir)?
@@ -34,7 +39,7 @@ pub fn Database.table_names(db: Database) -> Vec<str> needs { std.sys.Fs } fails
 /// a table with all of them or no table.
 pub fn Database.create_table(db: Database, name: str, move rows: artery.core.Batch) -> Table needs { std.sys.Fs } fails { artery.core.Error } {
     let (schema, ops) = first_rows(name, move rows)?
-    let store = artery.storage.Table.create_with(artery.storage.table_dir(db.dir, name)?, schema, ops, OPEN)?
+    let store = artery.storage.Table.create_with(artery.storage.table_dir(db.dir, name)?, schema, ops, db.options())?
     Table.load(move store, ops)?
 }
 
@@ -43,7 +48,7 @@ pub fn Database.create_table(db: Database, name: str, move rows: artery.core.Bat
 /// dropped first. Tables already open show the new one from their next call on.
 pub fn Database.replace_table(db: Database, name: str, move rows: artery.core.Batch) -> Table needs { std.sys.Fs } fails { artery.core.Error } {
     let (schema, ops) = first_rows(name, move rows)?
-    let store = artery.storage.replace_table(db.dir, name, schema, ops, OPEN)?
+    let store = artery.storage.replace_table(db.dir, name, schema, ops, db.options())?
     Table.load(move store, ops)?
 }
 
@@ -190,7 +195,7 @@ priv fn Table.reload(mut t: Table, known: [artery.storage.Op]) needs { std.sys.F
     t.stale = false
 }
 
-/// Applies logged operations, and returns the row ids of each delete among them.
+/// Applies logged operations, and returns the row ids that each of them deleted.
 priv fn Table.replay(mut t: Table, mut log: artery.storage.LogReader) -> Vec<Vec<artery.core.RowId>> fails { artery.core.Error } {
     let deletes: Vec<Vec<artery.core.RowId>> = []
     while log.next()? is .Some(op) {
@@ -203,6 +208,12 @@ priv fn Table.replay(mut t: Table, mut log: artery.storage.LogReader) -> Vec<Vec
             .Delete(ids) => {
                 mark_deleted(t.store, t.logged.rows.len, ids, mut t.live, mut t.logged.gone)?
                 deletes.push(move ids)
+            }
+            .Change { gone, rows } => {
+                mark_deleted(t.store, t.logged.rows.len, gone, mut t.live, mut t.logged.gone)?
+                check_room(t.logged.rows, rows)?
+                t.logged.push(rows)?
+                deletes.push(move gone)
             }
         }
     }
@@ -237,7 +248,7 @@ priv fn Table.take_in(mut t: Table, move change: artery.storage.Change) -> Optio
 }
 
 /// Takes the table's lock and catches up, so that what follows is based on what everyone wrote.
-priv fn Table.begin(mut t: Table) -> Option<Vec<Vec<artery.core.RowId>>> needs { std.sys.Fs } fails { artery.core.Error } {
+priv fn begin_write(mut t: Table) -> Option<Vec<Vec<artery.core.RowId>>> needs { std.sys.Fs } fails { artery.core.Error } {
     let change = t.store.begin()?
     let deletes = try t.take_in(move change)
     if deletes is .Err(_) { t.store.end() }
@@ -336,6 +347,9 @@ priv fn mark_deleted(
 /// The table's columns. A vector column's encoding and metric are those of its index.
 pub fn Table.schema(t: Table) -> view artery.core.Schema { t.schema }
 
+/// The time that writes are logged with from now on, in microseconds since 1970.
+pub fn Table.set_time(mut t: Table, now: u64) { t.store.set_time(now) }
+
 /// Changes when segments are published, by anyone, once the table has seen it.
 pub fn Table.generation(t: Table) -> u64 { t.store.generation() }
 
@@ -351,7 +365,7 @@ pub fn Table.count_rows(t: Table, filter: Option<str>) -> u64 fails { artery.cor
 }
 
 pub fn Table.add(mut t: Table, move rows: artery.core.Batch) needs { std.sys.Fs } fails { artery.core.Error } {
-    let _ = t.begin()?
+    let _ = begin_write(mut t)?
     let done = try {
         // Under the lock, since the table may have been replaced by one with other columns.
         let batch = conform(move rows, t.store.schema())?
@@ -411,7 +425,7 @@ priv fn check_texts(b: artery.core.Batch, most: u64) fails { artery.core.Error }
 
 /// Deletes the rows matching `filter` and returns how many there were.
 pub fn Table.delete(mut t: Table, filter: str) -> u64 needs { std.sys.Fs } fails { artery.core.Error } {
-    let _ = t.begin()?
+    let _ = begin_write(mut t)?
     let done = try {
         let ids = matching_rows(t, .Some(filter.clone()))?
         let n = ids.len()
@@ -422,12 +436,7 @@ pub fn Table.delete(mut t: Table, filter: str) -> u64 needs { std.sys.Fs } fails
             if !(n >= TIDY_MIN_ROWS && t.frees_space() && t.tidy()?) {
                 let _ = t.store.append(.Delete(move ids))?
                 t.stale = false
-                let gone = t.logged.gone.len()
-                if gone >= t.tidy_at && gone * 2 >= t.logged.rows.len.to_u64() {
-                    // The rows are deleted whether or not this works. If it does not, say for want of
-                    // space, it is tried again when there is twice as much to gain.
-                    t.tidy_at = if t.tidy()? { TIDY_MIN_ROWS } else { gone * 2 }
-                }
+                tidy_if_worn(mut t)
             }
         }
         n
@@ -440,6 +449,15 @@ pub fn Table.delete(mut t: Table, filter: str) -> u64 needs { std.sys.Fs } fails
 priv const TIDY_MIN_ROWS: u64 = 1024
 /// Rows to an operation when they are. An operation is limited to 4 GiB.
 priv const TIDY_BATCH: u64 = 16_384
+
+/// Calls [[Table.tidy]] when it is worth it. For the end of a write that deletes rows.
+priv fn tidy_if_worn(mut t: Table) needs { std.sys.Fs } {
+    let gone = t.logged.gone.len()
+    if gone < t.tidy_at || gone * 2 < t.logged.rows.len.to_u64() { return }
+    // The rows are deleted whether or not this works. If it does not, say for want of space, it is
+    // tried again when there is twice as much to gain.
+    t.tidy_at = if (try t.tidy()) is .Ok(true) { TIDY_MIN_ROWS } else { gone * 2 }
+}
 
 /// Positions of the segments that have no rows left.
 priv fn Table.dead_segments(t: Table) -> Vec<u64> {
@@ -567,7 +585,7 @@ priv const OPEN_BUILDS: u32 = 2
 priv fn rebuild(mut t: Table, why: Rebuild) needs { std.sys.Fs, std.tasks.Tasks } fails { artery.core.Error } {
     for tried in 0..=OPEN_BUILDS {
         let alone = SINGLE || tried == OPEN_BUILDS
-        if alone { let _ = t.begin()? } else { t.refresh()? }
+        if alone { let _ = begin_write(mut t)? } else { t.refresh()? }
         let done = try { rebuild_once(mut t, why)? }
         t.store.end()
         if done? { return }
@@ -694,7 +712,7 @@ priv fn stored_schema(t: Table, schema: artery.core.Schema) -> artery.core.Schem
 /// meanwhile stays in the log. False if another process published first, which may have taken the
 /// segments away. Leaves the table's lock taken.
 priv fn publish_rewrite(mut t: Table, move plan: Rewrite, schema: artery.core.Schema) -> bool needs { std.sys.Fs } fails { artery.core.Error } {
-    let .Some(later) = t.begin()? else { return false }
+    let .Some(later) = begin_write(mut t)? else { return false }
     let Rewrite { merge, copied, files, moving, through, logged } = move plan
     let moved: Vec<(u64, Vec<artery.core.RowId>)> = []
     if !SINGLE && later.any({ ids => !ids.is_empty() }) {

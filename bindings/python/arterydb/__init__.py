@@ -4,11 +4,22 @@ import os as _os
 
 from .db import DBConnection, connect
 from .query import QueryBuilder
-from .table import DeleteResult, Table
+from .merge import MergeInsertBuilder, MergeResult
+from .table import DeleteResult, Table, UpdateResult
 
 __version__ = "0.0.1"
 
-__all__ = ["DBConnection", "DeleteResult", "QueryBuilder", "Table", "connect", "connect_async"]
+__all__ = [
+    "DBConnection",
+    "DeleteResult",
+    "MergeInsertBuilder",
+    "MergeResult",
+    "QueryBuilder",
+    "Table",
+    "UpdateResult",
+    "connect",
+    "connect_async",
+]
 
 
 async def connect_async(uri: "str | _os.PathLike") -> "aio.AsyncConnection":  # noqa: F821

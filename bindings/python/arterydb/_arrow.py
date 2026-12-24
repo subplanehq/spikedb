@@ -93,11 +93,13 @@ def stored_schema(schema: pa.Schema) -> pa.Schema:
 
 
 def to_table(
-    data: Any, schema: pa.Schema | None = None, on_bad_vectors: str = "error", fill_value: float = 0.0
+    data: Any, schema: pa.Schema | None = None, on_bad_vectors: str = "error", fill_value: float = 0.0,
+    partial: bool = False,
 ) -> pa.Table:
     """Rows in any form LanceDB accepts, as one Arrow table in stored types.
 
-    With `schema`, the result has exactly its columns; missing nullable ones become null.
+    With `schema`, the result has exactly its columns; missing nullable ones become null, or stay
+    missing if `partial`.
     `on_bad_vectors` says what to do with a vector that is missing, has the wrong length, or holds a
     number that is not finite: `error`, `drop` the row, `fill` the gaps with `fill_value`, or store `null`.
     """
@@ -114,6 +116,8 @@ def to_table(
     for name in table.column_names:
         if target.get_field_index(name) < 0:
             raise InvalidInputError(f"field '{name}' does not exist in table schema")
+    if partial:
+        target = pa.schema([field for field in target if field.name in table.column_names])
     columns = []
     for field in target:
         if table.schema.get_field_index(field.name) < 0:
@@ -277,6 +281,32 @@ def _check_vectors(column: pa.ChunkedArray, field: pa.Field) -> None:
             )
     if pc.list_flatten(column).null_count:
         raise InvalidInputError(f"Vector column '{field.name}' has null values")
+
+
+def assignment(values: Mapping[str, Any], schema: pa.Schema) -> pa.Table:
+    """One row holding `values`, each converted to the type of its column as SQL would."""
+    fields, columns = [], []
+    for name, value in values.items():
+        if schema.get_field_index(name) < 0:
+            raise InvalidInputError(f"field '{name}' does not exist in table schema")
+        field = schema.field(name)
+        fields.append(field)
+        columns.append(_convert(pa.chunked_array([_one(value, field)]), field))
+    return pa.table(columns, schema=pa.schema(fields))
+
+
+def _one(value: Any, field: pa.Field) -> pa.Array:
+    if hasattr(value, "tolist"):  # NumPy
+        value = value.tolist()
+    if value is None or is_vector(field.type):
+        value = None if value is None else list(value)
+        return pa.array([value], pa.list_(pa.float32()) if value is not None else field.type)
+    try:
+        if isinstance(value, float) and pa.types.is_integer(field.type):
+            value = int(value)
+        return pa.array([value]).cast(field.type, safe=False)
+    except (pa.ArrowInvalid, pa.ArrowNotImplementedError, pa.ArrowTypeError, OverflowError, ValueError) as error:
+        raise InvalidInputError(f"{value!r} does not fit column '{field.name}' of type {field.type}: {error}") from error
 
 
 def several_vectors(value: Any) -> bool:

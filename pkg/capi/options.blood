@@ -242,6 +242,40 @@ priv fn read_query(json: [u8], move vector: Option<Vec<f32>>) -> artery.core.Que
     q
 }
 
+/// `{"where": ".."}`. Without one, or with an empty one, every row is updated.
+priv fn read_update_options(json: [u8]) -> Option<str> fails { artery.core.Error } {
+    let out: Option<str> = .None
+    if json.len() == 0 { return out }
+    let j = Json.new(json, "update options")
+    let first = true
+    while j.key(mut first)? is .Some(key) {
+        if key == "where" { j.text_to(mut out)? } else { fail unknown(j, key) }
+    }
+    j.end()?
+    unless_empty(move out)
+}
+
+priv fn unless_empty(move text: Option<str>) -> Option<str> { if text is .Some(t) && t.is_empty() { .None } else { text } }
+
+priv fn read_merge_options(json: [u8]) -> artery.engine.Merge fails { artery.core.Error } {
+    let m = artery.engine.Merge {}
+    let j = Json.new(json, "merge options")
+    let first = true
+    while j.key(mut first)? is .Some(key) {
+        if key == "on" { m.on = j.texts()?
+        } else if key == "update" { m.update = j.flag()?
+        } else if key == "insert" { m.insert = j.flag()?
+        } else if key == "delete" { m.delete = j.flag()?
+        } else if key == "update_where" {
+            if !j.text()?.is_empty() { fail .Unsupported { what: "a condition on the rows that a merge updates" } }
+        } else if key == "delete_where" { j.text_to(mut m.delete_where)?
+        } else { fail unknown(j, key) }
+    }
+    j.end()?
+    m.delete_where = unless_empty(std.mem.replace(mut m.delete_where, .None))
+    m
+}
+
 /// Reads a string into a field.
 priv fn Json.text_to(mut j: Json, mut out: Option<str>) fails { artery.core.Error } { out = .Some(j.text()?) }
 
