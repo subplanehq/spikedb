@@ -186,3 +186,56 @@ test "document sets read back a word at a time" {
         assert all.word(0x3ff_ffff) == 0 && bits.word(0x3ff_ffff) == 0 && thirds.word(0x3ff_ffff) == 0
     }
 }
+
+/// A batch that keeps the default block reads.
+struct Plain { batch: artery.core.Batch }
+
+impl artery.core.Columns for Plain {
+    fn len(s: Self) -> u32 { s.batch.rows }
+    fn is_null(s: Self, field: u32, doc: u32) -> bool { s.batch.is_null(field, doc) }
+    fn bool_at(s: Self, field: u32, doc: u32) -> bool { s.batch.bool_at(field, doc) }
+    fn int_at(s: Self, field: u32, doc: u32) -> i64 { s.batch.int_at(field, doc) }
+    fn float_at(s: Self, field: u32, doc: u32) -> f64 { s.batch.float_at(field, doc) }
+    fn bytes_at(s: Self, field: u32, doc: u32) -> [u8] { s.batch.bytes_at(field, doc) }
+}
+
+test "columns read back a block at a time" {
+    for rows in [0u32, 1, 63, 64, 65, 200] {
+        let n = rows.to_u64()
+        let known = artery.core.DocBits.all(rows)
+        for doc in 0..rows { if doc % 3 == 1 { known.remove(doc) } }
+        let batch = artery.core.Batch {
+            schema: artery.core.Schema {
+                fields: [artery.core.Field { name: "i", kind: .I64 }, artery.core.Field { name: "f", kind: .F64, nullable: true }, artery.core.Field { name: "b", kind: .Bool }]
+            }
+            rows
+            columns: [
+                artery.core.Column { data: .I64([i.to_i64() * 7 for i in 0..n]) }
+                artery.core.Column { data: .F64([i.to_f64() / 2.0 for i in 0..n]), valid: .Some(move known) }
+                artery.core.Column { data: .Bool([i % 5 == 2 for i in 0..n]) }
+            ]
+        }
+        let plain = Plain { batch: batch.clone() }
+        for i in 0..5u32 {
+            assert batch.null_word(0, i) == 0 && plain.null_word(0, i) == 0
+            assert batch.null_word(1, i) == plain.null_word(1, i)
+            assert batch.true_word(2, i) == plain.true_word(2, i)
+            for bit in 0..64u32 {
+                let doc = i * 64 + bit
+                assert (batch.true_word(2, i) >> bit) & 1 == if doc < rows && doc % 5 == 2 { 1 } else { 0 }
+                assert (batch.null_word(1, i) >> bit) & 1 == if doc < rows && batch.is_null(1, doc) { 1 } else { 0 }
+            }
+        }
+        for from in [0u32, 5, 64] {
+            if from > rows { continue }
+            let (a, b) = (Vec.filled(n - from.to_u64(), 0i64), Vec.filled(n - from.to_u64(), 0i64))
+            batch.read_ints(0, from, mut a)
+            plain.read_ints(0, from, mut b)
+            assert a == [batch.int_at(0, doc) for doc in from..rows] && a == b
+            let (c, d) = (Vec.filled(n - from.to_u64(), 0.0f64), Vec.filled(n - from.to_u64(), 0.0f64))
+            batch.read_floats(1, from, mut c)
+            plain.read_floats(1, from, mut d)
+            assert c == [batch.float_at(1, doc) for doc in from..rows] && c == d
+        }
+    }
+}
