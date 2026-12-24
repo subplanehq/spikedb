@@ -217,9 +217,8 @@ priv fn both(a: Option<artery.core.DocBits>, move b: Option<artery.core.DocBits>
     .Some(move out)
 }
 
-/// The best `k` of `docs`: through the graph when there is one and enough of its documents are
-/// allowed, by scanning otherwise. A graph search walks through documents it may not return, so
-/// what it costs grows as the allowed share shrinks, about `ef * neighbors / share`.
+/// The best `k` of `docs`, through the graph when there is one. The graph scans by itself when that
+/// is cheaper.
 priv fn nearest<S: artery.core.Scorer, D: artery.core.DocSet>(
     scorer: S,
     graph: Option<artery.graph.Graph>,
@@ -228,14 +227,7 @@ priv fn nearest<S: artery.core.Scorer, D: artery.core.DocSet>(
     ef: u32,
     mut scratch: artery.graph.Scratch,
 ) -> Vec<artery.core.Near> fails { artery.core.Error } {
-    let n = docs.count().to_u64()
-    if n == 0 || k == 0 { return [] }
-    let ef = std.num.max(ef, k)
-    if graph is .Some(g) {
-        if n * n > ef.to_u64() * 32 * scorer.len().to_u64() {
-            return artery.graph.search(g, scorer, docs, k, ef, mut scratch)?
-        }
-    }
+    if graph is .Some(g) { return artery.graph.search(g, scorer, docs, k, ef, mut scratch)? }
     artery.core.flat_search(scorer, docs, k.to_u64())
 }
 
