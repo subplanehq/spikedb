@@ -1,0 +1,196 @@
+/// The term dictionary. Terms are sorted by their bytes and split into blocks of 64, so a lookup
+/// binary searches the first term of each block, then reads one block.
+///
+/// | Bytes | Field |
+/// |---|---|
+/// | 0..4 | number of terms |
+/// | 4..8 | number of blocks |
+/// | 8..12 | bytes of first terms |
+/// | 12..16 | zero |
+///
+/// Then for each block, and once more for the end: data offset `u64`, first term offset `u32`,
+/// unpacked length `u32`. Then the first terms, then the block data. Offsets count from the start
+/// of their area. A block is LZ4 when that is shorter than its unpacked length.
+///
+/// An unpacked block is the postings offset of its first term as a `u64`, then for each term: bytes
+/// shared with the term before `u8`, bytes that follow `u8`, those bytes, then two varints, the
+/// number of documents and the length of its postings.
+namespace artery.text
+
+priv const TERMS_HEADER: u64 = 16
+priv const TERMS_ENTRY: u64 = 16
+priv const TERMS_PER_BLOCK: u64 = 64
+/// No block can unpack to more: 64 terms of at most 255 bytes, plus their numbers.
+priv const MAX_TERM_BLOCK: u64 = 8 + TERMS_PER_BLOCK * (2 + MAX_TERM + 5 + 10)
+
+/// Where a term's postings are, and how many documents have it.
+@derive(Copy)
+priv struct Found { docs: u32, at: u64, len: u64 }
+
+struct TermsWriter {
+    count: u32 = 0
+    table: std.bytes.Bytes
+    firsts: std.bytes.Bytes
+    data: std.bytes.Bytes
+    block: std.bytes.Bytes
+    last: Vec<u8>
+    scratch: lz4.CompressScratch
+    small: Vec<u8>
+}
+
+fn TermsWriter.new() -> TermsWriter {
+    TermsWriter {
+        table: std.bytes.Bytes.new()
+        firsts: std.bytes.Bytes.new()
+        data: std.bytes.Bytes.new()
+        block: std.bytes.Bytes.new()
+        last: []
+        scratch: lz4.CompressScratch.new()
+        small: []
+    }
+}
+
+/// Adds the next term in byte order.
+fn TermsWriter.add(mut w: TermsWriter, term: [u8], found: Found) fails { artery.core.Error } {
+    if w.count.to_u64() % TERMS_PER_BLOCK == 0 {
+        w.flush()?
+        w.table.push_u64_le(w.data.len())
+        w.table.push_u32_le(w.firsts.len().to_u32())
+        w.firsts.push_bytes(term)
+        w.block.push_u64_le(found.at)
+        w.last.clear()
+    }
+    let shared = std.bytes.common_prefix_len(w.last, term)
+    w.block.push_byte(shared.to_u8())
+    w.block.push_byte((term.len() - shared).to_u8())
+    w.block.push_bytes(term[shared..term.len()])
+    push_varint(mut w.block, found.docs.to_u64())
+    push_varint(mut w.block, found.len)
+    w.last = term.to_vec()
+    w.count += 1
+}
+
+/// Ends the open block, if any.
+fn TermsWriter.flush(mut w: TermsWriter) fails { artery.core.Error } {
+    if w.block.is_empty() { return }
+    w.table.push_u32_le(w.block.len().to_u32())
+    w.small.clear()
+    let _ = try { lz4.compress_block_into(w.block, mut w.scratch, mut w.small)? } catch { _ => fail .Invalid { what: "term block does not compress" } }
+    if w.small.len() < w.block.len() { w.data.push_bytes(w.small) } else { w.data.push_bytes(w.block) }
+    w.block.clear()
+}
+
+fn TermsWriter.finish(move w: TermsWriter) -> std.bytes.Bytes fails { artery.core.Error } {
+    w.flush()?
+    let blocks = w.table.len() / TERMS_ENTRY
+    w.table.push_u64_le(w.data.len())
+    w.table.push_u32_le(w.firsts.len().to_u32())
+    w.table.push_u32_le(0)
+    if w.firsts.len() > 0xffff_ffff { fail .Invalid { what: "too many distinct words for one segment" } }
+    let out = std.bytes.Bytes.with_capacity(TERMS_HEADER + w.table.len() + w.firsts.len() + w.data.len())
+    out.push_u32_le(w.count)
+    out.push_u32_le(blocks.to_u32())
+    out.push_u32_le(w.firsts.len().to_u32())
+    out.push_u32_le(0)
+    out.push_bytes(w.table)
+    out.push_bytes(w.firsts)
+    out.push_bytes(w.data)
+    out
+}
+
+/// Checks that the header, table and first terms fit in `terms`.
+priv fn check_terms(terms: [u8]) fails { artery.core.Error } {
+    if terms.len() < TERMS_HEADER + TERMS_ENTRY { fail .Corrupt { what: "text terms shorter than their header", at: 0 } }
+    let count = std.bytes.load_u32_le(terms, 0).to_u64()
+    let blocks = std.bytes.load_u32_le(terms, 4).to_u64()
+    if blocks != (count + TERMS_PER_BLOCK - 1) / TERMS_PER_BLOCK { fail .Corrupt { what: "$blocks blocks for $count terms", at: 4 } }
+    let firsts = std.bytes.load_u32_le(terms, 8).to_u64()
+    if TERMS_HEADER + (blocks + 1) * TERMS_ENTRY + firsts > terms.len() {
+        fail .Corrupt { what: "text term table past the end", at: 4 }
+    }
+}
+
+/// Looks `term` up. `.None` when no document has it.
+fn Index.find(index: Index, term: str) -> Option<Found> fails { artery.core.Error } {
+    let terms = index.terms
+    let want: [u8] = term
+    let blocks = std.bytes.load_u32_le(terms, 4).to_u64()
+    let firsts_at = TERMS_HEADER + (blocks + 1) * TERMS_ENTRY
+    let firsts = terms[firsts_at..firsts_at + std.bytes.load_u32_le(terms, 8).to_u64()]
+    // The last block whose first term is not after `term`.
+    let lo: u64 = 0
+    let hi = blocks
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let at = TERMS_HEADER + mid * TERMS_ENTRY
+        let from = std.bytes.load_u32_le(terms, at + 8).to_u64()
+        let to = std.bytes.load_u32_le(terms, at + 8 + TERMS_ENTRY).to_u64()
+        if from > to || to > firsts.len() { fail .Corrupt { what: "first term out of place", at } }
+        if std.bytes.cmp(firsts[from..to], want) is .Greater { hi = mid } else { lo = mid + 1 }
+    }
+    if lo == 0 { return .None }
+    let at = TERMS_HEADER + (lo - 1) * TERMS_ENTRY
+    let data = terms[firsts_at + firsts.len()..terms.len()]
+    let from = std.bytes.load_u64_le(terms, at)
+    let to = std.bytes.load_u64_le(terms, at + TERMS_ENTRY)
+    let len = std.bytes.load_u32_le(terms, at + 12).to_u64()
+    if from > to || to > data.len() || len > MAX_TERM_BLOCK { fail .Corrupt { what: "term block out of place", at } }
+    let stored = data[from..to]
+    if stored.len() == len { return scan_terms(stored, want, at)? }
+    let raw = try { lz4.decompress_block(stored, len)? } catch { _ => fail .Corrupt { what: "term block does not unpack", at } }
+    if raw.len() != len { fail .Corrupt { what: "term block does not unpack", at } }
+    scan_terms(raw, want, at)?
+}
+
+/// Finds `want` in an unpacked block. `at` is the block's table entry, for errors.
+priv fn scan_terms(block: [u8], want: [u8], at: u64) -> Option<Found> fails { artery.core.Error } {
+    if block.len() < 8 { fail .Corrupt { what: "term block cut short", at } }
+    let postings = std.bytes.load_u64_le(block, 0)
+    let pos: u64 = 8
+    // How much of `want` the term before matched. Terms ascend, so one that shares less than that
+    // with its predecessor is already past `want`.
+    let same: u64 = 0
+    while pos < block.len() {
+        if block.len() - pos < 2 { fail .Corrupt { what: "term block cut short", at } }
+        let shared = block[pos].to_u64()
+        let more = block[pos + 1].to_u64()
+        pos += 2
+        if block.len() - pos < more { fail .Corrupt { what: "term block cut short", at } }
+        let rest = block[pos..pos + more]
+        pos += more
+        let docs = read_varint(block, mut pos, at)?
+        let len = read_varint(block, mut pos, at)?
+        if shared < same { return .None }
+        if shared == same {
+            let matched = std.bytes.common_prefix_len(rest, want[same..want.len()])
+            same += matched
+            if same == want.len() && matched == more {
+                if docs == 0 || docs > 0xffff_ffff { fail .Corrupt { what: "term in $docs documents", at } }
+                return .Some(Found { docs: docs.to_u32(), at: postings, len })
+            }
+        }
+        postings = postings.saturating_add(len)
+    }
+    .None
+}
+
+priv fn push_varint(mut out: std.bytes.Bytes, x: u64) {
+    let left = x
+    while left >= 0x80 {
+        out.push_byte((left & 0x7f).to_u8() | 0x80)
+        left = left >> 7
+    }
+    out.push_byte(left.to_u8())
+}
+
+priv fn read_varint(block: [u8], mut pos: u64, at: u64) -> u64 fails { artery.core.Error } {
+    let x: u64 = 0
+    for i in 0..9u32 {
+        if pos >= block.len() { fail .Corrupt { what: "term block cut short", at } }
+        let b = block[pos]
+        pos += 1
+        x |= (b & 0x7f).to_u64() << (7 * i)
+        if b < 0x80 { return x }
+    }
+    fail .Corrupt { what: "number too long in a term block", at }
+}
