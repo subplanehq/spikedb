@@ -62,7 +62,13 @@ test "rows added and deleted while a segment is built are neither lost nor doubl
             let groups: Vec<Vec<u64>> = [[i for i in 0..a.live.len() if rng.pick(2) == 0]]
             if round % 4 == 1 { groups = group_all(segment_sizes(a), logged_text(a.logged), 900) }
             let schema = a.schema.clone()
-            let plan = plan_rewrite(a, move groups, schema, a.filter_fields)?
+            // Half the time with other rules for the text, which copies the rest of the segments.
+            let split_again: Option<u32> = .None
+            if rng.pick(2) == 0 {
+                schema.fields[2].text.stem = !schema.fields[2].text.stem
+                split_again = .Some(2)
+            }
+            let plan = plan_rewrite(a, move groups, schema, a.filter_fields, split_again)?
             b.refresh()?
             let before = b.generation()
             for _ in 0..rng.pick(4) {
@@ -81,10 +87,13 @@ test "rows added and deleted while a segment is built are neither lost nor doubl
                 }
             }
             if !mine { b.optimize()? }
-            let published = try { publish_rewrite(mut a, move plan)? }
+            let published = try { publish_rewrite(mut a, move plan, schema)? }
             a.store.end()
             assert published? == (b.generation() == before)
             assert all_ids(mut a)? == want && all_ids(mut b)? == want
+            // "samples" is "sample" only by some of the rules, and they are those the index was made with.
+            assert found(mut a, "samples")? == if a.schema.fields[2].text.stem { want.clone() } else { [] }
+            assert found(mut b, "sample")? == want
             let c = db.open_table("docs")?
             defer c.close()?
             assert all_ids(mut c)? == want && c.count_rows(.None)? == want.len()

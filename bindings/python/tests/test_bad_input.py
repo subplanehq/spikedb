@@ -138,9 +138,9 @@ def test_empty_tables_answer(db):
 
 
 def test_long_queries_take_time_in_proportion(table):
-    words = " ".join(f"w{i}" for i in range(200_000))
+    words = " ".join(f"w{i}" for i in range(100_000)) + " same" * 100_000
     start = time.monotonic()
-    assert table.search(words + " a").select(["id"]).to_list()[0]["id"] == 1
+    assert table.search(words + " b").select(["id"]).to_list()[0]["id"] == 2
     # Comparing every word to every other took over a minute.
     assert time.monotonic() - start < 20
     assert table.count_rows("id IN (" + ",".join(map(str, range(50_000))) + ")") == 3

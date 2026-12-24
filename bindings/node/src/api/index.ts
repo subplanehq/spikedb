@@ -1,7 +1,7 @@
 export { Connection, type CreateTableOptions, type TableNamesOptions } from "./connection.js";
 export { type Data, List, type SchemaLike, Vector } from "./data.js";
 export { ArteryError, type ErrorKind } from "./errors.js";
-export { type Encoding, Index, type IndexOptions, type VectorIndexOptions } from "./indices.js";
+export { type Encoding, type FtsOptions, Index, type IndexOptions, type VectorIndexOptions } from "./indices.js";
 export { type DistanceType, type IntoVector, Query, type Reranker, VectorQuery } from "./query.js";
 export { Table } from "./table.js";
 export * as rerankers from "./rerankers.js";

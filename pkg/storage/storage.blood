@@ -695,11 +695,14 @@ pub fn Table.publish(
     deleted: [(u32, artery.core.DocBits)],
     through: u64,
 ) needs { std.sys.Fs } fails { artery.core.Error } {
-    t.publish_moved(add, drop, deleted, through, [])?
+    t.publish_moved(add, drop, deleted, through, [], t.schema.clone())?
 }
 
 /// [[Table.publish]] when rows that move to a new segment were deleted by operations after `through`.
 /// Those stay in the log, so `moved` gives, by sequence, the ids they are to delete instead.
+///
+/// `schema` becomes the table's, and is what the segments in `add` have to have. It may differ from the
+/// one before only in text rules. The caller sees to it that the text indexes of all segments follow them.
 pub fn Table.publish_moved(
     mut t: Table,
     add: [std.bytes.Bytes],
@@ -707,8 +710,10 @@ pub fn Table.publish_moved(
     deleted: [(u32, artery.core.DocBits)],
     through: u64,
     moved: [(u64, Vec<artery.core.RowId>)],
+    schema: artery.core.Schema,
 ) needs { std.sys.Fs } fails { artery.core.Error } {
-    let m = t.plan(add, drop, deleted, through)?
+    if !differs_in_text(t.schema, schema) { fail .Invalid { what: "a publish cannot change the table's columns" } }
+    let m = t.plan(add, drop, deleted, through, schema)?
     t.commit(m, add, [], moved)?
 }
 
@@ -718,7 +723,7 @@ pub fn Table.publish_moved(
 pub fn Table.replace_log(mut t: Table, ops: [Op], deleted: [(u32, artery.core.DocBits)]) needs { std.sys.Fs } fails { artery.core.Error } {
     for op in ops { check_op(t.schema, op)? }
     if t.last_seq() == t.published { fail .Invalid { what: "there is no log to replace" } }
-    let m = t.plan([], [], deleted, t.last_seq())?
+    let m = t.plan([], [], deleted, t.last_seq(), t.schema)?
     t.commit(m, [], ops, [])?
 }
 
@@ -784,9 +789,21 @@ priv fn Table.commit(
     }
 }
 
+/// Whether the columns are the same but for their text rules.
+priv fn differs_in_text(a: artery.core.Schema, b: artery.core.Schema) -> bool {
+    if a.fields.len() != b.fields.len() { return false }
+    for i in 0..a.fields.len() {
+        let x = a.fields[i]
+        let y = b.fields[i]
+        if x.name != y.name || x.kind != y.kind || x.nullable != y.nullable || x.meaning != y.meaning || x.notes != y.notes { return false }
+    }
+    true
+}
+
 /// Checks a publish and works out the manifest it leads to.
 priv fn Table.plan(
     t: Table, add: [std.bytes.Bytes], drop: [u32], deleted: [(u32, artery.core.DocBits)], through: u64,
+    schema: artery.core.Schema,
 ) -> Manifest fails { artery.core.Error } {
     t.check_writable()?
     if through < t.published || through >= t.next_seq {
@@ -812,8 +829,8 @@ priv fn Table.plan(
     let next = t.next_segment
     for file in add {
         let head = try { artery.format.Segment.open(file)? } catch { _ => fail .Invalid { what: "not a segment" } }
-        let schema = try { decode_schema(head.bytes(file, .Schema, 0)?)? } catch { _ => fail .Invalid { what: "the segment's schema does not read back" } }
-        if schema != t.schema { fail .Invalid { what: "the segment does not have the table's schema" } }
+        let own = try { decode_schema(head.bytes(file, .Schema, 0)?)? } catch { _ => fail .Invalid { what: "the segment's schema does not read back" } }
+        if own != schema { fail .Invalid { what: "the segment does not have the table's schema" } }
         segments.push(Entry { id: next, docs: head.docs, file_len: head.file_len, head: segment_checksum(file), deleted: .None })
         next += 1
     }
@@ -829,7 +846,7 @@ priv fn Table.plan(
         log: if through == t.published { t.log_number } else { t.log_number + 1 }
         published: through
         next_segment: next
-        schema: t.schema.clone()
+        schema: schema.clone()
         segments
     }
 }
@@ -932,6 +949,7 @@ priv fn Table.adopt(mut t: Table, m: Manifest, move staged: Staged) needs { std.
     t.tail = .None
     t.published = m.published
     t.next_segment = m.next_segment
+    t.schema = m.schema.clone()
 }
 
 priv fn Table.keep_segment(mut t: Table, m: Manifest, move s: Mapped) needs { std.sys.Fs } {

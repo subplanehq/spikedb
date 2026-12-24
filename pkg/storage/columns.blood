@@ -41,6 +41,22 @@ pub fn encode_columns(rows: artery.core.Batch) -> Vec<artery.format.Part> fails 
     parts
 }
 
+/// The file of segment `m` with `schema`, which may differ from its own only in text rules, and with
+/// `parts` in place of the sections of the same kind and field. Every document keeps its number. Fails
+/// `Corrupt` if anything it copies is damaged.
+pub fn Mapped.with_parts(m: Mapped, schema: artery.core.Schema, move parts: Vec<artery.format.Part>) -> std.bytes.Bytes fails { artery.core.Error } {
+    parts.push(artery.format.Part { kind: .Schema, field: 0, bytes: encode_schema(schema) })
+    let file = m.bytes()
+    for s in m.head.sections {
+        if parts.any({ p => p.kind == s.kind && p.field == s.field }) { continue }
+        s.verify(file)?
+        let bytes = std.bytes.Bytes.with_capacity(s.len)
+        bytes.push_bytes(file[s.offset..s.offset + s.len])
+        parts.push(artery.format.Part { kind: s.kind, field: s.field, bytes })
+    }
+    artery.format.encode_segment(m.head.docs, parts)
+}
+
 /// Whether this is a vector column without its values.
 priv fn is_left_out(c: artery.core.Column, field: artery.core.Field) -> bool {
     c.data is .Vector { values, .. } && field.kind is .Vector { .. } && values.is_empty()
