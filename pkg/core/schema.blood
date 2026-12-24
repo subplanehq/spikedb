@@ -1,0 +1,146 @@
+namespace artery.core
+
+@derive(Copy, Eq, Show)
+pub enum ColumnType {
+    Bool
+    I64
+    F64
+    /// UTF-8 text.
+    Str
+    /// Rows arrive as `f32` and are stored as `encoding`.
+    Vector { dim: u32, encoding: Encoding }
+}
+
+@derive(Eq, Show)
+pub struct Field { pub name: str, pub kind: ColumnType, pub nullable: bool = false }
+
+/// A field's position here is its id everywhere else: section tables, predicates and readers.
+@derive(Eq, Show)
+pub struct Schema { pub fields: Vec<Field> }
+
+pub fn Schema.index_of(s: Schema, name: str) -> Option<u32> {
+    for i in 0..s.fields.len() {
+        if s.fields[i].name == name { return .Some(i.to_u32()) }
+    }
+    .None
+}
+
+/// One column of rows in memory, laid out as Arrow lays it out so bindings can hand buffers over.
+pub enum ColumnData {
+    Bool(Vec<bool>)
+    I64(Vec<i64>)
+    F64(Vec<f64>)
+    /// Row `i` is `bytes[ends[i - 1]..ends[i]]`, starting from 0.
+    Str { ends: Vec<u32>, bytes: Vec<u8> }
+    /// Row `i` is `values[i * dim..(i + 1) * dim]`.
+    Vector { dim: u32, values: Vec<f32> }
+}
+
+/// `valid` has a bit per row, set where the value is present. `.None` means no nulls.
+pub struct Column { pub data: ColumnData, pub valid: Option<DocBits> = .None }
+
+/// Rows on their way in (ingest) or out (results).
+pub struct Batch { pub schema: Schema, pub rows: u32, pub columns: Vec<Column> }
+
+/// Checks every invariant the readers below rely on. The engine calls this once on ingest; code
+/// past that point may assume it holds.
+pub fn Batch.validate(b: Batch) fails { Error } {
+    if b.columns.len() != b.schema.fields.len() {
+        fail .Invalid { what: "${b.columns.len()} columns for ${b.schema.fields.len()} fields" }
+    }
+    for i in 0..b.columns.len() {
+        let field = b.schema.fields[i]
+        if field.name.is_empty() { fail .Invalid { what: "field $i has no name" } }
+        if b.schema.index_of(field.name) != .Some(i.to_u32()) {
+            fail .Invalid { what: "duplicate field '${field.name}'" }
+        }
+        validate_column(b.columns[i], field, b.rows)?
+    }
+}
+
+priv fn validate_column(c: Column, field: Field, rows: u32) fails { Error } {
+    let n = rows.to_u64()
+    let len = match c.data {
+        .Bool(v) if field.kind is .Bool => v.len()
+        .I64(v) if field.kind is .I64 => v.len()
+        .F64(v) if field.kind is .F64 => v.len()
+        .Str { ends, bytes } if field.kind is .Str => {
+            let last: u32 = 0
+            for end in ends {
+                if end < last { fail .Invalid { what: "'${field.name}' has offsets that go backwards" } }
+                last = end
+            }
+            if last.to_u64() != bytes.len() { fail .Invalid { what: "'${field.name}' has offsets past its text" } }
+            if !std.bytes.is_valid_utf8(bytes) { fail .Invalid { what: "'${field.name}' is not UTF-8" } }
+            ends.len()
+        }
+        .Vector { dim, values } => {
+            let .Vector { dim: want, .. } = field.kind else { fail .Invalid { what: "'${field.name}' is not a vector column" } }
+            if want == 0 || want > MAX_DIM { fail .Invalid { what: "'${field.name}' has $want dimensions" } }
+            if dim != want { fail .Dimension { want, got: dim } }
+            if values.len() % dim.to_u64() != 0 { fail .Invalid { what: "'${field.name}' ends mid-row" } }
+            values.len() / dim.to_u64()
+        }
+        _ => fail .Invalid { what: "'${field.name}' does not hold ${field.kind}" }
+    }
+    if len != n { fail .Invalid { what: "'${field.name}' has $len rows, expected $n" } }
+    if c.valid is .Some(valid) {
+        if valid.len() != rows { fail .Invalid { what: "'${field.name}' has a validity bitmap of the wrong length" } }
+        if !field.nullable && valid.count() != rows { fail .Invalid { what: "'${field.name}' is not nullable" } }
+    }
+}
+
+/// Typed access to stored columns by field id and document. Filters are written against this, so
+/// one evaluator serves rows still in memory ([[Batch]]) and rows in a mapped segment.
+///
+/// Every accessor traps if `doc` is out of range or the field has another type: callers bind and
+/// type-check the expression against the schema first. A null's value is unspecified.
+pub trait Columns {
+    fn len(s: Self) -> u32;
+    fn is_null(s: Self, field: u32, doc: u32) -> bool;
+    fn bool_at(s: Self, field: u32, doc: u32) -> bool;
+    fn int_at(s: Self, field: u32, doc: u32) -> i64;
+    fn float_at(s: Self, field: u32, doc: u32) -> f64;
+    fn bytes_at(s: Self, field: u32, doc: u32) -> [u8] from { s };
+}
+
+impl Columns for Batch {
+    fn len(s: Self) -> u32 { s.rows }
+    fn is_null(s: Self, field: u32, doc: u32) -> bool {
+        match s.columns[field.to_u64()].valid {
+            .Some(valid) => !valid.contains(doc)
+            .None => false
+        }
+    }
+    fn bool_at(s: Self, field: u32, doc: u32) -> bool {
+        let .Bool(v) = s.columns[field.to_u64()].data else {
+            assert false
+            return false
+        }
+        v[doc.to_u64()]
+    }
+    fn int_at(s: Self, field: u32, doc: u32) -> i64 {
+        let .I64(v) = s.columns[field.to_u64()].data else {
+            assert false
+            return 0
+        }
+        v[doc.to_u64()]
+    }
+    fn float_at(s: Self, field: u32, doc: u32) -> f64 {
+        let .F64(v) = s.columns[field.to_u64()].data else {
+            assert false
+            return 0.0
+        }
+        v[doc.to_u64()]
+    }
+    fn bytes_at(s: Self, field: u32, doc: u32) -> [u8] {
+        let .Str { ends, bytes } = s.columns[field.to_u64()].data else {
+            assert false
+            let none: [u8] = []
+            return none
+        }
+        let i = doc.to_u64()
+        let start = if i == 0 { 0 } else { ends[i - 1].to_u64() }
+        bytes.view_of()[start..ends[i].to_u64()]
+    }
+}

@@ -1,0 +1,68 @@
+namespace artery.core
+
+/// How two vectors compare. Every metric is a distance, so smaller is closer, and each matches the
+/// `_distance` LanceDB reports.
+@derive(Copy, Eq, Show)
+pub enum Metric {
+    /// Squared Euclidean distance (no square root).
+    L2
+    /// `1 - cos(a, b)`. A zero vector is at distance 1 from everything.
+    Cosine
+    /// `1 - dot(a, b)`.
+    Dot
+}
+
+/// How one vector element is stored.
+@derive(Copy, Eq, Show)
+pub enum Encoding {
+    F32
+    F16
+    /// Signed 8-bit with one scale per row; see `docs/format.md`.
+    I8
+    /// One sign bit per element, least significant bit first.
+    Bit
+}
+
+/// Bytes one row of `dim` elements takes, without padding or per-row side data.
+pub fn Encoding.row_bytes(e: Encoding, dim: u32) -> u64 {
+    let n = dim.to_u64()
+    match e {
+        .F32 => n * 4
+        .F16 => n * 2
+        .I8 => n
+        .Bit => (n + 7) / 8
+    }
+}
+
+/// The on-disk tag. Never renumber.
+pub fn Encoding.tag(e: Encoding) -> u32 {
+    match e { .F32 => 0, .F16 => 1, .I8 => 2, .Bit => 3 }
+}
+
+pub fn Encoding.from_tag(tag: u32) -> Option<Encoding> {
+    match tag { 0 => .Some(.F32), 1 => .Some(.F16), 2 => .Some(.I8), 3 => .Some(.Bit), _ => .None }
+}
+
+/// The on-disk tag. Never renumber.
+pub fn Metric.tag(m: Metric) -> u32 {
+    match m { .L2 => 0, .Cosine => 1, .Dot => 2 }
+}
+
+pub fn Metric.from_tag(tag: u32) -> Option<Metric> {
+    match tag { 0 => .Some(.L2), 1 => .Some(.Cosine), 2 => .Some(.Dot), _ => .None }
+}
+
+/// The widest vector a column may hold.
+pub const MAX_DIM: u32 = 65_535
+
+/// Where a row lives: a segment and a document number within it. Indexes work in `u32` documents;
+/// only the engine and fusion, which see many segments, use `RowId`.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct RowId { pub segment: u32, pub doc: u32 }
+
+/// The `_rowid` bindings see.
+pub fn RowId.to_u64(r: RowId) -> u64 { (r.segment.to_u64() << 32) | r.doc.to_u64() }
+
+pub fn RowId.from_u64(raw: u64) -> RowId {
+    RowId { segment: (raw >> 32).to_u32(), doc: raw.to_u32() }
+}

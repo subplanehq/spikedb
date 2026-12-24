@@ -1,0 +1,154 @@
+namespace artery.core.tests
+
+test "top-k keeps the best values, best first" (seed: u64) {
+    let rng = std.tape.fresh(seed)
+    let all: Vec<artery.core.Near> = []
+    let top = artery.core.TopK.new<artery.core.Near>(10)
+    for doc in 0..200u32 {
+        let near = artery.core.Near { doc, dist: rng.pick(50).to_f32() }
+        all.push(near)
+        let _ = top.push(near)
+    }
+    all.sort()
+    assert top.finish() == all.slice(0, 10)
+}
+
+test "top-k handles k of zero and fewer values than k" {
+    let none = artery.core.TopK.new<artery.core.Near>(0)
+    assert !none.push(artery.core.Near { doc: 1, dist: 0.0 })
+    assert none.finish().is_empty()
+    let few = artery.core.TopK.new<artery.core.Near>(5)
+    assert few.push(artery.core.Near { doc: 1, dist: 2.0 })
+    assert few.push(artery.core.Near { doc: 2, dist: 1.0 })
+    assert !few.is_full()
+    assert few.finish()[0].doc == 2
+}
+
+test "near ranks low distances first, match ranks high scores first, and NaN is always last" {
+    let nan = 0.0f32 / 0.0f32
+    let near = [artery.core.Near { doc: 0, dist: nan }, artery.core.Near { doc: 1, dist: 2.0 }, artery.core.Near { doc: 2, dist: 1.0 }].to_vec()
+    near.sort()
+    assert [n.doc for n in near] == [2u32, 1, 0].to_vec()
+    let hits = [artery.core.Match { doc: 0, score: nan }, artery.core.Match { doc: 1, score: 1.0 }, artery.core.Match { doc: 2, score: 2.0 }, artery.core.Match { doc: 3, score: 1.0 }].to_vec()
+    hits.sort()
+    assert [m.doc for m in hits] == [2u32, 1, 3, 0].to_vec()
+}
+
+test "document bits agree with a plain list of booleans" (seed: u64) {
+    let rng = std.tape.fresh(seed)
+    let n = rng.pick(200).to_u32() + 1
+    let model: Vec<bool> = Vec.filled(n.to_u64(), false)
+    let bits = artery.core.DocBits.none(n)
+    for _ in 0..100u64 {
+        let doc = rng.pick(n.to_u64())
+        match rng.pick(5) {
+            0 => { bits.invert(); for i in 0..model.len() { model[i] = !model[i] } }
+            1 | 2 => { bits.remove(doc.to_u32()); model[doc] = false }
+            _ => { bits.insert(doc.to_u32()); model[doc] = true }
+        }
+        let ones: u32 = 0
+        for i in 0..model.len() {
+            assert bits.contains(i.to_u32()) == model[i]
+            if model[i] { ones += 1 }
+        }
+        assert bits.count() == ones && !bits.contains(n)
+    }
+}
+
+test "intersect and union keep the count right" {
+    let a = artery.core.DocBits.none(130)
+    let b = artery.core.DocBits.none(130)
+    for doc in 0..130u32 {
+        if doc % 2 == 0 { a.insert(doc) }
+        if doc % 3 == 0 { b.insert(doc) }
+    }
+    let both = a.clone()
+    both.intersect(b)
+    a.union(b)
+    assert both.count() == 22 && both.contains(126) && !both.contains(128)
+    assert a.count() == 87 && a.contains(129) && !a.contains(1)
+}
+
+/// Distance to document `d` is `d`'s gap from `at`.
+@derive(Copy) struct Line { n: u32, at: u32 }
+
+impl artery.core.Scorer for Line {
+    fn len(s: Self) -> u32 { s.n }
+    fn dist(s: Self, doc: u32) -> f32 { (doc.to_i64() - s.at.to_i64()).abs().to_f32() }
+}
+
+test "flat search respects the document set" {
+    let odd = artery.core.DocBits.none(100)
+    for doc in 0..50u32 { odd.insert(doc * 2 + 1) }
+    let line = Line { n: 100, at: 40 }
+    let all = artery.core.flat_search(line, artery.core.AllDocs { n: 100 }, 3)
+    assert [h.doc for h in all] == [40u32, 39, 41].to_vec()
+    let some = artery.core.flat_search(line, odd, 3)
+    assert [h.doc for h in some] == [39u32, 41, 37].to_vec()
+    let out: [f32; 2] = [0.0; 2]
+    line.dist_many([40u32, 44], mut out)
+    assert out[0] == 0.0 && out[1] == 4.0
+}
+
+test "row ids and tags round-trip" {
+    let id = artery.core.RowId { segment: 7, doc: 4_000_000_000 }
+    assert artery.core.RowId.from_u64(id.to_u64()) == id
+    for tag in 0..4u32 {
+        assert artery.core.Encoding.from_tag(tag) is .Some(e) && e.tag() == tag
+    }
+    for tag in 0..3u32 {
+        assert artery.core.Metric.from_tag(tag) is .Some(m) && m.tag() == tag
+    }
+    assert artery.core.Encoding.Bit.row_bytes(9) == 2 && artery.core.Encoding.F16.row_bytes(3) == 6
+}
+
+priv fn sample() -> artery.core.Batch {
+    let known = artery.core.DocBits.all(3)
+    known.remove(1)
+    artery.core.Batch {
+        schema: artery.core.Schema {
+            fields: [
+                artery.core.Field { name: "id", kind: .I64 }
+                artery.core.Field { name: "tag", kind: .Str, nullable: true }
+                artery.core.Field { name: "vector", kind: .Vector { dim: 2, encoding: .F32 } }
+            ]
+        }
+        rows: 3
+        columns: [
+            artery.core.Column { data: .I64([10i64, 20, 30].to_vec()) }
+            artery.core.Column { data: .Str { ends: [7u32, 7, 14].to_vec(), bytes: b"systemsstorage" }, valid: .Some(known) }
+            artery.core.Column { data: .Vector { dim: 2, values: [1.0f32, 0.0, 0.0, 1.0, 1.0, 1.0].to_vec() } }
+        ]
+    }
+}
+
+test "a batch reads back by field and document" {
+    let batch = sample()
+    batch.validate()?
+    assert batch.schema.index_of("tag") == .Some(1) && batch.schema.index_of("nope") is .None
+    assert batch.int_at(0, 2) == 30
+    assert batch.bytes_at(1, 0) == b"systems" && batch.bytes_at(1, 2) == b"storage"
+    assert batch.is_null(1, 1) && !batch.is_null(1, 2) && !batch.is_null(0, 1)
+}
+
+test "a batch that breaks its schema is refused" {
+    let short = sample()
+    short.rows = 4
+    assert (try short.validate()) is .Err(.Invalid { .. })
+
+    let narrow = sample()
+    narrow.columns[2] = artery.core.Column { data: .Vector { dim: 3, values: Vec.filled(9, 0.0f32) } }
+    assert (try narrow.validate()) is .Err(.Dimension { want: 2, got: 3 })
+
+    let nulls = sample()
+    nulls.schema.fields[1].nullable = false
+    assert (try nulls.validate()) is .Err(.Invalid { .. })
+
+    let backwards = sample()
+    backwards.columns[1] = artery.core.Column { data: .Str { ends: [7u32, 3, 14].to_vec(), bytes: b"systemsstorage" } }
+    assert (try backwards.validate()) is .Err(.Invalid { .. })
+
+    let twice = sample()
+    twice.schema.fields[1].name = "id"
+    assert (try twice.validate()) is .Err(.Invalid { .. })
+}

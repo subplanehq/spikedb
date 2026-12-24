@@ -1,0 +1,9 @@
+namespace artery.storage
+
+/// Durably replaces the file at `path`: after a crash it holds the old bytes or `bytes`, whole.
+/// Publishing a manifest comes down to one of these.
+pub fn replace_file(path: str, bytes: [u8]) needs { std.sys.Fs } fails { artery.core.Error } {
+    try { std.sys.Fs.write_durable(path, bytes, .Stable)? } catch {
+        std.sys.IoError { kind, .. } => fail .Io { path: path.clone(), what: "$kind" }
+    }
+}

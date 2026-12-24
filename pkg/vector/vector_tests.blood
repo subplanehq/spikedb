@@ -1,0 +1,36 @@
+namespace artery.vector.tests
+
+priv const POINTS: [f32; 6] = [1.0, 0.0, 0.0, 2.0, 3.0, 3.0]
+
+priv fn distances(metric: artery.core.Metric) -> Vec<f32> fails { artery.core.Error } {
+    let e = artery.vector.encode(POINTS, 2, .F32, metric)?
+    let v = artery.vector.Vectors.open(e.rows, e.side, 3)?
+    let s = v.query([1.0f32, 0.0], metric)?
+    [s.dist(d) for d in 0..3u32]
+}
+
+test "stored vectors score by each metric" {
+    assert distances(.L2)? == [0.0f32, 5.0, 13.0].to_vec()
+    assert distances(.Dot)? == [0.0f32, 1.0, -2.0].to_vec()
+    let cosine = distances(.Cosine)?
+    assert cosine[0] == 0.0 && cosine[1] == 1.0 && (cosine[2] - 0.29289).abs() < 0.0001
+}
+
+test "a zero vector is at cosine distance one" {
+    let e = artery.vector.encode([0.0f32, 0.0], 2, .F32, .Cosine)?
+    let v = artery.vector.Vectors.open(e.rows, e.side, 1)?
+    assert v.query([1.0f32, 0.0], .Cosine)?.dist(0) == 1.0
+}
+
+test "flat search runs over stored vectors" {
+    let e = artery.vector.encode(POINTS, 2, .F32, .L2)?
+    let v = artery.vector.Vectors.open(e.rows, e.side, 3)?
+    let hits = artery.core.flat_search(v.query([0.0f32, 1.5], .L2)?, artery.core.AllDocs { n: 3 }, 2)
+    assert [h.doc for h in hits] == [1u32, 0].to_vec()
+}
+
+test "a query of the wrong length is refused" {
+    let e = artery.vector.encode(POINTS, 2, .F32, .L2)?
+    let v = artery.vector.Vectors.open(e.rows, e.side, 3)?
+    assert (try v.query([1.0f32], .L2)) is .Err(.Dimension { want: 2, got: 1 })
+}

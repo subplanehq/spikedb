@@ -1,0 +1,52 @@
+namespace artery.format
+
+/// The first 64 bytes of a `Vectors` section. Row `d` starts at `64 + d * stride`.
+@derive(Copy, Eq, Show)
+pub struct VectorHeader {
+    pub encoding: artery.core.Encoding
+    pub metric: artery.core.Metric
+    pub dim: u32
+    pub stride: u32
+}
+
+pub const VECTOR_HEADER_BYTES: u64 = 64
+
+/// Bytes from one row to the next: whole cache lines when that adds at most an eighth, which keeps
+/// every row load inside a line, and otherwise a multiple of four.
+pub fn row_stride(encoding: artery.core.Encoding, dim: u32) -> u64 {
+    let row = encoding.row_bytes(dim)
+    let lines = align_up(row, 64)
+    if lines - row <= row / 8 { lines } else { align_up(row, 4) }
+}
+
+pub fn VectorHeader.new(encoding: artery.core.Encoding, metric: artery.core.Metric, dim: u32) -> VectorHeader {
+    VectorHeader { encoding, metric, dim, stride: row_stride(encoding, dim).to_u32() }
+}
+
+pub fn VectorHeader.push(h: VectorHeader, mut out: std.bytes.Bytes) {
+    let start = out.len()
+    out.push_u32_le(h.encoding.tag())
+    out.push_u32_le(h.metric.tag())
+    out.push_u32_le(h.dim)
+    out.push_u32_le(h.stride)
+    out.resize(start + VECTOR_HEADER_BYTES, 0)
+}
+
+/// Decodes the header and checks that `section` holds exactly `docs` rows.
+pub fn VectorHeader.open(section: [u8], docs: u32) -> VectorHeader fails { artery.core.Error } {
+    if section.len() < VECTOR_HEADER_BYTES { fail .Corrupt { what: "vector section shorter than its header", at: 0 } }
+    let .Some(encoding) = artery.core.Encoding.from_tag(std.bytes.load_u32_le(section, 0)) else {
+        fail .Corrupt { what: "unknown vector encoding", at: 0 }
+    }
+    let .Some(metric) = artery.core.Metric.from_tag(std.bytes.load_u32_le(section, 4)) else {
+        fail .Corrupt { what: "unknown metric", at: 4 }
+    }
+    let dim = std.bytes.load_u32_le(section, 8)
+    if dim == 0 || dim > artery.core.MAX_DIM { fail .Corrupt { what: "vector dimension $dim", at: 8 } }
+    let stride = std.bytes.load_u32_le(section, 12)
+    if stride.to_u64() != row_stride(encoding, dim) { fail .Corrupt { what: "vector stride $stride", at: 12 } }
+    if section.len() - VECTOR_HEADER_BYTES != docs.to_u64() * stride.to_u64() {
+        fail .Corrupt { what: "vector section does not hold $docs rows", at: 12 }
+    }
+    VectorHeader { encoding, metric, dim, stride }
+}

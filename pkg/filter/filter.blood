@@ -1,0 +1,35 @@
+namespace artery.filter
+
+@derive(Copy, Eq, Show)
+pub enum Compare { Eq, Ne, Lt, Le, Gt, Ge }
+
+@derive(Eq, Show)
+pub enum Literal { Bool(bool), I64(i64), F64(f64), Str(str) }
+
+/// A parsed `where` expression. Fields are schema positions: [[parse]] has already resolved names
+/// and checked types, so evaluating cannot fail.
+///
+/// Nulls follow SQL: a comparison with one is unknown, unknown passes through `Not`, and only rows
+/// that are true are kept.
+@derive(Eq, Show)
+pub enum Expr {
+    Compare { op: Compare, field: u32, value: Literal }
+    In { field: u32, values: Vec<Literal> }
+    IsNull { field: u32 }
+    /// SQL `LIKE`: `%` is any run of characters, `_` any single one.
+    Like { field: u32, pattern: str }
+    And(Vec<Expr>)
+    Or(Vec<Expr>)
+    Not(Box<Expr>)
+}
+
+/// Parses the subset of SQL that LanceDB's `where` takes: comparisons, `AND`, `OR`, `NOT`, `IN`,
+/// `BETWEEN`, `LIKE`, `IS [NOT] NULL` and parentheses.
+pub fn parse(_text: str, _schema: artery.core.Schema) -> Expr fails { artery.core.Error } {
+    fail .Unsupported { what: "where" }
+}
+
+/// The rows `expr` keeps, by scanning columns.
+pub fn eval<C: artery.core.Columns>(_expr: Expr, _columns: C) -> artery.core.DocBits fails { artery.core.Error } {
+    fail .Unsupported { what: "where" }
+}
