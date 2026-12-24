@@ -41,7 +41,9 @@ Change the import. What is here behaves as in `@lancedb/lancedb`, except:
 - Text search works without an index. `Index.fts` has LanceDB's 18 languages (in a browser only
   English) and its tokenizers `simple`, `whitespace`, `raw`, `ngram`, `code`, and outside browsers `icu` and
   `icu/split`, and refuses others. For `code` it also
-  takes `splitIdentifiers`, `splitOnNumerics`, `preserveOriginal` and `indexOperators`. In English accents go
+  takes `splitIdentifiers`, `splitOnNumerics`, `preserveOriginal` and `indexOperators`. `withPosition` lets you
+  search for phrases, in double quotes or with `PhraseQuery`. `MatchQuery` with `fuzziness`, `BoostQuery`,
+  `MultiMatchQuery` and `BooleanQuery` give LanceDB's results. In English accents go
   before stems, so "resume" also finds "résumé".
 - `apache-arrow` is needed only for `toArrow`, `schema` and `for await`.
 

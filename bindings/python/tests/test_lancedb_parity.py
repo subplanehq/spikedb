@@ -126,6 +126,9 @@ FORMS = [
     ({"lower_case": False, "stem": False}, {"refunds": [], "Refunds": [0]}),
     ({"max_token_length": None}, {"y" * 40: [3]}),
     ({"max_token_length": 7}, {"refund": [1], "running": []}),
+    ({"custom_stop_words": ["refund", "Customer", "paid"]}, {"refund": [], "refunds": [], "customers": [0], "paid": [], "the": [0]}),
+    ({"custom_stop_words": []}, {"refund": [0, 1], "the": [0]}),
+    ({"custom_stop_words": ["the"], "remove_stop_words": False}, {"the": [0]}),
     ({"base_tokenizer": "whitespace"}, {"refund": [0, 1]}),
     ({"base_tokenizer": "raw", "stem": False}, {"le cafe est ferme": [2], "cafe": []}),
     ({"base_tokenizer": "ngram"}, {"fund": [0, 1], "caf": [2], "HTTP": [5], "é e": [2], "zz": []}),
@@ -164,6 +167,78 @@ def test_text_settings_that_make_no_sense(module, db, options):
     table = db.create_table("t", data=[{"id": 0, "text": "a"}])
     with pytest.raises(ValueError):
         table.create_index("text", config=index.FTS(**options))
+
+
+STORIES = [
+    ("The quick brown fox jumps over the lazy dog", "animals"), ("quick, then the brown one", "quick quick"),
+    ("a brown quick fix", "fox"), ("puppy love", "kittens"), ("poppy fields and a puppet", "puppy"),
+    ("quick brown", "the running puppies"), ("Running with the foxes", "brown bread"),
+]
+
+
+@pytest.fixture
+def stories(db):
+    table = db.create_table("s", data=[{"id": i, "text": text, "title": title} for i, (text, title) in enumerate(STORIES)])
+    table.create_fts_index("text", with_position=True)
+    table.create_fts_index("title", with_position=True, stem=False)
+    return table
+
+
+@pytest.mark.parametrize("ask, found", [
+    (lambda q: q.PhraseQuery("quick brown", "text"), {0: 0.817, 5: 1.332}),
+    (lambda q: q.PhraseQuery("quick the brown", "text"), {}),
+    (lambda q: q.PhraseQuery("quick brown", "text", slop=2), {0: 0.817, 1: 1.151, 5: 1.332}),
+    (lambda q: q.PhraseQuery("jump over the lazy", "text"), {0: 2.376}),
+    (lambda q: q.PhraseQuery("fox quick", "text", slop=9), {}),
+    (lambda q: q.MatchQuery("quick fox", "text", operator="AND"), {0: 1.234}),
+    (lambda q: q.MatchQuery("puppy", "title", fuzziness=2), {4: 1.908}),
+    (lambda q: q.MatchQuery("puppi", "text", fuzziness=1), {3: 1.938, 4: 1.674}),
+    (lambda q: q.MatchQuery("puppi", "text", fuzziness=1, prefix_length=2), {3: 1.938}),
+    (lambda q: q.MatchQuery("quikc", "text", fuzziness=1), {}),
+    (lambda q: q.MatchQuery("puppy", "text", fuzziness=None), {3: 1.938}),
+    (lambda q: q.MatchQuery("puppy quick", "text", boost=2.0, max_expansions=1, fuzziness=2), {4: 3.348}),
+    (lambda q: q.BoostQuery(q.MatchQuery("quick", "text"), q.MatchQuery("fox", "text")), {0: -0.004, 1: 0.575, 2: 0.575, 5: 0.666}),
+    (lambda q: q.BoostQuery(q.MatchQuery("quick", "text"), q.MatchQuery("fox", "text"), negative_boost=5.0), {0: -3.719, 1: 0.575, 2: 0.575, 5: 0.666}),
+    (lambda q: q.MultiMatchQuery("quick fox", ["text", "title"], boosts=[1.0, 3.0]), {0: 1.234, 1: 6.207, 2: 5.724, 5: 0.666, 6: 1.347}),
+    (lambda q: q.MultiMatchQuery("quick puppy", ["text", "title"], operator="AND"), {}),
+    (lambda q: q.MatchQuery("quick", "text") & q.MatchQuery("fox", "text"), {0: 1.234}),
+    (lambda q: q.MatchQuery("puppy", "text") | q.PhraseQuery("brown bread", "title"), {3: 1.938, 6: 2.877}),
+    (lambda q: q.BooleanQuery([
+        (q.Occur.MUST, q.MatchQuery("quick", "text")), (q.Occur.SHOULD, q.MatchQuery("quick", "title")),
+        (q.Occur.MUST_NOT, q.PhraseQuery("quick brown", "text")),
+    ]), {1: 2.644, 2: 0.575}),
+])
+def test_text_queries(module, stories, ask, found):
+    rows = stories.search(ask(importlib.import_module(f"{module.__name__}.query"))).to_list()
+    assert {row["id"]: row["_score"] for row in rows} == pytest.approx(found, abs=0.002)
+
+
+def test_strings_as_text_queries(module, stories):
+    def found(query, **more):
+        return sorted(ids(stories.search(query, query_type="fts", fts_columns="text", **more)))
+
+    assert found('"quick brown"') == [0, 5]
+    assert found('"quick" brown') == found("quick brown") == [0, 1, 2, 5]
+    assert found("quick fox", operator="AND") == [0]
+    assert found("") == found('""') == found('"') == []
+    assert sorted(ids(stories.search("quick brown", query_type="fts", fts_columns="text").phrase_query())) == [0, 5]
+    assert sorted(ids(stories.search("quick", query_type="fts", fts_columns=["text", "title"]))) == [0, 1, 2, 5]
+    query = importlib.import_module(f"{module.__name__}.query")
+    for wrong in ({"operator": "XOR"}, {"query_type": "vector", "operator": "AND"}):
+        with pytest.raises(ValueError):
+            stories.search("quick", **wrong).to_list()
+    with pytest.raises(ValueError, match="operator requires a string"):
+        stories.search(query.MatchQuery("quick", "text"), query_type="fts", operator="AND").to_list()
+    for wrong in (query.BooleanQuery([]), query.BooleanQuery([(query.Occur.MUST_NOT, query.MatchQuery("quick", "text"))]), query.MatchQuery("quick", "text", boost=-1.0)):
+        with pytest.raises(ValueError):
+            stories.search(wrong).to_list()
+
+
+def test_phrases_need_positions(module, db):
+    table = db.create_table("t", data=[{"id": 0, "text": "quick brown"}])
+    table.create_fts_index("text")
+    with pytest.raises(ValueError, match="position"):
+        table.search('"quick brown"', query_type="fts").to_list()
 
 
 def test_text_search_looks_in_the_indexed_columns(db):
@@ -441,6 +516,9 @@ def test_async(module, tmp_path):
         assert sorted(await ids(table.query().nearest_to_text("fish"))) == [0, 1]
         hybrid = table.query().nearest_to([1.0, 1.0]).nearest_to_text("blue").limit(1)
         assert await ids(hybrid) == [1]
+        query = importlib.import_module(f"{module.__name__}.query").MatchQuery("fisk", "text", fuzziness=1)
+        assert sorted(await ids(table.query().nearest_to_text(query))) == [0, 1]
+        assert await ids(await table.search("red fish", query_type="fts", operator="AND")) == [0]
         assert await ids((await table.search([6.0, 1.0])).limit(1)) == [4]
         assert (await table.query().select({"key": "id"}).limit(1).to_arrow()).column_names == ["key"]
         many = await asyncio.gather(*(ids(table.vector_search(row["vector"]).limit(1)) for row in ROWS))

@@ -210,6 +210,8 @@ Some code is smaller there than in the native library, and gives the same result
 
 - `tools/wasm-small.c` replaces standard functions that are long because they are fast, such as XXH64 and
   UTF-8 validation. `tools/wasm-small.test.mjs` tests it.
+- Combined text searches (`pkg/engine/words.blood`) find every row of each part and then put them together. Only a
+  plain search, or one phrase, stops at the best rows.
 - Text search does without rough scores: see `best_docs` in `pkg/text/search.blood`.
 - `artery.storage.reason` and `Table.plan` say less about what went wrong, with the same error kinds.
 

@@ -173,6 +173,8 @@ rules given, each of which may be left out:
 | `stem` | `true` | Forms of a word match: "refund" and "refunds". |
 | `drop_stop_words` | `true` | Leaves out common words such as "the". |
 | `fold_accents` | `true` | "cafe" matches "café". |
+| `stop_words` | | A list of words to leave out in place of the language's. They are compared with words as they are after `lower_case` and `stem`: `"run"` leaves out "running", and `"running"` nothing. |
+| `positions` | `false` | Stores where each word is, which phrases need, for about 40% more room. Not with `"grams"`. |
 | `max_len` | `40` | Leaves out words of this many bytes or more. `0` keeps all; at most 65535. |
 | `min_gram`, `max_gram` | `3`, `3` | With `"grams"`: the fewest and most characters in a word. |
 | `prefix_only` | `false` | With `"grams"`: only those the text starts with. |
@@ -233,6 +235,26 @@ The fields of `artery.core.Query`, all optional:
 `metric` is `l2`, `cosine` or `dot`, or `hamming` for a vector of `UInt8`, whose query is whole numbers
 from 0 to 255. `fusion` is `{"rrf": {"k": 60}}` or `{"linear": {"weight": 0.7}}`.
 Without `text_column` the string columns picked by a `text` index are searched, or all when none is, and a row gets its best column's score.
+
+`text` may also be one of these, each with an optional `"column"`:
+
+- `{"match": "quick fox", "boost": 1, "operator": "or", "fuzziness": 0, "prefix_length": 0, "max_expansions": 50}`:
+  what a string means, with the defaults. `boost` multiplies the scores, and `"and"` finds rows with all the words.
+  `fuzziness` is how many characters of a word may be put in, left out or changed, but for the first `prefix_length`.
+  With more than 0 the words are compared as they are written with those of the index, which may be stems.
+  At most `max_expansions` words are looked for instead, the first by the alphabet.
+- `{"phrase": "quick fox", "slop": 0}`: rows where the words follow each other, each with up to `slop` more before
+  it. A stop word stands for any word. The column needs `positions`, or the call fails `1`. A string in double
+  quotes, `"\"quick fox\""`, is a phrase too.
+
+or put several of them, or strings, together:
+
+- `{"best_of": [..]}`: rows of any, each with its best score.
+- `{"must": [..], "should": [..], "must_not": [..]}`: rows that every `must` finds, or without one any `should`, and
+  no `must_not`. The scores of the first two are added up.
+- `{"positive": .., "negative": .., "negative_boost": 0.5}`: the rows of `positive`, less `negative_boost` times the
+  score that `negative` gives them.
+
 `"select": []` returns no table columns, and a query with neither `vector` nor `text` returns rows in
 storage order. Results carry the selected columns, then the computed ones in the order given, then `_rowid`,
 then `_distance`, `_score` or `_relevance_score`. A computed column is an expression, or the exact name of a
