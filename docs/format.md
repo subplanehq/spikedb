@@ -72,6 +72,9 @@ Files are written and flushed before anything names them, so renaming `CURRENT` 
 changes the table. Numbers and segment ids are never used again, and segment `0xffffffff` never
 exists: row ids of logged rows use it. Whoever holds the lock removes files no manifest names.
 
+Dropping a table removes `CURRENT`, then every file but `LOCK`, and moves the directory to
+`<name>.artery.dropped` before that goes too. One a crash left there can be deleted.
+
 `CURRENT` holds `MANIFEST-<n>` and nothing else.
 
 ## Manifest (*built*)

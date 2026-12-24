@@ -78,6 +78,77 @@ def test_processes_write_and_read_one_table(tmp_path):
     assert ids(table) == sorted(row["id"] for w, n in kept for row in batch(w, n))
 
 
+def overwrite(path, writer: int, times: int):
+    db = arterydb.connect(path)
+    for number in range(1, times + 1):
+        rows = [{**row, "extra": "new column"} for row in batch(writer, number)] if number % 3 == 0 else batch(writer, number)
+        db.create_table("t", rows, mode="overwrite")
+
+
+def drop_and_create(path, writer: int, times: int):
+    db = arterydb.connect(path)
+    for number in range(times):
+        db.drop_table("t", ignore_missing=True)
+        try:
+            table = db.create_table("t", batch(writer, number))
+            table.optimize()
+            assert table.count_rows() == BATCH
+        except (arterydb.exceptions.AlreadyExistsError, arterydb.exceptions.NotFoundError):
+            pass
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="one process at a time there")
+def test_a_table_other_processes_overwrite_is_always_there_and_whole(tmp_path):
+    table = arterydb.connect(tmp_path).create_table("t", batch(0, 0))
+    context = multiprocessing.get_context("spawn")
+    children = [context.Process(target=overwrite, args=(tmp_path, w, 60)) for w in (1, 2)]
+    for child in children:
+        child.start()
+
+    def busy() -> bool:
+        return any(child.is_alive() for child in children)
+
+    def read():
+        newest = {0: 0, 1: 0, 2: 0}
+        while busy():
+            rows = table.search().select(["id", "batch"]).limit(1000).to_list()
+            made = {row["batch"] for row in rows if row["batch"] >= 0}
+            assert len(made) == 1 and sum(row["batch"] >= 0 for row in rows) == BATCH
+            writer, number = divmod(made.pop(), 1000)
+            assert number >= newest[writer]
+            newest[writer] = number
+            assert len(table.search([1.0, 1.0, 1.0, 1.0]).limit(3).to_list()) == 3
+
+    def write():
+        while busy():
+            try:
+                table.add([{"id": -1, "batch": -1, "vector": [0.0] * 4, "text": "shared"}])
+            except arterydb.exceptions.InvalidInputError as error:
+                assert "extra" in str(error)
+            table.optimize()
+
+    with ThreadPoolExecutor(3) as pool:
+        for job in [pool.submit(read), pool.submit(read), pool.submit(write)]:
+            job.result()
+    assert [child.exitcode for child in children] == [0, 0]
+    assert sum(number >= 0 for number in ids(table)) == BATCH
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="one process at a time there")
+def test_processes_can_drop_and_create_one_table_at_once(tmp_path):
+    context = multiprocessing.get_context("spawn")
+    children = [context.Process(target=drop_and_create, args=(tmp_path, w, 60)) for w in (1, 2, 3)]
+    for child in children:
+        child.start()
+    for child in children:
+        child.join(60)
+    assert [child.exitcode for child in children] == [0, 0, 0]
+    db = arterydb.connect(tmp_path)
+    db.create_table("t", batch(4, 0), mode="overwrite")
+    db.drop_table("t")
+    assert os.listdir(tmp_path) == []
+
+
 needs_fork = pytest.mark.skipif(not hasattr(os, "fork"), reason="needs fork")
 quiet_fork = pytest.mark.filterwarnings("ignore:.*use of fork.*:DeprecationWarning")
 

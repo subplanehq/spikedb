@@ -153,3 +153,27 @@ test "a replaced table is whole at once, for whoever has it open too" {
         assert db.table_names()? == ["docs", "other"]
     }
 }
+
+test "a segment built from a table that was replaced meanwhile is thrown away" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("artery")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let db = connect(dir.join("db"))?
+        let a = db.create_table("docs", sample(0, 60))?
+        defer a.close()?
+        a.optimize()?
+        a.add(sample(60, 80))?
+        for rows in [sample(100, 105), points(0, 5, .F32)] {
+            let first = rows.int_at(0, 0)
+            let schema = a.schema.clone()
+            let plan = plan_rewrite(a, [[]], schema, a.filter_fields, .None)?
+            let b = db.replace_table("docs", rows.clone())?
+            defer b.close()?
+            let published = try { publish_rewrite(mut a, move plan, schema)? }
+            a.store.end()
+            assert !published?
+            assert all_ids(mut a)? == span(first, first + 5) && all_ids(mut b)? == span(first, first + 5)
+        }
+        a.verify()?
+    }
+}
