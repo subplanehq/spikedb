@@ -175,7 +175,7 @@ priv fn Table.reload(mut t: Table, known: Option<artery.storage.Op> = .None) nee
     t.stale = false
 }
 
-/// Applies logged operations, and returns the row ids of each delete among them.
+/// Applies logged operations, and returns the row ids that each of them deleted.
 priv fn Table.replay(mut t: Table, mut log: artery.storage.LogReader) -> Vec<Vec<artery.core.RowId>> fails { artery.core.Error } {
     let deletes: Vec<Vec<artery.core.RowId>> = []
     while log.next()? is .Some(op) {
@@ -188,6 +188,12 @@ priv fn Table.replay(mut t: Table, mut log: artery.storage.LogReader) -> Vec<Vec
             .Delete(ids) => {
                 mark_deleted(t.store, t.logged.rows.len, ids, mut t.live, mut t.logged.gone)?
                 deletes.push(move ids)
+            }
+            .Change { gone, rows } => {
+                mark_deleted(t.store, t.logged.rows.len, gone, mut t.live, mut t.logged.gone)?
+                check_room(t.logged.rows, rows)?
+                t.logged.push(rows)?
+                deletes.push(move gone)
             }
         }
     }
@@ -321,6 +327,9 @@ priv fn mark_deleted(
 /// The table's columns. A vector column's encoding and metric are those of its index.
 pub fn Table.schema(t: Table) -> view artery.core.Schema { t.schema }
 
+/// The time that writes are logged with from now on, in microseconds since 1970.
+pub fn Table.set_time(mut t: Table, now: u64) { t.store.set_time(now) }
+
 /// Changes when segments are published, by anyone, once the table has seen it.
 pub fn Table.generation(t: Table) -> u64 { t.store.generation() }
 
@@ -399,12 +408,7 @@ pub fn Table.delete(mut t: Table, filter: str) -> u64 needs { std.sys.Fs } fails
             mark_deleted(t.store, t.logged.rows.len, ids, mut t.live, mut t.logged.gone)?
             let _ = t.store.append(.Delete(move ids))?
             t.stale = false
-            let gone = t.logged.gone.len()
-            if gone >= t.tidy_at && gone * 2 >= t.logged.rows.len.to_u64() {
-                // The rows are deleted whether or not this works. If it does not, say for want of space,
-                // it is tried again when there is twice as much to gain.
-                t.tidy_at = if (try t.tidy()) is .Ok(_) { TIDY_MIN_ROWS } else { gone * 2 }
-            }
+            t.tidy_if_worn()
         }
         n
     }
@@ -416,6 +420,15 @@ pub fn Table.delete(mut t: Table, filter: str) -> u64 needs { std.sys.Fs } fails
 priv const TIDY_MIN_ROWS: u64 = 1024
 /// Rows to an operation when they are. An operation is limited to 4 GiB.
 priv const TIDY_BATCH: u64 = 16_384
+
+/// Calls [[Table.tidy]] when it is worth it. For the end of a write that deletes rows.
+priv fn Table.tidy_if_worn(mut t: Table) needs { std.sys.Fs } {
+    let gone = t.logged.gone.len()
+    if gone < t.tidy_at || gone * 2 < t.logged.rows.len.to_u64() { return }
+    // The rows are deleted whether or not this works. If it does not, say for want of space, it is
+    // tried again when there is twice as much to gain.
+    t.tidy_at = if (try t.tidy()) is .Ok(_) { TIDY_MIN_ROWS } else { gone * 2 }
+}
 
 /// Drops deleted rows from the log and from memory, so that a table that is written to and deleted
 /// from but never optimized stays in proportion to the rows it holds. Costs no more than logging

@@ -411,14 +411,24 @@ priv fn gather(t: Table, picked: [u64], hits: [(artery.core.RowId, f32)], score:
     fields.push(artery.core.Field { name: ROW_ID, kind: .I64 })
     if score is .Some(name) { fields.push(artery.core.Field { name: name.clone(), kind: .F64 }) }
     let rows = new_rows(artery.core.Schema { fields })
+    gather_rows(t, picked, [h.0 for h in hits], mut rows)?
+    for hit in hits {
+        rows.columns[picked.len()].ints.push(hit.0.to_u64().to_i64())
+        if score is .Some(_) { rows.columns[picked.len() + 1].floats.push(hit.1.to_f64()) }
+    }
+    into_batch(move rows)
+}
+
+/// Appends columns `picked` of the rows `ids` to the first columns of `rows`.
+priv fn gather_rows(t: Table, picked: [u64], ids: [artery.core.RowId], mut rows: Rows) fails { artery.core.Error } {
     let segments = t.store.segments()
     let at: u64 = 0
-    while at < hits.len() {
+    while at < ids.len() {
         // Neighbors from one segment are read together.
-        let segment = hits[at].0.segment
+        let segment = ids[at].segment
         let docs: Vec<u32> = []
-        while at < hits.len() && hits[at].0.segment == segment {
-            docs.push(hits[at].0.doc)
+        while at < ids.len() && ids[at].segment == segment {
+            docs.push(ids[at].doc)
             at += 1
         }
         if segment == artery.storage.LOG_SEGMENT {
@@ -442,9 +452,4 @@ priv fn gather(t: Table, picked: [u64], hits: [(artery.core.RowId, f32)], score:
         }
         rows.len += docs.len().to_u32()
     }
-    for hit in hits {
-        rows.columns[picked.len()].ints.push(hit.0.to_u64().to_i64())
-        if score is .Some(_) { rows.columns[picked.len() + 1].floats.push(hit.1.to_f64()) }
-    }
-    into_batch(move rows)
 }

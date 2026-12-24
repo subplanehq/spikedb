@@ -1,0 +1,348 @@
+/// Changing rows: `update` and `merge`. A changed row is deleted and logged again with its new values,
+/// in one operation, so nobody ever sees it missing or twice.
+namespace artery.engine
+
+/// Rows to an operation when there are more than one operation takes comfortably. See [[write_change]].
+priv const CHANGE_BATCH: u64 = 65_536
+
+/// Sets the columns of `values`, a batch of one row, in the rows matching `filter`, and returns how many
+/// there were. Fails `Invalid`, and changes nothing, if a value does not fit its column.
+pub fn Table.update(mut t: Table, filter: Option<str>, move values: artery.core.Batch) -> u64 needs { std.sys.Fs } fails { artery.core.Error } {
+    if values.rows != 1 || values.columns.is_empty() { fail .Invalid { what: "an update needs one value for at least one column" } }
+    let _ = t.begin()?
+    let done = try {
+        let given = fit(move values, t.store.schema())?
+        check_values(t, given)?
+        let ids = matching_rows(t, filter)?
+        let batches: Vec<artery.core.Batch> = []
+        let at: u64 = 0
+        while at < ids.len() {
+            let some = ids.view_of()[at..std.num.min(at + CHANGE_BATCH, ids.len())]
+            batches.push(changed_rows(t, some, given, Vec.filled(some.len(), 0u32))?)
+            at += some.len()
+        }
+        let n = ids.len()
+        write_change(mut t, move ids, move batches)?
+        n
+    }
+    t.store.end()
+    done?
+}
+
+/// What [[Table.merge]] does with the rows that match and the ones that do not.
+pub struct Merge {
+    /// The columns to compare. Rows match if all of them are equal. Nulls equal nothing.
+    pub on: Vec<str> = []
+    /// Replace rows of the table that match a new one, except in columns the new rows do not have.
+    pub update: bool = false
+    /// Add new rows that match nothing.
+    pub insert: bool = false
+    /// Delete rows of the table that match no new one, or those of them that `delete_where` keeps.
+    pub delete: bool = false
+    pub delete_where: Option<str> = .None
+}
+
+@derive(Copy, Eq, Show)
+pub struct Merged { pub updated: u64 = 0, pub inserted: u64 = 0, pub deleted: u64 = 0 }
+
+/// Merges `rows` into the table, all of it or, if it fails, nothing. Fails `Invalid` if several new
+/// rows match a row that is to be updated.
+pub fn Table.merge(mut t: Table, how: Merge, move rows: artery.core.Batch) -> Merged needs { std.sys.Fs } fails { artery.core.Error } {
+    if !(how.update || how.insert || how.delete) { fail .Invalid { what: "the merge is not set to change anything" } }
+    let _ = t.begin()?
+    let done = try { t.merge_locked(how, move rows)? }
+    t.store.end()
+    done?
+}
+
+priv fn Table.merge_locked(mut t: Table, how: Merge, move rows: artery.core.Batch) -> Merged needs { std.sys.Fs } fails { artery.core.Error } {
+    let source = fit(move rows, t.store.schema())?
+    check_values(t, source)?
+    let keys = merge_keys(t.schema, source.schema, how.on)?
+    let index = KeyIndex.new(source, [k.source for k in keys], [k.kind for k in keys])
+    let found = find_matches(t, how, source, keys, index)?
+    if how.insert { check_insertable(source.schema, t.schema)? }
+
+    let gone: Vec<artery.core.RowId> = []
+    // Which new row goes into each row to write: first those that replace one, then those added.
+    let from: Vec<u32> = []
+    if how.update {
+        for (id, row) in found.pairs {
+            gone.push(id)
+            from.push(row)
+        }
+    }
+    let updated = gone.len()
+    if how.insert {
+        for row in 0..source.rows { if !found.known.contains(row) { from.push(row) } }
+    }
+    let batches: Vec<artery.core.Batch> = []
+    let at: u64 = 0
+    while at < from.len() {
+        let end = std.num.min(at + CHANGE_BATCH, from.len())
+        let old = gone.view_of()[std.num.min(at, updated)..std.num.min(end, updated)]
+        batches.push(changed_rows(t, old, source, from.slice(at, end))?)
+        at = end
+    }
+    let out = Merged { updated, inserted: from.len() - updated, deleted: found.others.len() }
+    gone.append_copy(found.others)
+    write_change(mut t, move gone, move batches)?
+    out
+}
+
+/// Rows of the table that match a new one, with that one, and rows to delete because none does.
+priv struct Matches {
+    pairs: Vec<(artery.core.RowId, u32)>
+    others: Vec<artery.core.RowId>
+    /// The new rows that match something.
+    known: artery.core.DocBits
+}
+
+/// A column that rows are matched by: where it is in the table and in the new rows.
+@derive(Copy)
+priv struct MergeKey { field: u32, source: u32, kind: artery.core.ColumnType }
+
+priv fn merge_keys(schema: artery.core.Schema, source: artery.core.Schema, on: [str]) -> Vec<MergeKey> fails { artery.core.Error } {
+    if on.is_empty() { fail .Invalid { what: "a merge needs at least one column to match rows by" } }
+    let out: Vec<MergeKey> = []
+    for name in on {
+        let .Some(field) = schema.index_of(name) else { fail .Invalid { what: "the table has no column '$name'" } }
+        let .Some(at) = source.index_of(name) else { fail .Invalid { what: "the new rows have no column '$name', which they are matched by" } }
+        let kind = schema.fields[field.to_u64()].kind
+        if kind is .Vector { .. } { fail .Invalid { what: "'$name' is a vector column, which rows cannot be matched by" } }
+        out.push(MergeKey { field, source: at, kind })
+    }
+    out
+}
+
+/// Fails unless rows with only the columns of `given` can be added.
+priv fn check_insertable(given: artery.core.Schema, schema: artery.core.Schema) fails { artery.core.Error } {
+    for field in schema.fields {
+        if !field.nullable && given.index_of(field.name) is .None { fail .Invalid { what: "no value for column '${field.name}'" } }
+    }
+}
+
+/// `rows` with each column as the table has it. They may lack columns, and have them in any order.
+priv fn fit(move rows: artery.core.Batch, schema: artery.core.Schema) -> artery.core.Batch fails { artery.core.Error } {
+    rows.validate()?
+    let artery.core.Batch { schema: from, rows: n, columns } = move rows
+    let (fields, out): (Vec<artery.core.Field>, Vec<artery.core.Column>) = ([], [])
+    let i: u64 = 0
+    for c in move columns {
+        let name = from.fields[i].name.clone()
+        let .Some(f) = schema.index_of(name) else { fail .Invalid { what: "the table has no column '$name'" } }
+        let field = schema.fields[f.to_u64()].clone()
+        let fitted = widen(move c, field.kind)
+        fitted.validate(field, n)?
+        fields.push(move field)
+        out.push(move fitted)
+        i += 1
+    }
+    artery.core.Batch { schema: artery.core.Schema { fields }, rows: n, columns: out }
+}
+
+/// Refuses what [[Table.add]] refuses. `given` may lack columns.
+priv fn check_values(t: Table, given: artery.core.Batch) fails { artery.core.Error } {
+    check_texts(given, artery.text.MAX_TEXT)?
+    let fields: Vec<artery.core.Field> = []
+    for field in given.schema.fields {
+        if t.schema.index_of(field.name) is .Some(f) { fields.push(t.schema.fields[f.to_u64()].clone()) }
+    }
+    check_vectors(given, artery.core.Schema { fields })?
+}
+
+/// Rows as they are to be logged: row `i` has the values of row `from[i]` of `given`, and in the other
+/// columns those of row `old[i]` of the table, or null past the end of `old`.
+priv fn changed_rows(t: Table, old: [artery.core.RowId], given: artery.core.Batch, from: [u32]) -> artery.core.Batch fails { artery.core.Error } {
+    let schema = t.store.schema().to_owned()
+    let kept = [f for f in 0..schema.fields.len() if given.schema.index_of(schema.fields[f].name) is .None]
+    let olds = new_rows(artery.core.Schema { fields: [schema.fields[f].clone() for f in kept] })
+    gather_rows(t, kept, old, mut olds)?
+    let out = new_rows(move schema)
+    for i in 0..kept.len() {
+        push_nulls(mut olds, i, from.len().to_u32() - olds.len)
+        std.mem.swap(mut out.columns[kept[i]], mut olds.columns[i])
+    }
+    for f in 0..out.columns.len() {
+        let .Some(g) = given.schema.index_of(out.schema.fields[f].name) else { continue }
+        push_column(mut out, f, .Given { batch: given }, g, from)?
+        if given.columns[g.to_u64()].data is .Vector { dim, values } {
+            let n = dim.to_u64()
+            out.columns[f].values.reserve(from.len() * n)
+            for row in from { out.columns[f].values.append_copy(values.view_of()[row.to_u64() * n..(row.to_u64() + 1) * n]) }
+        }
+    }
+    out.len = from.len().to_u32()
+    into_batch(move out)
+}
+
+/// Appends `n` nulls to column `f`, as rows `r.len..`.
+priv fn push_nulls(mut r: Rows, f: u64, n: u32) {
+    let kind = r.schema.fields[f].kind
+    for i in 0..n {
+        set_missing(mut r.columns[f], r.len + i)
+        match kind {
+            .Bool => r.columns[f].bools.push(false)
+            .I64 => r.columns[f].ints.push(0)
+            .F64 => r.columns[f].floats.push(0.0)
+            .Str => r.columns[f].ends.push(r.columns[f].bytes.len().to_u32())
+            .Vector { dim, .. } => for _ in 0..dim { r.columns[f].values.push(0.0) }
+        }
+    }
+}
+
+/// Deletes rows and adds others, in one step. For whoever holds the table's lock.
+priv fn write_change(mut t: Table, move gone: Vec<artery.core.RowId>, move batches: Vec<artery.core.Batch>) needs { std.sys.Fs } fails { artery.core.Error } {
+    let any_gone = !gone.is_empty()
+    if !any_gone && batches.is_empty() { return }
+    // In memory first, as in `add`.
+    t.stale = true
+    if any_gone { mark_deleted(t.store, t.logged.rows.len, gone, mut t.live, mut t.logged.gone)? }
+    let ops: Vec<artery.storage.Op> = []
+    for rows in move batches {
+        check_room(t.logged.rows, rows)?
+        t.logged.push(rows)?
+        ops.push(if ops.is_empty() && any_gone { .Change { gone: std.mem.replace(mut gone, []), rows: move rows } } else { .Insert(move rows) })
+    }
+    if ops.is_empty() { ops.push(.Delete(move gone)) }
+    let _ = if ops.len() == 1 { t.store.append(ops[0])? } else { t.store.append_all(ops)? }
+    t.stale = false
+    if any_gone { t.tidy_if_worn() }
+}
+
+/// The new rows by the hash of their key, in chains.
+priv struct KeyIndex { heads: Vec<u32>, next: Vec<u32>, hashes: Vec<u64> }
+
+priv const NO_ROW: u32 = 0xffff_ffff
+
+priv fn KeyIndex.new(rows: artery.core.Batch, fields: [u32], kinds: [artery.core.ColumnType]) -> KeyIndex {
+    let size: u64 = 16
+    while size < rows.rows.to_u64() * 2 { size *= 2 }
+    let out = KeyIndex { heads: Vec.filled(size, NO_ROW), next: Vec.filled(rows.rows.to_u64(), NO_ROW), hashes: Vec.filled(rows.rows.to_u64(), 0) }
+    // From the back, so that a chain has its rows in order.
+    for i in 0..rows.rows {
+        let row = rows.rows - 1 - i
+        let .Some(hash) = key_hash(rows, fields, kinds, row) else { continue }
+        let at = hash & (size - 1)
+        out.hashes[row.to_u64()] = hash
+        out.next[row.to_u64()] = out.heads[at]
+        out.heads[at] = row
+    }
+    out
+}
+
+/// `.None` if part of the key is null.
+priv fn key_hash<C: artery.core.Columns>(c: C, fields: [u32], kinds: [artery.core.ColumnType], doc: u32) -> Option<u64> {
+    let out: u64 = 1
+    for i in 0..fields.len() {
+        if c.is_null(fields[i], doc) { return .None }
+        out = match kinds[i] {
+            .Bool => std.rand.splitmix_word(out, if c.bool_at(fields[i], doc) { 1 } else { 0 })
+            .I64 => std.rand.splitmix_word(out, c.int_at(fields[i], doc).cast_unsigned())
+            .F64 => std.rand.splitmix_word(out, float_key(c.float_at(fields[i], doc)))
+            .Str => std.hash.xxh64(c.bytes_at(fields[i], doc), out)
+            .Vector { .. } => out
+        }
+    }
+    .Some(out)
+}
+
+/// The same for either zero, and for every NaN, as filters compare them.
+priv fn float_key(x: f64) -> u64 { if x.is_nan() { ~0u64 } else { (x + 0.0).to_bits() } }
+
+/// Whether two rows without nulls in their keys have the same one.
+priv fn same_key<C: artery.core.Columns>(c: C, doc: u32, rows: artery.core.Batch, row: u32, keys: [MergeKey]) -> bool {
+    for k in keys {
+        let same = match k.kind {
+            .Bool => c.bool_at(k.field, doc) == artery.core.Columns.bool_at(rows, k.source, row)
+            .I64 => c.int_at(k.field, doc) == artery.core.Columns.int_at(rows, k.source, row)
+            .F64 => float_key(c.float_at(k.field, doc)) == float_key(artery.core.Columns.float_at(rows, k.source, row))
+            .Str => c.bytes_at(k.field, doc) == artery.core.Columns.bytes_at(rows, k.source, row)
+            .Vector { .. } => false
+        }
+        if !same { return false }
+    }
+    true
+}
+
+/// Up to this many new rows are looked up by the column's index, in segments at least [[LOOKUP_DOCS]]
+/// large. An index has about a thousand bins, so with more keys most of the column is read anyway.
+priv const LOOKUP_KEYS: u32 = 256
+priv const LOOKUP_DOCS: u32 = 16_384
+
+priv fn find_matches(t: Table, how: Merge, source: artery.core.Batch, keys: [MergeKey], index: KeyIndex) -> Matches fails { artery.core.Error } {
+    let segments = t.store.segments()
+    let out = Matches { pairs: [], others: [], known: artery.core.DocBits.none(source.rows) }
+    let lookup: Option<artery.filter.Expr> = if how.delete || source.rows > LOOKUP_KEYS { .None } else { lookup_of(source, keys[0]) }
+    // The rows to look through, and of the ones that match nothing those to delete.
+    let live = allowed_rows(t, .None)?
+    let doomed: Vec<Option<artery.core.DocBits>> = if how.delete { allowed_rows(t, how.delete_where)? } else { [] }
+    for i in 0..live.len() {
+        let id = source_id(t, i)
+        let docs = source_docs(t, i)
+        let among = live[i].clone()
+        if i < segments.len() && docs >= LOOKUP_DOCS && lookup is .Some(expr) {
+            let bits = filter_segment(segments[i], t.schema, expr)?
+            if among is .Some(live) { bits.intersect(live) }
+            among = .Some(move bits)
+        }
+        let doomed_here: Option<artery.core.DocBits> = if !how.delete { .Some(artery.core.DocBits.none(docs)) } else { doomed[i].clone() }
+        if i < segments.len() {
+            match_rows(segments[i].columns()?, id, among, doomed_here, how.update, source, keys, index, mut out)?
+        } else {
+            match_rows(t.logged.rows, id, among, doomed_here, how.update, source, keys, index, mut out)?
+        }
+    }
+    out
+}
+
+/// A filter for the rows whose value in the key's column is one of the new ones. `.None` if an index would
+/// not help. It may keep others too.
+priv fn lookup_of(source: artery.core.Batch, key: MergeKey) -> Option<artery.filter.Expr> {
+    let values: Vec<artery.filter.Literal> = []
+    for row in 0..source.rows {
+        if artery.core.Columns.is_null(source, key.source, row) { continue }
+        match key.kind {
+            .I64 => values.push(.I64(artery.core.Columns.int_at(source, key.source, row)))
+            .Str => values.push(.Str((std.bytes.to_str(artery.core.Columns.bytes_at(source, key.source, row)) ?? "").clone()))
+            _ => return .None
+        }
+    }
+    if values.is_empty() { .None } else { .Some(.In { field: key.field, values }) }
+}
+
+/// Looks up the rows `among` of one segment, or of the log, in the new ones. `.None` stands for all.
+priv fn match_rows<C: artery.core.Columns>(
+    c: C, segment: u32, among: Option<artery.core.DocBits>, doomed: Option<artery.core.DocBits>, update: bool,
+    source: artery.core.Batch, keys: [MergeKey], index: KeyIndex, mut out: Matches,
+) fails { artery.core.Error } {
+    let fields = [k.field for k in keys]
+    let kinds = [k.kind for k in keys]
+    let mask = index.heads.len() - 1
+    for doc in live_docs(among, c.len()) {
+        let id = artery.core.RowId { segment, doc }
+        let matched = false
+        if key_hash(c, fields, kinds, doc) is .Some(hash) {
+            let row = index.heads[hash & mask]
+            while row != NO_ROW {
+                if index.hashes[row.to_u64()] == hash && same_key(c, doc, source, row, keys) {
+                    if matched && update { fail .Invalid { what: "ambiguous merge: several new rows match the same row of the table, by ${key_names(source.schema, keys)}" } }
+                    if !matched { out.pairs.push((id, row)) }
+                    matched = true
+                    out.known.insert(row)
+                }
+                row = index.next[row.to_u64()]
+            }
+        }
+        if !matched && (match doomed { .Some(bits) => bits.contains(doc), .None => true }) { out.others.push(id) }
+    }
+}
+
+priv fn key_names(schema: artery.core.Schema, keys: [MergeKey]) -> str {
+    let out = ""
+    for i in 0..keys.len() {
+        if i > 0 { out.push(", ") }
+        out.push("'${schema.fields[keys[i].source.to_u64()].name}'")
+    }
+    out
+}
