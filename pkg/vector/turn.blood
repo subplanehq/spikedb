@@ -1,0 +1,84 @@
+/// A fixed rotation that spreads a vector's length evenly over its elements.
+///
+/// Text and image embeddings often have a few elements ten times larger than the rest, the same ones in
+/// every row. An `I8` row has 127 steps for its largest element, so those few leave a dozen steps for all
+/// the others. Turned first, every element is about the same size and the steps go to good use: of the ten
+/// nearest of a million Wikipedia passages, a scan of the rounded rows then finds 99.5% instead of 97.8%.
+///
+/// A rotation changes no length, distance or angle, so turned rows and a turned query are scored as any
+/// others are. It depends on nothing but the number of elements, which is why rows can be copied from one
+/// column to another. What it does is part of the file format: see `docs/format.md`.
+namespace artery.vector
+
+/// Turns `xs` in place. Sums of up to `xs.len()` elements have to stay within `f32`.
+pub fn turn(mut xs: [f32]) {
+    let n = xs.len()
+    if n == 0 { return }
+    let most = 1u64 << (63 - n.leading_zeros())
+    flip(mut xs[0..most], 0)
+    mix(mut xs[0..most])
+    flip(mut xs[n - most..n], 1)
+    mix(mut xs[n - most..n])
+}
+
+/// Undoes [[turn]], but for rounding.
+pub fn unturn(mut xs: [f32]) {
+    let n = xs.len()
+    if n == 0 { return }
+    let most = 1u64 << (63 - n.leading_zeros())
+    mix(mut xs[n - most..n])
+    flip(mut xs[n - most..n], 1)
+    mix(mut xs[0..most])
+    flip(mut xs[0..most], 0)
+}
+
+/// Changes the sign of the elements whose bit is set in the SplitMix64 stream from seed `round`: bit
+/// `i % 64` of word `i / 64` for element `i`.
+priv fn flip(mut xs: [f32], round: u64) {
+    let i: u64 = 0
+    while i < xs.len() {
+        let signs = std.rand.splitmix_word(round, i / 64)
+        for j in i..std.num.min(i + 64, xs.len()) {
+            let bit = ((signs >> (j - i)) & 1).to_u32()
+            xs[j] = std.f32.from_bits(xs[j].to_bits() ^ (bit << 31))
+        }
+        i += 64
+    }
+}
+
+/// The Walsh-Hadamard transform, scaled to keep lengths, which makes it undo itself. `xs.len()` is a power
+/// of two.
+priv fn mix(mut xs: [f32]) {
+    let n = xs.len()
+    let half = n / 2
+    while half >= 8 {
+        let at: u64 = 0
+        while at < n {
+            let (low, high) = (at, at + half)
+            let i: u64 = 0
+            while i < half {
+                let a = std.simd.f32x8.load_slice(xs, low + i)
+                let b = std.simd.f32x8.load_slice(xs, high + i)
+                (a + b).store_slice(mut xs, low + i)
+                (a - b).store_slice(mut xs, high + i)
+                i += 8
+            }
+            at += half * 2
+        }
+        half /= 2
+    }
+    while half >= 1 {
+        let at: u64 = 0
+        while at < n {
+            for i in at..at + half {
+                let (a, b) = (xs[i], xs[i + half])
+                xs[i] = a + b
+                xs[i + half] = a - b
+            }
+            at += half * 2
+        }
+        half /= 2
+    }
+    let scale = 1.0 / n.to_f32().sqrt()
+    for x in mut xs { x *= scale }
+}

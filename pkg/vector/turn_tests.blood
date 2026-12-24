@@ -1,0 +1,138 @@
+namespace artery.vector.tests
+
+/// What the file format says, one element at a time.
+priv fn slow_turn(xs: [f32]) -> Vec<f32> {
+    let n = xs.len()
+    let most: u64 = 1
+    while most * 2 <= n { most *= 2 }
+    let out = [x.to_f64() for x in xs]
+    for (round, from) in [(0u64, 0u64), (1, n - most)] {
+        let signed = [out[from + i] * (if (std.rand.splitmix_word(round, i / 64) >> (i % 64)) & 1 == 1 { -1.0 } else { 1.0 }) for i in 0..most]
+        for i in 0..most {
+            let sum: f64 = 0.0
+            for j in 0..most { sum += if (i & j).popcount() % 2 == 1 { -signed[j] } else { signed[j] } }
+            out[from + i] = sum / most.to_f64().sqrt()
+        }
+    }
+    [x.to_f32() for x in out]
+}
+
+test "turning does what the format says, keeps lengths and can be undone" (seed: u64) {
+    let rng = std.tape.fresh(seed)
+    for n in [1u64, 2, 3, 7, 8, 12, 31, 64, 65, 100, 384] {
+        let xs = noise(mut rng, n)
+        xs[0] = 9.0
+        let turned = xs.clone()
+        artery.vector.turn(mut turned)
+        let want = slow_turn(xs)
+        for i in 0..n { assert (turned[i] - want[i]).abs() < 0.0001 }
+        let (a, b) = (artery.kernel.norm2(xs), artery.kernel.norm2(turned))
+        assert (a - b).abs() <= a * 0.00001
+        artery.vector.unturn(mut turned)
+        for i in 0..n { assert (turned[i] - xs[i]).abs() < 0.0001 }
+    }
+    let none: Vec<f32> = []
+    artery.vector.turn(mut none)
+}
+
+/// The pattern of signs is in every file.
+test "the first signs are those in docs/format.md" {
+    assert std.rand.splitmix_word(0, 0) == 0xe220_a839_7b1d_cdaf && std.rand.splitmix_word(1, 0) == 0x910a_2dec_8902_5cc1
+}
+
+/// `rows` vectors of `dim` with a few elements that are large in every row, as embeddings have.
+priv fn lopsided(mut rng: std.Tape, rows: u64, dim: u64) -> Vec<f32> {
+    let out = noise(mut rng, rows * dim)
+    for r in 0..rows { for i in 0..4u64 { out[r * dim + i * 5] = 12.0 + out[r * dim + i * 5] } }
+    out
+}
+
+test "a few large elements do not spoil int8 rows" (seed: u64) {
+    let rng = std.tape.fresh(seed)
+    for dim in [64u64, 100, 256] {
+        let values = lopsided(mut rng, 40, dim)
+        let e = artery.vector.encode(values, dim.to_u32(), .I8, .Cosine)?
+        let v = artery.vector.Vectors.open(e.rows, e.side, 40)?
+        assert v.header.turned
+        let (kept, turned): (Vec<f32>, Vec<f32>) = ([], [])
+        for d in 0..40u32 {
+            v.decode(d, mut kept)
+            v.decode_turned(d, mut turned)
+        }
+        let miss: f32 = 0.0
+        for i in 0..values.len() { miss += (kept[i] - values[i]) * (kept[i] - values[i]) }
+        // Rounded as they are, a step would be 12 / 127 and the error a twelfth of its square an element.
+        let plain = (12.0f32 / 127.0) * (12.0 / 127.0) / 12.0 * values.len().to_f32()
+        assert miss * 3.0 < plain
+        for d in 0..40u64 {
+            let row = values[d * dim..(d + 1) * dim].to_vec()
+            artery.vector.turn(mut row)
+            for i in 0..dim { assert (row[i] - turned[d * dim + i]).abs() < 0.2 }
+        }
+        for metric in [artery.core.Metric.L2, .Cosine, .Dot] {
+            let s = v.query(values[0..dim], metric)?
+            for d in 0..40u32 {
+                let want = exact(metric, values[0..dim], values[d.to_u64() * dim..(d.to_u64() + 1) * dim])
+                // `f32` holds an L2 distance only to a share of the lengths it is the difference of.
+                assert (s.dist(d) - want).abs() <= 0.01 * (1.0 + want.abs()) + 0.0003 * artery.kernel.norm2(values[0..dim])
+            }
+        }
+    }
+}
+
+test "turned rows of any size keep their direction" (seed: u64) {
+    let rng = std.tape.fresh(seed)
+    let base = noise(mut rng, 128)
+    for size in [1.0e-18f32, 1.0, 1.0e20, 1.0e36] {
+        let values = [x * size for x in base]
+        let e = artery.vector.encode(values, 64, .I8, .Cosine)?
+        let v = artery.vector.Vectors.open(e.rows, e.side, 2)?
+        let s = v.query(values[0..64], .Cosine)?
+        assert s.dist(0).abs() < 0.001
+        assert (s.dist(1) - exact(.Cosine, base[0..64], base[64..128])).abs() < 0.01
+        let back: Vec<f32> = []
+        v.decode(1, mut back)
+        for i in 0..64u64 { assert (back[i] - values[64 + i]).abs() <= 0.1 * size }
+    }
+    for bad in [std.f32.NAN, std.f32.INFINITY] {
+        let e = artery.vector.Encoded.new(64, .I8, .Cosine)?
+        let values: Vec<f32> = Vec.filled(64, 1.0)
+        values[9] = bad
+        assert (try e.push(values)) is .Err(.Invalid { .. }) && e.len() == 0
+        let zeros: Vec<f32> = Vec.filled(64, 0.0)
+        e.push(zeros)?
+        assert artery.vector.Vectors.open(e.rows, e.side, 1)?.query(base[0..64], .Cosine)?.dist(0) == 1.0
+    }
+}
+
+/// As segments written before version 3 have them.
+test "rows that were not turned are read, and turned when merged" (seed: u64) {
+    let rng = std.tape.fresh(seed)
+    let values = lopsided(mut rng, 3, 64)
+    let header = artery.format.VectorHeader.new(.I8, .L2, 64)
+    let (rows, side) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
+    header.push(mut rows)
+    for d in 0..3u64 {
+        let row = values[d * 64..(d + 1) * 64]
+        let scale = artery.kernel.largest(row) / 127.0
+        let code: Vec<u8> = Vec.filled(64, 0)
+        artery.kernel.store_i8(row, scale, mut code)
+        rows.push_bytes(code)
+        side.push_u32_le(scale.to_bits())
+        side.push_u32_le((artery.kernel.dot_i8(code, code).to_f32() * scale * scale).to_bits())
+    }
+    let old = artery.vector.Vectors.open(rows, side, 3)?
+    let to = artery.vector.Encoded.new(64, .I8, .L2)?
+    for d in 0..3u32 { to.push_row(old, d)? }
+    let new = artery.vector.Vectors.open(to.rows, to.side, 3)?
+    assert !old.header.turned && new.header.turned
+    for v in [old, new] {
+        for d in 0..3u32 {
+            let back: Vec<f32> = []
+            v.decode(d, mut back)
+            for i in 0..64u64 { assert (back[i] - values[d.to_u64() * 64 + i]).abs() < 0.2 }
+            let want = exact(.L2, values[0..64], values[d.to_u64() * 64..(d.to_u64() + 1) * 64])
+            assert (v.query(values[0..64], .L2)?.dist(d) - want).abs() <= 0.5 + want * 0.02
+        }
+    }
+}
