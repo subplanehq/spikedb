@@ -85,7 +85,9 @@ priv fn push_column(mut r: Rows, to: u64, from: AnyColumns, field: u32, docs: [u
         .F64 => for doc in docs { r.columns[to].floats.push(from.float_at(field, doc)) }
         .Str => for doc in docs {
             if !from.is_null(field, doc) { r.columns[to].bytes.push_bytes(from.bytes_at(field, doc)) }
-            if r.columns[to].bytes.len() >= std.u32.MAX.to_u64() { fail too_big() }
+            if r.columns[to].bytes.len() >= std.u32.MAX.to_u64() {
+                fail .Invalid { what: "'${r.schema.fields[to].name}' has over 4 GB of text, the most one segment or result can hold" }
+            }
             r.columns[to].ends.push(r.columns[to].bytes.len().to_u32())
         }
         .Vector { .. } => ()

@@ -31,6 +31,7 @@ function isArrow(data: unknown): data is ArrowTable {
 /** Columns for a new table, whose types come from `schema` or, without one, from the values. */
 export function newTable(data: Data, schema?: SchemaLike): Rows {
   if (isArrow(data)) return fromArrow(data, schema ? fieldsOf(schema) : fieldsOf(data.schema));
+  checkRows(data);
   if (schema) return fromObjects(data, fieldsOf(schema));
   if (data.length === 0) throw new ArteryError("Invalid", "At least one record or a schema needs to be provided");
   return fromObjects(data, infer(data));
@@ -152,7 +153,15 @@ function element(value: unknown, what: string): number {
   return value;
 }
 
+/** Refuses what TypeScript would: otherwise `[5]` is a row in which every column is missing. */
+function checkRows(rows: unknown): void {
+  if (!Array.isArray(rows)) throw new ArteryError("Invalid", "Rows must be an array of objects or an Arrow table");
+  const at = rows.findIndex((row) => typeof row !== "object" || row === null || Array.isArray(row));
+  if (at >= 0) throw new ArteryError("Invalid", `Row ${at} is not an object`);
+}
+
 function fromObjects(rows: Record<string, unknown>[], fields: ColumnField[]): Rows {
+  checkRows(rows);
   const known = new Set(fields.map((f) => f.name));
   rows.forEach((row, at) => {
     for (const name of Object.keys(row)) {
@@ -167,6 +176,8 @@ function fromArrow(table: ArrowTable, fields: ColumnField[]): Rows {
   const names = table.schema.fields.map((f) => String(f.name));
   const extra = names.find((name) => !fields.some((f) => f.name === name));
   if (extra !== undefined) throw new ArteryError("Invalid", `Found field not in schema: ${extra}`);
+  const twice = names.find((name, i) => names.indexOf(name) !== i);
+  if (twice !== undefined) throw new ArteryError("Invalid", `Field ${twice} is there twice`);
   const columns = fields.map((f) => {
     const source = names.includes(f.name) ? table.getChildAt(names.indexOf(f.name)) : null;
     return fill(f, table.numRows, (at) => source?.get(at));
@@ -186,7 +197,7 @@ function fill({ name, kind }: ColumnField, rows: number, get: (row: number) => u
         continue;
       }
       if (!put(value, row)) {
-        const found = numbers(value) ? "a list of numbers" : typeof value === "string" ? "a string" : String(value);
+        const found = Array.isArray(value) ? "a list" : typeof value === "string" ? "a string" : String(value);
         throw new ArteryError("Invalid", `Column '${name}' holds ${describe(kind)}, but row ${row} has ${found}`);
       }
       valid[row >> 3]! |= 1 << (row & 7);
@@ -290,11 +301,17 @@ export function toObjects(rows: Rows, picks: Pick[], skip = 0): Record<string, u
         continue;
       }
       const object: Record<string, unknown> = {};
-      for (let i = 0; i < picks.length; i++) object[picks[i]!.name] = getters[i]!(row);
+      for (let i = 0; i < picks.length; i++) put(object, picks[i]!.name, getters[i]!(row));
       out.push(object);
     }
   }
   return out;
+}
+
+/** Assigning to `__proto__` would change the object's prototype instead of storing the value. */
+function put(object: Record<string, unknown>, name: string, value: unknown): void {
+  if (name !== "__proto__") object[name] = value;
+  else Object.defineProperty(object, name, { value, enumerable: true, configurable: true, writable: true });
 }
 
 function getter(kind: Kind, { values, offsets, valid }: Column): (row: number) => unknown {
@@ -306,7 +323,7 @@ function reader(kind: Kind, values: Column["values"], offsets?: Int32Array): (ro
   switch (kind.type) {
     case "bool": return (row) => bit(values as Uint8Array, row);
     case "text": {
-      const decoder = new TextDecoder();
+      const decoder = new TextDecoder("utf-8", { ignoreBOM: true });
       return (row) => decoder.decode((values as Uint8Array).subarray(offsets![row], offsets![row + 1]));
     }
     // A copy, so that keeping one row does not keep the whole result.
