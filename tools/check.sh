@@ -2,6 +2,7 @@
 # Everything CI runs. Needs blood, clang 16+, wasm-ld and python3 with pytest.
 set -eu
 cd "$(dirname "$0")/.."
+blood pkg fetch
 blood check
 blood lint pkg/
 blood test

@@ -8,6 +8,7 @@ is the on-disk format, `docs/abi.md` the C ABI. The README is the product goal.
 ```sh
 tools/install-blood.sh                 # the pinned Blood compiler, into ~/.blood
 export PATH="$HOME/.blood/bin:$PATH"
+blood pkg fetch                        # dependencies, once per checkout
 blood test pkg/graph/                  # one package, while you work
 tools/check.sh                         # everything CI runs, once before you push
 ```
