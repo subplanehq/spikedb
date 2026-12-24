@@ -228,7 +228,7 @@ priv fn Table.take_in(mut t: Table, move change: artery.storage.Change) -> Optio
 }
 
 /// Takes the table's lock and catches up, so that what follows is based on what everyone wrote.
-priv fn Table.begin(mut t: Table) -> Option<Vec<Vec<artery.core.RowId>>> needs { std.sys.Fs } fails { artery.core.Error } {
+priv fn begin_write(mut t: Table) -> Option<Vec<Vec<artery.core.RowId>>> needs { std.sys.Fs } fails { artery.core.Error } {
     let change = t.store.begin()?
     let deletes = try t.take_in(move change)
     if deletes is .Err(_) { t.store.end() }
@@ -348,7 +348,7 @@ pub fn Table.add(mut t: Table, move rows: artery.core.Batch) needs { std.sys.Fs 
     let batch = conform(move rows, t.store.schema())?
     if batch.rows == 0 { return }
     check_texts(batch, artery.text.MAX_TEXT)?
-    let _ = t.begin()?
+    let _ = begin_write(mut t)?
     let done = try {
         check_vectors(batch, t.schema)?
         check_room(t.logged.rows, batch)?
@@ -399,7 +399,7 @@ priv fn check_texts(b: artery.core.Batch, most: u64) fails { artery.core.Error }
 
 /// Deletes the rows matching `filter` and returns how many there were.
 pub fn Table.delete(mut t: Table, filter: str) -> u64 needs { std.sys.Fs } fails { artery.core.Error } {
-    let _ = t.begin()?
+    let _ = begin_write(mut t)?
     let done = try {
         let ids = matching_rows(t, .Some(filter.clone()))?
         let n = ids.len()
@@ -408,7 +408,7 @@ pub fn Table.delete(mut t: Table, filter: str) -> u64 needs { std.sys.Fs } fails
             mark_deleted(t.store, t.logged.rows.len, ids, mut t.live, mut t.logged.gone)?
             let _ = t.store.append(.Delete(move ids))?
             t.stale = false
-            t.tidy_if_worn()
+            tidy_if_worn(mut t)
         }
         n
     }
@@ -422,7 +422,7 @@ priv const TIDY_MIN_ROWS: u64 = 1024
 priv const TIDY_BATCH: u64 = 16_384
 
 /// Calls [[Table.tidy]] when it is worth it. For the end of a write that deletes rows.
-priv fn Table.tidy_if_worn(mut t: Table) needs { std.sys.Fs } {
+priv fn tidy_if_worn(mut t: Table) needs { std.sys.Fs } {
     let gone = t.logged.gone.len()
     if gone < t.tidy_at || gone * 2 < t.logged.rows.len.to_u64() { return }
     // The rows are deleted whether or not this works. If it does not, say for want of space, it is
@@ -523,7 +523,7 @@ priv const OPEN_BUILDS: u32 = 2
 priv fn rebuild(mut t: Table, why: Rebuild) needs { std.sys.Fs, std.tasks.Tasks } fails { artery.core.Error } {
     for tried in 0..=OPEN_BUILDS {
         let alone = SINGLE || tried == OPEN_BUILDS
-        if alone { let _ = t.begin()? } else { t.refresh()? }
+        if alone { let _ = begin_write(mut t)? } else { t.refresh()? }
         let done = try { rebuild_once(mut t, why)? }
         t.store.end()
         if done? { return }
@@ -602,7 +602,7 @@ priv fn plan_rewrite(t: Table, move groups: Vec<Vec<u64>>, schema: artery.core.S
 /// meanwhile stays in the log. False if another process published first, which may have taken the
 /// segments away. Leaves the table's lock taken.
 priv fn publish_rewrite(mut t: Table, move plan: Rewrite) -> bool needs { std.sys.Fs } fails { artery.core.Error } {
-    let .Some(later) = t.begin()? else { return false }
+    let .Some(later) = begin_write(mut t)? else { return false }
     let Rewrite { merge, files, moving, through, logged } = move plan
     let moved: Vec<(u64, Vec<artery.core.RowId>)> = []
     if !SINGLE && later.any({ ids => !ids.is_empty() }) {

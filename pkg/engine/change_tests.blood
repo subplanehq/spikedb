@@ -1,0 +1,179 @@
+/// `update` and `merge`, against a list of rows that is changed the same way.
+namespace artery.engine
+
+/// What a row of the tests holds. Its vector follows from `mark`, its text from `id`.
+@derive(Copy, Eq, Show)
+priv struct Plain { id: Option<i64>, mark: Option<i64>, kept: i64 }
+
+priv fn optional(values: [Option<i64>]) -> artery.core.Column {
+    let bits = artery.core.DocBits.all(values.len().to_u32())
+    for i in 0..values.len() { if values[i] is .None { bits.remove(i.to_u32()) } }
+    artery.core.Column { data: .I64([v ?? 0 for v in values]), valid: .Some(bits) }
+}
+
+/// The columns named in `only`, in that order.
+priv fn plain_batch(rows: [Plain], only: [str]) -> artery.core.Batch {
+    let (fields, columns): (Vec<artery.core.Field>, Vec<artery.core.Column>) = ([], [])
+    for name in only {
+        let (kind, column): (artery.core.ColumnType, artery.core.Column) = if name == "id" { (.I64, optional([r.id for r in rows]))
+        } else if name == "mark" { (.I64, optional([r.mark for r in rows]))
+        } else if name == "kept" { (.I64, optional([.Some(r.kept) for r in rows]))
+        } else if name == "text" { (.Str, strings([text_of(r) for r in rows]))
+        } else {
+            let values: Vec<f32> = []
+            for r in rows { for x in circle((r.mark ?? 0).to_f32()) { values.push(x) } }
+            (.Vector { dim: 4, encoding: .F32 }, artery.core.Column { data: .Vector { dim: 4, values } })
+        }
+        fields.push(field(name, kind))
+        columns.push(move column)
+    }
+    artery.core.Batch { schema: artery.core.Schema { fields }, rows: rows.len().to_u32(), columns }
+}
+
+priv fn text_of(r: Plain) -> str { match r.id { .Some(id) => "text of $id", .None => "text of none" } }
+
+priv const ALL_PLAIN: [str; 5] = ["id", "mark", "kept", "text", "vector"]
+
+priv fn order(mut rows: Vec<Plain>) {
+    artery.core.sort_by(mut rows) { a, b =>
+        let (ids, marks) = ((a.id ?? -1).cmp(b.id ?? -1), (a.mark ?? -1).cmp(b.mark ?? -1))
+        if ids != .Equal { ids } else if marks != .Equal { marks } else { a.kept.cmp(b.kept) }
+    }
+}
+
+priv fn int_of(b: artery.core.Batch, field: u32, row: u32) -> Option<i64> {
+    if artery.core.Columns.is_null(b, field, row) { .None } else { .Some(artery.core.Columns.int_at(b, field, row)) }
+}
+
+/// Reads the whole table, checking that each row's text and vector belong to it. Nulls that a merge put
+/// in are told by `kept`, which is 0 only there.
+priv fn read_plain(mut t: Table) -> Vec<Plain> needs { std.sys.Fs, std.tasks.Tasks } fails { artery.core.Error } {
+    t.refresh()?
+    let found = t.search(artery.core.Query { limit: 100_000 })?
+    let out: Vec<Plain> = []
+    for row in 0..found.rows {
+        let r = Plain { id: int_of(found, 0, row), mark: int_of(found, 1, row), kept: int_of(found, 2, row) ?? 0 }
+        assert artery.core.Columns.bytes_at(found, 3, row) == std.bytes.of_str(text_of(r))
+        if found.columns[4].data is .Vector { values, .. } {
+            assert values.view_of()[row.to_u64() * 4..row.to_u64() * 4 + 4] == circle((r.mark ?? 0).to_f32()).view_of()
+        }
+        out.push(r)
+    }
+    order(mut out)
+    out
+}
+
+/// What a merge by `id` should leave, and how many rows it should say it touched.
+priv fn merge_plain(rows: [Plain], new: [Plain], how: Merge) -> (Vec<Plain>, Merged) {
+    let out: Vec<Plain> = []
+    let done = Merged {}
+    for r in rows {
+        let hit: Option<Plain> = .None
+        for n in new { if r.id is .Some(_) && n.id == r.id { hit = .Some(n) } }
+        if hit is .Some(n) {
+            if how.update { done.updated += 1 }
+            out.push(if how.update { Plain { id: r.id, mark: n.mark, kept: r.kept } } else { r })
+        } else if how.delete && (how.delete_where is .None || (r.id ?? 99) < 20) { done.deleted += 1
+        } else { out.push(r) }
+    }
+    if how.insert {
+        for n in new {
+            if n.id is .Some(_) && rows.any({ r => r.id == n.id }) { continue }
+            out.push(Plain { id: n.id, mark: n.mark, kept: 0 })
+            done.inserted += 1
+        }
+    }
+    order(mut out)
+    (out, done)
+}
+
+test "updates and merges leave what they should, from the log, segments and both" (seed: u64) {
+    let rng = std.tape.fresh(seed)
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("artery")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let db = connect(dir.join("db"))?
+        let want: Vec<Plain> = [Plain { id: if i % 13 == 5 { .None } else { .Some(i % 40) }, mark: .Some(i), kept: i + 1 } for i in 0i64..60]
+        let a = db.create_table("docs", plain_batch(want, ALL_PLAIN))?
+        defer a.close()?
+        let b = db.open_table("docs")?
+        defer b.close()?
+        // So that the log is written anew, too.
+        a.tidy_at = 20
+        let mark: i64 = 1000
+        for _ in 0..12u32 {
+            mark += 100
+            if rng.pick(3) == 0 { a.optimize()? }
+            if rng.pick(3) == 0 {
+                let m = rng.pick(5).to_i64() + 1
+                let hit = [r for r in want if r.id is .Some(id) && id % m == 0]
+                let n = a.update(.Some(either([r.id ?? 0 for r in hit])), plain_batch([Plain { id: .None, mark: .Some(mark), kept: 0 }], ["vector", "mark"]))?
+                assert n == hit.len()
+                for i in 0..want.len() { if want[i].id is .Some(id) && id % m == 0 { want[i].mark = .Some(mark) } }
+                order(mut want)
+            } else {
+                // Ids are distinct, but for those that are null.
+                let step = rng.pick(4).to_i64() + 1
+                let from = rng.pick(50).to_i64()
+                let new = [Plain { id: if i % 9 == 7 { .None } else { .Some(from + i * step) }, mark: if i % 5 == 1 { .None } else { .Some(mark + i) }, kept: 0 } for i in 0i64..rng.pick(25).to_i64()]
+                let how = Merge { on: ["id"], update: rng.pick(2) == 0, insert: rng.pick(2) == 0, delete: rng.pick(6) == 0 }
+                if how.delete && rng.pick(2) == 0 { how.delete_where = .Some("id < 20") }
+                if !how.update && !how.delete { how.insert = true }
+                let (after, done) = merge_plain(want, new, how)
+                let got = a.merge(how, plain_batch(new, ["mark", "text", "vector", "id"]))?
+                assert got == done
+                want = move after
+            }
+            assert read_plain(mut a)? == want && read_plain(mut b)? == want
+            let c = db.open_table("docs")?
+            defer c.close()?
+            assert read_plain(mut c)? == want
+        }
+    }
+}
+
+test "a change too large for one operation is made whole" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("artery")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let db = connect(dir.join("db"))?
+        let n = CHANGE_BATCH.to_i64() + 5
+        let t = db.create_table("docs", plain_batch([Plain { id: .Some(i), mark: .Some(1), kept: 1 } for i in 0..n], ["id", "mark"]))?
+        defer t.close()?
+        assert t.update(.None, plain_batch([Plain { id: .None, mark: .Some(2), kept: 0 }], ["mark"]))? == n.to_u64()
+        assert t.count_rows(.Some("mark = 2"))? == n.to_u64()
+        t.optimize()?
+        // Looked up by the index of `id`.
+        let done = t.merge(Merge { on: ["id"], update: true, insert: true }, plain_batch([Plain { id: .Some(i), mark: .Some(3), kept: 0 } for i in [7i64, n, 70]], ["id", "mark"]))?
+        assert done == Merged { updated: 2, inserted: 1 }
+        let u = db.open_table("docs")?
+        defer u.close()?
+        assert u.count_rows(.None)? == n.to_u64() + 1 && u.count_rows(.Some("mark = 3 AND id IN (7, 70, $n)"))? == 3
+    }
+}
+
+priv fn one(id: i64) -> Plain { Plain { id: .Some(id), mark: .Some(5), kept: 0 } }
+
+test "a change that cannot be made whole is refused and leaves the table as it was" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("artery")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let db = connect(dir.join("db"))?
+        let want = [Plain { id: .Some(i), mark: .Some(i), kept: i + 1 } for i in 0i64..10]
+        let t = db.create_table("docs", plain_batch(want, ALL_PLAIN))?
+        defer t.close()?
+        let both = Merge { on: ["id"], update: true, insert: true }
+        assert (try t.merge(both, plain_batch([one(1), one(1)], ["id", "mark"]))) is .Err(.Invalid { .. })
+        // Twice the same new row, or a row that is there twice over in the new ones and left alone, are fine.
+        assert t.merge(Merge { on: ["id"], insert: true }, plain_batch([one(1), one(1)], ["id", "mark"]))? == Merged {}
+        assert (try t.merge(Merge { on: [], update: true }, plain_batch([one(1)], ["id"]))) is .Err(.Invalid { .. })
+        assert (try t.merge(Merge { on: ["id"] }, plain_batch([one(1)], ["id"]))) is .Err(.Invalid { .. })
+        assert (try t.merge(Merge { on: ["mark"], update: true }, plain_batch([one(1)], ["id"]))) is .Err(.Invalid { .. })
+        assert (try t.merge(Merge { on: ["vector"], update: true }, plain_batch([one(1)], ["vector"]))) is .Err(.Invalid { .. })
+        assert (try t.update(.Some("nope = 1"), plain_batch([one(1)], ["mark"]))) is .Err(_)
+        assert (try t.update(.None, plain_batch([one(1), one(2)], ["mark"]))) is .Err(.Invalid { .. })
+        assert (try t.update(.None, plain_batch([one(1)], []))) is .Err(.Invalid { .. })
+        assert t.update(.Some("id > 100"), plain_batch([one(1)], ["mark"]))? == 0
+        assert read_plain(mut t)? == want
+    }
+}

@@ -42,6 +42,15 @@ export function moreRows(data: Data, fields: ColumnField[]): Rows {
   return isArrow(data) ? fromArrow(data, fields) : fromObjects(data, fields);
 }
 
+/** As `moreRows`, with only the columns that `data` has. No objects have every column. */
+export function someRows(data: Data, fields: ColumnField[]): Rows {
+  if (!isArrow(data)) checkRows(data);
+  if (!isArrow(data) && data.length === 0) return moreRows(data, fields);
+  const names = isArrow(data) ? data.schema.fields.map((f) => String(f.name)) : data.flatMap((row) => Object.keys(row));
+  const given = new Set(names);
+  return moreRows(data, fields.filter((f) => given.has(f.name)));
+}
+
 export function noRows(schema: SchemaLike): Rows {
   return { fields: fieldsOf(schema), batches: [] };
 }

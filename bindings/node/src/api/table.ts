@@ -1,9 +1,10 @@
 import type { Schema, Table as ArrowTable } from "apache-arrow";
-import { type Data, moreRows, toArrow } from "./data.js";
+import { type Data, moreRows, someRows, toArrow } from "./data.js";
 import type { Driver } from "./driver.js";
 import { ArteryError } from "./errors.js";
 import type { IndexOptions } from "./indices.js";
 import { type ColumnField, decode, encode } from "./ipc.js";
+import { MergeInsertBuilder } from "./merge.js";
 import { type IntoVector, Query, type VectorQuery } from "./query.js";
 
 /**
@@ -48,6 +49,16 @@ export class Shared {
     }
     return this.closing;
   }
+}
+
+/** What `Table.update` sets, and where. Without `where` it changes every row. */
+export interface UpdateOptions {
+  values: Map<string, unknown> | Record<string, unknown>;
+  where?: string;
+}
+
+export interface UpdateResult {
+  rowsUpdated: number;
 }
 
 /** Closes a table whose last `Table` was dropped without `close`. */
@@ -116,6 +127,34 @@ export class Table implements AsyncDisposable {
     const { handle } = this.live();
     if (typeof predicate !== "string" || predicate.trim() === "") throw new ArteryError("Invalid", "delete needs an expression; \"true\" matches every row");
     return { numDeletedRows: await this.driver.delete(handle, predicate) };
+  }
+
+  /**
+   * Sets columns of the rows matching `where`, all in one step. The rows move to the end of the table, and
+   * searches scan them until the next `optimize`.
+   */
+  async update(options: UpdateOptions): Promise<UpdateResult> {
+    const { fields, handle } = this.live();
+    if (typeof options?.values !== "object" || options.values === null) {
+      throw new ArteryError("Unsupported", "update takes { values, where }; expressions are not supported yet");
+    }
+    const values = options.values instanceof Map ? Object.fromEntries(options.values) : options.values;
+    if (Object.keys(values).length === 0) throw new ArteryError("Invalid", "update needs at least one column to set");
+    const row = encode(someRows([values], fields));
+    const { updated } = await this.driver.update(handle, JSON.stringify({ where: options.where }), row);
+    return { rowsUpdated: updated };
+  }
+
+  /**
+   * Updates, adds and deletes rows by comparing new ones to the table on the columns `on`. To replace rows
+   * that exist and add the others:
+   * `table.mergeInsert("id").whenMatchedUpdateAll().whenNotMatchedInsertAll().execute(rows)`.
+   */
+  mergeInsert(on: string | string[]): MergeInsertBuilder {
+    return new MergeInsertBuilder(typeof on === "string" ? [on] : [...on], async (options, data) => {
+      const { fields, handle } = this.live();
+      return this.driver.merge(handle, options, encode(someRows(data, fields)));
+    });
   }
 
   /** Every row, until you narrow it. */

@@ -1,3 +1,10 @@
+/** How many rows a call changed. `update` answers only the first. */
+export interface Changes {
+  updated: number;
+  inserted: number;
+  deleted: number;
+}
+
 /** The C ABI in `docs/abi.md`, one method a function. Node and WebAssembly each implement it. */
 export interface Driver {
   /** The one spelling of `uri` that identifies a database, or a failure if this driver cannot open it. */
@@ -12,6 +19,9 @@ export interface Driver {
   schema(table: bigint): Promise<Uint8Array>;
   add(table: bigint, arrow: Uint8Array): Promise<void>;
   delete(table: bigint, where: string): Promise<number>;
+  /** `options` is the JSON from `docs/abi.md`, and `arrow` one row with the new values. */
+  update(table: bigint, options: string, arrow: Uint8Array): Promise<Changes>;
+  merge(table: bigint, options: string, arrow: Uint8Array): Promise<Changes>;
   count(table: bigint, where: string): Promise<number>;
   optimize(table: bigint): Promise<void>;
   verify(table: bigint): Promise<void>;

@@ -90,9 +90,9 @@ class Table:
         options = json.dumps({"where": where or ""}).encode()
         buffer, arguments = _native.rows(_arrow.assignment(values, self.schema))
         with self._shared.use() as table:
-            changed = _native.call_out("artery_table_update", table, options, len(options), *arguments)
+            result = _native.call_out("artery_table_update", table, options, len(options), *arguments)
         del buffer
-        return UpdateResult(changed)
+        return UpdateResult(_native.take_json(result)["updated"])
 
     def merge_insert(self, on: str | list[str]) -> MergeInsertBuilder:
         """Updates, adds and deletes rows by comparing new ones to the table on the columns `on`.
@@ -106,9 +106,10 @@ class Table:
         rows = _arrow.to_table(data, self.schema, on_bad_vectors, fill_value, partial=True)
         buffer, arguments = _native.rows(rows)
         with self._shared.use() as table:
-            counts = _native.call_counts("artery_table_merge", table, options, len(options), *arguments)
+            result = _native.call_out("artery_table_merge", table, options, len(options), *arguments)
         del buffer
-        return MergeResult(*counts)
+        done = _native.take_json(result)
+        return MergeResult(done["updated"], done["inserted"], done["deleted"])
 
     def optimize(
         self, *, cleanup_older_than: timedelta | None = None, delete_unverified: bool = False, retrain: bool = False

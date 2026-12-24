@@ -2,9 +2,11 @@
 
 import ctypes
 import functools
+import json
 import os
 import sys
 from pathlib import Path
+from typing import Any
 
 import pyarrow as pa
 
@@ -114,13 +116,6 @@ def call_out(name: str, *args) -> int:
     return out.value
 
 
-def call_counts(name: str, *args) -> tuple[int, int, int]:
-    """Like `call`, for functions whose last argument receives three numbers."""
-    out = (_U64 * 3)()
-    call(name, *args, out)
-    return tuple(out)
-
-
 def text(value: str) -> tuple[bytes, int]:
     raw = value.encode("utf-8")
     return raw, len(raw)
@@ -145,6 +140,10 @@ def take_result(result: int) -> bytes:
         return ctypes.string_at(address, size.value) if address else b""
     finally:
         lib.artery_result_free(result)
+
+
+def take_json(result: int) -> Any:
+    return json.loads(take_result(result))
 
 
 def take_table(result: int) -> pa.Table:

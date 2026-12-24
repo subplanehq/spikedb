@@ -34,7 +34,11 @@ for (const [at, [what, ...args]] of JSON.parse(steps).entries()) {
       table = await db.openTable("t");
     } else if (what === "add") await table.add(rows(...args));
     else if (what === "delete") await table.delete(`id >= ${args[0]} and id < ${args[1]}`);
-    else if (what === "optimize") await table.optimize();
+    else if (what === "merge" || what === "replace") {
+      const merge = table.mergeInsert("id").whenMatchedUpdateAll().whenNotMatchedInsertAll();
+      if (what === "replace") merge.whenNotMatchedBySourceDelete();
+      await merge.execute(rows(...args));
+    } else if (what === "optimize") await table.optimize();
     else if (what === "index") {
       const { metric, encoding } = args[0];
       await table.createIndex("vector", { config: Index.graph({ distanceType: metric, encoding }) });
