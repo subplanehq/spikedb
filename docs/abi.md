@@ -127,11 +127,38 @@ The fields of `artery.core.Query`, all optional:
   "metric": "l2",
   "ef": 64,
   "fusion": {"rrf": {"k": 60}},
-  "select": ["id", "text"]
+  "select": ["id", "text"],
+  "compute": {"days": "hours / 24", "closeness": "1 - _distance"}
 }
 ```
 
 `metric` is `l2`, `cosine` or `dot`. `fusion` is `{"rrf": {"k": 60}}` or `{"linear": {"weight": 0.7}}`.
 Without `text_column` every string column is searched and a row gets its best column's score.
 `"select": []` returns no table columns, and a query with neither `vector` nor `text` returns rows in
-storage order. Results carry the selected columns, then `_rowid`, then `_distance`, `_score` or `_relevance_score`.
+storage order. Results carry the selected columns, then the computed ones in the order given, then `_rowid`,
+then `_distance`, `_score` or `_relevance_score`. A computed column is an expression, or the exact name of a
+column to give it another one, and may use what the search adds. With only `compute` wanted, pass `"select": []`.
+
+## Expressions
+
+`filter` and `compute` take the SQL that LanceDB 0.42 takes, and give the same results:
+
+- `+ - * / %`, `<< >>`, `||`, comparisons between any two values, `AND`, `OR`, `NOT`, `[NOT] IN`,
+  `[NOT] BETWEEN`, `[NOT] LIKE`, `[NOT] ILIKE`, `IS [NOT] NULL`, `IS [NOT] TRUE`, `IS [NOT] DISTINCT FROM`, and
+  `~`, `~*`, `!~`, `!~*` for regular expressions. Whole numbers wrap around, and dividing them by zero fails.
+- `CAST(x AS type)`, `TRY_CAST` and `x::type`, to `boolean`, `tinyint`, `smallint`, `int`, `bigint`, `float`,
+  `double` or `string`.
+- `lower`, `upper`, `length`, `octet_length`, `btrim`, `trim`, `ltrim`, `rtrim`, `substr`, `left`, `right`,
+  `replace`, `starts_with`, `ends_with`, `contains`, `strpos`, `concat`, `concat_ws`, `split_part`, `coalesce`,
+  `nvl`, `nullif`, `nvl2`, `greatest`, `least`, `abs`, `ceil`, `floor`, `round`, `trunc`, `sqrt`, `signum`,
+  `isnan`, `iszero`, `nanvl`, `pi`.
+- Not in the WebAssembly module, which would grow by a fifth: regular expressions (`regexp_like`,
+  `regexp_match`, `regexp_replace`, `regexp_count`, `regexp_instr` and the operators), powers, logarithms and
+  trigonometry, and `initcap`, `lpad`, `rpad`, `repeat`, `reverse`, `translate`, `ascii`, `chr`, `to_hex`,
+  `levenshtein`, `find_in_set`, `substr_index`, `bit_length`, `factorial`, `gcd`, `lcm`.
+
+Text takes single quotes and names that are not plain words take backticks. Double quotes hold a column name in
+`filter` and text in `compute`, as in LanceDB. `CASE` is not supported, nor is the list that `regexp_match` gives, except as a condition.
+
+An expression that fails for a row, as a division by zero does, fails the search with `1`, but only for rows
+that are not deleted and that the other conditions joined by `AND` keep.
