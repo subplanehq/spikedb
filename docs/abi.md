@@ -67,7 +67,7 @@ int32_t artery_result_free(uint64_t result);
 
 NaN and infinities are refused in vectors, as are values over 65,504 in an `f16` column. One text may
 have up to 1 GB, one call 4 GB, and a string column 4 GB between two calls of `optimize`.
-`create_index` puts the whole table in one segment, so it fails if a string column has over 4 GB.
+A table can hold more than that: `create_index` and `optimize` divide it over several segments.
 
 Anything else fails `Unsupported`, and so do compressed and dictionary-encoded streams. A vector
 field's metadata sets how it is stored, and `artery_table_schema` returns the same keys:

@@ -86,6 +86,10 @@ class AsyncTable:
     async def optimize(self, **options: Any) -> None:
         await asyncio.to_thread(self._table.optimize, **options)
 
+    async def verify(self) -> None:
+        """Reads the whole table and raises `CorruptError` if any stored byte is damaged."""
+        await asyncio.to_thread(self._table.verify)
+
     async def head(self, n: int = 5) -> pa.Table:
         return await asyncio.to_thread(self._table.head, n)
 

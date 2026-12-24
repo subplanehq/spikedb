@@ -35,6 +35,7 @@ _STATUS_FUNCTIONS = {
     "artery_table_delete": (_U64, *_TEXT, _OUT),
     "artery_table_count": (_U64, *_TEXT, _OUT),
     "artery_table_optimize": (_U64,),
+    "artery_table_verify": (_U64,),
     "artery_table_create_index": (_U64, *_TEXT),
     "artery_table_search": (_U64, *_TEXT, _OUT),
     "artery_table_search_vector": (_U64, *_TEXT, *_FLOATS, _OUT),

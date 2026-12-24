@@ -133,6 +133,54 @@ test "cosine holds for vectors whose squared lengths multiply out of f32 range" 
     }
 }
 
+test "every metric holds for vectors whose squares leave f32 range" (seed: u64) {
+    let rng = std.tape.fresh(seed)
+    let dim: u64 = 48
+    for size in [1.0e-18f32, 1.0e18, 3.0e19, 3.0e38] {
+        // The query, a row of the same size and one of ordinary size.
+        let query = [x * size for x in noise(mut rng, dim)]
+        let rows = [x * size for x in noise(mut rng, dim)]
+        rows.append_copy(noise(mut rng, dim))
+        rows.append_copy(query)
+        for encoding in [artery.core.Encoding.F32, .I8, .Bit] {
+            for metric in METRICS {
+                let e = artery.vector.encode(rows, dim.to_u32(), encoding, metric)?
+                let v = artery.vector.Vectors.open(e.rows, e.side, 3)?
+                let s = v.query(query, metric)?
+                let many: [f32; 3] = [0.0; 3]
+                v.dist_from(2, [0, 1, 2], mut many)
+                for d in 0..3u32 {
+                    assert !s.dist(d).is_nan() && !many[d.to_u64()].is_nan() && many[d.to_u64()] == v.dist_between(2, d)
+                    if !(metric is .Cosine) { continue }
+                    let want = exact(.Cosine, query, rows[d.to_u64() * dim..(d.to_u64() + 1) * dim])
+                    let room = match encoding { .Bit => 0.6, .I8 => 0.02, _ => 0.00001 }
+                    assert (s.dist(d) - want).abs() < room && (many[d.to_u64()] - want).abs() < room
+                }
+                if metric is .Cosine && !(encoding is .I8) { assert s.dist(2) == 0.0 }
+            }
+        }
+    }
+}
+
+test "codes describe cosine for vectors of any length" (seed: u64) {
+    let rng = std.tape.fresh(seed)
+    let dim: u64 = 256
+    let near = noise(mut rng, dim)
+    let rows: Vec<f32> = []
+    for size in [1.0f32, 1.0e25, 1.0e-25, 3.0e38] {
+        for x in near { rows.push(x * size) }
+        for x in noise(mut rng, dim) { rows.push(x * size) }
+    }
+    let e = artery.vector.encode(rows, dim.to_u32(), .F32, .Cosine)?
+    let v = artery.vector.Vectors.open(e.rows, e.side, 8)?
+    let bytes = artery.vector.encode_codes(v)
+    let codes = artery.vector.Codes.open(bytes, dim.to_u32(), 8)?
+    for size in [1.0f32, 3.0e38, 1.0e-25] {
+        let s = codes.query([x * size for x in near])?
+        for d in 0..4u32 { assert s.dist(d * 2) < 0.2 && s.dist(d * 2 + 1) > 0.5 }
+    }
+}
+
 test "a zero vector scores as documented in every encoding" {
     for encoding in ENCODINGS {
         let e = artery.vector.encode([0.0f32, 0.0], 2, encoding, .Cosine)?
