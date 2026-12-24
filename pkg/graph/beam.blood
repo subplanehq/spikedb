@@ -142,6 +142,15 @@ priv fn beam<S: artery.core.Scorer, L: Links, D: artery.core.DocSet>(scorer: S, 
     }
 }
 
+/// `beam` with no filter, over a layer of a graph of `docs` documents.
+priv fn walk_all<S: artery.core.Scorer, L: Links>(scorer: S, links: L, docs: u32, start: u32, ef: u64, mut t: Scratch) fails { artery.core.Error } {
+    let _ = if std.os.target() is .Wasm {
+        beam(scorer, links, artery.core.AnyDocs.All { n: docs }, start, start, ef, EVERYWHERE, mut t)?
+    } else {
+        beam(scorer, links, artery.core.AllDocs { n: docs }, start, start, ef, EVERYWHERE, mut t)?
+    }
+}
+
 /// Distances of the batch that starts at `from`.
 @inline(always) priv fn Scratch.score<S: artery.core.Scorer, L: Links>(mut t: Scratch, scorer: S, links: L, from: u64) fails { artery.core.Error } {
     // The best slot waiting is usually expanded next, so its row is fetched along with this batch.
