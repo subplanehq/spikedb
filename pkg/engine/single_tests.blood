@@ -1,0 +1,83 @@
+namespace artery.engine
+
+priv fn same_columns<A: artery.core.Columns, B: artery.core.Columns>(a: A, b: B, kinds: [artery.core.ColumnType]) {
+    assert a.len() == b.len()
+    for f in 0..kinds.len().to_u32() {
+        for doc in 0..a.len() {
+            assert a.is_null(f, doc) == b.is_null(f, doc)
+            match kinds[f.to_u64()] {
+                .Bool => { assert a.bool_at(f, doc) == b.bool_at(f, doc) }
+                .I64 => { assert a.int_at(f, doc) == b.int_at(f, doc) }
+                .F64 => { assert a.float_at(f, doc) == b.float_at(f, doc) }
+                .Str => { assert a.bytes_at(f, doc) == b.bytes_at(f, doc) }
+                .Vector { .. } => ()
+            }
+        }
+        for i in 0..(a.len() + 63) / 64 {
+            assert a.null_word(f, i) == b.null_word(f, i)
+            if kinds[f.to_u64()] is .Bool { assert a.true_word(f, i) == b.true_word(f, i) }
+        }
+        let n = std.num.min(a.len(), 9).to_u64()
+        if kinds[f.to_u64()] is .I64 {
+            let (x, y): (Vec<i64>, Vec<i64>) = (Vec.filled(n, 0), Vec.filled(n, 0))
+            a.read_ints(f, 0, mut x)
+            b.read_ints(f, 0, mut y)
+            assert x == y
+        }
+        if kinds[f.to_u64()] is .F64 {
+            let (x, y): (Vec<f64>, Vec<f64>) = (Vec.filled(n, 0.0), Vec.filled(n, 0.0))
+            a.read_floats(f, 0, mut x)
+            b.read_floats(f, 0, mut y)
+            assert x == y
+        }
+    }
+}
+
+test "the columns that stand for all others read as they do" {
+    let kinds: Vec<artery.core.ColumnType> = [.Bool, .I64, .F64, .Str]
+    let holes = artery.core.DocBits.all(130)
+    for doc in [0u32, 64, 129] { holes.remove(doc) }
+    let given = artery.core.Batch {
+        schema: artery.core.Schema { fields: [artery.core.Field { name: "c$i", kind: kinds[i] } for i in 0..4u64] }
+        rows: 130
+        columns: [
+            artery.core.Column { data: .Bool([i % 3 == 0 for i in 0..130u64]) },
+            artery.core.Column { data: .I64([i * 7 - 400 for i in 0..130i64]), valid: .Some(move holes) },
+            artery.core.Column { data: .F64([i.to_f64() / 3.0 for i in 0..130i64]) },
+            artery.core.Column { data: .Str { ends: [(i + 1) * 2 for i in 0..130u32], bytes: [(i % 251).to_u8() for i in 0..260u64] } },
+        ]
+    }
+    same_columns(AnyColumns.Given { batch: given }, given, kinds)
+    let rows = new_rows(given.schema.clone())
+    push_batch(mut rows, given)
+    same_columns(in_memory(rows), rows, kinds)
+    let span = Span { rows, from: 60, docs: 70 }
+    same_columns(AnyColumns.Logged { span }, span, kinds)
+}
+
+test "the scorer that stands for all others scores as they do" {
+    let rng = std.rand.seeded(3)
+    let data = artery.vector.Encoded.new(96, .I8, .Cosine)?
+    for _ in 0..40u64 { data.push([rng.unit_f32() - 0.5 for _ in 0..96u64])? }
+    let vectors = artery.vector.Vectors.open(data.rows, data.side, 40)?
+    let bytes = artery.vector.encode_codes(vectors)
+    let codes = artery.vector.Codes.open(bytes, 96, 40)?
+    let query = [rng.unit_f32() - 0.5 for _ in 0..96u64]
+    let docs: Vec<u32> = [i * 7 % 40 for i in 0..40u32]
+    let (got, want): (Vec<f32>, Vec<f32>) = (Vec.filled(40, 0.0), Vec.filled(40, 0.0))
+
+    let exact = AnyScorer.Exact { scorer: vectors.query(query, .L2)? }
+    exact.dist_many(docs, mut got)
+    vectors.query(query, .L2)?.dist_many(docs, mut want)
+    assert got == want && exact.len() == 40 && exact.dist(docs[5]) == want[5]
+
+    let coarse = AnyProbes { codes: .Some(codes), vectors }.probe(9)
+    coarse.dist_many(docs, mut got)
+    codes.query_row(vectors, 9).dist_many(docs, mut want)
+    assert got == want && coarse.len() == 40 && coarse.dist(docs[5]) == want[5]
+
+    let row = AnyProbes { codes: .None, vectors }.probe(9)
+    row.dist_many(docs, mut got)
+    vectors.dist_from(9, docs, mut want)
+    assert got == want && row.len() == 40 && row.dist(docs[5]) == vectors.dist_between(9, docs[5])
+}

@@ -109,3 +109,9 @@ It has to be small to download, so it is compiled another way than the native li
 `tools/wasm-cc` stands between Blood and clang: everything is built for size and linked as one unit,
 apart from the functions its `HOT` pattern names, which are built for speed. Add a function there when
 a browser profile shows it. Then `bindings/wasm/scripts/build.mjs` runs Binaryen and prints the size.
+
+Two things make the most difference. Generic code is compiled for every type it is used with, so on
+WebAssembly the engine uses the types in `pkg/engine/single.blood`, which stand for all the others. And
+Blood writes out common steps, such as appending to a string, wherever they are taken, so `tools/wasm-cc`
+turns the largest of them into calls. It finds them by the text Blood 0.0.22 writes: after changing the
+compiler version, compare the size.

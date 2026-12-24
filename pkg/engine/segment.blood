@@ -95,7 +95,7 @@ priv fn build_segment(t: Table, merge: [u64], schema: artery.core.Schema) -> Opt
         let docs = live_docs(t.live[i], segments[i].head.docs)
         let columns = segments[i].columns()?
         for f in 0..schema.fields.len() {
-            push_column(mut rows, f, columns, f.to_u32(), docs)?
+            push_column(mut rows, f, .Stored { columns }, f.to_u32(), docs)?
         }
         for v in 0..vectors.len() {
             push_stored(mut vectors[v], open_vectors(segments[i], vectors[v].field)?, docs)?
@@ -104,7 +104,7 @@ priv fn build_segment(t: Table, merge: [u64], schema: artery.core.Schema) -> Opt
     }
     let docs = docs_of(t.logged.live())
     for f in 0..schema.fields.len() {
-        push_column(mut rows, f, t.logged.rows, f.to_u32(), docs)?
+        push_column(mut rows, f, in_memory(t.logged.rows), f.to_u32(), docs)?
     }
     for v in 0..vectors.len() {
         push_stored(mut vectors[v], t.logged.vectors[vectors[v].field.to_u64()].open()?, docs)?
@@ -153,13 +153,17 @@ priv fn encode_rows(move rows: Rows, stored: artery.core.Schema, move vectors: V
             if codes_speed_builds(encoded.header) {
                 let bytes = artery.vector.encode_codes(encoded)
                 let codes = artery.vector.Codes.open(bytes, encoded.header.dim, docs)?
-                let graph = artery.graph.build_coarse(encoded, RowProbes { codes, vectors: encoded }, artery.graph.BuildOptions {})?
+                let graph = if SINGLE { artery.graph.build_coarse(encoded, AnyProbes { codes: .Some(codes), vectors: encoded }, artery.graph.BuildOptions {})? } else {
+                    artery.graph.build_coarse(encoded, RowProbes { codes, vectors: encoded }, artery.graph.BuildOptions {})?
+                }
                 parts.push(artery.format.Part { kind: .Graph, field, bytes: graph })
                 if artery.vector.codes_help(encoded.header.encoding, encoded.header.dim) {
                     parts.push(artery.format.Part { kind: .VectorCodes, field, bytes: move bytes })
                 }
             } else {
-                parts.push(artery.format.Part { kind: .Graph, field, bytes: artery.graph.build(encoded, artery.graph.BuildOptions {})? })
+                parts.push(artery.format.Part { kind: .Graph, field, bytes: if SINGLE { artery.graph.build_coarse(encoded, AnyProbes { codes: .None, vectors: encoded }, artery.graph.BuildOptions {})? } else {
+                    artery.graph.build(encoded, artery.graph.BuildOptions {})?
+                } })
             }
         }
         parts.push(artery.format.Part { kind: .Vectors, field, bytes: move data.rows })
@@ -172,9 +176,9 @@ priv fn encode_rows(move rows: Rows, stored: artery.core.Schema, move vectors: V
 priv fn index_column(batch: artery.core.Batch, field: u32) -> Vec<artery.format.Part> fails { artery.core.Error } {
     let kind = batch.schema.fields[field.to_u64()].kind
     if kind is .Vector { .. } { return [] }
-    let parts = [artery.format.Part { kind: .ColumnIndex, field, bytes: artery.filter.build_index(batch, field, kind)? }]
+    let parts = [artery.format.Part { kind: .ColumnIndex, field, bytes: if SINGLE { artery.filter.build_index(AnyColumns.Given { batch }, field, kind)? } else { artery.filter.build_index(batch, field, kind)? } }]
     if kind is .Str {
-        let artery.text.Encoded { terms, postings, norms } = artery.text.build(batch, field)?
+        let artery.text.Encoded { terms, postings, norms } = if SINGLE { artery.text.build(AnyColumns.Given { batch }, field)? } else { artery.text.build(batch, field)? }
         parts.push(artery.format.Part { kind: .TextTerms, field, bytes: terms })
         parts.push(artery.format.Part { kind: .TextPostings, field, bytes: postings })
         parts.push(artery.format.Part { kind: .TextNorms, field, bytes: norms })
