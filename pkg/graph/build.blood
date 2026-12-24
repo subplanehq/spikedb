@@ -75,7 +75,14 @@ priv struct Layer {
 impl Links for Layer {
     @inline fn count(s: Self) -> u32 { s.count }
     @inline fn width(s: Self) -> u64 { s.room }
-    @inline fn neighbor(s: Self, slot: u32, i: u64) -> u32 { key_slot(s.cells[slot.to_u64() * s.room + i]) }
+    @inline(always) fn read(s: Self, slot: u32, mut out: [u32]) -> u64 {
+        let row = s.cells[slot.to_u64() * s.room..(slot.to_u64() + 1) * s.room]
+        for i in 0..row.len() {
+            if row[i] == FREE { return i }
+            out[i] = key_slot(row[i])
+        }
+        row.len()
+    }
     @inline fn doc(s: Self, slot: u32) -> u32 { if s.docs.is_empty() { slot } else { s.docs[slot.to_u64()] } }
     @inline fn is_bottom(s: Self) -> bool { s.docs.is_empty() }
     @inline fn warm(s: Self, slot: u32) { let _ = s.cells[slot.to_u64() * s.room].black_box() }
@@ -178,7 +185,9 @@ priv fn shuffled(n: u32, seed: u64) -> Vec<u32> {
 /// its documents already linked, and the rest are then inserted.
 priv fn Builder.run<P: artery.core.Points + std.Shareable, S: artery.core.Scorer, Q: Probes<S> + std.Shareable>(mut b: Builder, points: P, probes: Q) needs { std.tasks.Tasks } {
     if points.len() == 0 { return }
-    let workers: Vec<Worker> = [Worker { scratch: Scratch.new(), found: [], chosen: [], docs: [], dists: [], links: [] } for _ in 0..std.num.max(std.tasks.Tasks.width(), 1)]
+    // Asking WebAssembly, whose answer is one, would bring in the code that starts threads.
+    let width = if std.os.target() is .Wasm { 1 } else { std.num.max(std.tasks.Tasks.width(), 1) }
+    let workers: Vec<Worker> = [Worker { scratch: Scratch.new(), found: [], chosen: [], docs: [], dists: [], links: [] } for _ in 0..width]
     let at = b.layers.len()
     while at > 0 {
         at -= 1
@@ -260,7 +269,7 @@ priv fn Builder.insert_all<P: artery.core.Points + std.Shareable, S: artery.core
             links.append_copy(w.links)
             w.links.clear()
         }
-        links.sort_unstable()
+        artery.core.sort(mut links)
         if b.options.layout is .Vamana {
             let room = b.layers[at].room
             for slot in batch { fill_row(mut b.layers[at].cells[slot.to_u64() * room..(slot.to_u64() + 1) * room], []) }
@@ -294,7 +303,7 @@ priv fn Builder.find_links<P: artery.core.Points, S: artery.core.Scorer>(b: Buil
     if b.options.layout is .Vamana {
         for key in layer.row(slot) { w.found.push(key) }
         w.found.retain { key => key_slot(key) != slot }
-        w.found.sort_unstable()
+        artery.core.sort(mut w.found)
         w.found.dedup()
     }
     choose(points, layer.docs, w.found, keep, alpha, mut w.chosen)
@@ -311,7 +320,7 @@ priv fn Worker.measure<P: artery.core.Points>(mut w: Worker, points: P, layer: L
     if w.dists.len() < w.docs.len() { w.dists = Vec.filled(w.docs.len(), 0.0) }
     points.dist_from(layer.doc(slot), w.docs, mut w.dists)
     for i in 0..w.found.len() { w.found[i] = pack(w.dists[i], key_slot(w.found[i])) }
-    w.found.sort_unstable()
+    artery.core.sort(mut w.found)
 }
 
 /// `beam` over a layer being built, whose links are always in range.
@@ -393,7 +402,7 @@ priv fn Layer.add_links<P: artery.core.Points + std.Shareable>(mut l: Layer, poi
 }
 
 priv fn prune<P: artery.core.Points>(points: P, docs: [u32], mut found: Vec<u64>, width: u64, alpha: f32, mut kept: Vec<u64>) {
-    found.sort_unstable()
+    artery.core.sort(mut found)
     choose(points, docs, found, width, alpha, mut kept)
 }
 
@@ -472,15 +481,29 @@ priv fn Builder.encode(b: Builder) -> std.bytes.Bytes {
     out.push_u32_le(b.options.m)
     out.push_u32_le(if b.layers[0].count == 0 { NONE } else { b.entry })
     out.push_u32_le(b.layers.len().to_u32() - 1)
+    let bits = id_bits(b.layers[0].count)
+    out.push_u32_le(bits)
     out.resize(COUNTS_AT, 0)
     for at in 1..b.layers.len() { out.push_u32_le(b.layers[at].count) }
     out.resize(HEADER, 0)
     for layer in b.layers {
         for doc in layer.docs { out.push_u32_le(doc) }
         for slot in layer.down { out.push_u32_le(slot) }
-        for slot in 0..layer.count.to_u64() {
-            for i in 0..layer.width { out.push_u32_le(key_slot(layer.cells[slot * layer.room + i])) }
+        for slot in 0..layer.count {
+            // The bits not written yet, and how many there are.
+            let (held, n): (u64, u32) = (0, 0)
+            for i in 0..layer.width {
+                held |= (layer.cells[slot.to_u64() * layer.room + i] & ((1u64 << bits) - 1)) << n
+                n += bits
+                while n >= 8 {
+                    out.push_byte((held & 0xff).to_u8())
+                    held >>= 8
+                    n -= 8
+                }
+            }
+            if n > 0 { out.push_byte(held.to_u8()) }
         }
     }
+    out.resize(out.len() + TAIL, 0)
     out
 }

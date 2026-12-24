@@ -77,6 +77,19 @@ test "query options are read, and misspelt ones refused" {
     assert q.vector == .Some([1.0, 2.5]) && q.text == .Some("a \"b\"") && q.limit == 3 && q.ef == 64
     assert q.metric == .Some(.Dot) && q.select == .Some([]) && q.fusion == .Linear { weight: 0.25 }
     assert read_query([], .Some([1.0]))?.vector == .Some([1.0])
-    let wrong: [str; 6] = ["{\"limt\": 3}", "{\"limit\": -1}", "{\"limit\": 5000000000}", "[1]", "{\"metric\": \"l1\"}", "{\"fusion\": {}}"]
+    let wrong = ["{\"limt\": 3}", "{\"limit\": -1}", "{\"limit\": 5000000000}", "[1]", "{\"metric\": \"l1\"}", "{\"fusion\": {}}"]
     for w in wrong { assert (try read_query(std.bytes.of_str(w), .None)) is .Err(.Invalid { .. }) }
+}
+
+test "JSON is read as strictly as it is written" {
+    let q = read_query(std.bytes.of_str(r#" { "filter" : "\u00e9\ud83d\ude00\n\/" , "vector":[ -0.5e1 , 0, 1E+2 ] ,"text":null, "ef" : 7 } "#), .None)?
+    assert q.filter == .Some("é😀\n/") && q.vector == .Some([-5.0, 0.0, 100.0]) && q.text is .None && q.ef == 7
+    let wrong = [
+        "{", "{}x", "{\"ef\" 1}", "{\"ef\": 1,}", "{\"ef\": 1 \"ef\": 2}", "{,}", "{\"ef\": nul}", "{\"ef\": 01}", "{\"ef\": 1.}", "{\"ef\": +1}"
+        "{\"ef\": 1.5}", "{\"ef\": -}", "{\"ef\": 1e}", "{\"ef\"", "{\"text\": \"a", "{\"text\": \"\\x\"}", "{\"text\": \"\\ud800\"}", "{\"text\": \"\\u12", "{\"text\": \"\\u00\u{10}0\"}"
+        "{\"text\": \"\\", "{\"text\": \"\n\"}", "{\"vector\": [1 2]}", "{\"vector\": [1,]}", "{\"vector\": [null]}", "{\"fusion\": {\"rrf\": {\"K\": 1}}}"
+    ]
+    for w in wrong { assert (try read_query(std.bytes.of_str(w), .None)) is .Err(.Invalid { .. }) }
+    let names = ["a \"b\" \\", "é\u{1}\n"]
+    assert json_of(names).view_of() == std.bytes.of_str(r#"["a \"b\" \\","é\u0001\u000a"]"#)
 }

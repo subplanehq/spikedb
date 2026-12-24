@@ -8,13 +8,22 @@ pub struct Encoded { pub terms: std.bytes.Bytes, pub postings: std.bytes.Bytes, 
 
 /// A text index borrowed from its sections. Opening copies nothing.
 @derive(Copy)
-pub struct Index { priv terms: [u8], priv postings: [u8], priv norms: [u8], priv docs: u32 }
+pub struct Index {
+    priv terms: [u8]
+    priv postings: [u8]
+    priv norms: [u8]
+    priv docs: u32
+    /// Which layout the postings have: `LAYOUT`, or 0 for the first.
+    priv layout: u32
+}
 
 /// Checks the headers only, so opening costs the same however large the index is.
 pub fn Index.open(terms: [u8], postings: [u8], norms: [u8], docs: u32) -> Index fails { artery.core.Error } {
     check_terms(terms)?
     if norms.len() != NORMS_HEADER + docs.to_u64() { fail .Corrupt { what: "text norms do not hold $docs rows", at: 0 } }
-    Index { terms, postings, norms, docs }
+    let layout = std.bytes.load_u32_le(norms, 8)
+    if layout > LAYOUT { fail .Version { found: layout, supported: LAYOUT } }
+    Index { terms, postings, norms, docs, layout }
 }
 
 /// What BM25 needs to know about the whole table, so a row scores the same whichever segment holds

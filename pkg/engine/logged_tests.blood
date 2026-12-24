@@ -82,7 +82,7 @@ test "a run of bits is cut out of a longer set" {
     }
 }
 
-priv fn scores(mut t: Table, text: str, move filter: Option<str>) -> Vec<(i64, f64)> needs { std.tasks.Tasks } fails { artery.core.Error } {
+priv fn scores(mut t: Table, text: str, move filter: Option<str>) -> Vec<(i64, f64)> needs { std.sys.Fs, std.tasks.Tasks } fails { artery.core.Error } {
     let got = t.search(artery.core.Query { text: .Some(text.clone()), text_column: .Some("text"), limit: 20, filter })?
     let score = got.schema.index_of("_score") ?? 0
     [(artery.core.Columns.int_at(got, 0, row), artery.core.Columns.float_at(got, score, row)) for row in 0..got.rows]
@@ -111,5 +111,37 @@ test "text added a little at a time scores as if it were added at once" {
             assert scores(mut parts, text, .None)? == scores(mut whole, text, .None)?
             assert scores(mut parts, text, .Some("tag = 'red'"))? == scores(mut whole, text, .Some("tag = 'red'"))?
         }
+    }
+}
+
+priv fn relevance(b: artery.core.Batch) -> Vec<(i64, f64)> {
+    let score = b.schema.index_of(RELEVANCE) ?? 0
+    [(artery.core.Columns.int_at(b, 0, row), artery.core.Columns.float_at(b, score, row)) for row in 0..b.rows]
+}
+
+test "a hybrid search answers the same on one thread and on two" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("artery")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let db = connect(dir.join("db"))?
+        let t = db.create_table("t", sample(0, 1500))?
+        defer t.close()?
+        t.optimize()?
+        t.add(sample(1500, 2900))?
+        assert t.delete("id = 1601")? == 1
+        for at in [20u32, 1600, 2899] {
+            for filter in [Option<str>.None, .Some("tag = 'red'")] {
+                let query = artery.core.Query { vector: .Some(circle(at.to_f32())), text: .Some("row number$at number7"), text_column: .Some("text"), limit: 10, filter: filter.clone() }
+                t.split_min_rows = SPLIT_MIN_ROWS
+                let one = relevance(t.search(query)?)
+                t.split_min_rows = 0
+                assert relevance(t.search(query)?) == one
+                assert one.len() == 10
+            }
+        }
+        // A side that fails is reported, and the next search is unharmed.
+        let short = artery.core.Query { vector: .Some([1.0]), text: .Some("row"), limit: 1 }
+        assert (try t.search(short)) is .Err(.Dimension { .. })
+        assert t.search(artery.core.Query { vector: .Some(circle(20.0)), text: .Some("number20"), limit: 1 })?.rows == 1
     }
 }

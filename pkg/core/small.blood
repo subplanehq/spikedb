@@ -1,5 +1,5 @@
-/// Sorting and number parsing that are small to download. The standard library's are faster, and for
-/// parsing it carries 10 KB of tables, so only WebAssembly takes the small ones.
+/// Everyday work done with little code, which is what WebAssembly has to download. Where the standard
+/// library's way is faster, only WebAssembly takes the small one.
 namespace artery.core
 
 /// Sorts by `cmp`. Equal items may change places.
@@ -30,6 +30,45 @@ priv fn heap_sort<T>(mut v: [T], cmp: |T, T| -> Ordering) {
             i = child
         }
     }
+}
+
+/// The digits as a number, or `.None` if there are none, another byte, or it passes a `u64`.
+pub fn parse_u64(text: [u8]) -> Option<u64> {
+    if text.len() == 0 { return .None }
+    let out: u64 = 0
+    for b in text {
+        if b < '0' || b > '9' { return .None }
+        let digit = (b - '0').to_u64()
+        if out > (std.u64.MAX - digit) / 10 { return .None }
+        out = out * 10 + digit
+    }
+    .Some(out)
+}
+
+/// The offset of the first `part` in `text[from..to]`, or `to` if there is none. An empty `part` is at `from`.
+pub fn find(text: [u8], from: u64, to: u64, part: [u8]) -> u64 {
+    if !(std.os.target() is .Wasm) { return std.bytes.find(text, from, to, part) }
+    small_find(text, from, to, part)
+}
+
+priv fn small_find(text: [u8], from: u64, to: u64, part: [u8]) -> u64 {
+    if part.len() == 0 || to - from < part.len() { return if part.len() == 0 { from } else { to } }
+    let ends = to - part.len() + 1
+    let first = std.simd.u8x16.splat(part[0])
+    let at = from
+    while at < ends {
+        // Whole blocks without the first byte are passed at once.
+        if at + 16 <= to && !(std.simd.u8x16.load(text, at) == first).any() {
+            at += 16
+            continue
+        }
+        let stop = std.num.min(at + 16, ends)
+        while at < stop {
+            if text[at] == part[0] && text[at..at + part.len()] == part { return at }
+            at += 1
+        }
+    }
+    to
 }
 
 /// The `f64` nearest to a decimal number: digits, perhaps with a sign, a point and an exponent.

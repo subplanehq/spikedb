@@ -122,7 +122,7 @@ The stride rounds a row up to 64 bytes when that adds at most a quarter, and oth
 
 ## Graph (*built*)
 
-A 64-byte header, then the layers from the bottom up. All fields are `u32`.
+A 64-byte header, the layers from the bottom up, and 8 zero bytes. All fields are `u32`.
 
 | Bytes | Field |
 |---|---|
@@ -131,14 +131,15 @@ A 64-byte header, then the layers from the bottom up. All fields are `u32`.
 | 8..12 | `m`, 2 to 256 |
 | 12..16 | entry: a slot in the top layer, or `0xffffffff` in an empty graph |
 | 16..20 | number of upper layers, at most 8; Vamana has none |
-| 20..24 | zero |
+| 20..24 | bits a neighbor takes: as many as the number of documents needs |
 | 24..56 | slots in each upper layer, lowest first |
 | 56..64 | zero |
 
 The bottom layer is one row of `2 * m` neighbors a document. An upper layer of `n` slots is `n`
 document numbers in ascending order, then `n` slots saying where each document is one layer down,
 then `n` rows of `m` neighbors. Neighbors are slots in the same layer, which on the bottom layer are
-document numbers. `0xffffffff` ends a row early. Every document can be reached along the bottom
+document numbers. They are packed low bits first, each row starting on a whole byte, and all ones
+ends a row early. Every document can be reached along the bottom
 layer from the entry's document.
 
 ## Text index (*built*)
@@ -150,10 +151,13 @@ Terms are lowercased words; `pkg/text/tokenize.blood` defines them, and changing
   documents and the place of its postings. Layout in `pkg/text/terms.blood`.
 - **Postings** (6): for each term, ascending documents with counts, bit-packed in blocks of 128. Lists
   of 128 or more start with an entry for each block: its last document, where it is, its bit widths,
-  and three pairs of count and length norm that bound every score in it. Layout in
-  `pkg/text/build.blood`.
-- **Norms** (7): the exact number of tokens in the segment as a `u64`, a zero `u64`, then a byte for each
-  document that gives its length to within about 3%. Mapping in `pkg/text/norms.blood`.
+  and three pairs of count and length norm that bound every score in it. A term in a sixth of the
+  documents or more has four bits for every document instead, with the count, and the same bounds for
+  every 4,096 documents. Layout in `pkg/text/build.blood`.
+- **Norms** (7): the exact number of tokens in the segment as a `u64`, the layout of the postings as a
+  `u32` (1), a zero `u32`, then a byte for each document that gives its length to within about 3%.
+  Mapping in `pkg/text/norms.blood`. Postings of layout 0, which had blocks for every term, are still
+  read.
 
 No score is stored, so `k1`, `b` and the table-wide statistics can change without rebuilding.
 

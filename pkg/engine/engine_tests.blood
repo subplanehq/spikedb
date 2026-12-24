@@ -58,7 +58,7 @@ priv fn ids(b: artery.core.Batch) -> Vec<i64> {
 }
 
 /// Runs the same questions against a table whatever mix of segments and logged rows holds it.
-priv fn check_answers(mut t: Table, rows: u32) needs { std.tasks.Tasks } fails { artery.core.Error } {
+priv fn check_answers(mut t: Table, rows: u32) needs { std.sys.Fs, std.tasks.Tasks } fails { artery.core.Error } {
     assert t.count_rows(.None)? == rows.to_u64()
     assert t.count_rows(.Some("id < 9 AND tag = 'red'"))? == 3
 
@@ -119,7 +119,7 @@ priv fn points(from: u32, to: u32, encoding: artery.core.Encoding) -> artery.cor
     }
 }
 
-priv fn near_ids(mut t: Table, at: f32, limit: u32, move filter: Option<str>) -> Vec<i64> needs { std.tasks.Tasks } fails { artery.core.Error } {
+priv fn near_ids(mut t: Table, at: f32, limit: u32, move filter: Option<str>) -> Vec<i64> needs { std.sys.Fs, std.tasks.Tasks } fails { artery.core.Error } {
     ids(t.search(artery.core.Query { vector: .Some(circle(at)), limit, filter })?)
 }
 
@@ -319,4 +319,45 @@ test "rows gathered from batches keep their values, offsets and nulls" {
     assert ids(got) == [74, 73, 2]
     assert artery.core.Columns.is_null(got, 1, 1) && !artery.core.Columns.is_null(got, 1, 0)
     assert artery.core.Columns.bytes_at(got, 2, 2) == b"row number2 of the sample"[..]
+}
+
+test "the first searches of a reopened table answer like the later ones" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("artery")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let db = connect(dir.join("db"))?
+        // The second is wide enough to be searched by codes.
+        for (dim, encoding) in [(8u32, artery.core.Encoding.I8), (256, .F32)] {
+            let batch = sample(0, 1500)
+            let values: Vec<f32> = []
+            for i in 0..1500u32 { for d in 0..dim { values.push((i.to_f32() * 0.002 * (d % 16 + 1).to_f32()).cos()) } }
+            let kind: artery.core.ColumnType = .Vector { dim, encoding }
+            batch.schema.fields[3].kind = kind
+            batch.columns[3] = artery.core.Column { data: .Vector { dim, values } }
+            let made = db.create_table("t$dim", batch)?
+            let optimized = try made.optimize()
+            made.close()?
+            optimized?
+
+            let t = db.open_table("t$dim")?
+            defer t.close()?
+            let (first, later): (Vec<Vec<f64>>, Vec<Vec<f64>>) = ([], [])
+            for round in 0..2u32 {
+                assert t.cold_searches == (if round == 0 { COLD_SEARCHES } else { 0 })
+                for i in 0..COLD_SEARCHES {
+                    let at = i * 90
+                    let query = artery.core.Query { vector: .Some([(at.to_f32() * 0.002 * (d % 16 + 1).to_f32()).cos() for d in 0..dim]), limit: 5 }
+                    if i % 4 == 1 { query.text = .Some("number$at") }
+                    if i % 4 == 2 { query.filter = .Some("tag = 'red'") }
+                    let got = t.search(query)?
+                    assert got.rows == 5 && ids(got)[0] == at.to_i64()
+                    let score = got.columns.len() - 1
+                    let row = [artery.core.Columns.float_at(got, score.to_u32(), r) for r in 0..got.rows]
+                    for id in ids(got) { row.push(id.to_f64()) }
+                    if round == 0 { first.push(row) } else { later.push(row) }
+                }
+            }
+            assert first == later
+        }
+    }
 }

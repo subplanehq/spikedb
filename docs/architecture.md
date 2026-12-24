@@ -69,6 +69,10 @@ get codes of one byte an element with a bound on their error, which rule out mos
 changing the answer (`scan.blood`). Text gets small BM25 indexes over runs of rows, merged as they
 grow (`logged.blood`).
 
+The first few vector searches after opening walk the graph twice (`cold.blood`). The first walk
+(`artery.graph.Explorer`) knows which rows and links it needs next and asks the disk for them
+together (`Mapped.read_ahead`), where the search proper would wait for one page after another.
+
 `Table.optimize` turns the logged rows into one immutable segment with its indexes and publishes it,
 which atomically replaces the manifest and trims the log. It folds in segments up to twice the size
 of what it has gathered so far, so sizes grow geometrically and there are only ever a few, and any
@@ -87,7 +91,8 @@ rows are left, runs BM25 with table-wide statistics, scans rows not yet in a seg
 `RowId`. Where a segment has vector codes, the graph is walked by those and only the finalists are
 scored from their rows. `artery.graph.build_coarse` builds with codes in the same way, even for columns
 whose codes are too large to store. A query for another metric than the graph was built for is answered by scanning. A hybrid
-query takes the best `max(limit, ef)` of each side into fusion.
+query takes the best `max(limit, ef)` of each side into fusion. From 400,000 rows on, the two sides
+are searched on two threads.
 
 ## The C library
 

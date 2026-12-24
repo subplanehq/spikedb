@@ -9,63 +9,140 @@ pub const MAX_TERM: u64 = 255
 /// A word is a run of letters and digits with any marks joined to them. Chinese characters and
 /// hiragana, written without spaces, are each a word of their own.
 pub fn tokenize(text: str) -> Vec<str> fails { artery.core.Error } {
-    let out: Vec<str> = []
-    let words = Words { text, at: 0 }
-    let word = std.bytes.Bytes.new()
-    while words.take_word(mut word) {
-        out.push(try { word.to_str()? } catch { std.Malformed { .. } => fail .Invalid { what: "text is not UTF-8" } })
+    let words = Row.new()
+    if !words.split(text) { fail .Invalid { what: "query text is too long" } }
+    let out: Vec<str> = Vec.with_capacity(words.len())
+    for i in 0..words.len() {
+        out.push(try { words.word(i).to_str()? } catch { std.Malformed { .. } => fail .Invalid { what: "text is not UTF-8" } })
     }
     out
 }
 
-/// Walks the words of a text without allocating for each. `text` must be valid UTF-8.
-@derive(Copy)
-struct Words { text: [u8], at: u64 }
+/// The words of one text. Reused from text to text, so nothing is allocated for each.
+struct Row {
+    /// The text, lowercased, perhaps with what stands between its words.
+    priv text: std.bytes.Bytes
+    /// Where in it each word starts and ends, in turn.
+    priv cuts: Vec<u32>
+}
 
-/// Puts the next word in `out`, or returns false at the end.
-fn Words.take_word(mut w: Words, mut out: std.bytes.Bytes) -> bool {
-    let text = w.text
-    let at = w.at
-    out.clear()
+fn Row.new() -> Row { Row { text: std.bytes.Bytes.new(), cuts: [] } }
+
+@inline
+fn Row.len(row: Row) -> u64 { row.cuts.len() / 2 }
+
+@inline
+fn Row.word(row: Row, i: u64) -> [u8] from { row } { row.text.view_of()[row.cuts[2 * i].to_u64()..row.cuts[2 * i + 1].to_u64()] }
+
+/// Finds the words of `text`. Returns false if it is not UTF-8 or over a gigabyte.
+fn Row.split(mut row: Row, text: [u8]) -> bool {
+    row.text.clear()
+    row.cuts.clear()
+    if text.len() > 0x4000_0000 { return false }
+    if row.split_ascii(text) { return true }
+    row.text.clear()
+    row.cuts.clear()
+    if !std.bytes.is_valid_utf8(text) { return false }
+    row.split_any(text)
+    true
+}
+
+/// `split` for ASCII, 64 bytes at a time. Returns false if the text has anything else.
+@overflow(wrap)
+fn Row.split_ascii(mut row: Row, text: [u8]) -> bool {
+    // Whether the byte before is part of a word.
+    let inside: u64 = 0
+    // Whether any word may be longer than `MAX_TERM`.
+    let long = false
+    let from: u64 = 0
+    let last: [u8; 64] = [0; 64]
+    while from < text.len() {
+        let whole = text.len() - from >= 64
+        if !whole { for i in from..text.len() { last[i - from] = text[i] } }
+        let a = if whole { std.simd.u8x32.load(text, from) } else { std.simd.u8x32.load_slice(last, 0) }
+        let b = if whole { std.simd.u8x32.load(text, from + 32) } else { std.simd.u8x32.load_slice(last, 32) }
+        if std.simd.boolx32.bitmask((a | b) >= std.simd.u8x32.splat(128)) != 0 { return false }
+        // Digits have this bit already, and what else it changes is in no word.
+        let low = std.simd.u8x32.splat(32)
+        let block: [u8; 64] = [0; 64]
+        std.simd.u8x32.store_slice(a | low, mut block, 0)
+        std.simd.u8x32.store_slice(b | low, mut block, 32)
+        row.text.push_bytes(block)
+        let bits = in_words(a).to_u64() | (in_words(b).to_u64() << 32)
+        let turns = bits ^ ((bits << 1) | inside)
+        inside = bits >> 63
+        long = long || bits == 0xffff_ffff_ffff_ffff
+        while turns != 0 {
+            row.cuts.push((from + turns.trailing_zeros()).to_u32())
+            turns &= turns - 1
+        }
+        from += 64
+    }
+    if inside == 1 { row.cuts.push(from.to_u32()) }
+    if long {
+        let kept: u64 = 0
+        for i in 0..row.len() {
+            let (start, end) = (row.cuts[2 * i], row.cuts[2 * i + 1])
+            if (end - start).to_u64() > MAX_TERM { continue }
+            row.cuts[2 * kept] = start
+            row.cuts[2 * kept + 1] = end
+            kept += 1
+        }
+        row.cuts.truncate(2 * kept)
+    }
+    true
+}
+
+/// Which of 32 bytes are ASCII letters or digits, a bit each.
+@inline(always)
+priv fn in_words(x: simd<u8, 32>) -> u32 {
+    let letter = std.simd.u8x32.wrapping_sub(x | std.simd.u8x32.splat(32), std.simd.u8x32.splat(97))
+    let digit = std.simd.u8x32.wrapping_sub(x, std.simd.u8x32.splat(48))
+    std.simd.boolx32.bitmask(letter < std.simd.u8x32.splat(26)) | std.simd.boolx32.bitmask(digit < std.simd.u8x32.splat(10))
+}
+
+/// `split` for any UTF-8.
+fn Row.split_any(mut row: Row, text: [u8]) {
+    let at: u64 = 0
+    // Where the word being read starts.
+    let from: u64 = 0
+    // The next character is nearly always from the same script.
+    let run = run_of(0)
     while at < text.len() {
         let b = text[at]
         if b < 0x80 {
-            let low = ascii_term(b)
-            if low != 0 {
-                out.push_byte(low)
-                at += 1
-                continue
-            }
             at += 1
-            if done(mut out) { break }
+            let low = ascii_term(b)
+            if low != 0 { row.text.push_byte(low) } else { row.cut(mut from) }
             continue
         }
         let .Ok(d) = (try std.bytes.decode_utf8_at(text, at)) else { break }
-        if stands_alone(d.c) {
-            if done(mut out) { break }
-            at += d.len
-            let _ = out.push_scalar(d.c)
-            break
-        }
         at += d.len
-        // Accents, vowel signs and joiners are not letters, but they do not end a word either.
-        let mark = !out.is_empty() && std.text.char_width(d.c) == 0
-        if mark || std.text.is_alphanumeric(d.c) {
-            // Lowering first catches the letters folding leaves alone; folding makes both sigmas one.
-            let _ = out.push_scalar(std.text.fold_char(std.text.lower_char(d.c)))
-        } else if done(mut out) {
-            break
+        if stands_alone(d.c) {
+            row.cut(mut from)
+            let _ = row.text.push_scalar(d.c)
+            row.cut(mut from)
+            continue
+        }
+        if !run.has(d.c) { run = run_of(d.c) }
+        match run.letter(d.c) {
+            .Letter { folded } => { let _ = row.text.push_scalar(folded) }
+            .Mark if row.text.len() > from => { let _ = row.text.push_scalar(d.c) }
+            _ => row.cut(mut from)
         }
     }
-    w.at = at
-    done(mut out)
+    row.cut(mut from)
 }
 
-/// Whether `out` holds a word to keep. Clears one that is too long.
+/// Ends the word that starts at `from`, if there is one, and starts the next.
 @inline
-priv fn done(mut out: std.bytes.Bytes) -> bool {
-    if out.len() > MAX_TERM { out.clear() }
-    !out.is_empty()
+priv fn Row.cut(mut row: Row, mut from: u64) {
+    let to = row.text.len()
+    if to > from && to - from <= MAX_TERM {
+        row.cuts.push(from.to_u32())
+        row.cuts.push(to.to_u32())
+    }
+    from = to
 }
 
 /// The lowercase of an ASCII letter or digit, or 0.

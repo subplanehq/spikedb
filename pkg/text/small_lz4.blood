@@ -1,0 +1,93 @@
+/// The LZ4 block format with little code, for WebAssembly. The `lz4` package is faster, and writes and
+/// reads the same format.
+namespace artery.text
+
+/// The shortest repeat worth writing, and how near the end of a block one may start or reach.
+priv const LEAST_MATCH: u64 = 4
+priv const LAST_MATCH: u64 = 12
+priv const LAST_LITERALS: u64 = 5
+
+/// Appends `block`, which is shorter than 65,536 bytes, compressed. It never fails: what does not
+/// repeat is copied.
+fn small_compress(block: [u8], mut out: Vec<u8>) {
+    // Where each hash of four bytes was last seen, plus one.
+    let seen: Vec<u16> = Vec.filled(1024, 0)
+    let done: u64 = 0
+    let at: u64 = 0
+    while at + LAST_MATCH <= block.len() {
+        let word = std.bytes.load_u32_le(block, at)
+        let slot = ((word.to_u64() * 2_654_435_761) >> 22) & 1023
+        let before = seen[slot].to_u64()
+        seen[slot] = (at + 1).to_u16()
+        if before == 0 || std.bytes.load_u32_le(block, before - 1) != word {
+            at += 1
+            continue
+        }
+        let from = before - 1
+        let len = LEAST_MATCH
+        while at + len + LAST_LITERALS < block.len() && block[from + len] == block[at + len] { len += 1 }
+        push_run(mut out, block[done..at], len - LEAST_MATCH)
+        out.push(((at - from) & 0xff).to_u8())
+        out.push(((at - from) >> 8).to_u8())
+        push_more(mut out, len - LEAST_MATCH)
+        at += len
+        done = at
+    }
+    push_run(mut out, block[done..block.len()], 0)
+}
+
+/// The byte that gives both lengths, then `literals`.
+priv fn push_run(mut out: Vec<u8>, literals: [u8], more: u64) {
+    out.push((std.num.min(literals.len(), 15) << 4 | std.num.min(more, 15)).to_u8())
+    push_more(mut out, literals.len())
+    out.push_bytes(literals)
+}
+
+/// What of a length does not fit its four bits.
+priv fn push_more(mut out: Vec<u8>, len: u64) {
+    if len < 15 { return }
+    let left = len - 15
+    while left >= 255 {
+        out.push(255)
+        left -= 255
+    }
+    out.push(left.to_u8())
+}
+
+/// Unpacks a block of exactly `len` bytes. `.None` if it is damaged.
+fn small_decompress(block: [u8], len: u64) -> Option<Vec<u8>> {
+    let out: Vec<u8> = Vec.with_capacity(len)
+    let at: u64 = 0
+    while at < block.len() {
+        let token = block[at].to_u64()
+        at += 1
+        let literals = read_more(block, mut at, token >> 4)
+        if literals > block.len() - at || literals > len - out.len() { return .None }
+        out.push_bytes(block[at..at + literals])
+        at += literals
+        if at == block.len() { break }
+        if block.len() - at < 2 { return .None }
+        let back = std.bytes.load_u16_le(block, at).to_u64()
+        at += 2
+        let more = read_more(block, mut at, token & 15) + LEAST_MATCH
+        if back == 0 || back > out.len() || more > len - out.len() { return .None }
+        let from = out.len() - back
+        // Byte by byte, since a repeat may run into what it writes.
+        for i in from..from + more { out.push(out[i]) }
+    }
+    if out.len() == len { .Some(out) } else { .None }
+}
+
+/// A length whose first four bits are `first`. Past the end of the block it stops, and what follows
+/// finds the block too short.
+priv fn read_more(block: [u8], mut at: u64, first: u64) -> u64 {
+    let len = first
+    if first < 15 { return len }
+    while at < block.len() {
+        let b = block[at].to_u64()
+        at += 1
+        len += b
+        if b < 255 { break }
+    }
+    len
+}

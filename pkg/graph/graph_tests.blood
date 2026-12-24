@@ -105,6 +105,7 @@ impl artery.core.Scorer for Rough {
     }
 }
 
+@derive(Copy)
 priv struct RoughProbes { cloud: view Cloud }
 
 impl artery.graph.Probes<Rough> for RoughProbes {
@@ -148,9 +149,21 @@ test "rough distances find the candidates and exact ones rank them" {
     }
 }
 
+/// Neighbor `i` of the row at byte `at`, read bit by bit, or `.None` at its end.
+priv fn packed(section: [u8], at: u64, i: u64) -> Option<u32> {
+    let bits = std.bytes.load_u32_le(section, 20).to_u64()
+    let id: u64 = 0
+    for b in 0..bits {
+        let bit = i * bits + b
+        id |= ((section[at + bit / 8] >> (bit % 8).to_u8()) & 1).to_u64() << b
+    }
+    if id == (1u64 << bits) - 1 { .None } else { .Some(id.to_u32()) }
+}
+
 /// Follows the bottom layer's links as `docs/format.md` lays them out, counting the documents met.
 priv fn reached(section: [u8], entry: u32) -> u64 {
     let (docs, width) = (std.bytes.load_u32_le(section, 4), std.bytes.load_u32_le(section, 8).to_u64() * 2)
+    let row = (width * std.bytes.load_u32_le(section, 20).to_u64() + 7) / 8
     let met: Vec<bool> = Vec.filled(docs.to_u64(), false)
     let queue: Vec<u32> = [entry]
     met[entry.to_u64()] = true
@@ -158,8 +171,7 @@ priv fn reached(section: [u8], entry: u32) -> u64 {
     while queue.try_pop() is .Some(doc) {
         n += 1
         for i in 0..width {
-            let next = std.bytes.load_u32_le(section, 64 + (doc.to_u64() * width + i) * 4)
-            if next == 0xffff_ffff { break }
+            let .Some(next) = packed(section, 64 + doc.to_u64() * row, i) else { break }
             assert next != doc
             if !met[next.to_u64()] {
                 met[next.to_u64()] = true
@@ -199,8 +211,9 @@ priv fn entry(section: [u8]) -> u32 {
     let (m, upper) = (std.bytes.load_u32_le(section, 8).to_u64(), std.bytes.load_u32_le(section, 16).to_u64())
     let slot = std.bytes.load_u32_le(section, 12)
     if upper == 0 { return slot }
-    let at = 64 + std.bytes.load_u32_le(section, 4).to_u64() * m * 8
-    for i in 0..upper - 1 { at += std.bytes.load_u32_le(section, 24 + i * 4).to_u64() * (8 + m * 4) }
+    let bits = std.bytes.load_u32_le(section, 20).to_u64()
+    let at = 64 + std.bytes.load_u32_le(section, 4).to_u64() * ((m * 2 * bits + 7) / 8)
+    for i in 0..upper - 1 { at += std.bytes.load_u32_le(section, 24 + i * 4).to_u64() * (8 + (m * bits + 7) / 8) }
     std.bytes.load_u32_le(section, at + slot.to_u64() * 4)
 }
 
@@ -227,6 +240,42 @@ test "the same points, options and seed give the same bytes on any number of thr
 }
 
 /// Damage may be reported or give wrong neighbors, but never a trap or a document out of range.
+/// The documents a step-by-step walk ends with, in order, after checking that all it asks for is in
+/// the section.
+priv fn explored<S: artery.core.Scorer>(g: artery.graph.Graph, scorer: S, ef: u32, section: u64) -> Vec<u32> fails { artery.core.Error } {
+    for part in artery.graph.Explorer.prelude(g) { assert part.0 + part.1 <= section }
+    let walk = artery.graph.Explorer.new(g, ef)
+    loop {
+        for doc in walk.documents(g)? { assert doc < scorer.len() }
+        walk.score(g, scorer)?
+        let .Some(part) = walk.links(g) else { break }
+        assert part.0 + part.1 <= section
+        walk.follow(g)?
+    }
+    let out = walk.found()
+    out.sort()
+    out
+}
+
+test "a walk in steps ends where a search does" {
+    let cloud = clustered(1, 3000, 16, 20)
+    let lent: view Cloud = cloud
+    let scratch = artery.graph.Scratch.new()
+    for layout in LAYOUTS {
+        let section = provide { std.tasks.PoolTasks } { artery.graph.build(cloud, artery.graph.BuildOptions { m: 8, ef: 64, layout })? }
+        let g = artery.graph.Graph.open(section, 3000)?
+        let rng = std.rand.seeded(99)
+        for _ in 0..50 {
+            let scorer = FromPoint { cloud: lent, query: query_near(cloud, mut rng) }
+            for ef in [1u32, 10, 40] {
+                let want = [near.doc for near in artery.graph.search(g, scorer, artery.core.AllDocs { n: 3000 }, ef, ef, mut scratch)?]
+                want.sort()
+                assert explored(g, scorer, ef, section.len())? == want
+            }
+        }
+    }
+}
+
 test "a damaged section never traps" {
     let cloud = clustered(4, 60, 2, 3)
     let docs = artery.core.AllDocs { n: 60 }
@@ -248,6 +297,7 @@ test "a damaged section never traps" {
                     let g = artery.graph.Graph.open(bad, 60)?
                     let hits = artery.graph.search(g, scorer, docs, 5, 20, mut scratch)?
                     hits.append_copy(artery.graph.search(g, scorer, third, 2, 2, mut scratch)?)
+                    for doc in explored(g, scorer, 20, section.len())? { assert doc < 60 }
                     hits
                 }
                 match found {
@@ -293,6 +343,7 @@ test "empty and tiny graphs, and empty answers" {
             assert artery.graph.search(g, scorer, docs, 10, 0, mut scratch)? == artery.core.flat_search(scorer, docs, 10)
             assert artery.graph.search(g, scorer, docs, 1, 1, mut scratch)? == artery.core.flat_search(scorer, docs, 1)
             assert artery.graph.search(g, scorer, docs, 0, 10, mut scratch)?.is_empty()
+            assert explored(g, scorer, 10, section.len())?.len() == n.to_u64()
             assert artery.graph.search(g, scorer, artery.core.DocBits.none(n), 10, 10, mut scratch)?.is_empty()
         }
     }

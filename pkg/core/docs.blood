@@ -32,6 +32,21 @@ impl DocSet for AllDocs {
     }
 }
 
+/// Either of the two others. Code that is generic over a [[DocSet]] is compiled for each one it meets;
+/// WebAssembly, which has to download it, uses only this.
+@derive(Copy)
+pub enum AnyDocs { All { n: u32 }, Some { bits: view DocBits } }
+
+impl DocSet for AnyDocs {
+    @inline fn contains(s: Self, doc: u32) -> bool {
+        match s { .All { n } => doc < n, .Some { bits } => bits.contains(doc) }
+    }
+    fn count(s: Self) -> u32 { match s { .All { n } => n, .Some { bits } => bits.count() } }
+    @inline fn word(s: Self, i: u32) -> u64 {
+        match s { .All { n } => AllDocs { n }.word(i), .Some { bits } => bits.word(i) }
+    }
+}
+
 /// A flat bitmap over `0..len`. Filters evaluate to one of these whatever they store on disk,
 /// so traversal always tests a single bit.
 pub struct DocBits { priv words: Vec<u64>, priv n: u32, priv ones: u32 }
