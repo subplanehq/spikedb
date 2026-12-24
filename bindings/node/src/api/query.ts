@@ -16,6 +16,7 @@ export interface Reranker {
 export class RRFReranker implements Reranker {
   private constructor(readonly fusion: object) {}
   static async create(k = 60): Promise<RRFReranker> {
+    if (!(k >= 0 && k < Infinity)) throw new ArteryError("Invalid", `k must be 0 or more, not ${k}`);
     return new RRFReranker({ rrf: { k } });
   }
 }
@@ -24,6 +25,7 @@ export class RRFReranker implements Reranker {
 export class LinearCombinationReranker implements Reranker {
   private constructor(readonly fusion: object) {}
   static async create(weight = 0.7): Promise<LinearCombinationReranker> {
+    if (!(weight >= 0 && weight <= 1)) throw new ArteryError("Invalid", `weight must be from 0 to 1, not ${weight}`);
     return new LinearCombinationReranker({ linear: { weight } });
   }
 }
@@ -57,6 +59,9 @@ export class Query implements AsyncIterable<RecordBatch> {
 
   /** Columns to return, all of them by default. An object or map renames: `{ title: "text" }`. */
   select(columns: string | string[] | Map<string, string> | Record<string, string>): this {
+    if (typeof columns !== "string" && (typeof columns !== "object" || columns === null)) {
+      throw new ArteryError("Invalid", `select takes column names, not ${columns}`);
+    }
     if (typeof columns === "string") this.columns = new Map([[columns, columns]]);
     else if (Array.isArray(columns)) this.columns = new Map(columns.map((name) => [name, name]));
     else this.columns = columns instanceof Map ? new Map(columns) : new Map(Object.entries(columns));
@@ -65,6 +70,8 @@ export class Query implements AsyncIterable<RecordBatch> {
 
   /** Only rows for which this SQL expression holds. It applies before ranking. */
   where(predicate: string): this {
+    // Left out of the query, a missing filter would return every row.
+    if (typeof predicate !== "string") throw new ArteryError("Invalid", `where takes a string, not ${predicate}`);
     this.params.filter = predicate;
     return this;
   }

@@ -74,6 +74,10 @@ pub fn Column.validate(c: Column, field: Field, rows: u32) fails { Error } {
             }
             if last.to_u64() != bytes.len() { fail .Invalid { what: "'${field.name}' has offsets past its text" } }
             if !std.bytes.is_valid_utf8(bytes) { fail .Invalid { what: "'${field.name}' is not UTF-8" } }
+            // Whole, the text can be UTF-8 while a row's end cuts a character in two.
+            for end in ends {
+                if end < last && bytes[end.to_u64()] & 0xc0 == 0x80 { fail .Invalid { what: "'${field.name}' has offsets inside a character" } }
+            }
             ends.len()
         }
         .Vector { dim, values } => {

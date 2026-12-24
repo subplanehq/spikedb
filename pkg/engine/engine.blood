@@ -37,7 +37,8 @@ pub fn Database.create_table(db: Database, name: str, move rows: artery.core.Bat
     for field in rows.schema.fields {
         if is_reserved(field.name) { fail .Invalid { what: "'${field.name}' is a name search results use" } }
     }
-    check_vectors(rows)?
+    check_vectors(rows, rows.schema)?
+    check_texts(rows, artery.text.MAX_TEXT)?
     let store = artery.storage.Table.create(artery.storage.table_dir(db.dir, name), rows.schema, OPEN)?
     let t = Table.load(move store)?
     if rows.rows > 0 {
@@ -85,6 +86,8 @@ pub linear struct Table {
     /// For each segment and field, the rows whose vector is not null. `.None` when that is all of
     /// them, or the field is not a vector.
     priv present: Vec<Vec<Option<artery.core.DocBits>>>
+    /// For each segment, what an earlier version wrote differently.
+    priv upgrades: Vec<Upgrade>
     priv scratch: artery.graph.Scratch
     /// [[SPLIT_MIN_ROWS]], unless a test wants the threads sooner.
     split_min_rows: u64
@@ -117,6 +120,7 @@ priv fn Table.load(move store: artery.storage.Table) -> Table needs { std.sys.Fs
         logged
         live: []
         present: []
+        upgrades: []
         scratch: artery.graph.Scratch.new()
         split_min_rows: SPLIT_MIN_ROWS
         cold_searches: if SINGLE { 0 } else { COLD_SEARCHES }
@@ -134,6 +138,7 @@ priv fn Table.reload(mut t: Table) needs { std.sys.Fs } fails { artery.core.Erro
     t.logged = new_logged(t.schema)?
     t.live = live_rows(t.store)
     t.present = present_rows(t.store, t.schema)?
+    t.upgrades = find_upgrades(t.store, t.schema)?
     let log = t.store.read_log()?
     let _ = t.replay(mut log)?
     t.stale = false
@@ -201,7 +206,7 @@ priv fn indexed_schema(store: artery.storage.Table) -> artery.core.Schema fails 
     if segments.is_empty() { return schema }
     for i in 0..schema.fields.len() {
         if schema.fields[i].kind is .Vector { .. } {
-            let head = open_vectors(segments[segments.len() - 1], i.to_u32())?.header
+            let head = stored_vectors(segments[segments.len() - 1], i.to_u32())?.header
             schema.fields[i].kind = .Vector { dim: head.dim, encoding: head.encoding, metric: head.metric }
         }
     }
@@ -297,9 +302,10 @@ pub fn Table.count_rows(t: Table, filter: Option<str>) -> u64 fails { artery.cor
 pub fn Table.add(mut t: Table, move rows: artery.core.Batch) needs { std.sys.Fs } fails { artery.core.Error } {
     let batch = conform(move rows, t.store.schema())?
     if batch.rows == 0 { return }
-    check_vectors(batch)?
+    check_texts(batch, artery.text.MAX_TEXT)?
     let _ = t.begin()?
     let done = try {
+        check_vectors(batch, t.schema)?
         check_room(t.logged.rows, batch)?
         // In memory first, which can run out: once the rows are logged nothing may fail any more. If
         // logging them does, the next call reads everything from the log again.
@@ -312,10 +318,11 @@ pub fn Table.add(mut t: Table, move rows: artery.core.Batch) needs { std.sys.Fs 
     done?
 }
 
-/// Refuses vectors an index cannot hold, before they reach the log.
-priv fn check_vectors(b: artery.core.Batch) fails { artery.core.Error } {
+/// Refuses vectors an index cannot hold, before they reach the log. `schema` has the batch's columns, as
+/// they are indexed now.
+priv fn check_vectors(b: artery.core.Batch, schema: artery.core.Schema) fails { artery.core.Error } {
     for i in 0..b.columns.len() {
-        let field = b.schema.fields[i]
+        let field = schema.fields[i]
         let .Vector { dim, encoding, .. } = field.kind else { continue }
         let .Vector { values, .. } = b.columns[i].data else { continue }
         let most: f32 = if encoding is .F16 { 65504.0 } else { std.f32.MAX }
@@ -325,7 +332,22 @@ priv fn check_vectors(b: artery.core.Batch) fails { artery.core.Error } {
             if values[j].abs() <= most { continue }
             let row = (j / dim.to_u64()).to_u32()
             let null = match b.columns[i].valid { .Some(v) => !artery.core.DocBits.contains(v, row), .None => false }
-            if !null { fail .Invalid { what: "'${field.name}' has a value in row $row that $encoding cannot hold" } }
+            if null { continue }
+            let found = if values[j].is_nan() { "NaN" } else if values[j].abs() > std.f32.MAX { "an infinite value" } else { "${values[j]}, too large for f16," }
+            fail .Invalid { what: "'${field.name}' has $found in row $row" }
+        }
+    }
+}
+
+/// Refuses texts too long to index. Once in the log, one would make every `optimize` fail.
+priv fn check_texts(b: artery.core.Batch, most: u64) fails { artery.core.Error } {
+    for i in 0..b.columns.len() {
+        let .Str { ends, .. } = b.columns[i].data else { continue }
+        let from: u64 = 0
+        for row in 0..ends.len() {
+            let end = ends[row].to_u64()
+            if end - from > most { fail .Invalid { what: "'${b.schema.fields[i].name}' has over 1 GB of text in row $row" } }
+            from = end
         }
     }
 }
@@ -348,7 +370,8 @@ pub fn Table.delete(mut t: Table, filter: str) -> u64 needs { std.sys.Fs } fails
     done?
 }
 
-/// Writes logged rows out as an indexed segment and merges small ones. Others can go on writing until
+/// Writes logged rows out as an indexed segment and merges small ones. Segments whose indexes an earlier
+/// version wrote in a way this one cannot use are rebuilt from their rows. Others can go on writing until
 /// it is built.
 pub fn Table.optimize(mut t: Table) needs { std.sys.Fs, std.tasks.Tasks } fails { artery.core.Error } {
     rebuild(mut t, .Fold)?
@@ -357,6 +380,9 @@ pub fn Table.optimize(mut t: Table) needs { std.sys.Fs, std.tasks.Tasks } fails 
 /// Rebuilds a vector column's index for `metric`, storing vectors as `encoding`. `.None` keeps what
 /// the column has. Fails `Invalid` on a table without rows, which has nowhere to record the choice:
 /// give the column its settings when creating the table instead.
+///
+/// With nothing but `.None` it rebuilds every index of the table from the stored rows, vector column or
+/// not, without reading the old indexes: that repairs one that is damaged.
 ///
 /// Turning a smaller encoding back into a larger one does not recover the lost precision.
 pub fn Table.create_index(
@@ -400,18 +426,24 @@ priv fn rebuild_once(mut t: Table, why: Rebuild) -> bool needs { std.sys.Fs, std
                 sizes.push(SegmentSize {
                     docs
                     live: match t.live[i] { .Some(bits) => artery.core.DocBits.count(bits), .None => docs }
+                    outdated: is_outdated(t.upgrades[i])
+                    text: stored_text(t.store.segments()[i], t.schema)
                 })
             }
-            merge = choose_merge(t.logged.rows.len.to_u64() - t.logged.gone.len(), sizes)
+            let text: u64 = 0
+            for c in t.logged.rows.columns { text = std.num.max(text, c.bytes.len()) }
+            merge = choose_merge(t.logged.rows.len.to_u64() - t.logged.gone.len(), text, sizes)
             if t.logged.rows.len == 0 && merge.is_empty() { return true }
         }
         .Index { column, metric, encoding } => {
-            let field = vector_field(t.schema, column)?
-            let .Vector { dim, encoding: old_encoding, metric: old_metric } = schema.fields[field].kind else { return true }
-            schema.fields[field].kind = .Vector {
-                dim
-                encoding: encoding.unwrap_or(old_encoding)
-                metric: metric.unwrap_or(old_metric)
+            if column is .Some(_) || metric is .Some(_) || encoding is .Some(_) {
+                let field = vector_field(schema, column)?
+                let .Vector { dim, encoding: old_encoding, metric: old_metric } = schema.fields[field].kind else { return true }
+                schema.fields[field].kind = .Vector {
+                    dim
+                    encoding: encoding.unwrap_or(old_encoding)
+                    metric: metric.unwrap_or(old_metric)
+                }
             }
             if t.count_rows(.None)? == 0 {
                 fail .Invalid { what: "the table has no rows to index; set the column's metric and encoding when creating it" }

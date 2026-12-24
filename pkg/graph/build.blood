@@ -45,13 +45,71 @@ impl<P: artery.core.Points> Probes<FromDoc<P>> for Exact<P> {
 /// `build`, but searching with `probes`, which is several times faster when those are much cheaper
 /// than the distances of `points`.
 pub fn build_coarse<P: artery.core.Points + std.Shareable, S: artery.core.Scorer, Q: Probes<S> + std.Shareable>(points: P, probes: Q, options: BuildOptions) -> std.bytes.Bytes needs { std.tasks.Tasks } fails { artery.core.Error } {
+    check(points.len(), options)?
+    let b = Builder.new(points, options)
+    b.run<P, S, Q>(points, probes)
+    b.encode([], 0)
+}
+
+/// Stands for no group.
+pub const NO_GROUP: u32 = NONE
+
+/// Links a document gets, at most, to others of its group. This many make a search of one group
+/// about as fast as one of a table that holds nothing else.
+priv const ALIKE: u32 = 24
+
+/// Links looked for. Those that do not fit in `ALIKE` cells go where a row's other links left room.
+priv const ALIKE_SOUGHT: u32 = ALIKE * 3 / 2
+
+/// Smaller groups are quicker to scan.
+priv const ALIKE_MIN_DOCS: u64 = 512
+
+/// `build_coarse`, with more links between documents of the same group, for searches that keep one
+/// group: see `Graph.in_one_group`. `groups` has a number for each document, best small ones, or
+/// `NO_GROUP`. They take about 60 bytes a document, and most of the build's time again. There are
+/// none when no group could use them, because all are small, or hold so much that a search may as well
+/// go through the rest.
+pub fn build_grouped<P: artery.core.Points + std.Shareable, S: artery.core.Scorer, Q: Probes<S> + std.Shareable>(points: P, probes: Q, groups: [u32], options: BuildOptions) -> std.bytes.Bytes needs { std.tasks.Tasks } fails { artery.core.Error } {
+    let n = points.len()
+    check(n, options)?
+    if groups.len() != n.to_u64() { fail .Invalid { what: "${groups.len()} groups for $n documents" } }
+    let b = Builder.new(points, options)
+    b.run<P, S, Q>(points, probes)
+    let order: Vec<u64> = []
+    for doc in 0..n {
+        if groups[doc.to_u64()] != NO_GROUP { order.push((groups[doc.to_u64()].to_u64() << 32) | doc.to_u64()) }
+    }
+    artery.core.sort(mut order)
+    let more: Vec<u32> = []
+    let from: u64 = 0
+    while from < order.len() {
+        let to = from
+        while to < order.len() && order[to] >> 32 == order[from] >> 32 { to += 1 }
+        let size = to - from
+        if size >= ALIKE_MIN_DOCS && size < (n / PAST_BELOW).to_u64() {
+            if more.is_empty() { more = Vec.filled(n.to_u64() * ALIKE_SOUGHT.to_u64(), NONE) }
+            let own = Builder.over([key_slot(key) for key in order[from..to]], 0, BuildOptions { m: ALIKE_SOUGHT / 2, ef: ALIKE_EF, alpha: options.alpha, seed: options.seed })
+            own.run<P, S, Q>(points, probes)
+            let bottom = own.layers[0]
+            for slot in 0..bottom.count {
+                let row = bottom.row(slot)
+                let start = bottom.doc(slot).to_u64() * ALIKE_SOUGHT.to_u64()
+                for i in 0..row.len() { more[start + i] = bottom.doc(key_slot(row[i])) }
+            }
+        }
+        from = to
+    }
+    b.encode(more, if more.is_empty() { 0 } else { ALIKE })
+}
+
+/// Candidates kept while linking a group. It is smaller than the table, so it needs fewer.
+priv const ALIKE_EF: u32 = 100
+
+priv fn check(docs: u32, options: BuildOptions) fails { artery.core.Error } {
     if options.m < 2 || options.m > MAX_M { fail .Invalid { what: "graph m must be 2 to $MAX_M" } }
     if options.ef == 0 { fail .Invalid { what: "graph ef must be at least 1" } }
     if !(options.alpha >= 1.0 && options.alpha < 1.0e6) { fail .Invalid { what: "graph alpha must be at least 1" } }
-    if points.len() == NONE { fail .Invalid { what: "too many documents for one graph" } }
-    let b = Builder.new(points, options)
-    b.run<P, S, Q>(points, probes)
-    b.encode()
+    if docs == NONE { fail .Invalid { what: "too many documents for one graph" } }
 }
 
 /// An unused cell of a row. Its slot reads as `NONE`.
@@ -66,7 +124,8 @@ priv struct Layer {
     room: u64
     count: u32
     cells: Vec<u64>
-    /// Documents by slot, ascending. Empty on the bottom layer, where a slot is its document.
+    /// Documents by slot, ascending. Empty where a slot is its document, as on the bottom layer of a
+    /// graph of every document.
     docs: Vec<u32>
     /// Each slot's slot one layer down. Empty on the bottom layer.
     down: Vec<u32>
@@ -83,6 +142,8 @@ impl Links for Layer {
         }
         row.len()
     }
+    @inline fn alike(_s: Self, _slot: u32, _held: u64, mut _out: [u32]) -> u64 { 0 }
+    @inline fn alike_width(_s: Self) -> u64 { 0 }
     @inline fn doc(s: Self, slot: u32) -> u32 { if s.docs.is_empty() { slot } else { s.docs[slot.to_u64()] } }
     @inline fn is_bottom(s: Self) -> bool { s.docs.is_empty() }
     @inline fn warm(s: Self, slot: u32) { let _ = s.cells[slot.to_u64() * s.room].black_box() }
@@ -134,8 +195,16 @@ priv fn upper_layers(seed: u64, doc: u32, m: u32) -> u32 {
 }
 
 priv fn Builder.new<P: artery.core.Points>(points: P, options: BuildOptions) -> Builder {
-    let n = points.len()
-    let layers: Vec<Layer> = [Layer.new(n, row_width(options.m, 0), [], [])]
+    let entry: u32 = if points.len() > 0 && options.layout is .Vamana { medoid(points, options.seed) } else { 0 }
+    let b = Builder.over([], points.len(), options)
+    b.entry = entry
+    b
+}
+
+/// A graph of `docs`, ascending, or if there are none, of every document in `0..all`.
+priv fn Builder.over(move docs: Vec<u32>, all: u32, options: BuildOptions) -> Builder {
+    let n = if docs.is_empty() { all } else { docs.len().to_u32() }
+    let layers: Vec<Layer> = [Layer.new(n, row_width(options.m, 0), move docs, [])]
     if options.layout is .Hnsw {
         for at in 1..=MAX_UPPER {
             let (docs, down): (Vec<u32>, Vec<u32>) = ([], [])
@@ -151,8 +220,7 @@ priv fn Builder.new<P: artery.core.Points>(points: P, options: BuildOptions) -> 
             layers.push(Layer.new(docs.len().to_u32(), row_width(options.m, at), move docs, move down))
         }
     }
-    let entry: u32 = if n > 0 && options.layout is .Vamana { medoid(points, options.seed) } else { 0 }
-    Builder { options, layers, entry }
+    Builder { options, layers, entry: 0 }
 }
 
 priv fn Layer.new(count: u32, width: u64, move docs: Vec<u32>, move down: Vec<u32>) -> Layer {
@@ -184,7 +252,7 @@ priv fn shuffled(n: u32, seed: u64) -> Vec<u32> {
 /// Builds the layers from the top down. Each starts as a copy of the one above, which holds some of
 /// its documents already linked, and the rest are then inserted.
 priv fn Builder.run<P: artery.core.Points + std.Shareable, S: artery.core.Scorer, Q: Probes<S> + std.Shareable>(mut b: Builder, points: P, probes: Q) needs { std.tasks.Tasks } {
-    if points.len() == 0 { return }
+    if b.layers[0].count == 0 { return }
     // Asking WebAssembly, whose answer is one, would bring in the code that starts threads.
     let width = if std.os.target() is .Wasm { 1 } else { std.num.max(std.tasks.Tasks.width(), 1) }
     let workers: Vec<Worker> = [Worker { scratch: Scratch.new(), found: [], chosen: [], docs: [], dists: [], links: [] } for _ in 0..width]
@@ -332,7 +400,8 @@ priv fn walk_built<S: artery.core.Scorer>(from: S, layer: Layer, start: u32, ef:
 @inline priv fn doc_at(docs: [u32], slot: u32) -> u32 { if docs.is_empty() { slot } else { docs[slot.to_u64()] } }
 
 /// Picks up to `keep` of `found` (best first) that spread around the point they are measured from:
-/// one is skipped when a closer pick is nearer to it, by a factor of `alpha`, than the point is.
+/// one is skipped when a closer pick is nearer to it, by a factor of `alpha`, than the point is, or
+/// is a copy of it: links to many copies would leave none to anywhere else.
 priv fn choose<P: artery.core.Points>(points: P, docs: [u32], found: [u64], keep: u64, alpha: f32, mut out: Vec<u64>) {
     out.clear()
     for key in found {
@@ -343,6 +412,8 @@ priv fn choose<P: artery.core.Points>(points: P, docs: [u32], found: [u64], keep
             // Dot distances can be negative, where slack has to shrink the gap instead.
             let slack = if gap >= 0.0 { gap * alpha } else { gap / alpha }
             if slack < dist { break true }
+            // Copies are equally far from everything, and as near each other as to themselves.
+            if key_dist(picked) == dist && gap <= points.dist_between(doc, doc) { break true }
         } else { false }
         if !covered { out.push(key) }
     }
@@ -418,17 +489,17 @@ priv fn Builder.connect<P: artery.core.Points>(mut b: Builder, points: P, mut w:
     let entry = b.entry
     for at in 1..b.layers.len() { entry = b.layers[b.layers.len() - at].down[entry.to_u64()] }
     // The document each was first reached from; its own number for the entry.
-    let parent: Vec<u32> = Vec.filled(points.len().to_u64(), NONE)
+    let parent: Vec<u32> = Vec.filled(b.layers[0].count.to_u64(), NONE)
     parent[entry.to_u64()] = entry
     let queue: Vec<u32> = [entry]
     b.layers[0].walk(mut queue, mut parent)
     // Where to look when none of the nearest will do. It only moves on, so many copies of one
     // vector do not make this quadratic.
     let next: u32 = 0
-    for doc in 0..b.layers[0].count {
-        if parent[doc.to_u64()] != NONE { continue }
+    for slot in 0..b.layers[0].count {
+        if parent[slot.to_u64()] != NONE { continue }
         let lent: view P = points
-        walk_built(FromDoc { points: lent, doc }, b.layers[0], entry, b.options.ef.to_u64(), mut w.scratch)
+        walk_built(FromDoc { points: lent, doc: b.layers[0].doc(slot) }, b.layers[0], entry, b.options.ef.to_u64(), mut w.scratch)
         take_keys(mut w.scratch, mut w.found)
         let from = NONE
         for key in w.found {
@@ -441,9 +512,9 @@ priv fn Builder.connect<P: artery.core.Points>(mut b: Builder, points: P, mut w:
             if parent[next.to_u64()] != NONE && b.layers[0].spare(next, parent) is .Some(_) { from = next } else { next = (next + 1) % b.layers[0].count }
         }
         let cell = b.layers[0].spare(from, parent) ?? 0
-        b.layers[0].cells[cell] = pack(points.dist_between(from, doc), doc)
-        parent[doc.to_u64()] = from
-        queue.push(doc)
+        b.layers[0].cells[cell] = pack(points.dist_between(b.layers[0].doc(from), b.layers[0].doc(slot)), slot)
+        parent[slot.to_u64()] = from
+        queue.push(slot)
         b.layers[0].walk(mut queue, mut parent)
     }
 }
@@ -473,7 +544,9 @@ priv fn Layer.spare(l: Layer, slot: u32, parent: [u32]) -> Option<u64> {
     cell
 }
 
-priv fn Builder.encode(b: Builder) -> std.bytes.Bytes {
+/// `more` has `ALIKE_SOUGHT` cells for each document, its neighbors in its group and then `NONE`, of
+/// which a row gets as many as fit when it is made `alike` cells longer.
+priv fn Builder.encode(b: Builder, more: [u32], alike: u32) -> std.bytes.Bytes {
     let out = std.bytes.Bytes.new()
     let hnsw = b.options.layout is .Hnsw
     out.push_u32_le(if hnsw { 0 } else { 1 })
@@ -485,15 +558,23 @@ priv fn Builder.encode(b: Builder) -> std.bytes.Bytes {
     out.push_u32_le(bits)
     out.resize(COUNTS_AT, 0)
     for at in 1..b.layers.len() { out.push_u32_le(b.layers[at].count) }
-    out.resize(HEADER, 0)
+    out.resize(VERSION_AT, 0)
+    out.push_u32_le(VERSION)
+    out.push_u32_le(alike)
+    assert out.len() == HEADER
     for layer in b.layers {
         for doc in layer.docs { out.push_u32_le(doc) }
         for slot in layer.down { out.push_u32_le(slot) }
         for slot in 0..layer.count {
             // The bits not written yet, and how many there are.
             let (held, n): (u64, u32) = (0, 0)
-            for i in 0..layer.width {
-                held |= (layer.cells[slot.to_u64() * layer.room + i] & ((1u64 << bits) - 1)) << n
+            let row = layer.row(slot)
+            let extra = if layer.docs.is_empty() { alike.to_u64() } else { 0 }
+            let sought = if extra == 0 { 0 } else { ALIKE_SOUGHT.to_u64() }
+            for i in 0..layer.width + extra {
+                // Links within the group follow the cell that ends the others.
+                let id = if i < row.len() { key_slot(row[i]) } else if i > row.len() && i - row.len() <= sought { more[slot.to_u64() * sought + i - row.len() - 1] } else { NONE }
+                held |= (id.to_u64() & ((1u64 << bits) - 1)) << n
                 n += bits
                 while n >= 8 {
                     out.push_byte((held & 0xff).to_u8())

@@ -64,6 +64,10 @@ int32_t artery_result_free(uint64_t result);
 | `Utf8`, `LargeUtf8` | `Utf8` |
 | `FixedSizeList<Float32>` | `FixedSizeList<Float32>`, child field `item` |
 
+NaN and infinities are refused in vectors, as are values over 65,504 in an `f16` column. One text may
+have up to 1 GB, one call 4 GB, and a string column 4 GB between two calls of `optimize`.
+`create_index` puts the whole table in one segment, so it fails if a string column has over 4 GB.
+
 Anything else fails `Unsupported`, and so do compressed and dictionary-encoded streams. A vector
 field's metadata sets how it is stored, and `artery_table_schema` returns the same keys:
 
@@ -78,6 +82,9 @@ A search result's `_rowid` is `UInt64` and its score column `Float32`. A `_rowid
 `{"column": "vector", "metric": "cosine", "encoding": "i8"}`. `column` may be left out when there is
 one vector column, and the other two keep their value when left out. The call rebuilds the index
 before it returns, so the table must have rows; for an empty one, set the field metadata instead.
+
+`{}` rebuilds every index from the stored rows, also in a table without a vector column. It does not
+read the old indexes, so it repairs a damaged one.
 
 ## Query JSON
 

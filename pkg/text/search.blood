@@ -402,6 +402,10 @@ pub fn Index.search<D: artery.core.DocSet>(index: Index, terms: [str], stats: St
     // Terms this segment lacks take part too, since `unit` must be the same in every segment.
     let weights: Vec<f32> = Vec.filled(terms.len(), 0.0)
     let sum = 0.0f32
+    // Ascending terms, as the engine passes, do not repeat. Looking back would take the square of their
+    // number, which a pasted document can make large.
+    let ascending = true
+    for i in 1..terms.len() { ascending = ascending && terms[i - 1] < terms[i] }
     for i in 0..terms.len() {
         let have = stats.found[i]
         if have > stats.docs { fail .Invalid { what: "a term in more documents than there are" } }
@@ -411,7 +415,7 @@ pub fn Index.search<D: artery.core.DocSet>(index: Index, terms: [str], stats: St
         }
         let idf = std.f64.ln(1.0 + (stats.docs.to_f64() - have.to_f64() + 0.5) / (have.to_f64() + 0.5))
         let weight = (idf * (bm25.k1.to_f64() + 1.0)).to_f32()
-        let first: u64 = 0
+        let first: u64 = if ascending { i } else { 0 }
         while terms[first] != terms[i] { first += 1 }
         weights[first] += weight
         sum += weight

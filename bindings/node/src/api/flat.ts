@@ -142,7 +142,7 @@ export class Reader {
     if (at === 0) return "";
     const start = at + this.view.getInt32(at, true);
     const length = this.view.getInt32(start, true);
-    return new TextDecoder().decode(new Uint8Array(this.view.buffer, this.view.byteOffset + start + 4, length));
+    return new TextDecoder("utf-8", { ignoreBOM: true }).decode(new Uint8Array(this.view.buffer, this.view.byteOffset + start + 4, length));
   }
   tables(index: number): Reader[] {
     const [start, length] = this.vector(index);
