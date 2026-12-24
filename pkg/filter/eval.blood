@@ -15,7 +15,8 @@ pub fn eval_indexed<C: artery.core.Columns>(expr: Expr, columns: C, indexes: [In
     for index in indexes {
         if index.docs != docs { fail .Corrupt { what: "column index covers ${index.docs} rows, expected $docs", at: 8 } }
     }
-    let rows = artery.core.DocBits.all(docs).words().to_vec()
+    let rows: Vec<u64> = Vec.filled(words_for(docs), ~0u64)
+    clear_tail(mut rows, docs)
     narrow(expr, true, columns, indexes, mut rows)?
     artery.core.DocBits.from_words(move rows, docs)
 }
@@ -31,14 +32,17 @@ priv fn narrow<C: artery.core.Columns>(expr: Expr, want: bool, columns: C, index
     match expr {
         .Compare { op, field, value } => narrow_leaf(compare_leaf(op, field, value, want), columns, indexes, mut rows)?
         .In { field, values } => narrow_leaf(in_leaf(field, values, want)?, columns, indexes, mut rows)?
-        .Like { field, pattern } => narrow_leaf(Leaf { field, check: .Like(like_steps(pattern)), want }, columns, indexes, mut rows)?
+        .Like { field, pattern } => narrow_leaf(Leaf { field, check: .Like(like_pattern(pattern)), want }, columns, indexes, mut rows)?
         .IsNull { field } => {
             if find_index(indexes, field) is .Some(index) {
-                let nulls: Vec<u64> = Vec.filled(rows.len(), 0)
-                paint(index, 0, mut nulls)?
-                for w in 0..rows.len() { rows[w] &= if want { nulls[w] } else { ~nulls[w] } }
+                let nulls: Vec<u64> = Vec.filled(whole_containers(rows.len()), 0)
+                index.flip(0, mut nulls)?
+                if want { keep_common(mut rows, nulls) } else { drop_common(mut rows, nulls) }
             } else {
-                scan(mut rows) { doc => columns.is_null(field, doc) == want }
+                for w in 0..rows.len() {
+                    let nulls = columns.null_word(field, w.to_u32())
+                    rows[w] &= if want { nulls } else { ~nulls }
+                }
             }
         }
         .Not(inner) => narrow(inner.view(), !want, columns, indexes, mut rows)?
@@ -51,21 +55,15 @@ priv fn narrow<C: artery.core.Columns>(expr: Expr, want: bool, columns: C, index
 priv fn narrow_all<C: artery.core.Columns>(parts: [Expr], want: bool, columns: C, indexes: [Index], mut rows: Vec<u64>) fails { artery.core.Error } {
     // Two bounds on one column, as `BETWEEN` gives, become one range: apart, each could match
     // most of the table.
-    let ranges: Vec<(u32, Range)> = []
+    let ranges: Vec<Leaf> = []
     let rest: Vec<u64> = []
     for i in 0..parts.len() {
         if parts[i] is .Compare { op, field, value } {
             let leaf = compare_leaf(op, field, value, want)
-            if leaf.want && leaf.check is .Range(r) {
+            if leaf.want {
                 let merged = false
-                for have in mut ranges {
-                    if have.0 == field && have.1.kind == r.kind {
-                        have.1.lo = std.num.max(have.1.lo, r.lo)
-                        have.1.hi = std.num.min(have.1.hi, r.hi)
-                        merged = true
-                    }
-                }
-                if !merged { ranges.push((field, r)) }
+                for have in mut ranges { if !merged { merged = merge_range(mut have, leaf) } }
+                if !merged { ranges.push(move leaf) }
                 continue
             }
         }
@@ -74,13 +72,30 @@ priv fn narrow_all<C: artery.core.Columns>(parts: [Expr], want: bool, columns: C
     // Indexed terms go first, so that scans have fewer rows left to look at.
     for indexed in [true, false] {
         for range in ranges {
-            if find_index(indexes, range.0).is_some() == indexed {
-                narrow_leaf(Leaf { field: range.0, check: .Range(range.1), want: true }, columns, indexes, mut rows)?
-            }
+            if find_index(indexes, range.field).is_some() == indexed { narrow_leaf(range, columns, indexes, mut rows)? }
         }
         for i in rest {
             if is_indexed(parts[i], indexes) == indexed { narrow(parts[i], want, columns, indexes, mut rows)? }
         }
+    }
+}
+
+/// Narrows `have` to what passes `leaf` as well, if both are ranges of the same column.
+priv fn merge_range(mut have: Leaf, leaf: Leaf) -> bool {
+    if have.field != leaf.field { return false }
+    match have.check {
+        .Range(a) => {
+            let .Range(b) = leaf.check else { return false }
+            if a.kind != b.kind { return false }
+            have.check = .Range(Range { kind: a.kind, lo: std.num.max(a.lo, b.lo), hi: std.num.min(a.hi, b.hi) })
+            true
+        }
+        .Text(a) => {
+            let .Text(b) = leaf.check else { return false }
+            have.check = .Text(meet(a, b))
+            true
+        }
+        _ => false
     }
 }
 
@@ -100,42 +115,154 @@ priv fn is_indexed(expr: Expr, indexes: [Index]) -> bool {
 
 /// Keeps rows where some part is `want`.
 priv fn narrow_any<C: artery.core.Columns>(parts: [Expr], want: bool, columns: C, indexes: [Index], mut rows: Vec<u64>) fails { artery.core.Error } {
-    let kept: Vec<u64> = Vec.filled(rows.len(), 0)
-    for part in parts {
-        let found = rows.clone()
-        narrow(part, want, columns, indexes, mut found)?
-        for w in 0..rows.len() {
-            kept[w] |= found[w]
-            rows[w] &= ~found[w]
+    // Values asked of one column become one list, as `IN` gives: apart, each costs a pass over all rows.
+    let lists: Vec<(u32, Vec<Literal>)> = []
+    let rest: Vec<u64> = []
+    for i in 0..parts.len() {
+        let .Some((field, values)) = listed(parts[i], want) else {
+            rest.push(i)
+            continue
         }
+        let known = false
+        for list in mut lists {
+            if list.0 == field {
+                list.1.append_cloned(values)
+                known = true
+            }
+        }
+        if !known { lists.push((field, values)) }
     }
-    rows = move kept
+    let kept: Vec<u64> = Vec.filled(rows.len(), 0)
+    let found: Vec<u64> = []
+    for i in 0..lists.len() + rest.len() {
+        found.clear()
+        found.append_copy(rows)
+        if i < lists.len() {
+            narrow_leaf(in_leaf(lists[i].0, lists[i].1, true)?, columns, indexes, mut found)?
+        } else {
+            narrow(parts[rest[i - lists.len()]], want, columns, indexes, mut found)?
+        }
+        for w in 0..rows.len() { kept[w] |= found[w] }
+        // What one part has found, the next need not look at.
+        drop_common(mut rows, found)
+    }
+    std.mem.swap(mut rows, mut kept)
+}
+
+/// The values one of which a column must have for `expr` to be `want`, if that is all it takes.
+priv fn listed(expr: Expr, want: bool) -> Option<(u32, Vec<Literal>)> {
+    match expr {
+        .Compare { op: .Eq, field, value } if want => .Some((field, [value.clone()]))
+        .Compare { op: .Ne, field, value } if !want => .Some((field, [value.clone()]))
+        .In { field, values } if want => .Some((field, values.clone()))
+        _ => .None
+    }
 }
 
 priv fn narrow_leaf<C: artery.core.Columns>(leaf: Leaf, columns: C, indexes: [Index], mut rows: Vec<u64>) fails { artery.core.Error } {
     if find_index(indexes, leaf.field) is .Some(index) {
         narrow_by_index(index, leaf, columns, mut rows)?
     } else {
-        scan_leaf(leaf, columns, mut rows)
+        scan_check(leaf.check, leaf.want, leaf.field, columns, mut rows)
     }
 }
 
-/// Runs the check on each remaining row.
-priv fn scan_leaf<C: artery.core.Columns>(leaf: Leaf, columns: C, mut rows: Vec<u64>) {
-    let (field, want) = (leaf.field, leaf.want)
-    match leaf.check {
+/// Keeps the remaining rows that are not null and whose check comes out as `want`.
+priv fn scan_check<C: artery.core.Columns>(check: Check, want: bool, field: u32, columns: C, mut rows: Vec<u64>) {
+    match check {
         .Never => scan(mut rows) { doc => !want && !columns.is_null(field, doc) }
         .Range(r) => match r.kind {
-            // Split by type so that the loop does not choose one for every row.
-            .Bool => scan(mut rows) { doc => in_range(key_at(columns, .Bool, field, doc), r) == want && !columns.is_null(field, doc) }
-            .I64 => scan(mut rows) { doc => in_range(key_at(columns, .I64, field, doc), r) == want && !columns.is_null(field, doc) }
-            .F64 => scan(mut rows) { doc => in_range(key_at(columns, .F64, field, doc), r) == want && !columns.is_null(field, doc) }
+            .Bool => for w in 0..rows.len() {
+                let i = w.to_u32()
+                let found = if in_range(1, r) { columns.true_word(field, i) } else { 0 }
+                if in_range(0, r) { found |= ~columns.true_word(field, i) }
+                rows[w] &= (if want { found } else { ~found }) & ~columns.null_word(field, i)
+            }
+            _ => scan_blocks(columns, r.kind, field, want, mut rows) { block => range_word(block, r.lo, r.hi) }
         }
-        .Keys { kind, keys } => scan(mut rows) { doc => has_key(keys, key_at(columns, kind, field, doc)) == want && !columns.is_null(field, doc) }
-        .Text { op, value } => scan(mut rows) { doc => text_passes(op, value, columns.bytes_at(field, doc)) == want && !columns.is_null(field, doc) }
+        .Keys { kind, keys } => if kind is .Bool || keys.len() > FEW_KEYS {
+            scan(mut rows) { doc => has_key(keys, key_at(columns, kind, field, doc)) == want && !columns.is_null(field, doc) }
+        } else {
+            scan_blocks(columns, kind, field, want, mut rows) { block =>
+                let found: u64 = 0
+                for key in keys { found |= range_word(block, key, key) }
+                found
+            }
+        }
+        .Text(r) => scan(mut rows) { doc => text_in(r, columns.bytes_at(field, doc)) == want && !columns.is_null(field, doc) }
         .Texts(texts) => scan(mut rows) { doc => has_text(texts, columns.bytes_at(field, doc)) == want && !columns.is_null(field, doc) }
-        .Like(steps) => scan(mut rows) { doc => like(columns.bytes_at(field, doc), steps) == want && !columns.is_null(field, doc) }
+        .Like(p) => scan(mut rows) { doc => like(columns.bytes_at(field, doc), p) == want && !columns.is_null(field, doc) }
     }
+}
+
+/// Up to this many values, comparing a row with each takes less time than a binary search.
+priv const FEW_KEYS: u64 = 24
+
+/// [[scan]] for numbers, 64 rows at a time: `passing` answers which keys of a block pass, the first in the
+/// low bit.
+@inline priv fn scan_blocks<C: artery.core.Columns>(columns: C, kind: NumberKind, field: u32, want: bool, mut rows: Vec<u64>, passing: |[i64]| -> u64) {
+    let docs = columns.len()
+    let block: Vec<i64> = Vec.filled(64, 0)
+    let floats: Vec<f64> = Vec.filled(64, 0.0)
+    for w in 0..rows.len() {
+        if rows[w] == 0 { continue }
+        let from = (w * 64).to_u32()
+        // The end of the block past the last row keeps older keys, which `rows` leaves out.
+        let n = std.num.min(docs - from, 64).to_u64()
+        if kind is .F64 {
+            let part = floats.slice_mut(0, n)
+            columns.read_floats(field, from, mut part)
+            let keys = block.view_of_mut()
+            float_keys(floats, mut keys)
+        } else {
+            let part = block.slice_mut(0, n)
+            columns.read_ints(field, from, mut part)
+        }
+        let found = passing(block)
+        rows[w] &= (if want { found } else { ~found }) & ~columns.null_word(field, w.to_u32())
+    }
+}
+
+/// [[float_key]] of a block, without branches so that it compiles to vector code.
+@overflow(wrap)
+priv fn float_keys(floats: [f64], mut keys: [i64]) {
+    assert floats.len() == 64 && keys.len() == 64
+    for i in 0..64u64 {
+        let bits = floats[i].to_bits()
+        let magnitude = (bits & (~0u64 >> 1)).to_i64()
+        let key = if bits.to_i64() < 0 { -magnitude } else { magnitude }
+        // Past infinity there is only NaN.
+        keys[i] = if magnitude > 0x7ff0_0000_0000_0000 { std.i64.MAX } else { key }
+    }
+}
+
+/// Which of 64 keys lie in `lo..=hi`.
+@overflow(wrap)
+priv fn range_word(block: [i64], lo: i64, hi: i64) -> u64 {
+    assert block.len() == 64
+    if lo > hi { return 0 }
+    // Counted from `lo`, keys below it wrap around to large numbers, so one comparison does.
+    let (base, span) = (lo.to_u64(), hi.to_u64() - lo.to_u64())
+    let out: u64 = 0
+    for i in 0..64u64 { out |= (if block[i].to_u64() - base <= span { 1u64 } else { 0 }) << i }
+    out
+}
+
+/// The check on one row that is not null.
+priv fn passes<C: artery.core.Columns>(check: Check, field: u32, columns: C, doc: u32) -> bool {
+    match check {
+        .Never => false
+        .Range(r) => in_range(key_at(columns, r.kind, field, doc), r)
+        .Keys { kind, keys } => has_key(keys, key_at(columns, kind, field, doc))
+        .Text(r) => text_in(r, columns.bytes_at(field, doc))
+        .Texts(texts) => has_text(texts, columns.bytes_at(field, doc))
+        .Like(p) => like(columns.bytes_at(field, doc), p)
+    }
+}
+
+@inline priv fn text_in(r: TextRange, text: [u8]) -> bool {
+    if r.only { return text == r.lo.view_of() }
+    over(r, text) && under(r, text)
 }
 
 @inline priv fn in_range(key: i64, r: Range) -> bool { r.lo <= key && key <= r.hi }
