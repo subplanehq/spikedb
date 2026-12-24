@@ -25,7 +25,8 @@ const here = (path: string): string => fileURLToPath(new URL(path, import.meta.u
 function findLibrary(): string {
   const override = process.env.ARTERYDB_LIBRARY;
   if (override) return resolve(override);
-  const name = process.platform === "darwin" ? "libarterydb.dylib" : "libarterydb.so";
+  const names: Partial<Record<NodeJS.Platform, string>> = { darwin: "libarterydb.dylib", win32: "arterydb.dll" };
+  const name = names[process.platform] ?? "libarterydb.so";
   const found = [here(`../lib/${name}`), here(`../../../target/${name}`)].find(existsSync);
   if (!found) throw new Error(`${name} not found; run tools/build.sh or set ARTERYDB_LIBRARY`);
   return found;

@@ -30,6 +30,7 @@ priv linear struct Pool {
 priv struct Lanes { db: artery.engine.Database, name: str, read: std.sync.Semaphore, write: std.sync.Semaphore, build: std.sync.Semaphore }
 
 priv fn Lanes.of(l: Lanes, lane: Lane) -> view std.sync.Semaphore {
+    if !artery.storage.CAN_SHARE { return l.read }
     match lane { .Read => l.read, .Write => l.write, .Build => l.build }
 }
 
@@ -38,7 +39,8 @@ priv fn this_process() -> u32 { if ONE_THREAD { 0 } else { std.os.current_pid() 
 priv fn new_pool(db: artery.engine.Database, name: str, move t: artery.engine.Table) -> u64 needs { std.sys.Fs, std.tasks.Tasks } fails { artery.core.Error } {
     let idle: Vec<artery.engine.Table> = Vec.new_linear()
     // Room for all there can be: running out of memory with the handle claimed would lose it.
-    let most = if ONE_THREAD { 1 } else { std.num.max(std.tasks.Tasks.width(), 2) }
+    // Where tables are not shared there is one, which every call waits for.
+    let most = if !artery.storage.CAN_SHARE { 1 } else { std.num.max(std.tasks.Tasks.width(), 2) }
     idle.reserve(most + 2)
     idle.push_linear(move t)
     let lanes = std.sync.Shared.new(Lanes {

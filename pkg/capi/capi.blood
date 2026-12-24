@@ -14,10 +14,13 @@ priv shareable extern service Shim {
     fn release_locks() = "artery_shim_release_locks"
     fn note_lane(lane: u32) = "artery_shim_note_lane"
     fn take_lane() -> u32 = "artery_shim_take_lane"
+    fn can_run() -> i32 = "artery_shim_can_run"
 }
 
 /// The status for a handle that is zero, closed, of another kind, or in use on another thread.
 priv const BAD_HANDLE: i32 = 100
+/// `artery.core.Error.Unsupported`'s code, for when the processor may be unable to make one.
+priv const UNSUPPORTED: i32 = 11
 @derive(Copy)
 priv struct BadHandle {}
 
@@ -143,6 +146,8 @@ pub fn run_call(op: u32, handle: u64, a: [u8], b: [u8], vector: [f32], mut out: 
     if op.to_u64() >= OPS.len() { return BAD_HANDLE }
     let op = OPS[op.to_u64()]
     if std.os.target() is .Wasm { return provide { WebFiles, Shim } { run(Call { op, handle, a, b, vector }, mut out) } }
+    // A table that nobody shares keeps its lock between calls.
+    if !artery.storage.CAN_SHARE { return provide { NativeFiles, Shim } { run(Call { op, handle, a, b, vector }, mut out) } }
     provide { NativeFiles, Shim } { provide { std.sys.Fs.NotingLocks } { run(Call { op, handle, a, b, vector }, mut out) } }
 }
 
@@ -196,7 +201,11 @@ priv fn perform(call: Call) -> u64 needs { std.sys.Fs, std.tasks.Tasks, Shim } f
 }
 
 @export("artery_connect")
-pub fn connect(path: [u8], mut db: u64) -> i32 { provide { std.tasks.PoolTasks, Shim } { guarded(.Connect, 0, path, [], [], mut db) } }
+pub fn connect(path: [u8], mut db: u64) -> i32 {
+    // Every other handle comes from this call, so an unfit processor gets an error and not a crash.
+    if provide { Shim } { Shim.can_run() } == 0 { return UNSUPPORTED }
+    provide { std.tasks.PoolTasks, Shim } { guarded(.Connect, 0, path, [], [], mut db) }
+}
 
 @export("artery_disconnect")
 pub fn disconnect(db: u64) -> i32 {

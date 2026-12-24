@@ -2,7 +2,6 @@
 
 import multiprocessing
 import os
-import resource
 import subprocess
 import sys
 import threading
@@ -61,6 +60,7 @@ def write_and_optimize(path, writer: int, adds: int):
             table.optimize()
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="one process at a time there")
 def test_processes_write_and_read_one_table(tmp_path):
     adds, writers = 30, (1, 2, 3)
     table = arterydb.connect(tmp_path).create_table("t", batch(0, 0))
@@ -147,6 +147,7 @@ def test_closed_tables_leave_nothing_behind(tmp_path):
 @needs_fork
 @quiet_fork
 def test_a_write_that_ran_out_of_memory_is_an_error(tmp_path):
+    resource = pytest.importorskip("resource")
     db = arterydb.connect(tmp_path)
     rows = pa.table({"id": pa.array(range(200_000)), "text": pa.array(["some text " * 20] * 200_000)})
     table = db.create_table("t", schema=rows.schema)

@@ -1,7 +1,13 @@
-/* What Blood cannot do for itself: keep state per thread, hand out the address of a buffer, and carry
- * on after a call that was stopped. The WebAssembly build has no C library, and only the first two. */
+/* What Blood cannot do for itself: keep state per thread, hand out the address of a buffer, carry on
+ * after a call that was stopped, and look at the processor. Freestanding, because the WebAssembly build
+ * has no C library. */
 #include <stddef.h>
-#include <stdint.h>
+
+/* Not <stdint.h>, which on Linux includes the C library's: with it, building for a Mac from Linux fails. */
+typedef unsigned char uint8_t;
+typedef int int32_t;
+typedef unsigned int uint32_t;
+typedef unsigned long long uint64_t;
 
 #define HIDDEN __attribute__((visibility("hidden")))
 #define MESSAGE_MAX 2048
@@ -36,9 +42,6 @@ HIDDEN int32_t artery_shim_call(uint32_t op, uint64_t handle, const uint8_t *a, 
     return artery_internal_run(op, handle, a, a_len, b, b_len, vector, dim, out);
 }
 #else
-#include <sys/file.h>
-#include <unistd.h>
-
 #define STOPPED 101 /* as in capi.blood */
 
 extern int32_t blood_last_trap_code(void);
@@ -74,13 +77,18 @@ HIDDEN void artery_shim_forget_lock(int32_t fd) {
     }
 }
 
-/* The descriptors belong to a table that nothing can reach any more, so they are closed too. */
+/* The descriptors belong to a table that nothing can reach any more, so they are closed too. On Windows
+ * no lock is noted, because tables are not shared there. */
 HIDDEN void artery_shim_release_locks(void) {
+#ifndef _WIN32
+    extern int flock(int fd, int how);
+    extern int close(int fd);
     while (lock_count > 0) {
         int fd = locks[--lock_count];
-        flock(fd, LOCK_UN);
+        flock(fd, 8 /* LOCK_UN */);
         close(fd);
     }
+#endif
 }
 
 HIDDEN void artery_shim_note_lane(uint32_t number) { lane = number; }
@@ -91,3 +99,44 @@ HIDDEN uint32_t artery_shim_take_lane(void) {
     return number;
 }
 #endif
+
+/* What this library was compiled for and the processor lacks, or NULL. */
+static const char *lacking(void) {
+#if defined(__x86_64__) && defined(__AVX2__)
+    unsigned a = 1, b, c = 0, d, low, high;
+    __asm__("cpuid" : "+a"(a), "=b"(b), "+c"(c), "=d"(d));
+    /* FMA, OSXSAVE and F16C. */
+    const unsigned first = 1u << 12 | 1u << 27 | 1u << 29;
+    if ((c & first) != first) return "AVX2";
+    __asm__("xgetbv" : "=a"(low), "=d"(high) : "c"(0));
+    a = 7, c = 0;
+    __asm__("cpuid" : "+a"(a), "=b"(b), "+c"(c), "=d"(d));
+    /* AVX2 and BMI2, and that the system saves the registers. */
+    if ((b & (1u << 5 | 1u << 8)) != (1u << 5 | 1u << 8) || (low & 6) != 6) return "AVX2";
+#ifdef __AVX512F__
+    if (!(b & 1u << 16) || (low & 0xe6) != 0xe6) return "AVX-512";
+#endif
+#elif defined(__aarch64__) && defined(__linux__) && defined(__ARM_FEATURE_DOTPROD)
+    extern unsigned long getauxval(unsigned long);
+    /* AT_HWCAP: ATOMICS and ASIMDDP. */
+    const unsigned long need = 1ul << 8 | 1ul << 20;
+    if ((getauxval(16) & need) != need) return "ARMv8.2 dot product";
+#endif
+    return NULL;
+}
+
+/* Whether the processor can run this library. If not, the reason is left as the last error, here
+ * because Blood code may already use the missing instructions. */
+HIDDEN int32_t artery_shim_can_run(void) {
+    const char *what = lacking();
+    if (!what) return 1;
+    static const char *const parts[] = {
+        "not supported: this processor lacks the ", 0, " instructions this build of ArteryDB needs"};
+    message_len = 0;
+    for (int i = 0; i < 3; i++) {
+        for (const char *c = parts[i] ? parts[i] : what; *c; c++) {
+            ((volatile uint8_t *)message)[message_len++] = (uint8_t)*c;
+        }
+    }
+    return 0;
+}

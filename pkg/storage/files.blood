@@ -137,7 +137,7 @@ priv fn take_lock(dir: str, wait: bool) -> std.os.Fd needs { std.sys.Fs } fails 
     let path = lock_path(dir)
     loop {
         let fd = open_file(path, .ReadWriteCreateNoFollow)?
-        let held = try { if wait && !(std.os.target() is .Wasm) { wait_for(fd, path)? } else { try_for(fd, path)? } }
+        let held = try { if wait && CAN_SHARE { wait_for(fd, path)? } else { try_for(fd, path)? } }
         if held is .Ok(true) { return fd }
         release_lock(move fd)
         if held is .Err(e) { fail e.clone() }

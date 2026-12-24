@@ -13,11 +13,13 @@ The contract `artery.capi` exports and every binding calls.
   without extra code. The library copies incoming rows; results are read in place until freed.
 - Handles work from any thread, and from several at once. On one table, searches run side by side, as
   many as there are cores, together with one write and one `artery_table_optimize`,
-  `artery_table_create_index` or `artery_table_verify`; more wait. `artery_last_error` belongs to the calling thread.
+  `artery_table_create_index` or `artery_table_verify`; more wait. `artery_last_error` belongs to the
+  calling thread.
 - Any number of handles and processes can have a table open and write to it. Every call sees what was
   written before it began. Writers take turns through a lock on the table's `LOCK` file, which works on
-  local disks, not on every network file system. Browsers have one page at a time: there a second open
-  fails `9`.
+  local disks, not on every network file system. In a browser one page, and on Windows one process,
+  has a table open at a time: there a second open fails `9`, and on Windows a table that a call answered
+  `101` on stays locked until the process ends.
 - After `fork`, a table the parent opened fails `1` in the child, for everything but
   `artery_table_close`, which frees it there and leaves the parent's table and lock alone.
 - An empty filter counts every row in `artery_table_count`, and an empty query or options string means

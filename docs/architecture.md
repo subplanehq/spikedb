@@ -112,8 +112,9 @@ published first the work is thrown away and done again, the third time under the
 
 An engine `Table` does one thing at a time, so behind each handle `artery.capi` keeps a few
 (`pool.blood`): one a core for searches, one for writes and one for builds. Each holds its own copy of
-the logged rows, so a large log takes that much more memory while many search it. WebAssembly has one
-table a handle and none of this.
+the logged rows, so a large log takes that much more memory while many search it. WebAssembly and
+Windows have one table a handle and do not share (`CAN_SHARE`): a publish replaces and removes files,
+which Windows refuses while anyone has them open.
 
 ## Crashes and damage
 
@@ -136,6 +137,18 @@ pool of threads, which `BLOOD_THREADS` limits; WebAssembly runs the same code on
 `artery.capi` keeps open databases, tables and results in `std.hot`, whose handles are checked, so a
 stale or mistyped one is an error rather than a crash. Every call that uses files goes through `run`,
 and its export chooses the file system. `shim.c` holds the last error of each thread.
+
+## Platforms
+
+The builds need AVX2 on x86-64, ARMv8.2 with dot product on Linux arm64 (Graviton 2 or a Raspberry Pi 5,
+not a Pi 4), and macOS 15 on Apple silicon. On an older processor `artery_connect` fails `Unsupported`:
+`shim.c` looks before any other code can use a missing instruction. `BLOOD_CPU=generic` builds for all of
+them, slower. A Linux build needs a glibc as new as the one it was linked with. Windows is experimental,
+as Blood is there.
+
+`python3 tools/platform_check.py` tests everything on the computer it runs on, and prints what to report.
+A table is the same bytes everywhere, so a database can be copied between platforms and browsers. That is
+why `create_table` refuses names such as `aux`, which Windows keeps for devices.
 
 ## The WebAssembly module
 

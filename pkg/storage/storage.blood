@@ -21,9 +21,12 @@ pub struct Options {
     pub shared: bool = false
 }
 
-/// Whether a table is shared. Never on WebAssembly, where one page has the files to itself: asking
-/// this way leaves the code for it out of the module, which has to be small.
-priv fn Options.can_share(o: Options) -> bool { !(std.os.target() is .Wasm) && o.shared }
+/// Whether tables can be shared here. In a browser one page has the files to itself, and asking this
+/// way leaves the code for more out of the module, which has to be small. On Windows a file that someone
+/// has open cannot be replaced or removed, which every publish does.
+pub const CAN_SHARE: bool = !(std.os.target() is .Wasm | .Windows)
+
+priv fn Options.can_share(o: Options) -> bool { CAN_SHARE && o.shared }
 
 /// One replayable change.
 pub enum Op {
