@@ -81,8 +81,6 @@ def _plan(dataset, encoding: str, skip_unsupported: bool) -> tuple[pa.Schema, li
             if metric not in ("l2", "cosine", "dot"):
                 raise MigrationError(f"column '{source.name}' is indexed by {metric}, which ArteryDB does not have")
             target = target.with_metadata({"artery.encoding": encoding, "artery.metric": metric})
-        else:
-            target = target.remove_metadata()
         fields.append(target)
     if skipped and not skip_unsupported:
         raise MigrationError("; ".join(reasons) + ". Pass --skip-unsupported to leave such columns out")

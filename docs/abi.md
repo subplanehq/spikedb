@@ -62,10 +62,21 @@ int32_t artery_result_free(uint64_t result);
 | In | Stored and returned as |
 |---|---|
 | `Bool` | `Bool` |
-| `Int8` to `Int64`, `UInt8` to `UInt32` | `Int64` |
-| `Float32`, `Float64` | `Float64` |
+| `Int8` to `Int64`, `UInt8` to `UInt32` | the same |
+| `Float16`, `Float32`, `Float64` | the same |
+| `Date`, `Time`, `Timestamp`, `Duration` | the same |
+| `Decimal` of 128 or 256 bits, `FixedSizeBinary`, `Null` | the same |
 | `Utf8`, `LargeUtf8` | `Utf8` |
-| `FixedSizeList<Float32>` | `FixedSizeList<Float32>`, child field `item` |
+| `Binary`, `LargeBinary` | `Binary` |
+| `FixedSizeList<Float32>` | a vector: the same, child field `item` |
+| `Struct` | the same; its fields are nullable if it is |
+| `List`, `LargeList` of any of these | `List` |
+| `FixedSizeList` of any other of these | the same |
+
+`artery_table_add` also takes integers and floats of another width than the column's, if the values fit,
+and `Null` for any nullable column. A struct may leave out nullable fields. Filters and `select` name a
+field of a struct by its path, `address.city`. Filters can compare numbers, text and booleans; on other
+columns they can only ask `IS NULL`. A `FixedSizeList<Float32>` inside a list is a list, not a vector.
 
 NaN and infinities are refused in vectors, as are values over 65,504 in an `f16` column. One text may
 have up to 1 GB, one call 4 GB, and a string column 4 GB between two calls of `optimize`.
