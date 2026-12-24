@@ -95,6 +95,10 @@ changes them: it rewrites the whole table. The header also names the filter colu
 one. `artery.graph.build_grouped` then adds links between rows with equal values in it, and a search
 whose filter keeps one value of it follows those (`fixed_fields`, `Graph.in_one_group`).
 
+How a string column's text is split into words is part of the schema (`Field.text`), since a query has to
+be split the same way. `Table.create_text_index` changes it: it writes every segment again with new text
+indexes, copies the other sections as they are, and publishes both with one manifest.
+
 A query unlike anything stored, such as a caption searched against pictures, misleads the vector codes
 and is about equally far from every row. `artery.graph` sees both in what a search found, and only then
 searches again: with exact distances (`rescore`), or keeping 256 candidates (`is_crowded`).

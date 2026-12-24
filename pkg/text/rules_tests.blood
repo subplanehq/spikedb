@@ -1,0 +1,87 @@
+/// What LanceDB 0.42.1 makes of words. The stems were compared with its stemmer's over 640,000 words, and
+/// what is here has one or more for each of its rules.
+namespace artery.text
+
+priv fn stemmed(word: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str(word)
+    stem(mut out)
+    out.to_str() ?? ""
+}
+
+test "English endings go" {
+    let words = [
+        ("refund", "refund"), ("refunds", "refund"), ("refunded", "refund"), ("refunding", "refund"),
+        // Plurals.
+        ("caresses", "caress"), ("ties", "tie"), ("cries", "cri"), ("gas", "gas"), ("gaps", "gap"), ("bus", "bus"),
+        ("kiss", "kiss"), ("skis", "ski"), ("skies", "sky"), ("news", "news"), ("men's", "men"),
+        // "ed" and "ing".
+        ("agreed", "agre"), ("feed", "feed"), ("proceed", "proceed"), ("plastered", "plaster"), ("bled", "bled"),
+        ("hopping", "hop"), ("hoping", "hope"), ("adding", "add"), ("falling", "fall"), ("dying", "die"),
+        ("sizing", "size"), ("conflated", "conflat"), ("inning", "inning"), ("evening", "evening"), ("sing", "sing"),
+        ("markedly", "mark"), ("willingly", "will"),
+        // "y".
+        ("happy", "happi"), ("say", "say"), ("by", "by"), ("youth", "youth"), ("enjoying", "enjoy"),
+        // Longer endings.
+        ("relational", "relat"), ("conditional", "condit"), ("organization", "organiz"), ("hopefulness", "hope"),
+        ("sensibility", "sensibl"), ("apology", "apolog"), ("quickly", "quick"), ("bitterly", "bitter"),
+        ("electrical", "electr"), ("goodness", "good"), ("formative", "format"), ("replacement", "replac"),
+        ("adoption", "adopt"), ("region", "region"), ("rate", "rate"), ("cease", "ceas"), ("controll", "control"),
+        // Where the first region is set by hand.
+        ("generate", "generat"), ("general", "general"), ("communism", "communism"), ("university", "universiti"),
+        ("international", "internat"), ("pasted", "paste"),
+        // Letters that are not ASCII are consonants.
+        ("cafés", "café"), ("жes", "жes"), ("東", "東"), ("", ""),
+    ]
+    for pair in words { assert stemmed(pair.0) == pair.1 }
+}
+
+priv fn folded(word: str) -> str {
+    let out = std.bytes.Bytes.new()
+    fold(word, false, mut out)
+    out.to_str() ?? ""
+}
+
+test "accents go from letters that are ASCII without them" {
+    assert folded("Crème Brûlée") == "Creme Brulee" && folded("Straße ÆØŁ ðþ ıſ") == "Strasse AEOL dth is"
+    assert folded("ﬁ ² ½ Ⅷ １２ ＡＢｃ 𝐀𝐳 ệ ǆ") == "fi 2 12 VIII 12 ABc Az e dz"
+    assert folded("e\u{301}te\u{301} e\u{323}\u{302}") == "ete e"
+    // Where the mark makes another letter, it stays.
+    assert folded("й и\u{306} ά 東 が か\u{3099} नमस्ते 한") == "й и\u{306} ά 東 が か\u{3099} नमस्ते 한"
+    assert folded("") == "" && folded("\u{10ffff}") == "\u{10ffff}"
+}
+
+test "by default words are found by other forms, without accents, and without stop words" {
+    let rules = artery.core.TextRules {}
+    assert tokenize("The cafés' REFUNDS are Processed, because of others", rules)? == ["cafe", "refund", "process", "becaus"]
+    // All forms of a word with accents, which LanceDB keeps apart.
+    assert tokenize("résumés re\u{301}sume\u{301} resume", rules)? == ["resum", "resum", "resum"]
+    // French for tea, and no longer a stop word once it is "the".
+    assert tokenize("thé the", rules)? == ["the"]
+    assert tokenize("𝐀𝐁 ab", rules)? == ["ab", "ab"]
+    // As many bytes as the limit is one too many.
+    let long = "a123456789b123456789c123456789d123456789"
+    assert tokenize("$long ${long[1..]}", rules)? == [long[1..].clone()]
+}
+
+test "each rule can be turned off" {
+    let text = "The Cafés"
+    let all = artery.core.TextRules {}
+    assert tokenize(text, all)? == ["cafe"]
+    assert tokenize(text, artery.core.TextRules { stem: false, ..all })? == ["cafes"]
+    assert tokenize(text, artery.core.TextRules { drop_stop_words: false, ..all })? == ["the", "cafe"]
+    assert tokenize(text, artery.core.TextRules { fold_accents: false, ..all })? == ["café"]
+    assert tokenize(text, artery.core.TextRules { lower_case: false, ..all })? == ["The", "Cafe"]
+    assert tokenize("École ABC ß", artery.core.TextRules { lower_case: false, fold_accents: false, ..all })? == ["École", "ABC", "ß"]
+    assert tokenize("a bb ccc é éé", artery.core.TextRules { max_len: 3, ..artery.core.TextRules.plain() })? == ["a", "bb", "é"]
+    assert tokenize("a", artery.core.TextRules { max_len: 1, ..all })?.is_empty()
+}
+
+test "words can be what stands between spaces, or the whole text" {
+    let spaces = artery.core.TextRules { words: .Spaces }
+    assert tokenize("The  Running-dogs\trun\u{a0}café,now I'm", spaces)? == ["running-dog", "run", "cafe,now"]
+    assert tokenize(" \n ", spaces)?.is_empty()
+    let whole = artery.core.TextRules { words: .Whole, stem: false }
+    assert tokenize("The Red-Dogs  Run", whole)? == ["the red-dogs  run"]
+    assert tokenize("", whole)?.is_empty()
+}

@@ -155,6 +155,18 @@ test "options for changing rows are read, and wrong ones refused" {
     assert (try read_update_options(std.bytes.of_str("{\"filter\": \"a = 1\"}"))) is .Err(.Invalid { .. })
 }
 
+test "text index options are read, and refused where they mean nothing" {
+    let o = read_index_options(std.bytes.of_str(r#"{"column": "t", "text": {"words": "spaces", "stem": false, "fold_accents": true, "lower_case": null, "max_len": 0}}"#))?
+    assert o.text == .Some(artery.core.TextRules { words: .Spaces, stem: false, max_len: 0 })
+    assert read_index_options(b"{\"column\": \"t\", \"text\": {}}")?.text == .Some(artery.core.TextRules {})
+    let wrong = [
+        "{\"text\": {}}", "{\"column\": \"t\", \"text\": {}, \"metric\": \"l2\"}", "{\"column\": \"t\", \"text\": {\"stem\": 1}}"
+        "{\"column\": \"t\", \"text\": {\"stem\": tru}}", "{\"column\": \"t\", \"text\": {\"words\": \"icu\"}}"
+        "{\"column\": \"t\", \"text\": {\"max_len\": 65536}}", "{\"column\": \"t\", \"text\": {\"picked\": true}}"
+    ]
+    for w in wrong { assert (try read_index_options(std.bytes.of_str(w))) is .Err(.Invalid { .. }) }
+}
+
 test "JSON is read as strictly as it is written" {
     let q = read_query(std.bytes.of_str(r#" { "filter" : "\u00e9\ud83d\ude00\n\/" , "vector":[ -0.5e1 , 0, 1E+2 ] ,"text":null, "ef" : 7 } "#), .None)?
     assert q.filter == .Some("é😀\n/") && q.vector == .Some([-5.0, 0.0, 100.0]) && q.text is .None && q.ef == 7

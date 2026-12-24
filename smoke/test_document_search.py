@@ -124,7 +124,6 @@ def test_repeated_boilerplate_does_not_hide_other_passages(db, chunks, vectors, 
     assert recall(found, [nearest(stored, q, 10) for q in queries]) >= 0.9
 
 
-@pytest.mark.gap("text search looks in every string column, not only the indexed one", raises=AssertionError)
 def test_only_the_indexed_column_is_searched(db, embed):
     texts = ("the hr team hires", "parking is free", "lunch is at noon")
     rows = [
@@ -136,13 +135,11 @@ def test_only_the_indexed_column_is_searched(db, embed):
     assert [row["id"] for row in table.search("hr", query_type="fts").to_list()] == [0]
 
 
-@pytest.mark.gap("text search does not match other forms of a word", raises=AssertionError)
 def test_a_question_matches_other_forms_of_a_word(db, embed):
     table = fresh(db, embed, ["refunds are processed weekly", "parking is free"])
     assert [row["id"] for row in table.search("refund", query_type="fts").to_list()] == [0]
 
 
-@pytest.mark.gap("text search does not ignore accents", raises=AssertionError)
 def test_a_question_typed_without_accents_matches(db, embed):
     table = fresh(db, embed, ["le café est fermé", "le parking est gratuit"])
     assert [row["id"] for row in table.search("cafe ferme", query_type="fts").to_list()] == [0]

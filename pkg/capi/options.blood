@@ -163,6 +163,17 @@ priv fn Json.whole(mut j: Json) -> u32 fails { artery.core.Error } {
     x.to_u32()
 }
 
+priv fn Json.flag(mut j: Json) -> bool fails { artery.core.Error } {
+    let _ = j.peek()
+    for (word, value) in [("true", true), ("false", false)] {
+        if std.bytes.starts_with(j.src[j.at..], std.bytes.of_str(word)) {
+            j.at += word.len()
+            return value
+        }
+    }
+    fail j.expected("true or false")
+}
+
 priv fn Json.numbers(mut j: Json) -> Vec<f32> fails { artery.core.Error } {
     let out: Vec<f32> = []
     let first = true
@@ -220,14 +231,6 @@ priv fn read_query(json: [u8], move vector: Option<Vec<f32>>) -> artery.core.Que
     }
     j.end()?
     q
-}
-
-priv fn Json.flag(mut j: Json) -> bool fails { artery.core.Error } {
-    let out = j.peek() == 't'
-    let word = if out { "true" } else { "false" }
-    if !std.bytes.starts_with(j.src[j.at..], std.bytes.of_str(word)) { fail j.expected("true or false") }
-    j.at += word.len()
-    out
 }
 
 /// `{"where": ".."}`. Without one, or with an empty one, every row is updated.
@@ -304,6 +307,7 @@ priv struct IndexOptions {
     metric: Option<artery.core.Metric> = .None
     encoding: Option<artery.core.Encoding> = .None
     filter_column: Option<str> = .None
+    text: Option<artery.core.TextRules> = .None
 }
 
 priv fn read_index_options(json: [u8]) -> IndexOptions fails { artery.core.Error } {
@@ -316,8 +320,40 @@ priv fn read_index_options(json: [u8]) -> IndexOptions fails { artery.core.Error
         } else if key == "metric" { o.metric = .Some(metric_named(j.text()?)?)
         } else if key == "encoding" { o.encoding = .Some(encoding_named(j.text()?)?)
         } else if key == "filter_column" { o.filter_column = .Some(j.text()?)
+        } else if key == "text" { o.text = .Some(read_text_rules(mut j)?)
         } else { fail unknown(j, key) }
     }
     j.end()?
+    if o.text is .Some(_) {
+        if o.column is .None { fail .Invalid { what: "text index options need a column" } }
+        if o.metric is .Some(_) || o.encoding is .Some(_) || o.filter_column is .Some(_) {
+            fail .Invalid { what: "metric, encoding and filter_column are for vector columns, and text for string columns" }
+        }
+    }
     o
+}
+
+/// How to index a string column. Whatever is left out is as in a new table.
+priv fn read_text_rules(mut j: Json) -> artery.core.TextRules fails { artery.core.Error } {
+    let r = artery.core.TextRules {}
+    let first = true
+    while j.key(mut first)? is .Some(key) {
+        if key == "words" { r.words = words_named(j.text()?)?
+        } else if key == "lower_case" { r.lower_case = j.flag()?
+        } else if key == "stem" { r.stem = j.flag()?
+        } else if key == "drop_stop_words" { r.drop_stop_words = j.flag()?
+        } else if key == "fold_accents" { r.fold_accents = j.flag()?
+        } else if key == "max_len" {
+            r.max_len = j.whole()?
+            if r.max_len > 65535 { fail .Invalid { what: "max_len must be at most 65535, or 0 for words of any length" } }
+        } else { fail unknown(j, key) }
+    }
+    r
+}
+
+priv fn words_named(name: str) -> artery.core.WordRule fails { artery.core.Error } {
+    if name == "letters" { return .Letters }
+    if name == "spaces" { return .Spaces }
+    if name == "whole" { return .Whole }
+    fail .Invalid { what: "unknown words '$name'; there are letters, spaces and whole" }
 }
