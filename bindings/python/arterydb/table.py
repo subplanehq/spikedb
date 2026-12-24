@@ -1,14 +1,17 @@
 """Tables: rows in, searches out."""
 
 import json
+import warnings
 from array import array
 from dataclasses import dataclass
+from datetime import timedelta
 from typing import TYPE_CHECKING, Any
 
 import pyarrow as pa
 
 from . import _arrow, _handles, _native
 from .exceptions import InvalidInputError
+from .index import FTS, IndexConfig
 from .query import METRICS, QueryBuilder
 
 if TYPE_CHECKING:
@@ -41,11 +44,14 @@ class Table:
         with self._shared.use() as table:
             return _native.call_out("artery_table_count", table, *_native.text(filter or ""))
 
-    def add(self, data: Any, mode: str = "append") -> None:
-        """Appends rows, or replaces every row with `mode="overwrite"`."""
+    def add(self, data: Any, mode: str = "append", on_bad_vectors: str = "error", fill_value: float = 0.0) -> None:
+        """Appends rows, or replaces every row with `mode="overwrite"`.
+
+        `on_bad_vectors` and `fill_value` are as in `DBConnection.create_table`.
+        """
         if mode not in ("append", "overwrite"):
             raise ValueError(f"mode must be 'append' or 'overwrite', not {mode!r}")
-        rows = _arrow.to_table(data, self.schema)
+        rows = _arrow.to_table(data, self.schema, on_bad_vectors, fill_value)
         if mode == "overwrite":
             self._db.create_table(self.name, rows, mode="overwrite")
             return
@@ -59,10 +65,22 @@ class Table:
         with self._shared.use() as table:
             return DeleteResult(_native.call_out("artery_table_delete", table, *_native.text(where)))
 
-    def optimize(self) -> None:
-        """Indexes the rows added since the last call. Until then searches scan them."""
+    def optimize(
+        self, *, cleanup_older_than: timedelta | None = None, delete_unverified: bool = False, retrain: bool = False
+    ) -> None:
+        """Indexes the rows added since the last call. Until then searches scan them.
+
+        The arguments are LanceDB's and do nothing: old versions are never kept.
+        """
         with self._shared.use() as table:
             _native.call("artery_table_optimize", table)
+
+    def compact_files(self) -> None:
+        """The same as `optimize`."""
+        self.optimize()
+
+    def cleanup_old_versions(self, older_than: timedelta | None = None, *, delete_unverified: bool = False) -> None:
+        """Does nothing: old versions are never kept."""
 
     def create_index(
         self,
@@ -71,34 +89,119 @@ class Table:
         num_sub_vectors: int | None = None,
         vector_column_name: str | None = None,
         replace: bool = True,
+        accelerator: str | None = None,
+        index_cache_size: int | None = None,
+        num_bits: int = 8,
+        index_type: str | None = None,
+        max_iterations: int = 50,
+        sample_rate: int = 256,
+        m: int = 20,
+        ef_construction: int = 300,
         *,
+        config: Any = None,
         encoding: str | None = None,
         filter_column: str | None = None,
+        wait_timeout: timedelta | None = None,
+        name: str | None = None,
     ) -> None:
         """Rebuilds the vector index, optionally with another metric or encoding.
 
         `metric` is `l2`, `cosine` or `dot`, and `encoding` is `f32`, `f16`, `i8` or `bit`. Left out,
-        each keeps its value.
+        each keeps its value. LanceDB's newer form works too: `create_index("column", config=IvfPq())`,
+        with a configuration from `arterydb.index`.
 
         `filter_column` names a column you often filter on with `=`. Vector searches with such a filter
         get faster, for about 60 bytes a row and a slower `optimize`. It stays on until you pass `""`.
 
-        `num_partitions`, `num_sub_vectors` and `replace` are accepted because
-        LanceDB code passes them, and do nothing: there is one graph index per vector column.
+        The other arguments are LanceDB's and do nothing: there is one kind of index per kind of column.
         """
+        if metric in self.schema.names or config is not None:
+            column = metric or vector_column_name
+            if column is None:
+                raise ValueError("create_index with a config needs a column")
+            if not _arrow.is_vector(self._field(column).type):
+                if isinstance(config, FTS):
+                    self.create_fts_index(column, **vars(config))
+                else:
+                    self.create_scalar_index(column)
+                return
+            vector_column_name, metric = column, getattr(config, "distance_type", None)
         if metric is not None and metric.lower() not in METRICS:
-            raise ValueError(f"metric must be one of {', '.join(METRICS)}, not {metric!r}")
-        options = {"column": vector_column_name, "metric": metric and metric.lower(), "encoding": encoding, "filter_column": filter_column}
+            raise ValueError(f"{metric!r} is neither a column nor a metric ({', '.join(METRICS)})")
+        options = {
+            "column": vector_column_name,
+            "metric": metric and metric.lower(),
+            "encoding": encoding,
+            "filter_column": filter_column,
+        }
         raw = json.dumps({k: v for k, v in options.items() if v is not None}).encode()
         with self._shared.use() as table:
             _native.call("artery_table_create_index", table, raw, len(raw))
 
-    def create_fts_index(self, field_names: str, *, replace: bool = False) -> None:
-        """Indexes new rows for text search. Every string column is indexed, so this only checks the name."""
-        field = self.schema.field(field_names) if field_names in self.schema.names else None
-        if field is None or not pa.types.is_string(field.type):
-            raise InvalidInputError(f"'{field_names}' is not a string column")
+    def create_scalar_index(
+        self,
+        column: str,
+        *,
+        replace: bool = True,
+        index_type: str = "BTREE",
+        wait_timeout: timedelta | None = None,
+        name: str | None = None,
+    ) -> None:
+        """Indexes new rows for filters. Every column is indexed, so this only checks the name."""
+        self._field(column)
         self.optimize()
+
+    def create_fts_index(
+        self,
+        field_names: str | list[str],
+        *,
+        replace: bool = False,
+        use_tantivy: bool = False,
+        with_position: bool = False,
+        tokenizer_name: str | None = None,
+        base_tokenizer: str = "simple",
+        language: str = "English",
+        max_token_length: int | None = 40,
+        lower_case: bool = True,
+        stem: bool | None = None,
+        remove_stop_words: bool | None = None,
+        ascii_folding: bool = True,
+        wait_timeout: timedelta | None = None,
+        name: str | None = None,
+    ) -> None:
+        """Indexes new rows for text search. Every string column is indexed, so this only checks the names.
+
+        ArteryDB has one tokenizer, which splits words, lower-cases them and does not stem. Asking
+        for another warns, because searches will find different rows than in LanceDB.
+        """
+        for column in [field_names] if isinstance(field_names, str) else field_names:
+            if not pa.types.is_string(self._field(column).type):
+                raise InvalidInputError(f"'{column}' is not a string column")
+        if (
+            tokenizer_name not in (None, "default")
+            or (base_tokenizer, language, lower_case) != ("simple", "English", True)
+            or stem
+            or remove_stop_words
+        ):
+            warnings.warn("ArteryDB has one tokenizer, so tokenizer settings do nothing", stacklevel=2)
+        self.optimize()
+
+    def list_indices(self) -> list[IndexConfig]:
+        """One index for each column, because every column is indexed whether asked for or not."""
+
+        def kind(type: pa.DataType) -> str:
+            return "Graph" if _arrow.is_vector(type) else "FTS" if pa.types.is_string(type) else "BTree"
+
+        return [IndexConfig(f"{field.name}_idx", kind(field.type), [field.name]) for field in self.schema]
+
+    def wait_for_index(self, index_names: Any = None, timeout: timedelta | None = None) -> None:
+        """Returns at once: indexes are ready when the call that builds them returns."""
+
+    def _field(self, name: str) -> pa.Field:
+        schema = self.schema
+        if name not in schema.names:
+            raise InvalidInputError(f"there is no column '{name}'; the columns are {', '.join(schema.names)}")
+        return schema.field(name)
 
     def close(self) -> None:
         """Closes the table for every user in this process. Using it again reopens it."""

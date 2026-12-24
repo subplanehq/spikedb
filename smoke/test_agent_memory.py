@@ -116,13 +116,11 @@ def test_a_memory_gains_weight_when_used(table):
     assert [row["weight"] for row in table.search().where("id IN (5, 1)").to_list()] in ([2.0, 0.5], [0.5, 2.0])
 
 
-@pytest.mark.gap("distance_range does not exist")
 def test_only_memories_close_enough_to_matter(table, notes, embed):
     rows = table.search(embed(notes[3])).metric("cosine").distance_range(0.0, 0.01).to_list()
     assert rows and all(row["_distance"] < 0.01 for row in rows)
 
 
-@pytest.mark.gap("connect_async does not exist")
 def test_an_async_agent(lib, tmp_path, embed):
     import asyncio
 
