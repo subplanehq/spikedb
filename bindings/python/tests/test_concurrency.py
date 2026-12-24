@@ -173,6 +173,16 @@ def test_a_forked_child_writes_beside_its_parent(tmp_path):
 
 @needs_fork
 @quiet_fork
+def test_a_forked_child_does_not_use_its_parents_connection(tmp_path):
+    # A thread of the parent may have been using it at that moment, and then it stays in use.
+    db = arterydb.connect(tmp_path)
+    db.create_table("t", batch(0, 0))
+    assert in_child(lambda: [db.table_names(), db.open_table("t").count_rows()]) == [["t"], BATCH]
+    assert in_child(lambda: db._db.raw) != db._db.raw
+
+
+@needs_fork
+@quiet_fork
 def test_forking_while_other_threads_are_busy_does_not_hang_the_child(tmp_path):
     db = arterydb.connect(tmp_path)
     table = db.create_table("t", batch(0, 0))
