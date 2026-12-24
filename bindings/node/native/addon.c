@@ -8,7 +8,11 @@
 #define NAPI_VERSION 8
 #include <node_api.h>
 
+#ifdef _WIN32
+#include <windows.h>
+#else
 #include <dlfcn.h>
+#endif
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -245,6 +249,39 @@ static napi_value run(napi_env env, napi_callback_info info) {
   return promise;
 }
 
+/* Opens the library at a UTF-8 path. */
+static void *open_library(const char *path) {
+#ifdef _WIN32
+  int len = MultiByteToWideChar(CP_UTF8, 0, path, -1, NULL, 0);
+  wchar_t *wide = malloc((size_t)len * sizeof *wide);
+  if (!wide) return NULL;
+  MultiByteToWideChar(CP_UTF8, 0, path, -1, wide, len);
+  void *so = (void *)LoadLibraryW(wide);
+  free(wide);
+  return so;
+#else
+  return dlopen(path, RTLD_NOW | RTLD_LOCAL);
+#endif
+}
+
+static void *symbol_in(void *so, const char *name) {
+#ifdef _WIN32
+  return (void *)GetProcAddress((HMODULE)so, name);
+#else
+  return dlsym(so, name);
+#endif
+}
+
+static const char *open_error(void) {
+#ifdef _WIN32
+  static char text[64];
+  snprintf(text, sizeof text, "Windows could not load the ArteryDB library: error %lu", GetLastError());
+  return text;
+#else
+  return dlerror();
+#endif
+}
+
 /* load(path: string): number, the library's ABI version. */
 static napi_value load(napi_env env, napi_callback_info info) {
   size_t argc = 1, len = 0;
@@ -257,14 +294,18 @@ static napi_value load(napi_env env, napi_callback_info info) {
     char *path = malloc(len + 1);
     if (!path) return fail(env, "out of memory");
     napi_get_value_string_utf8(env, argv[0], path, len + 1, &len);
-    void *so = dlopen(path, RTLD_NOW | RTLD_LOCAL);
+    void *so = open_library(path);
+    if (!so) {
+      napi_value failed = fail(env, open_error());
+      free(path);
+      return failed;
+    }
     free(path);
-    if (!so) return fail(env, dlerror());
 
-    *(void **)&lib.abi_version = dlsym(so, "artery_abi_version");
+    *(void **)&lib.abi_version = symbol_in(so, "artery_abi_version");
     if (!lib.abi_version) return fail(env, "this is not an ArteryDB library");
 #define NEED(field, symbol) \
-  if (!(*(void **)&lib.field = dlsym(so, symbol))) return fail(env, "the ArteryDB library lacks " symbol)
+  if (!(*(void **)&lib.field = symbol_in(so, symbol))) return fail(env, "the ArteryDB library lacks " symbol)
     NEED(last_error, "artery_last_error");
     NEED(connect, "artery_connect");
     NEED(disconnect, "artery_disconnect");

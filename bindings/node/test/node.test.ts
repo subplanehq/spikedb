@@ -9,7 +9,14 @@ import * as arterydb from "arterydb";
 import { suite } from "./suite.ts";
 
 const root = mkdtempSync(join(tmpdir(), "arterydb-"));
-after(() => rmSync(root, { recursive: true, force: true }));
+after(() => {
+  try {
+    rmSync(root, { recursive: true, force: true });
+  } catch (error) {
+    // Windows keeps the files of tables that are still open, which some tests leave behind.
+    if (process.platform !== "win32") throw error;
+  }
+});
 
 suite(arterydb, (name) => arterydb.connect(join(root, name)));
 

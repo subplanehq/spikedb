@@ -525,3 +525,20 @@ test "rows that were damaged on disk are not copied into a new segment" {
         }
     }
 }
+
+test "no table gets a name that Windows keeps for a device" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("artery")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let db = connect(dir.join("db")?)?
+        for name in ["CON", "nul", "aux.txt", "Com1", "lpt9.a.b"] {
+            let refused = try {
+                db.create_table(name, sample_rows(0, 1))?.close()?
+                false
+            } catch { e => e is .Invalid { .. } }
+            assert refused
+        }
+        for name in ["console", "nul1", "com0", "com", "com10", "a.nul"] { db.create_table(name, sample_rows(0, 1))?.close()? }
+        assert db.table_names()?.len() == 6
+    }
+}
