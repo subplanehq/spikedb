@@ -30,12 +30,15 @@ pub linear struct Mapped {
     /// Rows deleted since the segment was written.
     pub deleted: Option<artery.core.DocBits>
     priv map: std.ReadMap
+    /// Where each column is. `.None` if that could not be made out: [[Mapped.columns]] says why.
+    priv layout: Option<Vec<ColumnPlace>>
 }
 
 pub fn Mapped.bytes(m: Mapped) -> [u8] { m.map.view_of() }
 
-/// The segment's scalar columns, read in place.
+/// The segment's scalar columns, read in place. Cheap enough to call for every search.
 pub fn Mapped.columns(m: Mapped) -> SegmentColumns fails { artery.core.Error } {
+    if m.layout is .Some(places) { return place_columns(m.head.docs, places, m.map.view_of())? }
     SegmentColumns.open(m.head, m.map.view_of())?
 }
 
@@ -59,6 +62,11 @@ pub linear struct Table {
     /// The last operation known to be on stable storage.
     priv durable: u64
     priv poisoned: bool
+    /// The log up to `log_end` as opening read and checked it, for the first replay. Dropped by the
+    /// first write.
+    priv opened: Option<std.bytes.Bytes>
+    /// Where frames are put together, kept so that not every append allocates.
+    priv frame: std.bytes.Bytes
     /// `.None` when read-only.
     priv lock: Option<std.os.Fd>
 }
@@ -102,7 +110,9 @@ priv fn open_files(dir: str, options: Options, move lock: Option<std.os.Fd>) -> 
     errdefer { let _ = unmap_all(move segments) }
     let log = open_file(log_path(dir, m.log), if options.read_only { .Read } else { .ReadWrite })?
     errdefer std.sys.Fs.close_quiet(move log)
-    let scan = recover_log(log, m, log_path(dir, m.log), options.read_only)?
+    let bytes = std.bytes.Bytes.new()
+    let scan = recover_log(log, m, log_path(dir, m.log), options.read_only, mut bytes)?
+    bytes.truncate(scan.end)
     if !options.read_only { sweep(dir, live_files(m), m.number == 1)? }
     Table {
         dir: dir.clone()
@@ -117,6 +127,8 @@ priv fn open_files(dir: str, options: Options, move lock: Option<std.os.Fd>) -> 
         next_seq: scan.last + 1
         durable: scan.last
         poisoned: false
+        opened: if scan.end == LOG_HEADER { .None } else { .Some(move bytes) }
+        frame: std.bytes.Bytes.new()
         lock
         schema: m.schema.clone()
     }
@@ -144,10 +156,9 @@ priv fn open_reader(dir: str, options: Options) -> Table needs { std.sys.Fs } fa
     fail .Io { path: dir.clone(), what: "republished faster than it can be opened" }
 }
 
-/// Finds the log's end. For a writer, an unfinished write is cut off for good and the rest is
-/// flushed: later frames will claim that what came before them is durable.
-priv fn recover_log(fd: std.os.Fd, m: Manifest, path: str, read_only: bool) -> LogScan needs { std.sys.Fs } fails { artery.core.Error } {
-    let bytes = std.bytes.Bytes.new()
+/// Reads the log into `bytes` and finds its end. For a writer, an unfinished write is cut off for
+/// good and the rest is flushed: later frames will claim that what came before them is durable.
+priv fn recover_log(fd: std.os.Fd, m: Manifest, path: str, read_only: bool, mut bytes: std.bytes.Bytes) -> LogScan needs { std.sys.Fs } fails { artery.core.Error } {
     try {
         let size = std.sys.Fs.size(fd)?
         // Read by position, so a file cut short meanwhile gives fewer bytes and not an error.
@@ -177,7 +188,8 @@ priv fn map_segment(dir: str, entry: Entry) -> Mapped needs { std.sys.Fs } fails
     let map = map_file(segment_path(dir, entry.id))?
     errdefer { let _ = unmap(move map) }
     let head = check_segment(map.view_of(), entry)?
-    Mapped { id: entry.id, head, deleted: entry.deleted.clone(), map }
+    let layout: Option<Vec<ColumnPlace>> = match (try find_columns(head, map.view_of())) { .Ok(places) => .Some(places.clone()), .Err(_) => .None }
+    Mapped { id: entry.id, head, deleted: entry.deleted.clone(), map, layout }
 }
 
 priv fn check_segment(file: [u8], entry: Entry) -> artery.format.Segment fails { artery.core.Error } {
@@ -215,32 +227,37 @@ pub fn Table.published_seq(t: Table) -> u64 { t.published }
 pub fn Table.next_segment_id(t: Table) -> u32 { t.next_segment }
 
 /// Every operation logged since the last publish, oldest first. A torn last write is dropped;
-/// damage anywhere else fails `Corrupt`.
-pub fn Table.replay(t: Table) -> Vec<Op> needs { std.sys.Fs } fails { artery.core.Error } {
-    if t.poisoned { fail .Poisoned }
+/// damage anywhere else fails `Corrupt`. Use [[Table.read_log]] where holding them all takes too much.
+pub fn Table.replay(mut t: Table) -> Vec<Op> needs { std.sys.Fs } fails { artery.core.Error } {
+    let r = t.read_log()?
     let ops: Vec<Op> = []
-    if t.log_end == LOG_HEADER { return ops }
-    let log = read_prefix(t.log, t.log_end, log_path(t.dir, t.log_number))?
-    let at = LOG_HEADER
-    while at < log.len() {
-        let f = logged_frame(log, at)?
-        ops.push(decode_op(log, f, t.schema)?)
-        at = f.next
-    }
+    while r.next()? is .Some(op) { ops.push(move op) }
     ops
 }
 
-/// The frame at `at` in a part of the log that was already found whole.
-priv fn logged_frame(log: [u8], at: u64) -> artery.format.Frame fails { artery.core.Error } {
-    let .Frame(f) = artery.format.read_frame(log, at) else { fail .Corrupt { what: "damaged log record", at } }
-    if !is_whole(log, f) { fail .Corrupt { what: "damaged log record", at } }
-    f
+/// The same operations one by one. The first call after opening hands over the bytes that opening
+/// read, so nothing is read or checked twice; later ones read the file. Until that first call or a
+/// write, an open table keeps those bytes in memory.
+pub fn Table.read_log(mut t: Table) -> LogReader needs { std.sys.Fs } fails { artery.core.Error } {
+    if t.poisoned { fail .Poisoned }
+    match std.mem.replace(mut t.opened, .None) {
+        .Some(log) => LogReader { log, at: LOG_HEADER, schema: t.schema.clone(), scanned: true }
+        .None => t.log_on_disk()?
+    }
+}
+
+priv fn Table.log_on_disk(t: Table) -> LogReader needs { std.sys.Fs } fails { artery.core.Error } {
+    let log = if t.log_end == LOG_HEADER { std.bytes.Bytes.new() } else { read_prefix(t.log, t.log_end, log_path(t.dir, t.log_number))? }
+    LogReader { log, at: LOG_HEADER, schema: t.schema.clone(), scanned: false }
 }
 
 priv fn Table.check_writable(t: Table) fails { artery.core.Error } {
     if t.poisoned { fail .Poisoned }
     if t.options.read_only { fail .Invalid { what: "the table is open read-only" } }
 }
+
+/// The largest frame buffer an open table holds on to.
+priv const KEPT_FRAME: u64 = 4 << 20
 
 /// Logs one operation and returns its sequence number. If this fails, the operation will not
 /// reappear after a crash, or the table is `Poisoned`. An inserted batch must have the table's schema.
@@ -251,10 +268,16 @@ pub fn Table.append(mut t: Table, op: Op) -> u64 needs { std.sys.Fs } fails { ar
         batch.validate()?
     }
     let seq = t.next_seq
-    let frame = encode_op(seq, t.durable, op)?
+    t.opened = .None
+    if (try encode_op(mut t.frame, seq, t.durable, op)) is .Err(e) {
+        t.frame = std.bytes.Bytes.new()
+        fail e.clone()
+    }
+    let size = t.frame.len()
     let path = log_path(t.dir, t.log_number)
     let commit = t.options.durability is .Commit
-    let written = try { write_file_at(t.log, t.log_end, frame, path)? }
+    let written = try { write_file_at(t.log, t.log_end, t.frame, path)? }
+    if size > KEPT_FRAME { t.frame = std.bytes.Bytes.new() }
     if written is .Err(e) {
         t.roll_back()?
         fail e.clone()
@@ -272,7 +295,7 @@ pub fn Table.append(mut t: Table, op: Op) -> u64 needs { std.sys.Fs } fails { ar
         }
         t.durable = seq
     }
-    t.log_end += frame.len()
+    t.log_end += size
     t.next_seq = seq + 1
     seq
 }
@@ -318,6 +341,7 @@ pub fn Table.publish(
     through: u64,
 ) needs { std.sys.Fs } fails { artery.core.Error } {
     t.check_writable()?
+    t.opened = .None
     let m = t.plan(add, drop, deleted, through)?
     t.flush()?
     let staged = try t.stage(m, add)
@@ -491,7 +515,8 @@ priv fn Table.keep_segment(mut t: Table, m: Manifest, move s: Mapped) needs { st
 pub fn Table.verify(t: Table) needs { std.sys.Fs } fails { artery.core.Error } {
     for s in t.segments() { s.head.verify(s.bytes())? }
     if t.poisoned { fail .Poisoned }
-    let _ = t.replay()?
+    let r = t.log_on_disk()?
+    while r.next()? is .Some(_) { }
 }
 
 /// Flushes, unmaps, unlocks and closes. Everything is released even if this fails.

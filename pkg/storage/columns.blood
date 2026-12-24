@@ -2,9 +2,23 @@ namespace artery.storage
 
 /// The sections of a segment that storage owns: the schema, the data of every column but vectors,
 /// and validity for each column with nulls. Append the index sections and pass them all to
-/// `artery.format.encode_segment`.
+/// `artery.format.encode_segment`. The values of a vector column are not looked at if there are none,
+/// so a caller that stores them itself can leave them out.
 pub fn encode_columns(rows: artery.core.Batch) -> Vec<artery.format.Part> fails { artery.core.Error } {
-    rows.validate()?
+    check_schema(rows.schema)?
+    if rows.columns.len() != rows.schema.fields.len() {
+        fail .Invalid { what: "${rows.columns.len()} columns for ${rows.schema.fields.len()} fields" }
+    }
+    for i in 0..rows.columns.len() {
+        let field = rows.schema.fields[i]
+        if is_left_out(rows.columns[i], field) {
+            if rows.columns[i].valid is .Some(valid) && valid.len() != rows.rows {
+                fail .Invalid { what: "'${field.name}' has a validity bitmap of the wrong length" }
+            }
+        } else {
+            rows.columns[i].validate(field, rows.rows)?
+        }
+    }
     let parts: Vec<artery.format.Part> = [
         artery.format.Part { kind: .Schema, field: 0, bytes: encode_schema(rows.schema) }
     ]
@@ -27,6 +41,11 @@ pub fn encode_columns(rows: artery.core.Batch) -> Vec<artery.format.Part> fails 
     parts
 }
 
+/// Whether this is a vector column without its values.
+priv fn is_left_out(c: artery.core.Column, field: artery.core.Field) -> bool {
+    c.data is .Vector { values, .. } && field.kind is .Vector { .. } && values.is_empty()
+}
+
 /// One column's bytes. `valid` is empty when it has no nulls.
 @derive(Copy)
 priv struct StoredColumn { kind: artery.core.ColumnType, data: [u8], valid: [u8] }
@@ -35,29 +54,51 @@ priv struct StoredColumn { kind: artery.core.ColumnType, data: [u8], valid: [u8]
 /// below leaves its section whatever the bytes are.
 pub struct SegmentColumns { priv docs: u32, priv columns: Vec<StoredColumn> }
 
+/// Where a column's data and validity are in the file, each as start and end.
+@derive(Copy)
+priv struct ColumnPlace { kind: artery.core.ColumnType, data: (u64, u64), valid: (u64, u64) }
+
 /// Opens the columns of the segment `head` was read from; `file` is its bytes.
 pub fn SegmentColumns.open(head: artery.format.Segment, file: [u8]) -> SegmentColumns from { file } fails { artery.core.Error } {
+    place_columns(head.docs, find_columns(head, file)?, file)?
+}
+
+/// Reads the schema and looks up each column's sections, which lie in the file: `head` was checked.
+priv fn find_columns(head: artery.format.Segment, file: [u8]) -> Vec<ColumnPlace> fails { artery.core.Error } {
     let schema = decode_schema(head.bytes(file, .Schema, 0)?)?
-    let docs = head.docs
-    let none: [u8] = file[0..0]
-    let columns: Vec<StoredColumn> = Vec.with_capacity(schema.fields.len())
+    let out: Vec<ColumnPlace> = Vec.with_capacity(schema.fields.len())
     for i in 0..schema.fields.len() {
-        let field = i.to_u32()
         let kind = schema.fields[i].kind
-        let data = if kind is .Vector { .. } { none } else { head.bytes(file, .ColumnData, field)? }
-        let sized = match kind {
+        let data = if kind is .Vector { .. } { (0u64, 0u64) } else { place(head, .ColumnData, i.to_u32())? }
+        let valid = if head.find(.ColumnValid, i.to_u32()) is .None { (0u64, 0u64) } else { place(head, .ColumnValid, i.to_u32())? }
+        out.push(ColumnPlace { kind, data, valid })
+    }
+    out
+}
+
+priv fn place(head: artery.format.Segment, kind: artery.format.SectionKind, field: u32) -> (u64, u64) fails { artery.core.Error } {
+    let .Some(s) = head.find(kind, field) else { fail .NotFound { what: "$kind section for field $field" } }
+    (s.offset, s.offset + s.len)
+}
+
+/// Checks that every column has the size `docs` rows take.
+priv fn place_columns(docs: u32, places: [ColumnPlace], file: [u8]) -> SegmentColumns from { file } fails { artery.core.Error } {
+    let columns: Vec<StoredColumn> = Vec.with_capacity(places.len())
+    for i in 0..places.len() {
+        let p = places[i]
+        let (data, valid) = (file[p.data.0..p.data.1], file[p.valid.0..p.valid.1])
+        let sized = match p.kind {
             .Vector { .. } => true
             .Str => {
                 let ends = docs.to_u64() * 4
                 data.len() >= ends
                     && (if docs == 0 { 0 } else { std.bytes.load_u32_le(data, ends - 4).to_u64() }) == data.len() - ends
             }
-            _ => data_len(kind, docs) == .Some(data.len())
+            _ => data_len(p.kind, docs) == .Some(data.len())
         }
-        if !sized { fail corrupt("column $field does not hold $docs rows") }
-        let valid = if head.find(.ColumnValid, field) is .None { none } else { head.bytes(file, .ColumnValid, field)? }
-        if valid.len() != 0 && valid.len() != bits_len(docs) { fail corrupt("column $field has validity of the wrong length") }
-        columns.push(StoredColumn { kind, data, valid })
+        if !sized { fail corrupt("column $i does not hold $docs rows") }
+        if valid.len() != 0 && valid.len() != bits_len(docs) { fail corrupt("column $i has validity of the wrong length") }
+        columns.push(StoredColumn { kind: p.kind, data, valid })
     }
     SegmentColumns { docs, columns }
 }
