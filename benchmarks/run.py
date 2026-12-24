@@ -28,6 +28,9 @@ ROOT = HERE.parent
 sys.path.append(str(ROOT / "bindings" / "python"))
 
 GOAL_RECALL = 0.95
+# Passes over the queries for a reported latency. Each query counts with its median, so the p99 shows
+# the engine's slow queries and not the machine's bad moments.
+PASSES = 5
 # From "Design Targets" in the repository README: milliseconds, except memory.
 TARGETS = {
     "vector p50": 0.5,
@@ -49,7 +52,7 @@ def _recall(found: list[list[int]], truth: np.ndarray, k: int) -> float:
     return sum(len(set(ids) & set(map(int, best))) for ids, best in zip(found, truth[:, :k])) / (len(found) * k)
 
 
-def _time(engine, data, kind: str, effort, k: int, count: int) -> tuple[list[list[int]], np.ndarray]:
+def _pass(engine, data, kind: str, effort, k: int, count: int) -> tuple[list[list[int]], np.ndarray]:
     arguments = [_arguments(data, kind, i) for i in range(count)]
     found, seconds = [], np.empty(count)
     for i, each in enumerate(arguments):
@@ -58,6 +61,11 @@ def _time(engine, data, kind: str, effort, k: int, count: int) -> tuple[list[lis
         seconds[i] = time.perf_counter() - start
         found.append(ids)
     return found, seconds * 1000
+
+
+def _latencies(engine, data, kind: str, effort, k: int) -> dict:
+    passes = [_pass(engine, data, kind, effort, k, len(data.queries))[1] for _ in range(PASSES)]
+    return _percentiles(np.median(passes, axis=0))
 
 
 def _measure(engine, data, k: int) -> dict:
@@ -69,19 +77,18 @@ def _measure(engine, data, k: int) -> dict:
     for kind in engine.kinds:
         if kind == "hybrid":
             effort = out["filtered"]["effort"]
-            _time(engine, data, kind, effort, k, min(count, 100))
-            _, ms = _time(engine, data, kind, effort, k, count)
-            out[kind] = {"effort": effort, "recall": None, **_percentiles(ms)}
+            _pass(engine, data, kind, effort, k, min(count, 100))
+            out[kind] = {"effort": effort, "recall": None, **_latencies(engine, data, kind, effort, k)}
             continue
         truth = data.nearest if kind == "vector" else data.nearest_tagged
         sweep = []
         for effort in engine.efforts:
-            _time(engine, data, kind, effort, k, min(count, 100))
-            found, ms = _time(engine, data, kind, effort, k, count)
+            _pass(engine, data, kind, effort, k, min(count, 100))
+            found, ms = _pass(engine, data, kind, effort, k, count)
             sweep.append({"effort": effort, "recall": _recall(found, truth, k), **_percentiles(ms)})
             if sweep[-1]["recall"] >= GOAL_RECALL:
                 break
-        out[kind] = {**sweep[-1], "sweep": sweep}
+        out[kind] = {**sweep[-1], **_latencies(engine, data, kind, sweep[-1]["effort"], k), "sweep": sweep}
     return out
 
 
@@ -141,26 +148,32 @@ def _run_worker(step: str, name: str, data_directory: Path, path: Path, k: int) 
     return json.loads(done.stdout.splitlines()[-1])
 
 
-def bench(name: str, data_directory: Path, work: Path, k: int, cold_runs: int) -> dict:
-    path = work / name
-    shutil.rmtree(path, ignore_errors=True)
-    print(f"{name}: building", file=sys.stderr, flush=True)
+def bench(name: str, data_directory: Path, work: Path, k: int, cold_runs: int, reuse: bool) -> dict:
+    # Beside the data and named after it, so `reuse` never searches another data set's index.
+    path = work / f"{name}-{data_directory.name}"
     result = {"engine": name, "index": ENGINES[name].index, "version": version(ENGINES[name])}
+    built = path.with_suffix(".json")
     try:
-        result |= _run_worker("build", name, data_directory, path, k)
+        if not (reuse and built.exists()):
+            print(f"{name}: building", file=sys.stderr, flush=True)
+            built.unlink(missing_ok=True)
+            shutil.rmtree(path, ignore_errors=True)
+            built.write_text(json.dumps(_run_worker("build", name, data_directory, path, k)))
+        result |= json.loads(built.read_text())
+        print(f"{name}: searching", file=sys.stderr, flush=True)
         cold = []
         for _ in range(cold_runs):
             _evict(path)
             cold.append(_run_worker("cold", name, data_directory, path, k))
         for key in ("open_ms", "first_result_ms"):
             result[key] = float(np.median([run[key] for run in cold]))
-        print(f"{name}: searching", file=sys.stderr, flush=True)
         result |= _run_worker("search", name, data_directory, path, k)
     except RuntimeError as error:
         result["error"] = str(error)
         print(error, file=sys.stderr)
-    finally:
+    if not reuse:
         shutil.rmtree(path, ignore_errors=True)
+        built.unlink(missing_ok=True)
     return result
 
 
@@ -259,6 +272,7 @@ def main() -> None:
     parser.add_argument("--seed", type=int, default=1)
     parser.add_argument("--engines", default=",".join(ENGINES), help="comma-separated: " + ", ".join(ENGINES))
     parser.add_argument("--cold-runs", type=int, default=5)
+    parser.add_argument("--reuse", action="store_true", help="keep built indexes, and search kept ones without building")
     parser.add_argument("--work", type=Path, default=ROOT / "target" / "bench", help="where data and indexes go")
     parser.add_argument("--out", type=Path, help="write PATH.json and PATH.md as well as printing")
     parser.add_argument("--worker", nargs=4, metavar=("STEP", "ENGINE", "DATA", "INDEX"), help=argparse.SUPPRESS)
@@ -286,7 +300,7 @@ def main() -> None:
             "dim": data.dim,
             **{key: getattr(options, key) for key in ("data", "queries", "k", "seed")},
         },
-        "results": [bench(name, data.directory, options.work, options.k, options.cold_runs) for name in names],
+        "results": [bench(name, data.directory, options.work, options.k, options.cold_runs, options.reuse) for name in names],
     }
     text = report(run)
     if options.out:
