@@ -1,0 +1,37 @@
+namespace artery.text
+
+test "search without rough scores finds the same" (seed: u64) {
+    let rng = std.tape.fresh(seed)
+    let n = [1u64, 130, 4096, 9000][seed % 4]
+    let ends: Vec<u32> = []
+    let bytes: Vec<u8> = []
+    for i in 0..n {
+        // Three words in most rows, some hundreds of times in one, and the rest ever rarer.
+        for w in 0..3u64 { for _ in 0..if i % 97 == w { rng.pick(600) } else { rng.pick(19) } { bytes.push_str("w$w ") } }
+        for _ in 0..rng.pick(8) { bytes.push_str("w${rng.pick(rng.pick(400) + 1)} ") }
+        // Whole windows without one of the words.
+        if i > 4500 { bytes.push_str("late ") }
+        ends.push(bytes.len().to_u32())
+    }
+    let rows = artery.core.Batch {
+        schema: artery.core.Schema { fields: [artery.core.Field { name: "text", kind: .Str }] }
+        rows: n.to_u32()
+        columns: [artery.core.Column { data: .Str { ends, bytes } }]
+    }
+    let e = build(rows, 0)?
+    let index = Index.open(e.terms, e.postings, e.norms, n.to_u32())?
+    for _ in 0..30 {
+        let terms: Vec<str> = if rng.pick(4) == 0 { ["late"] } else { [] }
+        for _ in 0..rng.pick(5) + 1 { terms.push("w${rng.pick(rng.pick(410) + 1)}") }
+        let stats = Stats { found: Vec.filled(terms.len(), 0) }
+        index.add_stats(terms, mut stats)?
+        let bm25 = [Bm25 {}, Bm25 { k1: 0.0, b: 0.5 }, Bm25 { k1: 900.0, b: 1.0 }][rng.pick(3)]
+        let k = [1u32, 10, 300, 10_000][rng.pick(4)]
+        let all = artery.core.AllDocs { n: n.to_u32() }
+        assert best_docs(index, terms, stats, bm25, all, k, true)? == best_docs(index, terms, stats, bm25, all, k, false)?
+        let some = artery.core.DocBits.none(n.to_u32())
+        let keep = [2u64, 10, 200, 3000][rng.pick(4)]
+        for doc in 0..n { if rng.pick(keep) == 0 { some.insert(doc.to_u32()) } }
+        assert best_docs(index, terms, stats, bm25, some, k, true)? == best_docs(index, terms, stats, bm25, some, k, false)?
+    }
+}

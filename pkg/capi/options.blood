@@ -207,10 +207,10 @@ priv fn read_query(json: [u8], move vector: Option<Vec<f32>>) -> artery.core.Que
         if key == "vector" {
             if q.vector is .Some(_) { fail .Invalid { what: "the query has two vectors" } }
             q.vector = .Some(j.numbers()?)
-        } else if key == "vector_column" { q.vector_column = .Some(j.text()?)
-        } else if key == "text" { q.text = .Some(j.text()?)
-        } else if key == "text_column" { q.text_column = .Some(j.text()?)
-        } else if key == "filter" { q.filter = .Some(j.text()?)
+        } else if key == "vector_column" { j.text_to(mut q.vector_column)?
+        } else if key == "text" { j.text_to(mut q.text)?
+        } else if key == "text_column" { j.text_to(mut q.text_column)?
+        } else if key == "filter" { j.text_to(mut q.filter)?
         } else if key == "limit" { q.limit = j.whole()?
         } else if key == "ef" { q.ef = j.whole()?
         } else if key == "metric" { q.metric = .Some(metric_named(j.text()?)?)
@@ -221,6 +221,9 @@ priv fn read_query(json: [u8], move vector: Option<Vec<f32>>) -> artery.core.Que
     j.end()?
     q
 }
+
+/// Reads a string into a field.
+priv fn Json.text_to(mut j: Json, mut out: Option<str>) fails { artery.core.Error } { out = .Some(j.text()?) }
 
 priv fn unknown(j: Json, key: str) -> artery.core.Error { .Invalid { what: "unknown field '$key' in the ${j.what}" } }
 
@@ -267,7 +270,7 @@ priv fn read_index_options(json: [u8]) -> IndexOptions fails { artery.core.Error
     let j = Json.new(json, "index options")
     let first = true
     while j.key(mut first)? is .Some(key) {
-        if key == "column" { o.column = .Some(j.text()?)
+        if key == "column" { j.text_to(mut o.column)?
         } else if key == "metric" { o.metric = .Some(metric_named(j.text()?)?)
         } else if key == "encoding" { o.encoding = .Some(encoding_named(j.text()?)?)
         } else if key == "filter_column" { o.filter_column = .Some(j.text()?)
