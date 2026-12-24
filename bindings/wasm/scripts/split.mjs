@@ -1,12 +1,13 @@
-// Splits the engine in three: a core, which is loaded at the start, and text search and extras, which are
-// loaded when a call first needs them. Each of the two has whatever only the functions named in DOORS use.
+// Splits the engine in four: a core, which is loaded at the start, and text search, extras and regular
+// expressions, which are loaded when a call first needs them. Each of the three has
+// whatever only the functions named in DOORS use.
 // In the core a door is a jump through a place in the function table that its file fills in when loaded.
 import { createHash } from "node:crypto";
 
 /**
  * The functions that begin each file. Every way from the core to one must first pass
- * `artery.core.need_text` or `artery.core.need_extras`, since without its file calling it stops the engine.
- * Each has to be `@inline(never)`. The extras may use everything in the text file, which is loaded before.
+ * `artery.core.need_text`, `need_extras` or `need_regex`, since without its file calling it stops the engine.
+ * Each has to be `@inline(never)`, which tools/wasm-cc keeps for those in this list. A file may use everything in those before it, which are loaded first.
  */
 const DOORS = {
   text: [
@@ -40,6 +41,7 @@ const DOORS = {
     "artery.filter.Parser.is_same",
     "artery.filter.Parser.made",
     "artery.filter.Parser.worked_out",
+    "artery.filter.narrow_by_labels",
     "artery.filter.narrow_test",
     "artery.filter.result_of",
     "artery.filter.times_in_step",
@@ -48,6 +50,13 @@ const DOORS = {
     "artery.text.Index.matches",
     "artery.text.group_places",
     "artery.text.push_places",
+  ],
+  regex: [
+    "artery.filter.Patterns.find_all",
+    "artery.filter.Patterns.groups",
+    "artery.filter.Patterns.matches",
+    "artery.filter.Patterns.prepare",
+    "artery.filter.Patterns.replace",
   ],
 };
 
@@ -66,9 +75,9 @@ export const FILES = ["core", ...Object.keys(DOORS)];
 function doorsIn(graph, nameOf) {
   return Object.entries(DOORS).flatMap(([file, names]) => names.map((door) => {
     const found = [...graph.keys()].filter((id) => plain(nameOf(id)) === door);
-    if (found.length !== 1) throw new Error(`${found.length} functions are called ${door}; is it still used, and @inline(never)?`);
-    return [found[0], file];
-  }));
+    if (found.length === 0) throw new Error(`no function is called ${door}; is it still used, and @inline(never)?`);
+    return found.map((id) => [id, file]); // One for each type it is used with.
+  }).flat());
 }
 
 /**

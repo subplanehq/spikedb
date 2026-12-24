@@ -55,16 +55,6 @@ priv fn load_list<C: artery.core.Columns>(columns: C, v: Value, field: u32, docs
     let .Some(.List { size, items }) = v.meaning else { return out }
     let kind = item_of(v).0
     let inside = Block {}
-    if SMALL {
-        // Only how many there are.
-        let total: u64 = 0
-        for i in 0..docs.len() {
-            if out.has(i) { total += count_items(columns.bytes_at(field, docs[i]), size)? }
-            if total > MOST_TEXT { fail too_long() }
-            out.ends.push(total.to_u32())
-        }
-        return out
-    }
     for i in 0..docs.len() {
         if out.has(i) {
             let r = artery.core.CellReader.new(columns.bytes_at(field, docs[i]))
@@ -126,7 +116,7 @@ priv fn scan_has<C: artery.core.Columns>(columns: C, list: Value, field: u32, va
     match (item_of(list).0, value) {
         (.Str, .Str(text)) => { wanted.push_str(text) }
         (.F32 | .F64, .F64(x)) => {
-            if x.is_nan() && !SMALL { return .None }
+            if x.is_nan() { return .None }
             number = x
             width = artery.core.cell_width(items[0]) ?? 0
         }
@@ -195,7 +185,6 @@ priv fn put(mut out: Vec<u8>, n: u64, width: u64) { for b in 0..width { out.push
 
 /// `[a, b]` or `make_array(a, b)`.
 priv fn make_list(move args: Vec<Value>, at: u64) -> Value fails { artery.core.Error } {
-    if SMALL { fail bad("an expression cannot make lists in the browser", at) }
     for arg in args { plain(arg)? }
     let (args, kind, meaning) = alike(move args)?
     let v = call(.MakeList, move args, .List, at)?
@@ -229,7 +218,6 @@ priv fn need_list(v: Value) fails { artery.core.Error } {
 priv fn like_items(move list: Value, move other: Value) -> (Value, Value) fails { artery.core.Error } {
     let (kind, meaning) = item_of(list)
     if kind is .Other { fail only_counted(list.at) }
-    if SMALL { return (list, if meaning is .Some(m) { to_time(move other, m, false)? } else { widen(move other, kind)? }) }
     let (theirs, their_meaning) = if other.holds is .List { item_of(other) } else { (other.holds, other.meaning.clone()) }
     if theirs is .Other { fail only_counted(other.at) }
     let shared = common(kind, theirs)
@@ -270,7 +258,6 @@ priv fn only_counted(at: u64) -> artery.core.Error { bad("the items of this list
 priv fn as_fractions(move list: Value, from: Kind, to: Kind) -> Value fails { artery.core.Error } {
     if from == to || !is_float(to) { return list }
     let at = list.at
-    if SMALL { fail bad("this list only holds whole numbers", at) }
     let v = call(.ItemsToFloat(to), [move list], .List, at)?
     v.meaning = .Some(list_type(to, .None))
     v
@@ -289,18 +276,17 @@ priv const LIST_NAMES: [(str, Func); 26] = [
 
 /// The functions on lists, each of which goes by several names. `.None` if `name` is not one.
 priv fn list_call(name: str, mut args: Vec<Value>, at: u64) -> Option<Value> fails { artery.core.Error } {
-    if !SMALL && same_word(name, "make_array") { return .Some(make_list(std.mem.replace(mut args, []), at)?) }
+    if same_word(name, "make_array") { return .Some(make_list(std.mem.replace(mut args, []), at)?) }
     let found: Option<Func> = .None
     for (n, f) in LIST_NAMES { if same_word(name, n) { found = .Some(f) } }
     let .Some(f) = found else { return .None }
-    if SMALL && !(f is .ArrayHas | .ArrayLength | .ArrayEmpty) { return .None }
     let single = f is .ArrayLength | .ArrayEmpty
     let n = args.len()
     if f is .ArrayLength && n == 2 && args[1].node is .Const(.Some(.I64(1))) { let _ = last(mut args) }
     if args.len() != (if single { 1 } else { 2 }) && !(f is .ArrayJoin && n == 3) { fail bad("$name does not take $n arguments", at) }
     need_list(args[0])?
     if single { return .Some(call(f, std.mem.replace(mut args, []), if f is .ArrayLength { .I64 } else { .Bool }, at)?) }
-    if !SMALL && f is .ArrayJoin {
+    if f is .ArrayJoin {
         let (kind, _) = item_of(args[0])
         if kind is .Other | .Time { fail only_counted(args[0].at) }
         for i in 1..n { args[i] = widen(args[i].clone(), .Str)? }
@@ -308,16 +294,14 @@ priv fn list_call(name: str, mut args: Vec<Value>, at: u64) -> Option<Value> fai
     }
     let other = last(mut args)
     let list = last(mut args)
-    if !SMALL && f is .ArrayAt { return .Some(item_at(move list, move other, at)?) }
+    if f is .ArrayAt { return .Some(item_at(move list, move other, at)?) }
     if f is .ArrayAny | .ArrayAll { need_list(other)? } else { plain(other)? }
     let (list, other) = like_items(move list, move other)?
-    if SMALL && !(is_const(other) && list.node is .Column(_)) { fail bad("$name only finds a constant in the browser", at) }
     .Some(call(f, [move list, move other], if f is .ArrayFind { .I64 } else { .Bool }, at)?)
 }
 
 /// `list[i]`, from 1, or from the end if negative.
 priv fn item_at(move list: Value, move i: Value, at: u64) -> Value fails { artery.core.Error } {
-    if SMALL { fail bad("an item cannot be taken out of a list in the browser", at) }
     need_list(list)?
     plain(i)?
     let (kind, meaning) = item_of(list)
@@ -329,7 +313,7 @@ priv fn item_at(move list: Value, move i: Value, at: u64) -> Value fails { arter
 
 /// Runs `f` if it is a function on lists: `.None` if it is not, and false if it gives null.
 priv fn list_row(f: Func, args: [Block], i: u64, mut out: Block) -> Option<bool> fails { artery.core.Error } {
-    if !SMALL && f is .MakeList {
+    if f is .MakeList {
         for arg in args {
             if arg.has(i) {
                 out.items[0].push_from(out.item, arg, i)?
@@ -342,10 +326,6 @@ priv fn list_row(f: Func, args: [Block], i: u64, mut out: Block) -> Option<bool>
     let list = args[0]
     let kind = list.item
     let (from, to) = list.span(i)
-    if SMALL {
-        out.ints.push(if f is .ArrayLength { (to - from).to_i64() } else if from == to { 1 } else { 0 })
-        return .Some(true)
-    }
     let inside = list.items[0]
     match f {
         .ArrayLength => out.ints.push((to - from).to_i64())

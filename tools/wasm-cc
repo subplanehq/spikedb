@@ -30,6 +30,11 @@ HOT = re.compile(
     r"|artery\.vector\.(artery_core_|cosine|from_dot|i8_dot|bit_dot|Vectors\.(row|side_of|packed)|Codes\.row|plane_bytes)"
 )
 
+# The functions that begin a file of the browser package have to stay functions: see DOORS there.
+SPLIT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "../bindings/wasm/scripts/split.mjs")
+with open(SPLIT, encoding="utf-8") as source:
+    DOORS = re.compile("(?:" + "|".join(map(re.escape, re.findall(r'^    "(artery\.[\w.]+)",$', source.read(), re.M))) + r")(?:_[0-9a-f]{16,})?\$[0-9a-f]{32}\"?$")
+
 DEFINE = re.compile(r'define [^@]*@("[^"]+"|[\w$.]+)\(')
 CALL = re.compile(r'(  (?:%\S+ = )?(?:tail )?call [^@]*@("[^"]+"|[\w$.]+)\(.*\))(?: #\d+)?((?:, ![^,]*)*)$')
 TRAP = re.compile(r"  call void @__blood_(trap_\w+|rt_trap)\(")
@@ -392,7 +397,7 @@ def rewrite(ir: str) -> str:
                 line = line.replace(" cold", "").replace(" #0", " alwaysinline #0")
             elif fast:
                 line = line.replace(" #0", f" {SPEED}")
-            elif name in large:
+            elif name in large or DOORS.search(name):
                 line = line.replace(" #0", " noinline #0")
         elif TRAP.match(line):
             line = f"  call void @llvm.trap() {STOP}"

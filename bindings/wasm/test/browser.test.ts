@@ -114,7 +114,7 @@ test("once every file is loaded, a page works offline", { skip }, async () => {
   const wasm = async () => (await fetched()).filter((name) => name?.endsWith(".wasm")).sort();
   assert.deepEqual(await wasm(), ["arterydb.wasm"]);
   await page.evaluate(async () => (await import("/dist/index.js" as string)).preload());
-  assert.deepEqual(await wasm(), ["arterydb-extras.wasm", "arterydb-text.wasm", "arterydb.wasm"]);
+  assert.deepEqual(await wasm(), ["arterydb-extras.wasm", "arterydb-regex.wasm", "arterydb-text.wasm", "arterydb.wasm"]);
   await context.setOffline(true);
   try {
     assert.equal(await page.evaluate(async () => {

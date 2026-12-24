@@ -41,7 +41,7 @@ binaryen(
   "-Oz", "--flatten", "--rereloop", "-Oz", "-Oz",
 );
 binaryen("wasm-dis", whole, text);
-const files = { core: "arterydb.wasm", text: "arterydb-text.wasm", extras: "arterydb-extras.wasm" };
+const files = { core: "arterydb.wasm", text: "arterydb-text.wasm", extras: "arterydb-extras.wasm", regex: "arterydb-regex.wasm" };
 for (const [file, part] of Object.entries(split(readFileSync(text, "utf8"), ranges))) {
   const module = at(`../dist/${files[file]}`);
   writeFileSync(text, part);
@@ -53,5 +53,5 @@ rmSync(whole);
 rmSync(text);
 
 const size = (file) => gzipSync(readFileSync(at(`../dist/${file}`)), { level: 9 }).length;
-const [script, engine, search, extras] = ["index.js", ...Object.values(files)].map(size);
-console.log(`gzipped: ${engine} bytes of WebAssembly + ${script} of JavaScript = ${engine + script} (target ${TARGET}), and when needed ${search} for text search and ${extras} of extras`);
+const [script, engine, search, extras, regex] = ["index.js", ...Object.values(files)].map(size);
+console.log(`gzipped: ${engine} bytes of WebAssembly + ${script} of JavaScript = ${engine + script} (target ${TARGET}), and when needed ${search} for text search, ${extras} of extras and ${regex} for regular expressions`);

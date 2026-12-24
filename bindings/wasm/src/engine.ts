@@ -39,12 +39,15 @@ interface Exports {
   ): Num;
   artery_result_data(result: Handle, length: Num): Num;
   artery_result_free(result: Handle): Num;
-  /** Says which files are there now, and returns which a call has missed since the last time. Bits: 1 text, 2 extras. */
+  /** Says which files are there now, and returns which a call has missed since the last time. Bits, as in `FILES`. */
   artery_parts(there: Num): Num;
 }
 
+/** The files that are loaded when needed, each by a bit of its own. Each uses those before it. */
+const FILES = ["text", "extras", "regex"] as const;
+
 /** Loads the files that `connect` does not. */
-export type Files = Record<"text" | "extras", () => Promise<WebAssembly.Module>>;
+export type Files = Record<(typeof FILES)[number], () => Promise<WebAssembly.Module>>;
 
 /** One running copy of the engine, over one store. Calls run to completion, so they never overlap. */
 export class Engine implements Driver {
@@ -126,14 +129,15 @@ export class Engine implements Driver {
 
   /** Loads the file that the bits in `missed` stand for, after those it uses itself. */
   private async addFiles(missed: number): Promise<void> {
-    const wanted = missed > 1 ? (["text", "extras"] as const) : (["text"] as const);
+    const wanted = FILES.filter((_, bit) => missed >> bit > 0);
     await Promise.all(wanted.map((name) => this.files[name]().catch(() => {}))); // Fetched together, and used in order.
     for (const [bit, name] of wanted.entries()) {
       if (this.parts[name]) continue;
       try {
         const module = await this.files[name]();
-        const uses = name === "extras" ? "text" : "core"; // Only that file does.
-        if (!WebAssembly.Module.imports(module).some((wanted) => wanted.module === uses)) throw new Error("this is another file");
+        // Each uses the one before it, and none after that.
+        const uses = new Set(WebAssembly.Module.imports(module).map((wanted) => wanted.module));
+        if (!uses.has(FILES[bit - 1] ?? "core") || FILES.some((file, at) => at >= bit && uses.has(file))) throw new Error("this is another file");
         this.parts[name] = (await WebAssembly.instantiate(module, this.parts)).exports as WebAssembly.ModuleImports;
       } catch (error) {
         // Not being there and being of another version than the core both end here.

@@ -34,17 +34,18 @@ const db = await arterydb.connect("my_db", { storage });
 
 ## Loading the module
 
-The engine comes in three files. `connect` fetches `arterydb.wasm`, which stores, filters and deletes rows
+The engine comes in four files. `connect` fetches `arterydb.wasm`, which stores, filters and deletes rows
 and searches vectors. `arterydb-text.wasm` is fetched by the first text or hybrid search, and
 `arterydb-extras.wasm`, along with the text file, the first time a call needs it: `optimize`,
 `createIndex`, `update`, `mergeInsert`, replacing or dropping a table, changing its columns, computed
 columns, text searches for phrases, near misses, all words or combinations, columns with the positions of
 words, lists, storing columns of dates and other less common types, and filters with functions,
-arithmetic, casts, dates, `ILIKE` or `IS TRUE`. That call takes longer once, and calls made after it wait
+arithmetic, casts, dates, `ILIKE` or `IS TRUE`. The first regular expression in a filter or a computed
+column fetches `arterydb-regex.wasm` and the rest. That call takes longer once, and calls made after it wait
 their turn. If a file cannot be loaded, the call fails with `error.kind === "Io"`, having changed nothing,
 and the next one tries again.
 
-A page that has to work offline gets all three at the start, or adds them to what its service worker keeps:
+A page that has to work offline gets all four at the start, or adds them to what its service worker keeps:
 
 ```typescript
 await arterydb.preload();
@@ -58,7 +59,8 @@ when you deploy pass the modules themselves:
 import module from "arterydb-wasm/arterydb.wasm";
 import text from "arterydb-wasm/arterydb-text.wasm";
 import extras from "arterydb-wasm/arterydb-extras.wasm";
-await arterydb.init(module, { text, extras });
+import regex from "arterydb-wasm/arterydb-regex.wasm";
+await arterydb.init(module, { text, extras, regex });
 ```
 
 They have to be from the same version of the package, which is checked.
