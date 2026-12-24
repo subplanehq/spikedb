@@ -181,6 +181,35 @@ test "queries far from every point find over 95% of their true neighbors too" {
     for times in [1.0f32, 1.5] { assert far_recall(cloud, g.with_proportional(), .Some(times))? > 0.95 }
 }
 
+/// Rough distances that are right on average, and off by more than what tells the nearest from the rest.
+priv struct Blurred { cloud: view Cloud, query: Vec<f32>, by: f32 }
+
+impl artery.core.Scorer for Blurred {
+    fn len(s: Self) -> u32 { s.cloud.count() }
+    fn dist(s: Self, doc: u32) -> f32 {
+        let noise = (std.rand.splitmix_word(9, doc.to_u64()) % 1000).to_f32() / 500.0 - 1.0
+        squared(s.query, s.cloud.row(doc)) * (1.0 + s.by * noise)
+    }
+}
+
+test "more are kept when rough distances cannot tell which are the nearest" {
+    let cloud = clustered(5, 5000, 32, 50)
+    let lent: view Cloud = cloud
+    let section = provide { std.tasks.PoolTasks } { artery.graph.build(cloud, artery.graph.BuildOptions { m: 8, ef: 64 })? }
+    let g = artery.graph.Graph.open(section, 5000)?.with_proportional()
+    let every = artery.core.AllDocs { n: 5000 }
+    let scratch = artery.graph.Scratch.new()
+    let rng = std.rand.seeded(7)
+    let hit: u64 = 0
+    for _ in 0..50 {
+        let query = [if i == 0 { 40.0 } else { rng.normal_f32() } for i in 0..cloud.dim]
+        let exact = FromPoint { cloud: lent, query: query.clone() }
+        let want = artery.core.flat_search(exact, every, 10)
+        for near in artery.graph.search_coarse(g, Blurred { cloud: lent, query: move query, by: 0.015 }, exact, every, 10, 64, mut scratch)? { if want.contains(near) { hit += 1 } }
+    }
+    assert hit >= 475
+}
+
 /// Neighbor `i` of the row at byte `at`, read bit by bit, or `.None` at its end.
 priv fn packed(section: [u8], at: u64, i: u64) -> Option<u32> {
     let bits = std.bytes.load_u32_le(section, 20).to_u64()

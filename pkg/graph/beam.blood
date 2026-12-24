@@ -235,19 +235,21 @@ priv fn rescore<S: artery.core.Scorer>(exact: S, proportional: bool, mut t: Scra
     // The distances are still in the order of the rough ones, worst first.
     let (quarter, late): (f32, u64) = (key_dist(t.found[n / 4 - 1]), 0)
     for dist in t.dists.view_of()[0..n / 2] { late += if dist <= quarter { 1u64 } else { 0 } }
-    let part = if proportional { VAGUE_PART } else { VAGUE_PART_ALONE }
-    let bunched = !proportional || key_dist(t.found[n / 2 - 1]) < key_dist(t.found[n / 8 - 1]) * BUNCHED
-    if late * part >= n && bunched { .Vague } else { .Good }
+    if !proportional { return if late * VAGUE_PART_ALONE >= n { .Vague } else { .Good } }
+    let (eighth, half) = (key_dist(t.found[n / 8 - 1]), key_dist(t.found[n / 2 - 1]))
+    if half < eighth * CROWD || (half < eighth * BUNCHED && late * VAGUE_PART >= n) { .Vague } else { .Good }
 }
 
 /// A guide is vague when at least one in `VAGUE_PART` of the choice were among its nearest quarter and yet in
 /// the worse half by the rough distances, and all are about equally far: half of them less than `BUNCHED`
-/// times as far as an eighth of them. That is so for 7 in 10 captions searched against pictures, and for 1 in
+/// times as far as an eighth of them. When that is less than `CROWD`, a walk misses many of the nearest
+/// however good its guide. One or the other is so for most captions searched against pictures, and for 1 in
 /// 1,000 passages searched against passages. Where distances are not in proportion only the first can be
 /// asked, and has to be clearer.
 priv const VAGUE_PART: u64 = 24
 priv const VAGUE_PART_ALONE: u64 = 16
 priv const BUNCHED: f32 = 1.045
+priv const CROWD: f32 = 1.03
 
 /// `rescore` compares the nearest one in `MISLED_FEW`, and allows one in `MISLED_MOST` to have claimed
 /// to be nearer. Of 1,000 captions searched against 100,000 pictures this finds 99 in 100, and of
