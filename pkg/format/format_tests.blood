@@ -45,10 +45,22 @@ test "no flipped bit or truncation in a segment goes unnoticed" {
     }
 }
 
-test "a newer segment version says so" {
+test "a segment version this build does not know says so, whatever else is in the file" {
     let file = sample()
-    file.put_u32_le(8, 2)
-    assert (try artery.format.Segment.open(file)) is .Err(.Version { found: 2, supported: 1 })
+    let newer = artery.format.SEGMENT_VERSION + 1
+    for version in [0u32, newer] {
+        file.put_u32_le(8, version)
+        assert (try artery.format.Segment.open(file)) is .Err(.Version { found, .. }) && found == version
+    }
+}
+
+test "every segment version ever released still opens" {
+    for version in artery.format.SEGMENT_OLDEST..artery.format.SEGMENT_VERSION + 1 {
+        let s = artery.format.Segment.plan(5, [])
+        s.version = version
+        let opened = artery.format.Segment.open(s.encode_head())?
+        assert opened.version == version && opened.docs == 5
+    }
 }
 
 test "frames read back in order" (seed: u64) {
@@ -94,6 +106,7 @@ test "a cut or damaged frame is bad, never a trap" {
 
 test "vector headers round-trip and check the row count" {
     let h = artery.format.VectorHeader.new(.I8, .Cosine, 768)
+    h.filter_field = .Some(0)
     assert h.stride == 768
     let out = std.bytes.Bytes.new()
     h.push(mut out)

@@ -49,7 +49,10 @@ priv fn query_near(cloud: Cloud, mut rng: std.rand.Rng) -> Vec<f32> {
 
 /// Mean recall@10 over 50 queries, against exact search with the same filter.
 priv fn recall<D: artery.core.DocSet>(cloud: Cloud, section: [u8], docs: D, ef: u32) -> f64 fails { artery.core.Error } {
-    let g = artery.graph.Graph.open(section, cloud.count())?
+    recall_in(cloud, artery.graph.Graph.open(section, cloud.count())?, docs, ef)?
+}
+
+priv fn recall_in<D: artery.core.DocSet>(cloud: Cloud, g: artery.graph.Graph, docs: D, ef: u32) -> f64 fails { artery.core.Error } {
     let scratch = artery.graph.Scratch.new()
     let rng = std.rand.seeded(99)
     let (hit, all): (u64, u64) = (0, 0)
@@ -225,6 +228,90 @@ test "a thousand copies of one vector are all found" {
     }
 }
 
+test "copies of one vector do not hide the others" {
+    let cloud = clustered(8, 6000, 24, 6000)
+    for doc in 0..6000u64 {
+        // Every other row is a copy of row 0, spread over the whole table.
+        if doc % 2 == 0 { for i in 0..24u64 { cloud.rows[doc * 24 + i] = cloud.rows[i] } }
+    }
+    let g = provide { std.tasks.PoolTasks } { artery.graph.build(cloud, artery.graph.BuildOptions { m: 8, ef: 32 })? }
+    let (scratch, rng) = (artery.graph.Scratch.new(), std.rand.seeded(3))
+    let (close, all): (u64, u64) = (0, 0)
+    for _ in 0..50 {
+        let lent: view Cloud = cloud
+        let scorer = FromPoint { cloud: lent, query: query_near(cloud, mut rng) }
+        let want = artery.core.flat_search(scorer, artery.core.AllDocs { n: 6000 }, 10)
+        let got = artery.graph.search(artery.graph.Graph.open(g, 6000)?, scorer, artery.core.AllDocs { n: 6000 }, 10, 64, mut scratch)?
+        // Any copy is as good as another.
+        for near in got { if near.dist <= want[want.len() - 1].dist { close += 1 } }
+        all += want.len()
+    }
+    assert close * 100 >= all * 95
+}
+
+/// Five groups of 1,600 among 8,000 documents, the last without links of its own.
+priv fn group_of(doc: u32) -> u32 { if doc % 5 == 4 { artery.graph.NO_GROUP } else { doc % 5 } }
+
+priv fn build_groups(cloud: Cloud, groups: [u32]) -> std.bytes.Bytes needs { std.tasks.Tasks } fails { artery.core.Error } {
+    let lent: view Cloud = cloud
+    artery.graph.build_grouped(cloud, RoughProbes { cloud: lent }, groups, artery.graph.BuildOptions { m: 8, ef: 64 })?
+}
+
+test "links within groups serve a filter on one group and leave other searches alone" {
+    let cloud = clustered(11, 8000, 8, 40)
+    let n: u32 = 8000
+    let groups = [group_of(doc) for doc in 0..n]
+    let section = provide { std.tasks.PoolTasks } { build_groups(cloud, groups)? }
+    let g = artery.graph.Graph.open(section, n)?
+    let (one, loose, two, part) = (artery.core.DocBits.none(n), artery.core.DocBits.none(n), artery.core.DocBits.none(n), artery.core.DocBits.none(n))
+    for doc in 0..n {
+        if doc % 5 == 1 { one.insert(doc) }
+        if doc % 5 == 4 { loose.insert(doc) }
+        if doc % 5 == 1 || doc % 5 == 2 { two.insert(doc) }
+        if doc % 5 == 1 && doc % 3 == 0 { part.insert(doc) }
+    }
+    assert recall_in(cloud, g.in_one_group(), one, 32)? > 0.95
+    // A group without links, and a filter that keeps only some of a group.
+    assert recall_in(cloud, g.in_one_group(), loose, 16)? > 0.9
+    assert recall_in(cloud, g.in_one_group(), part, 10)? > 0.9
+    assert recall_in(cloud, g, two, 32)? > 0.95
+    // Without the promise of one group nothing changes at all.
+    let lent: view Cloud = cloud
+    let plain = provide { std.tasks.PoolTasks } { artery.graph.build_coarse(cloud, RoughProbes { cloud: lent }, artery.graph.BuildOptions { m: 8, ef: 64 })? }
+    let scratch = artery.graph.Scratch.new()
+    let scorer = FromPoint { cloud: lent, query: cloud.row(17).to_vec() }
+    let was = artery.graph.Graph.open(plain, n)?
+    assert artery.graph.search(g, scorer, one, 10, 12, mut scratch)? == artery.graph.search(was, scorer, one, 10, 12, mut scratch)?
+    assert artery.graph.search(g, scorer, artery.core.AllDocs { n }, 10, 12, mut scratch)? == artery.graph.search(was, scorer, artery.core.AllDocs { n }, 10, 12, mut scratch)?
+    // Damage is refused or survived, wherever it is.
+    let rng = std.rand.seeded(12)
+    for _ in 0..300 {
+        let bad = section.clone()
+        for _ in 0..200 { bad.set(64 + rng.below(section.len() - 64), 0xff) }
+        for _ in 0..200 { bad.set(64 + rng.below(section.len() - 64), 0x01) }
+        let found = try { artery.graph.search(artery.graph.Graph.open(bad, n)?.in_one_group(), scorer, one, 10, 40, mut scratch)? }
+        match found {
+            .Ok(hits) => { for near in hits { assert one.contains(near.doc) } }
+            .Err(e) => assert e is .Corrupt { .. }
+        }
+    }
+}
+
+test "groups that no search could use get no links, and must match the documents" {
+    let cloud = clustered(13, 3000, 4, 3)
+    let ids = [doc for doc in 0..3000u32]
+    let halves = [doc % 2 for doc in 0..3000u32]
+    provide { std.tasks.PoolTasks } {
+        let lent: view Cloud = cloud
+        let plain = artery.graph.build_coarse(cloud, RoughProbes { cloud: lent }, artery.graph.BuildOptions { m: 8, ef: 64 })?
+        let ids_built = build_groups(cloud, ids)?
+        assert ids_built.view_range(0, ids_built.len()) == plain.view_range(0, plain.len())
+        let halves_built = build_groups(cloud, halves)?
+        assert halves_built.view_range(0, halves_built.len()) == plain.view_range(0, plain.len())
+        assert (try build_groups(cloud, ids[0..10])) is .Err(.Invalid { .. })
+    }
+}
+
 test "the same points, options and seed give the same bytes on any number of threads" {
     let cloud = clustered(3, 3000, 4, 30)
     for layout in LAYOUTS {
@@ -268,7 +355,7 @@ test "a walk in steps ends where a search does" {
         for _ in 0..50 {
             let scorer = FromPoint { cloud: lent, query: query_near(cloud, mut rng) }
             for ef in [1u32, 10, 40] {
-                let want = [near.doc for near in artery.graph.search(g, scorer, artery.core.AllDocs { n: 3000 }, ef, ef, mut scratch)?]
+                let want = [near.doc for near in artery.graph.search(g, scorer, artery.core.AllDocs { n: 6000 }, ef, ef, mut scratch)?]
                 want.sort()
                 assert explored(g, scorer, ef, section.len())? == want
             }
@@ -303,7 +390,7 @@ test "a damaged section never traps" {
                 match found {
                     .Ok(hits) => { for near in hits { assert near.doc < 60 } }
                     .Err(e) => {
-                        assert e is .Corrupt { .. }
+                        assert e is .Corrupt { .. } || e is .Version { .. }
                         refused += 1
                     }
                 }

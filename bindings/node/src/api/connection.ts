@@ -99,11 +99,22 @@ export class Connection implements AsyncDisposable {
   private async create(name: string, rows: Rows, options: Partial<CreateTableOptions> = {}): Promise<Table> {
     const db = this.live();
     const mode = options.mode ?? (options.existOk ? "exist_ok" : "create");
+    if (!["create", "overwrite", "exist_ok"].includes(mode)) {
+      throw new ArteryError("Invalid", `mode must be create, overwrite or exist_ok, not ${mode}`);
+    }
     const exists = (await this.driver.tableNames(db)).includes(name);
     if (exists && mode === "create") throw new ArteryError("Exists", `Table '${name}' already exists`);
     if (exists && mode === "exist_ok") return this.openTable(name);
     const arrow = encode(rows);
-    if (exists) await this.dropTable(name);
+    if (exists) {
+      // The engine checks the rows before it finds the name taken, so rows it refuses do not cost the old table.
+      const made = await this.driver.createTable(db, name, arrow).catch((error) => {
+        if (error?.kind !== "Exists") throw error;
+        return null;
+      });
+      if (made !== null) return this.share(name, async () => made);
+      await this.dropTable(name);
+    }
     return this.share(name, () => this.driver.createTable(db, name, arrow));
   }
 
