@@ -83,7 +83,9 @@ class Disk:
             case "U":
                 self._name((c.path, None))
             case "R":
-                self._name((c.path, None), (c.second, self.now[c.path]))
+                # A folder takes along what is in it.
+                moved = [p for p in self.now if p == c.path or p.startswith(c.path + "/")]
+                self._name(*[e for p in moved for e in ((p, None), (c.second + p[len(c.path) :], self.now[p]))])
             case "W":
                 self.now[c.path].pending.append((c.at, c.data))
             case "T":
