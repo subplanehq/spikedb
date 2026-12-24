@@ -1,0 +1,133 @@
+namespace artery.graph
+
+/// Upper layers up to this many bytes are read whole.
+priv const WHOLE_LAYER: u64 = 262_144
+
+/// A walk of the graph that says what it will read before it reads it, for a section that is still on
+/// disk. A caller can ask for a whole neighbor list together, where `search` waits for one row after
+/// another. It takes the steps `search` takes with the same `ef` and no filter, so a `search` after it
+/// finds nearly everything in memory. Following several slots at once would take fewer steps, but was
+/// slower: it strays from the path of the search, which then waits after all.
+///
+/// Have the parts named by `prelude` ready, then, passing the same graph each time:
+///
+/// 1. have `documents` ready to be scored, and call `score`
+/// 2. stop if `links` is `.None`
+/// 3. have that range of the section ready, call `follow`, and start over
+pub struct Explorer {
+    priv layer: u32
+    priv ef: u64
+    /// A bit per slot of this layer met so far.
+    priv visited: Vec<u64>
+    priv frontier: std.BinaryHeap<u64>
+    priv best: std.BinaryHeap<u64>
+    /// The slot to follow. `.None` when the walk is over.
+    priv next: Option<u32>
+    /// The slots it led to, and their documents.
+    priv fresh: Vec<u32>
+    priv docs: Vec<u32>
+}
+
+pub fn Explorer.new(g: Graph, ef: u32) -> Explorer {
+    Explorer {
+        layer: g.upper
+        ef: std.num.max(ef, 1).to_u64()
+        visited: []
+        frontier: std.BinaryHeap.new()
+        best: std.BinaryHeap.new()
+        next: .None
+        fresh: if g.docs == 0 { [] } else { [g.entry] }
+        docs: []
+    }
+}
+
+/// Parts of the section, each a start and a length, that `documents` may read at any time.
+pub fn Explorer.prelude(g: Graph) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    for i in 0..g.upper {
+        let l = stored_layer(g, i + 1)
+        let rows = l.count.to_u64() * l.row_bytes
+        out.push((l.docs_at, l.count.to_u64() * 8 + (if rows <= WHOLE_LAYER { rows + TAIL } else { 0 })))
+    }
+    out
+}
+
+/// The documents to score next.
+pub fn Explorer.documents(mut e: Explorer, g: Graph) -> [u32] from { e } fails { artery.core.Error } {
+    let l = stored_layer(g, e.layer)
+    e.docs.clear()
+    for slot in e.fresh {
+        let doc = l.doc(slot)
+        if doc >= g.docs { fail .Corrupt { what: "graph document $doc of ${g.docs}", at: 0 } }
+        e.docs.push(doc)
+    }
+    e.docs.view_of()
+}
+
+/// Scores the documents last named, and decides what to follow.
+pub fn Explorer.score<S: artery.core.Scorer>(mut e: Explorer, g: Graph, scorer: S) fails { artery.core.Error } {
+    if scorer.len() != g.docs { fail .Invalid { what: "graph has ${g.docs} documents but the scorer has ${scorer.len()}" } }
+    let dists: Vec<f32> = Vec.filled(e.docs.len(), 0.0)
+    scorer.dist_many(e.docs, mut dists)
+    // Above the bottom layer all that is wanted is somewhere near to go down from.
+    let keep = if e.layer == 0 { e.ef } else { 1 }
+    for i in 0..e.docs.len() {
+        let key = pack(dists[i], e.fresh[i])
+        if e.best.len() < keep { e.best.push(key) } else if key < worst_of(e.best) { let _ = e.best.replace_top(key) } else { continue }
+        e.frontier.push(~key)
+    }
+    e.next = .None
+    if e.frontier.pop() is .Some(flipped) {
+        if e.best.len() < keep || ~flipped <= worst_of(e.best) { e.next = .Some(key_slot(~flipped)) }
+    }
+    if e.next is .Some(_) || e.layer == 0 || e.best.is_empty() { return }
+    // Scoring the slot again on the layer below reads nothing new. The bottom layer is walked from
+    // the entry's document as well, like `beam`.
+    let slot = slot_below(stored_layer(g, e.layer), key_slot(worst_of(e.best)))?
+    e.layer -= 1
+    e.visited.clear()
+    e.frontier.clear()
+    e.best.clear()
+    e.fresh = [slot]
+    if e.layer == 0 {
+        let root = stored_layer(g, g.upper).doc(g.entry)
+        if root != slot { e.fresh.push(root) }
+    }
+    let _ = e.documents(g)?
+    e.score(g, scorer)?
+}
+
+priv fn worst_of(best: std.BinaryHeap<u64>) -> u64 {
+    if best.peek_view() is .Some(key) { key.to_owned() } else { 0xffff_ffff_ffff_ffff }
+}
+
+/// The part of the section `follow` will read, as a start and a length. `.None` when the walk is over.
+pub fn Explorer.links(e: Explorer, g: Graph) -> Option<(u64, u64)> {
+    let .Some(slot) = e.next else { return .None }
+    let l = stored_layer(g, e.layer)
+    .Some((l.rows_at + slot.to_u64() * l.row_bytes, l.row_bytes + TAIL))
+}
+
+/// Reads the links of the slot chosen by `score`.
+pub fn Explorer.follow(mut e: Explorer, g: Graph) fails { artery.core.Error } {
+    let l = stored_layer(g, e.layer)
+    if e.visited.is_empty() {
+        e.visited = Vec.filled((l.count.to_u64() + 63) / 64, 0)
+        for slot in e.fresh { e.visited[(slot / 64).to_u64()] |= 1u64 << (slot % 64) }
+    }
+    e.fresh.clear()
+    let .Some(slot) = e.next else { return }
+    let row: Vec<u32> = Vec.filled(l.width, 0)
+    for i in 0..l.read(slot, mut row) {
+        let to = row[i]
+        if to >= l.count { fail .Corrupt { what: "graph neighbor $to of ${l.count}", at: 0 } }
+        let (word, bit) = ((to / 64).to_u64(), 1u64 << (to % 64))
+        if e.visited[word] & bit == 0 {
+            e.visited[word] |= bit
+            e.fresh.push(to)
+        }
+    }
+}
+
+/// The best documents found, in no order, once the walk is over.
+pub fn Explorer.found(e: Explorer) -> Vec<u32> { [key_slot(key) for key in e.best.clone().into_vec()] }
