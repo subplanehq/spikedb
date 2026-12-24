@@ -88,8 +88,8 @@ of what it has gathered so far, so sizes grow geometrically and there are only e
 segment that is a fifth deleted. Deletes are a bitmap per segment; row ids change when a segment is
 rewritten.
 
-A segment holds every column, a value index for each scalar column, a text index for each string
-column, and for each vector column its rows plus, from 1,024 rows up, a graph. A vector column's
+A segment holds every column, a value index for each scalar column, an index of the items for
+most list columns, a text index for each string column, and for each vector column its rows plus, from 1,024 rows up, a graph. A vector column's
 encoding and metric come from the newest segment's vector header, which is how `Table.create_index`
 changes them: it rewrites the whole table. The header also names the filter column, if the user chose
 one. `artery.graph.build_grouped` then adds links between rows with equal values in it, and a search
@@ -100,6 +100,15 @@ the table which file and field of a segment has it, so a renamed, dropped or cop
 manifest, and a computed one a further file for each segment (`Mapped.part`). The logged rows move to a new
 log in the new layout. All of it is published in one step (`artery.storage.Table.change_columns`), under the
 write lock. `optimize` rewrites a segment once a fifth of its bytes belong to dropped columns.
+
+Old versions of a table are what publishing leaves behind (`pkg/storage/versions.blood`). Each operation in the
+log makes a version, and so does each publish that changes something, so a version is a manifest and a
+number of operations from its log. The new manifest lists the ones before it with their files, which `sweep`
+then leaves alone. `Table.open_version` opens one read-only, with the same code as the newest, and
+`Table.restore` publishes its manifest again, with its rows from the log in a new log.
+`Table.forget` publishes a manifest that lists fewer and then removes files: it writes before it frees, but only a
+few KB. Someone who has an old version open keeps its files through their mappings. In a browser nothing is kept
+(`Options.keep_old`).
 
 How a string column's text is split into words is part of the schema (`Field.text`), since a query has to
 be split the same way. `Table.create_text_index` changes it: it writes every segment again with new text
@@ -123,7 +132,8 @@ can answer; only what is left over runs as a `Value`, on the rows those kept. `s
 the `compute` columns of a query on the rows found.
 
 `Table.search` runs the filter to a `DocBits` for each segment and removes deleted rows. In a segment
-`artery.filter.eval_indexed` reads the `ColumnIndex` sections that `build_index` made at `optimize`;
+`artery.filter.eval_indexed` reads the `ColumnIndex` and `ListIndex` sections that `build_index` and
+`build_list_index` made at `optimize`;
 rows not yet in one are scanned with `eval`. It then searches the graph, which scans instead when few
 rows are left, runs BM25 with table-wide statistics, scans rows not yet in a segment, and merges by
 `RowId`. Where a segment has vector codes, the graph is walked by those and only the finalists are
@@ -162,7 +172,8 @@ the files a power loss might leave.
 
 A call that finds the disk full changes nothing. Deletes are logged, except those of 1,024 rows or more
 that leave a segment empty or free more of the log than is left: `Table.tidy` publishes these, which
-frees the space at once and takes less of it than logging every row id.
+takes less space than logging every row id. The space of the rows comes back when `Table.forget` removes the
+versions that have them, in a browser at once.
 
 The log, manifest and segment headers are checked on opening. The sections of a segment are not, because
 that means reading all of it: `optimize` and `create_index` check those that hold rows before they copy
@@ -210,6 +221,8 @@ Some code is smaller there than in the native library, and gives the same result
 
 - `tools/wasm-small.c` replaces standard functions that are long because they are fast, such as XXH64 and
   UTF-8 validation. `tools/wasm-small.test.mjs` tests it.
+- Combined text searches (`pkg/engine/words.blood`) find every row of each part and then put them together. Only a
+  plain search, or one phrase, stops at the best rows.
 - Text search does without rough scores: see `best_docs` in `pkg/text/search.blood`.
 - `artery.storage.reason` and `Table.plan` say less about what went wrong, with the same error kinds.
 

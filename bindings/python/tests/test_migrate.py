@@ -68,6 +68,16 @@ def test_text_settings_carry_over(source):
             assert [row["file"] for row in t.search(query, query_type="fts").to_list()] == files
 
 
+def test_positions_and_stop_words_carry_over(tmp_path):
+    table = lancedb.connect(tmp_path).create_table("notes", [{"text": "quick the brown"}, {"text": "quick brown"}])
+    table.create_index("text", config=lancedb.index.FTS(with_position=True, custom_stop_words=["brown"]))
+    assert migrate.main([str(tmp_path)]) == 0
+    copied = arterydb.connect(tmp_path).open_table("notes")
+    for query, found in (("brown", 0), ("the", 1), ('"quick the"', 1), ('"the quick"', 0), ('"quick brown"', 2)):
+        for t in (table, copied):
+            assert len(t.search(query, query_type="fts").to_list()) == found, query
+
+
 def test_tokenizers_carry_over(tmp_path):
     db = lancedb.connect(tmp_path)
     settings = {

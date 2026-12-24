@@ -1,0 +1,336 @@
+/// Searches for more than any of some words: all of them, or all of them as a phrase. As in [[Index.search]]
+/// documents are taken in windows of 4096. The rarest words come first, and the others are added up or
+/// looked up, whichever is less work, for the documents that have those.
+namespace artery.text
+
+/// Words to look for.
+pub struct Wanted {
+    pub terms: Vec<str>
+    /// For each term the place in the query of the word it stands for, ascending. Terms at one place stand for
+    /// the same word, so a document needs only one of them.
+    pub places: Vec<u32>
+    pub how: How
+}
+
+@derive(Copy, Eq)
+pub enum How {
+    /// A document needs any of the words.
+    Any
+    /// It needs all.
+    All
+    /// It needs all, in order, each as far from the one before as in the query or up to `slop` further.
+    Phrase { slop: u32 }
+}
+
+/// The terms at one place that the index has: cursors `from..to`, which are in `docs` documents or fewer.
+@derive(Copy)
+priv struct Group { from: u64, to: u64, docs: u64, place: u32 }
+
+/// The documents in `docs` that match, each with the sum of its scores for all of the terms: the best `k`,
+/// best first, or without a `k` all, in order.
+@inline(never)
+pub fn Index.matches<D: artery.core.DocSet>(index: Index, wanted: Wanted, stats: Stats, bm25: Bm25, docs: D, k: Option<u32>) -> Vec<artery.core.Match> fails { artery.core.Error } {
+    let out: Vec<artery.core.Match> = []
+    if wanted.how is .Phrase { .. } && index.layout < WITH_PLACES { fail .Invalid { what: "a phrase in a column without positions" } }
+    if wanted.places.len() != wanted.terms.len() { fail .Invalid { what: "terms without places" } }
+    if k == .Some(0) || docs.count() == 0 { return out }
+    let weights: Vec<f32> = []
+    let .Some((scale, _)) = index.weigh(wanted.terms, stats, bm25, mut weights)? else { return out }
+    let any = wanted.how is .Any
+    let cursors: Vec<Cursor> = []
+    let groups: Vec<Group> = []
+    for i in 0..wanted.terms.len() {
+        if i == 0 || wanted.places[i] != wanted.places[i - 1] {
+            if !any && groups.len() > 0 && groups[groups.len() - 1].docs == 0 { return out }
+            groups.push(Group { from: cursors.len(), to: cursors.len(), docs: 0, place: wanted.places[i] })
+        }
+        if weights[i] == 0.0 { continue }
+        let .Some(found) = index.find(wanted.terms[i])? else { continue }
+        cursors.push(Cursor.open(index, found, weights[i], scale)?)
+        let last = groups.len() - 1
+        groups[last].to = cursors.len()
+        groups[last].docs += found.docs.to_u64()
+    }
+    if cursors.is_empty() || (!any && groups[groups.len() - 1].docs == 0) { return out }
+    // The rarest first.
+    let order = [i for i in 0..groups.len()]
+    artery.core.sort_by(mut order) { a, b => groups[a].docs.cmp(groups[b].docs) }
+
+    // Unused if all are wanted.
+    let best = artery.core.TopK.new<u64>((k ?? 1).to_u64())
+    let floor = -1.0f32
+    let page = Page { low: 0 }
+    let (sofar, here, ends): (Vec<u32>, Vec<u32>, Vec<u32>) = ([], [], [])
+    let total = index.docs.to_u64()
+    for w in 0..(total + WINDOW - 1) / WINDOW {
+        let from = (w * WINDOW).to_u32()
+        let to = std.num.min(w * WINDOW + WINDOW - 1, total - 1).to_u32()
+        let most = 0.0f32
+        for c in mut cursors {
+            c.look(from, to, scale)
+            most += c.most
+        }
+        if most <= std.num.max(floor, 0.0) { continue }
+        let whole = true
+        for g in groups {
+            let some = false
+            for c in g.from..g.to { some = some || cursors[c].spans > 0 }
+            whole = whole && some
+        }
+        if !any && !whole { continue }
+        page.start(from, to, docs)
+        let open = page.open
+        for i in 0..64u64 { if (page.words >> i) & 1 == 0 { open[i] = 0 } }
+        let found: [u64; 64] = [0; 64]
+        for g in order {
+            let marks: [u64; 64] = [0; 64]
+            let (cost, left): (u64, u64) = (0, 0)
+            for c in groups[g].from..groups[g].to { cost += cursors[c].cost() }
+            for i in 0..64u64 { left += open[i].popcount() }
+            if left == 0 { break }
+            if left * (groups[g].to - groups[g].from) * LOOKUP_COST < cost {
+                for i in 0..64u64 {
+                    let word = open[i]
+                    while word != 0 {
+                        let at = i * 64 + word.trailing_zeros()
+                        let bit = word & (~word + 1)
+                        word &= word - 1
+                        let doc = from + at.to_u32()
+                        let norm = scale.norm[index.norms[NORMS_HEADER + doc.to_u64()].to_u64()]
+                        for c in groups[g].from..groups[g].to {
+                            let .Some(score) = cursors[c].score_in(doc, norm, scale)? else { continue }
+                            page.sums[at] += score
+                            page.touched |= 1u64 << i
+                            marks[i] |= bit
+                        }
+                    }
+                }
+            } else {
+                for c in groups[g].from..groups[g].to { cursors[c].mark(index.norms, scale, from, to, mut page, mut marks)? }
+            }
+            for i in 0..64u64 { if any { found[i] |= marks[i] } else { open[i] &= marks[i] } }
+        }
+        for i in 0..64u64 {
+            let word = if any { found[i] & open[i] } else { open[i] }
+            while word != 0 {
+                let at = i * 64 + word.trailing_zeros()
+                word &= word - 1
+                let doc = from + at.to_u32()
+                let score = if page.sums[at] < scale.unit { 0.0 } else { page.sums[at] }
+                if score <= floor { continue }
+                if wanted.how is .Phrase { slop } && !is_phrase(mut cursors, groups, doc, slop, mut sofar, mut here, mut ends)? { continue }
+                if k is .None {
+                    out.push(artery.core.Match { doc, score })
+                    continue
+                }
+                if best.push(((~score.to_bits()).to_u64() << 32) | doc.to_u64()) && best.is_full() {
+                    if best.worst() is .Some(key) { floor = std.f32.from_bits(~(key >> 32).to_u32()) }
+                }
+            }
+        }
+        page.clear()
+    }
+    if k is .Some(_) { return [artery.core.Match { doc: (key & 0xffff_ffff).to_u32(), score: std.f32.from_bits(~(key >> 32).to_u32()) } for key in best.finish()] }
+    out
+}
+
+/// Adds the term's scores to the window's sums, and marks the documents that have it.
+@overflow(wrap)
+priv fn Cursor.mark(mut c: Cursor, norms: [u8], scale: Scale, from: u32, to: u32, mut page: Page, mut marks: [u64; 64]) fails { artery.core.Error } {
+    if c.spans == 0 { return }
+    if c.dense {
+        c.add_counts(norms, scale, from, to, mut page)?
+        // Codes past the last document are 0.
+        for i in 0..((to - from).to_u64() + 64) / 64 {
+            let codes = std.simd.u8x32.load(c.list, c.data + (from.to_u64() / 64 + i) * 32)
+            let low = codes & std.simd.u8x32.splat(15)
+            let high = codes >> std.simd.u8x32.splat(4)
+            let none = std.simd.u8x32.splat(0)
+            marks[i & 63] |= std.simd.boolx32.bitmask(low > none).to_u64() | (std.simd.boolx32.bitmask(high > none).to_u64() << 32)
+        }
+        return
+    }
+    for block in c.near..c.near + c.spans {
+        c.unpack(block)?
+        c.score(norms, scale)?
+        let i = first_from(c.docs, 0, from)
+        while i < BLOCK && c.docs[i] <= to {
+            let at = (c.docs[i] - from).to_u64() & (WINDOW - 1)
+            page.sums[at] += c.scores[i]
+            page.touched |= 1u64 << (at / 64)
+            marks[at / 64] |= 1u64 << (at % 64)
+            i += 1
+        }
+    }
+}
+
+/// The score this term gives `doc`, which must not go down within a window.
+priv fn Cursor.score_in(mut c: Cursor, doc: u32, norm: f32, scale: Scale) -> Option<f32> fails { artery.core.Error } {
+    if c.spans == 0 { return .None }
+    if c.dense {
+        let tf = c.count_in(doc)?
+        return if tf == 0 { .None } else { .Some(score_of(c.weight, tf.to_f32(), norm, scale.round)) }
+    }
+    let _ = c.reach(doc, scale)
+    c.find(doc, norm, scale)?
+}
+
+/// Whether the words of `groups` follow each other in `doc`. The last three are room to work in.
+priv fn is_phrase(mut cursors: Vec<Cursor>, groups: [Group], doc: u32, slop: u32, mut sofar: Vec<u32>, mut here: Vec<u32>, mut ends: Vec<u32>) -> bool fails { artery.core.Error } {
+    for g in 0..groups.len() {
+        here.clear()
+        for c in groups[g].from..groups[g].to {
+            let had = here.len()
+            cursors[c].places_in(doc, mut here)?
+            if had > 0 && here.len() > had { artery.core.sort(mut here) }
+        }
+        if g == 0 {
+            std.mem.swap(mut sofar, mut here)
+            continue
+        }
+        // Where the phrase so far can end: where this word is, if the one before is where it should be.
+        let step = (groups[g].place - groups[g - 1].place).to_u64()
+        ends.clear()
+        let i: u64 = 0
+        for at in here {
+            while i < sofar.len() && sofar[i].to_u64() + step + slop.to_u64() < at.to_u64() { i += 1 }
+            if i == sofar.len() { break }
+            if sofar[i].to_u64() + step <= at.to_u64() { ends.push(at) }
+        }
+        if ends.is_empty() { return false }
+        std.mem.swap(mut sofar, mut ends)
+    }
+    !sofar.is_empty()
+}
+
+/// Appends the places where the term is in `doc`, if it is there.
+priv fn Cursor.places_in(mut c: Cursor, doc: u32, mut out: Vec<u32>) fails { artery.core.Error } {
+    let (chunk, before, n): (u64, u64, u64) = (0, 0, 0)
+    if c.dense {
+        n = c.count_in(doc)?.to_u64()
+        if n == 0 { return }
+        chunk = doc.to_u64() / CODED
+        before = c.counts_before(doc)?
+    } else {
+        // The block that `doc` is in, if it is in any: mostly the one at hand.
+        let lo: u64 = 0
+        let hi = c.blocks
+        if c.block != NO_BLOCK && c.docs[0] <= doc && (c.last_in(c.block) >= doc) {
+            lo = c.block
+            hi = lo
+        }
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            if c.last_in(mid) < doc { lo = mid + 1 } else { hi = mid }
+        }
+        if lo == c.blocks { return }
+        c.unpack(lo)?
+        let i = first_from(c.docs, 0, doc)
+        if i == BLOCK || c.docs[i] != doc { return }
+        c.count()?
+        chunk = lo
+        before = i
+        for j in 0..i { before = before.saturating_add(c.tfs[j].to_u64()) }
+        n = c.tfs[i].to_u64() + 1
+    }
+    let end = c.list.len() - POSTINGS_PAD
+    let entry_at = c.spots + chunk * 8
+    let (width, at) = if c.short { (c.list[c.spots].to_u32(), c.spots + 1) } else {
+        let entry = std.bytes.load_u64_le(c.list, entry_at)
+        ((entry & 255).to_u32(), c.spots.saturating_add(entry >> 8))
+    }
+    if width > 32 || before > end * 8 || n > end * 8 || at > end || (before + n) * width.to_u64() > (end - at) * 8 {
+        fail .Corrupt { what: "places out of place", at: 0 }
+    }
+    let bit = before * width.to_u64()
+    let mask = (1u64 << width) - 1
+    let place: u64 = 0
+    for _ in 0..n {
+        place += (std.bytes.load_u64_le(c.list, at + bit / 8) >> (bit % 8)) & mask
+        out.push(std.num.min(place, 0xffff_ffff).to_u32())
+        bit += width.to_u64()
+    }
+}
+
+/// How often a dense list's term is in the documents whose codes are before that of `doc`, of those that
+/// share its line.
+priv fn Cursor.counts_before(c: Cursor, doc: u32) -> u64 fails { artery.core.Error } {
+    let d = doc.to_u64()
+    let line = c.data + d / CODED * CODES
+    let (byte, shift) = code_place(d)
+    let (sum, many): (u64, u64) = (0, 0)
+    for i in 0..byte / 8 + 1 {
+        let codes = std.bytes.load_u64_le(c.list, line + i * 8)
+        if i == byte / 8 { codes &= (1u64 << (byte % 8 * 8 + shift.to_u64())) - 1 }
+        let pairs = (codes & 0x0f0f_0f0f_0f0f_0f0f) + ((codes >> 4) & 0x0f0f_0f0f_0f0f_0f0f)
+        let fours = (pairs & 0x00ff_00ff_00ff_00ff) + ((pairs >> 8) & 0x00ff_00ff_00ff_00ff)
+        sum += (fours & 0xffff) + ((fours >> 16) & 0xffff) + ((fours >> 32) & 0xffff) + (fours >> 48)
+        many += manies(codes).popcount()
+    }
+    for rank in 0..many { sum = sum.saturating_add(c.more_at(d, rank)?.to_u64()) }
+    sum
+}
+
+/// Fills `values` with the places of documents `docs`, given as postings with their places from `at` on: for each
+/// the first, then how far each is from the one before. Returns the width they take.
+priv fn gaps_between(docs: [u64], places: [u32], mut at: u64, mut values: Vec<u32>) -> u32 {
+    let all: u32 = 0
+    for x in docs {
+        let last: u32 = 0
+        for _ in 0..tf_of(x) {
+            values.push(places[at] - last)
+            all |= places[at] - last
+            last = places[at]
+            at += 1
+        }
+    }
+    bits_for(all)
+}
+
+/// Appends where the words of a term's postings are: `places` has those of the first document, ascending, then of
+/// the second, and so on. `head` is where the term's postings start in `out`, and `docs` all in the index.
+@inline(never) fn push_places(list: [u64], places: [u32], docs: u64, head: u64, mut out: std.bytes.Bytes) {
+    let n = list.len()
+    let values: Vec<u32> = []
+    let at: u64 = 0
+    if n < BLOCK {
+        let width = gaps_between(list, places, mut at, mut values)
+        out.push_byte(width.to_u8())
+        pack_stream(values, width, mut out)
+        return
+    }
+    let start = out.len()
+    let dense = is_dense(n, docs)
+    let chunks = if dense { (docs + CODED - 1) / CODED } else { (n + BLOCK - 1) / BLOCK }
+    out.resize(start + chunks * 8, 0)
+    let i: u64 = 0
+    // For a dense list, the places in the order of the codes.
+    let turned: Vec<u32> = []
+    for chunk in 0..chunks {
+        let from = i
+        values.clear()
+        let width: u32 = 0
+        if dense {
+            // For each code, where in `values` its places start, and how many.
+            let runs: [u32; 256] = [0; 256]
+            let sizes: [u32; 256] = [0; 256]
+            while i < n && doc_of(list[i]).to_u64() / CODED == chunk {
+                let (byte, shift) = code_place(doc_of(list[i]).to_u64())
+                let code = byte * 2 + (shift / 4).to_u64()
+                runs[code] = values.len().to_u32()
+                sizes[code] = tf_of(list[i])
+                width = std.num.max(width, gaps_between(list[i..i + 1], places, mut at, mut values))
+                i += 1
+            }
+            turned.clear()
+            for code in 0..CODED { for j in 0..sizes[code] { turned.push(values[(runs[code] + j).to_u64()]) } }
+            std.mem.swap(mut turned, mut values)
+        } else {
+            i = std.num.min(from + BLOCK, n)
+            width = gaps_between(list[from..i], places, mut at, mut values)
+        }
+        out.put_u64_le(start + chunk * 8, ((out.len() - start) << 8) | width.to_u64())
+        pack_stream(values, width, mut out)
+    }
+    out.push_u64_le(start - head)
+}

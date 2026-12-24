@@ -28,12 +28,14 @@ test "what an unfinished small replacement leaves is swept up" {
 
 test "a schema reads back as it was" {
     let plain = artery.core.TextRules.plain()
-    let text = artery.core.Field { name: "s", kind: .Str, text: plain }
+    let text = artery.core.Field { name: "s", kind: .Str, text: plain.clone() }
     let bytes = artery.core.Field { name: "b", kind: .Bytes }
     // What is in a list has no text rules.
     let list = artery.core.Field { name: "l", kind: .Bytes, meaning: .Some(.List { size: 0, items: [artery.core.Field { name: "item", kind: .Str }] }) }
+    let own = artery.core.TextRules { language: .French }.with_stop_words(["b", "a", "b"])
+    let placed = artery.core.TextRules { positions: true, ..plain.clone() }
     let french = artery.core.Field { name: "f", kind: .Str, text: artery.core.TextRules { language: .French } }
-    let grams = artery.core.Field { name: "g", kind: .Str, text: artery.core.TextRules { words: .Grams { min: 3, max: 3, prefix: false }, ..plain } }
-    let all = artery.core.Schema { fields: [text, bytes, list, artery.core.Field { name: "t", kind: .Str }, french, grams] }
+    let grams = artery.core.Field { name: "g", kind: .Str, text: artery.core.TextRules { words: .Grams { min: 3, max: 3, prefix: false }, ..plain.clone() } }
+    let all = artery.core.Schema { fields: [text, bytes, list, artery.core.Field { name: "t", kind: .Str }, french, grams, artery.core.Field { name: "o", kind: .Str, text: own }, artery.core.Field { name: "p", kind: .Str, text: placed }] }
     assert decode_schema(encode_schema(all).view_of())? == all
 }

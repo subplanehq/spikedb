@@ -63,19 +63,24 @@ priv fn rows(batch: artery.core.Batch, text: str) -> Vec<u32> fails { artery.cor
     scanned
 }
 
-/// Sections for every column but vectors.
+/// Sections for every column but vectors and bytes.
 priv fn build_all(batch: artery.core.Batch) -> Vec<(u32, std.bytes.Bytes)> fails { artery.core.Error } {
     let out: Vec<(u32, std.bytes.Bytes)> = []
     for i in 0..batch.schema.fields.len() {
         let kind = batch.schema.fields[i].kind
-        if !(kind is .Vector { .. } | .Bytes) { out.push((i.to_u32(), artery.filter.build_index(batch, i.to_u32(), kind)?)) }
+        if kind is .Bytes {
+            if artery.filter.build_list_index(batch, i.to_u32(), batch.schema.fields[i])? is .Some(section) { out.push((i.to_u32(), section)) }
+        } else if !(kind is .Vector { .. }) { out.push((i.to_u32(), artery.filter.build_index(batch, i.to_u32(), kind)?)) }
     }
     out
 }
 
 priv fn open_all(sections: [(u32, std.bytes.Bytes)], batch: artery.core.Batch) -> Vec<artery.filter.Index> fails { artery.core.Error } {
     let out: Vec<artery.filter.Index> = []
-    for s in sections { out.push(artery.filter.Index.open(s.1, s.0, batch.rows)?) }
+    for s in sections {
+        let list = batch.schema.fields[s.0.to_u64()].kind is .Bytes
+        out.push(if list { artery.filter.Index.open_list(s.1, s.0, batch.rows)? } else { artery.filter.Index.open(s.1, s.0, batch.rows)? })
+    }
     out
 }
 
@@ -315,6 +320,142 @@ test "a list that is damaged is an error" {
             assert (try v.eval(b, [0])) is .Ok(_) | .Err(.Corrupt { .. })
         }
     }
+}
+
+/// `n` rows with a list `l` of numbers, dates or texts, drawn from `kinds` different ones, 0 being by far the most
+/// common. Some lists are null, some empty, and some have nulls and repeated items.
+priv fn labelled(mut rng: std.Tape, n: u32, kinds: u64, item: artery.core.Field) -> artery.core.Batch fails { artery.core.Error } {
+    let (ends, bytes): (Vec<u32>, Vec<u8>) = ([], [])
+    let valid = artery.core.DocBits.all(n)
+    for i in 0..n {
+        if rng.pick(9) == 0 { valid.remove(i) } else {
+            let (count, optional) = (rng.pick(5), rng.pick(4) == 0)
+            for b in 0..4u64 { bytes.push(if b == 0 { count.to_u8() } else { 0 }) }
+            bytes.push(if optional { 1 } else { 0 })
+            for _ in 0..count {
+                if optional {
+                    let there = rng.pick(3) != 0
+                    bytes.push(if there { 1 } else { 0 })
+                    if !there { continue }
+                }
+                let x = if rng.pick(3) == 0 { 0u64 } else { rng.pick(kinds) }
+                if artery.core.cell_width(item) is .Some(width) {
+                    for b in 0..width { bytes.push(((x >> (8 * b)) & 0xff).to_u8()) }
+                } else {
+                    let text = std.bytes.of_str(if x == 0 { "" } else { "label $x" })
+                    for b in 0..4u64 { bytes.push(if b == 0 { text.len().to_u8() } else { 0 }) }
+                    bytes.push_bytes(text)
+                }
+            }
+        }
+        ends.push(bytes.len().to_u32())
+    }
+    let list = field("l", .Bytes)
+    list.nullable = true
+    list.meaning = .Some(.List { size: 0, items: [item.clone()] })
+    let b = artery.core.Batch {
+        schema: artery.core.Schema { fields: [move list, field("n", .I64)] }
+        rows: n
+        columns: [artery.core.Column { data: .Str { ends, bytes }, valid: .Some(move valid) }, artery.core.Column { data: .I64([i.to_i64() for i in 0..n]) }]
+    }
+    b.validate()?
+    b
+}
+
+priv fn list_items() -> Vec<artery.core.Field> {
+    let out: Vec<artery.core.Field> = []
+    for meaning in [Option<artery.core.Meaning>.None, .Some(.Int { bits: 8, signed: true }), .Some(.Int { bits: 16, signed: false }), .Some(.Date { bits: 32 })] {
+        let f = field("item", .I64)
+        f.nullable = true
+        f.meaning = meaning.clone()
+        out.push(move f)
+    }
+    let text = field("item", .Str)
+    text.nullable = true
+    out.push(move text)
+    out
+}
+
+/// An item of [[labelled]], or one that no row has, as SQL.
+priv fn label_text(x: u64, item: artery.core.Field) -> str {
+    if item.kind is .Str { return if x == 0 { "''" } else { "'label $x'" } }
+    if item.meaning is .Some(.Date { .. }) { "date '1970-01-01' + $x" } else { "$x" }
+}
+
+test "looking for items gives the same rows with an index as without" (seed: u64) {
+    let rng = std.tape.fresh(seed)
+    for item in list_items() {
+        // Few items have a bitmap each. Of many, most share one.
+        for (n, kinds) in [(200u32, 20u64), (9_000, 6_000), (70_000, 5)] {
+            let small = artery.core.cell_width(item) == .Some(1)
+            let kinds = if small { std.num.min(kinds, 100) } else { kinds }
+            let b = labelled(mut rng, n, kinds, item)?
+            let index = artery.filter.build_list_index(b, 0, b.schema.fields[0])? ?? std.bytes.Bytes.new()
+            let sections = build_all(b)?
+            let indexes = open_all(sections, b)?
+            assert index.view_of() == sections[0].1.view_of()
+            let live = artery.core.DocBits.all(n)
+            for _ in 0..n / 10 { live.remove(rng.pick(n.to_u64()).to_u32()) }
+            for round in 0..12u64 {
+                let wanted = ""
+                for i in 0..rng.pick(4) {
+                    if i > 0 { wanted.push(", ") }
+                    wanted.push(if rng.pick(6) == 0 { "null" } else { label_text(if rng.pick(3) == 0 { 0 } else { rng.pick(kinds + 3) }, item) })
+                }
+                let one = label_text(rng.pick(kinds + 400), item)
+                let test_of = match round % 4 {
+                    0 => "array_has(l, $one)"
+                    1 => "array_has_any(l, [$wanted])"
+                    2 => "array_has_all(l, [$wanted])"
+                    _ => "array_has_any(l, [$one, $wanted ${if wanted.is_empty() { "null" } else { "" }}])"
+                }
+                for text in ["$test_of", "not $test_of", "$test_of and n % 3 = 1", "$test_of or n < 50", "l is null or $test_of"] {
+                    let e = match (try artery.filter.parse(text, b.schema)) {
+                        .Ok(e) => e
+                        .Err(e) => { std.test.fail_msg("$text: $e"); return }
+                    }
+                    let scanned = docs(artery.filter.eval_indexed(e, b, [], .Some(live.clone()))?)
+                    if docs(artery.filter.eval_indexed(e, b, indexes, .Some(live.clone()))?) != scanned { std.test.fail_msg("$text of ${item.meaning}") }
+                    if docs(artery.filter.eval_indexed(e, b, indexes.view_of()[0..1], .Some(live.clone()))?) != scanned { std.test.fail_msg("$text of ${item.meaning}") }
+                }
+            }
+        }
+    }
+}
+
+test "a number that the items' type cannot hold is in no list" {
+    let item = list_items()[1].clone()
+    let rng = std.tape.fresh(1)
+    let b = labelled(mut rng, 500, 100, item)?
+    assert rows(b, "array_has(l, 256)")?.is_empty() && rows(b, "array_has_any(l, [256, 512, -256])")?.is_empty()
+    assert !rows(b, "array_has(l, 0)")?.is_empty() && rows(b, "array_has(l, null)")?.is_empty()
+    assert rows(b, "array_has_all(l, [])")? == rows(b, "l is not null")?
+}
+
+test "a damaged list index is an error or changes nothing it should not" (seed: u64) {
+    let rng = std.tape.fresh(seed)
+    let b = labelled(mut rng, 3_000, 2_000, list_items()[4])?
+    let section = artery.filter.build_list_index(b, 0, b.schema.fields[0])? ?? std.bytes.Bytes.new()
+    let e = artery.filter.parse("array_has(l, 'label 7') or array_has_any(l, ['', 'label 9']) or not array_has_all(l, ['label 3', null])", b.schema)?
+    for _ in 0..400u64 {
+        let bad = section.view_of().to_vec()
+        // Half of them in the header and the first entries, which matter most.
+        let at = rng.pick(if rng.pick(2) == 0 { 400 } else { bad.len() })
+        bad[at] ^= (1u64 << rng.pick(8)).to_u8()
+        let found = try {
+            let indexes = [artery.filter.Index.open_list(bad, 0, b.rows)?]
+            artery.filter.eval_indexed(e, b, indexes, .None)?
+        }
+        assert found is .Ok(_) | .Err(.Corrupt { .. } | .Version { .. })
+    }
+    for len in [0u64, 3, 15, 16, 60, section.len() / 2] {
+        let cut = section.view_of()[0..len]
+        let found = try { artery.filter.eval_indexed(e, b, [artery.filter.Index.open_list(cut, 0, b.rows)?], .None)? }
+        assert found is .Err(.Corrupt { .. })
+    }
+    // The index of another column.
+    let numbers = artery.filter.build_index(b, 1, .I64)?
+    assert (try artery.filter.Index.open_list(numbers, 0, b.rows)) is .Err(_) && (try artery.filter.Index.open(section, 0, b.rows)) is .Err(.Corrupt { .. })
 }
 
 /// The digits of a number without its exponent and the zeros at either end.

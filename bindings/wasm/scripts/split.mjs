@@ -8,6 +8,7 @@ import { createHash } from "node:crypto";
  * since without the extras calling it stops the engine. Each has to be `@inline(never)`.
  */
 const DOORS = [
+  "artery.capi.Json.words_object",
   "artery.capi.build_lists",
   "artery.capi.change_columns",
   "artery.capi.count_arrays",
@@ -21,6 +22,9 @@ const DOORS = [
   "artery.capi.read_update_options",
   "artery.engine.Table.merge_locked",
   "artery.engine.Table.update",
+  "artery.engine.TextSearch.combine",
+  "artery.engine.TextSearch.rare_terms_of",
+  "artery.engine.add_rare_fields",
   "artery.engine.logged_as",
   "artery.engine.plan_computed",
   "artery.engine.rebuild",
@@ -32,6 +36,9 @@ const DOORS = [
   "artery.filter.result_of",
   "artery.filter.times_in_step",
   "artery.storage.replace_table",
+  "artery.text.Index.matches",
+  "artery.text.group_places",
+  "artery.text.push_places",
 ];
 
 const NAME = String.raw`\$(?:"[^"]*"|[^\s()]+)`;

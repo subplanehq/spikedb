@@ -34,7 +34,7 @@ This writes a `<name>.artery` beside each `<name>.lance`, keeps the metric of ea
 
 ## What is the same
 
-- **Tables:** `connect`, `create_table`, `open_table`, `drop_table`, `table_names`, `add`, `update`, `merge_insert`, `delete`, `add_columns`, `alter_columns`, `drop_columns`, `count_rows`, `optimize`, `to_arrow` and `to_pandas`, with `on_bad_vectors` where rows come in.
+- **Tables:** `connect`, `create_table`, `open_table`, `drop_table`, `table_names`, `add`, `update`, `merge_insert`, `delete`, `add_columns`, `alter_columns`, `drop_columns`, `count_rows`, `optimize`, `version`, `checkout`, `checkout_latest`, `restore`, `list_versions`, `tags`, `cleanup_old_versions`, `to_arrow` and `to_pandas`, with `on_bad_vectors` where rows come in.
 - **Indexes:** `create_index` in its older and its newer (`config=`) form, `create_scalar_index`, `create_fts_index` and `list_indices`.
 - **Searches:** `search` with one vector, several vectors or text, then `where`, `limit`, `offset`, `select`, `metric`, `distance_range`, `ef`, `with_row_id`, `rerank`, and `to_list`, `to_arrow`, `to_batches`, `to_pandas`, `to_polars` or `to_pydantic`.
 - **Models:** `arterydb.pydantic` has `LanceModel` and `Vector`.
@@ -51,17 +51,22 @@ This writes a `<name>.artery` beside each `<name>.lance`, keeps the metric of ea
 - `update(values_sql={"n": "1 / 0"})` is an error even if no row matches; LanceDB only fails when it computes a row.
 - `alter_columns` cannot change the precision of a decimal, the items of a list, or a time to or from a named time zone other than UTC. `add_columns` takes no Python functions, and refuses names that searches use, such as `_distance`.
 - There are no embedding functions: pass vectors, not strings, to a vector or hybrid search.
-- Every column but bytes, lists and structs is indexed, so `create_scalar_index` only indexes the newest rows, and `list_indices` lists every such column.
+- Every column but bytes, decimals and structs is indexed. In lists of texts, whole numbers, dates or times that is for `array_has`, `array_has_any` and `array_has_all`; other lists are read for every filter. So `create_scalar_index` only indexes the newest rows, and `list_indices` lists every such column. A table made by a version without the index for lists gets it from `create_index()`.
 - Text search works before `create_fts_index`, in every string column. After it, only the columns you called it for are searched unless `fts_columns` names another.
-- `create_fts_index` has all 18 of LanceDB's languages, and its tokenizers `simple`, `whitespace`, `raw`, `ngram`, `code`, `icu` and `icu/split`. Asking for another, such as `jieba/default`, warns. There are no custom stop words. It takes several columns at once, and calling it again replaces the settings without `replace=True`.
+- `create_fts_index` has all 18 of LanceDB's languages, and its tokenizers `simple`, `whitespace`, `raw`, `ngram`, `code`, `icu` and `icu/split`. Asking for another, such as `jieba/default`, warns. `custom_stop_words` and `with_position` do what they do there. It takes several columns at once, and calling it again replaces the settings without `replace=True`.
+- `arterydb.query` has `MatchQuery`, `PhraseQuery`, `BoostQuery`, `MultiMatchQuery` and `BooleanQuery`, with the results and scores of LanceDB 0.42.1. That includes what its documentation does not say: `fuzziness=None` allows no differences, and with any other number the words of the query are not turned into stems. A phrase that names no column searches all indexed ones, where LanceDB fails, and `fts_columns` also holds for the parts of such a query that name no column. There is no `CombinedFieldsQuery`.
 - In English, accents are removed before stemming, so "resume" also finds "résumé", which it does not in LanceDB.
 - Accents and vowel signs written as characters of their own belong to the word they are in, which matters most in Tamil and Hindi: LanceDB splits words there. Chinese characters and hiragana are a word each, unless you choose `icu`, which knows the words of Chinese, Japanese, Thai, Lao, Khmer and Burmese.
+- A table made before manifest version 6 leaves out the word "won", by mistake, until you call `create_fts_index`.
 - A table made by a version of ArteryDB without these rules keeps matching exact words until you call `create_fts_index`.
 - Rows added since the last `optimize()` are found by scanning, so call it after a large `add`.
 - `create_index(filter_column="tag")` makes vector searches that filter on `tag = '...'` faster, for about 60 bytes a row and a slower `optimize`. It is off by default.
 - `nprobes`, `refine_factor`, and the settings of LanceDB's index types, such as `num_partitions`, are accepted and do nothing. ArteryDB does not have those index types; `ef` is the setting that trades speed for recall.
 - Filters always run before ranking.
-- Not here yet: versions and `checkout`, and remote databases. No result has a version number, `add` returns nothing, and there are no `index_stats`.
+- Not here yet: remote databases, branches and `index_stats`.
+- Old versions stay for 7 days, as in LanceDB, and take space until `optimize()` finds them older than that. To free the space of deleted rows now, call `optimize(cleanup_older_than=timedelta(0))`. Tagged versions stay.
+- A delete that matches nothing makes no version. Writes between two calls of `optimize` are cleaned up together, once the last is old enough. `list_versions` has no metadata.
+- A table keeps showing the newest version after someone else overwrites it; in LanceDB it needs `checkout_latest()`.
 - `add(mode="overwrite")` and `create_table(mode="overwrite")` replace the table in one step: a crash leaves the old one or the new one. Until it is done the disk holds both.
 - Searches do not check the rows and indexes they read, so after damage on disk they can return wrong rows without an error. `table.verify()` reads the whole table and raises `CorruptError` if anything is damaged. A damaged index is repaired by `create_index()`; damaged rows have to come from a copy.
-- When the disk is completely full, `delete` and `optimize` fail too, because both write before they free anything.
+- When the disk is completely full, `delete`, `optimize` and `cleanup_old_versions` fail too, because all of them write before they free anything. Cleaning up needs only a few KB.

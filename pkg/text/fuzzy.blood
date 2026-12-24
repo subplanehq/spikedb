@@ -1,0 +1,137 @@
+/// Finds the words of an index that are nearly another word.
+///
+/// The terms are gone through in order. For each prefix of the one at hand there is a row of the usual table
+/// of edit distances, so a term only takes the rows that it does not share with the one before it, and once
+/// a prefix is too far from every prefix of the word looked for, all terms with that prefix are passed over,
+/// whole blocks of them without unpacking.
+namespace artery.text
+
+priv struct Edits {
+    /// The characters looked for.
+    want: Vec<u32>
+    most: u64
+    /// How many of the first have to be the same.
+    prefix: u64
+    /// A row of `want.len() + 1` numbers for each prefix of `term`, from the empty one on: how many edits
+    /// make it the first so many characters of `want`, or `most + 1` for any more.
+    rows: Vec<u8>
+    /// Where in `term` each of those prefixes ends.
+    ends: Vec<u64>
+    /// The term at hand.
+    term: Vec<u8>
+    /// How many bytes at its start are enough to rule it out, if any are.
+    dead: u64
+}
+
+priv const ALIVE: u64 = 0xffff_ffff_ffff_ffff
+
+/// Moves on to `term`.
+priv fn Edits.go_to(mut e: Edits, term: [u8]) {
+    let shared = std.bytes.common_prefix_len(e.term, term)
+    e.take(shared, term[shared..])
+}
+
+/// Moves on to the term made of the first `shared` bytes of the last one and `rest`.
+priv fn Edits.take(mut e: Edits, shared: u64, rest: [u8]) {
+    e.term.truncate(shared)
+    for b in rest { e.term.push(b) }
+    if e.dead <= shared { return }
+    e.dead = ALIVE
+    while e.ends[e.ends.len() - 1] > shared { e.ends.truncate(e.ends.len() - 1) }
+    let wide = e.want.len() + 1
+    e.rows.truncate(e.ends.len() * wide)
+    let at = e.ends[e.ends.len() - 1]
+    while at < e.term.len() {
+        let c = e.term[at].to_u32()
+        if c < 0x80 { at += 1 } else {
+            let .Ok(d) = (try std.bytes.decode_utf8_at(e.term, at)) else {
+                e.dead = at + 1
+                return
+            }
+            let wide: u32 = d.c
+            c = wide
+            at += d.len
+        }
+        if !e.step(c) {
+            e.dead = at
+            e.rows.truncate(e.ends.len() * wide)
+            return
+        }
+        e.ends.push(at)
+    }
+}
+
+/// Adds the row for one character more. Returns false if nothing that starts so can be near enough.
+@overflow(wrap)
+priv fn Edits.step(mut e: Edits, c: u32) -> bool {
+    let n = e.want.len()
+    let i = e.ends.len()
+    if i <= e.prefix && e.want[i - 1] != c { return false }
+    let above = (i - 1) * (n + 1)
+    let over = (e.most + 1).to_u8()
+    // Further from the diagonal than `most` there is nothing but more edits than that.
+    let from = i.saturating_sub(e.most)
+    let to = std.num.min(i + e.most, n)
+    for _ in 0..n + 1 { e.rows.push(over) }
+    let row = i * (n + 1)
+    let least = over
+    if from == 0 {
+        e.rows[row] = i.to_u8()
+        least = i.to_u8()
+    }
+    for j in std.num.max(from, 1)..to + 1 {
+        let cost = e.rows[above + j - 1] + if e.want[j - 1] == c { 0 } else { 1 }
+        cost = std.num.min(cost, std.num.min(e.rows[above + j], e.rows[row + j - 1]) + 1)
+        cost = std.num.min(cost, over)
+        e.rows[row + j] = cost
+        least = std.num.min(least, cost)
+    }
+    least < over
+}
+
+priv fn Edits.is_near(e: Edits) -> bool {
+    e.dead == ALIVE && e.ends.len() > e.prefix && e.rows[e.rows.len() - 1].to_u64() <= e.most
+}
+
+/// The first `limit` terms, by their bytes, that `edits` characters put in, left out or changed make of
+/// `word`, where the first `prefix` characters are the same.
+pub fn Index.near(index: Index, word: str, edits: u32, prefix: u32, limit: u64) -> Vec<str> fails { artery.core.Error } {
+    let out: Vec<str> = []
+    let want: Vec<u32> = []
+    let at: u64 = 0
+    while at < word.len() {
+        let .Ok(d) = (try std.bytes.decode_utf8_at(word, at)) else { break }
+        let c: u32 = d.c
+        want.push(c)
+        at += d.len
+    }
+    let n = want.len()
+    // No term is longer than this, so more edits find nothing more.
+    let most = std.num.min(edits.to_u64(), MAX_EDITS)
+    if limit == 0 || n > MAX_TERM + most { return out }
+    let first: Vec<u8> = [std.num.min(j, most + 1).to_u8() for j in 0..n + 1]
+    let e = Edits { want, most, prefix: std.num.min(prefix.to_u64(), n), rows: first, ends: [0], term: [], dead: ALIVE }
+    let blocks = std.bytes.load_u32_le(index.terms, 4).to_u64()
+    for b in 0..blocks {
+        let start = index.first_term(b)?
+        e.go_to(start)
+        // From here to the first term of the next block all share what the two of them do.
+        if e.dead != ALIVE && b + 1 < blocks && e.dead <= std.bytes.common_prefix_len(start, index.first_term(b + 1)?) { continue }
+        let block = index.term_block(b)?
+        let pos: u64 = 8
+        while pos < block.len() {
+            let entry = next_term(block, mut pos, b)?
+            if entry.shared > e.term.len() { fail .Corrupt { what: "term block does not add up", at: b } }
+            // The first of a block is there in full.
+            let rest = block[entry.from..entry.to]
+            if entry.shared == 0 { e.go_to(rest) } else { e.take(entry.shared, rest) }
+            if !e.is_near() { continue }
+            out.push(try { std.bytes.to_str(e.term)?.clone() } catch { std.Malformed { .. } => fail .Corrupt { what: "a term is not UTF-8", at: b } })
+            if out.len() == limit { return out }
+        }
+    }
+    out
+}
+
+/// The most edits there is a difference between: rows hold one more than this in a byte.
+priv const MAX_EDITS: u64 = 250

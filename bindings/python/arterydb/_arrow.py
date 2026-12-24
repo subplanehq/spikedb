@@ -24,12 +24,15 @@ def is_vector(kind: pa.DataType) -> bool:
 
 
 def is_unindexed(kind: pa.DataType) -> bool:
-    """Whether filters can only ask if a value is null."""
-    nested = pa.types.is_nested(kind) and not is_vector(kind)
-    return nested or pa.types.is_binary(kind) or pa.types.is_fixed_size_binary(kind) or pa.types.is_null(kind)
+    """Whether filters have to read the column."""
+    if is_list(kind) and not is_vector(kind):
+        item = kind.value_type
+        return pa.types.is_floating(item) or is_list(item) or is_unindexed(item)
+    plain = pa.types.is_binary(kind) or pa.types.is_fixed_size_binary(kind) or pa.types.is_decimal(kind) or pa.types.is_null(kind)
+    return plain or (pa.types.is_nested(kind) and not is_vector(kind))
 
 
-def _is_list(kind: pa.DataType) -> bool:
+def is_list(kind: pa.DataType) -> bool:
     return pa.types.is_list(kind) or pa.types.is_large_list(kind) or pa.types.is_fixed_size_list(kind)
 
 
@@ -133,7 +136,7 @@ def _repair(table: pa.Table, schema: pa.Schema | None, how: str, fill_value: flo
     """Replaces or drops bad vectors. Without a schema, the most common length is the right one."""
     keep = [True] * table.num_rows
     for i, field in enumerate(table.schema):
-        if not (_is_list(field.type) and _is_number(field.type.value_type)):
+        if not (is_list(field.type) and _is_number(field.type.value_type)):
             continue
         at = -1 if schema is None else schema.get_field_index(field.name)
         target = field if at < 0 else _stored_field(schema.field(at))
@@ -218,7 +221,7 @@ def _infer(table: pa.Table) -> pa.Table:
     for field, column in zip(table.schema, table.columns):
         if pa.types.is_null(field.type):
             raise InvalidInputError(f"column '{field.name}' has only nulls; pass a schema to give it a type")
-        if _is_list(field.type) and _is_number(field.type.value_type) and not pa.types.is_fixed_size_list(field.type) and _suggests_vector(field.name):
+        if is_list(field.type) and _is_number(field.type.value_type) and not pa.types.is_fixed_size_list(field.type) and _suggests_vector(field.name):
             lengths = pc.unique(pc.drop_null(pc.list_value_length(column))).to_pylist()
             if len(lengths) != 1:
                 raise DimensionError(
@@ -245,7 +248,7 @@ def _are_bytes(column: pa.ChunkedArray) -> bool:
 def _convert(column: pa.ChunkedArray, field: pa.Field) -> pa.ChunkedArray:
     if column.type == field.type and field.nullable and not is_vector(field.type):
         return column
-    if is_vector(field.type) and _is_list(column.type):
+    if is_vector(field.type) and is_list(column.type):
         _check_vectors(column, field)
     _check_names(column.type, field.type, field.name)
     try:
@@ -264,7 +267,7 @@ def _check_names(given: pa.DataType, wanted: pa.DataType, name: str) -> None:
             if wanted.get_field_index(field.name) < 0:
                 raise InvalidInputError(f"field '{name}.{field.name}' does not exist in table schema")
             _check_names(field.type, wanted.field(field.name).type, f"{name}.{field.name}")
-    elif _is_list(given) and _is_list(wanted):
+    elif is_list(given) and is_list(wanted):
         _check_names(given.value_type, wanted.value_type, name)
 
 

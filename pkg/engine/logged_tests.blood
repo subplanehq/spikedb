@@ -83,7 +83,7 @@ test "a run of bits is cut out of a longer set" {
 }
 
 priv fn scores(mut t: Table, text: str, move filter: Option<str>) -> Vec<(i64, f64)> needs { std.sys.Fs, std.tasks.Tasks } fails { artery.core.Error } {
-    let got = t.search(artery.core.Query { text: .Some(text.clone()), text_column: .Some("text"), limit: 20, filter })?
+    let got = t.search(artery.core.Query { text: .Some(artery.core.Words.any(text)), text_column: .Some("text"), limit: 20, filter })?
     let score = got.schema.index_of("_score") ?? 0
     [(artery.core.Columns.int_at(got, 0, row), artery.core.Columns.float_at(got, score, row)) for row in 0..got.rows]
 }
@@ -131,7 +131,7 @@ test "a hybrid search answers the same on one thread and on two" {
         assert t.delete("id = 1601")? == 1
         for at in [20u32, 1600, 2899] {
             for filter in [Option<str>.None, .Some("tag = 'red'")] {
-                let query = artery.core.Query { vector: .Some(circle(at.to_f32())), text: .Some("row number$at number7"), text_column: .Some("text"), limit: 10, filter: filter.clone() }
+                let query = artery.core.Query { vector: .Some(circle(at.to_f32())), text: .Some(artery.core.Words.any("row number$at number7")), text_column: .Some("text"), limit: 10, filter: filter.clone() }
                 t.split_min_rows = SPLIT_MIN_ROWS
                 let one = relevance(t.search(query)?)
                 t.split_min_rows = 0
@@ -140,9 +140,9 @@ test "a hybrid search answers the same on one thread and on two" {
             }
         }
         // A side that fails is reported, and the next search is unharmed.
-        let short = artery.core.Query { vector: .Some([1.0]), text: .Some("row"), limit: 1 }
+        let short = artery.core.Query { vector: .Some([1.0]), text: .Some(artery.core.Words.any("row")), limit: 1 }
         assert (try t.search(short)) is .Err(.Dimension { .. })
-        assert t.search(artery.core.Query { vector: .Some(circle(20.0)), text: .Some("number20"), limit: 1 })?.rows == 1
+        assert t.search(artery.core.Query { vector: .Some(circle(20.0)), text: .Some(artery.core.Words.any("number20")), limit: 1 })?.rows == 1
     }
 }
 

@@ -6,7 +6,6 @@ ARTERYDB_FUZZ_SEED to start elsewhere.
 
 import ctypes
 import datetime
-import json
 import math
 import os
 import random
@@ -17,6 +16,7 @@ import arterydb
 import pyarrow as pa
 import pytest
 from arterydb import _native
+from arterydb.query import BooleanQuery, MatchQuery, Occur, PhraseQuery
 
 SECONDS = float(os.environ.get("ARTERYDB_FUZZ_SECONDS", "1"))
 SEED = int(os.environ.get("ARTERYDB_FUZZ_SEED", "1"))
@@ -365,14 +365,22 @@ def test_random_text_queries(db):
         round += 1
         docs = [None if rng.random() < 0.1 else text(8) for _ in range(rng.choice([1, 5, 127, 129, 1100]))]
         rows = pa.table({"k": range(len(docs)), "s": pa.array(docs, pa.string())})
-        logged, stored = db.create_table(f"l{round}", rows), db.create_table(f"s{round}", rows)
+        logged, stored = (db.create_table(f"{name}{round}", schema=rows.schema) for name in "ls")
+        for table in (logged, stored):
+            table.create_fts_index("s", with_position=True)
+            table.add(rows)
         stored.optimize()
         assert logged.to_arrow()["s"].to_pylist() == stored.to_arrow()["s"].to_pylist() == docs
         for _ in range(20):
             query = text(rng.choice([1, 4, 100]))
+            query = rng.choice([
+                query, f'"{query}"', PhraseQuery(query, slop=rng.choice([0, 1, 9, 2**32 - 1])),
+                MatchQuery(query, operator=rng.choice(["AND", "OR"]), fuzziness=rng.choice([0, 1, 2, 300]), prefix_length=rng.choice([0, 1, 999])),
+                BooleanQuery([(rng.choice(list(Occur)), MatchQuery(text(2))), (Occur.SHOULD, MatchQuery(text(1)))]),
+            ])
             answers = []
             for table in (logged, stored):
                 found = table.search(query, query_type="fts").limit(len(docs)).to_arrow()
                 assert trapped() == 0
                 answers.append(dict(zip(found["k"].to_pylist(), found["_score"].to_pylist())))
-            assert answers[0] == pytest.approx(answers[1], rel=1e-3), (SEED, json.dumps(query))
+            assert answers[0] == pytest.approx(answers[1], rel=1e-3), (SEED, repr(query))

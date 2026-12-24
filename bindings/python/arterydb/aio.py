@@ -12,6 +12,7 @@ from typing import Any
 import pyarrow as pa
 
 from .db import DBConnection, connect
+from .fulltext import FullTextQuery
 from .index import IndexConfig
 from .merge import MergeInsertBuilder, MergeResult
 from .query import QueryBuilder
@@ -173,16 +174,18 @@ class AsyncTable:
         vector_column_name: str | None = None,
         query_type: str = "auto",
         fts_columns: str | list[str] | None = None,
+        *,
+        operator: str | None = None,
     ) -> "AsyncQuery":
         """Takes what `Table.search` takes, except that a hybrid search starts from `query()`."""
         if query_type == "hybrid":
             raise NotImplementedError("use query().nearest_to(vector).nearest_to_text(words) for a hybrid search")
-        self._table.search(query, vector_column_name, query_type, fts_columns)  # refuses bad arguments
+        self._table.search(query, vector_column_name, query_type, fts_columns, operator=operator)  # refuses bad arguments
         found = self.query()
         if query is None:
             return found
-        if isinstance(query, str):
-            return found.nearest_to_text(query, fts_columns)
+        if isinstance(query, (str, FullTextQuery)):
+            return found.nearest_to_text(query, fts_columns, operator=operator)
         found.nearest_to(query)
         return found if vector_column_name is None else found.column(vector_column_name)
 
@@ -223,7 +226,8 @@ class AsyncQuery:
     def __init__(self, table: Table):
         self._table = table
         self._vector: Any = None
-        self._text: str | None = None
+        self._text: str | FullTextQuery | None = None
+        self._operator: str | None = None
         self._vector_column: str | None = None
         self._text_column: str | list[str] | None = None
         self._steps: list[tuple[str, tuple]] = []
@@ -232,8 +236,10 @@ class AsyncQuery:
         self._vector = query_vector
         return self
 
-    def nearest_to_text(self, query: str, columns: str | list[str] | None = None) -> "AsyncQuery":
-        self._text, self._text_column = query, columns
+    def nearest_to_text(
+        self, query: str | FullTextQuery, columns: str | list[str] | None = None, *, operator: str | None = None
+    ) -> "AsyncQuery":
+        self._text, self._text_column, self._operator = query, columns, operator
         return self
 
     def column(self, column: str) -> "AsyncQuery":
@@ -283,10 +289,12 @@ class AsyncQuery:
         if self._vector is not None and self._text is not None:
             query = self._table.search(None, self._vector_column, "hybrid", self._text_column)
             query.vector(self._vector).text(self._text)
+            if self._operator is not None:
+                query.operator(self._operator)
         elif self._vector is not None:
             query = self._table.search(self._vector, self._vector_column, "vector")
         elif self._text is not None:
-            query = self._table.search(self._text, None, "fts", self._text_column)
+            query = self._table.search(self._text, None, "fts", self._text_column, operator=self._operator)
         else:
             query = self._table.search()
         for method, arguments in self._steps:

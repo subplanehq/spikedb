@@ -18,11 +18,13 @@ to its own. A higher one fails `Version` (status 7) before anything else in the 
 | | 3 | PR 78: text rules | the third number of a `Str` field, 0 before, says how its text is split; still 1 or 2 when that is 0 in all |
 | | 4 | PR 85: languages, runs of characters, code, icu | more bits of that number, and the fourth one; still 3 or less for a table without these |
 | | 5 | changed columns | after each segment, further files and where each column is; still 4 or less when every segment holds its columns itself |
+| | 6 | phrases, own stop words, "won" no longer an English stop word | bits 13 and 15 of that number, and the fifth one of a `Str` field; the lists of version 5 are always there; still 5 or less for a table without these |
 | | 7 | versions | the history after the segments; every manifest is written as this version from now on |
 | Log | 2 | `update` and `merge_insert` | operation 3, and a time in every operation |
 | Segment file | 1 | the start | see below |
 | | 2 | PR 56 | none in the layout: it marks files free of what version 1 may hold |
 | Column value index | 1, 2 | the start, PR 23 | cuts in place of a bitmap for every 64 bins |
+| List index | 1 | the start | sections of kind 12, which older builds skip: they read the lists |
 | Graph | 0, 1 | the start, PR 55 | room for links within groups; 0 also stands for the unpacked layout below |
 | Text postings | 0, 1 | the start, PR 39 | four bits for every document for common words |
 
@@ -54,10 +56,10 @@ change to the bytes of a file or to what they mean, including how words are spli
    `ARTERY_SAMPLE=$PWD/pkg/engine/samples/<name> blood test pkg/engine/ -k "a new table passes"`.
    Name it by the segment version, and by the commit if that has several. If the change is to
    something the sample table lacks, add that to a new table of its own in `sample_tests.blood`, as
-   those with links by tag (`samples/links-*`), of every type (`samples/types-*`), with text rules
+   those with links by tag (`samples/links-*`), of every type (`samples/types-*`, of which `types-2-lists` has a list index), with text rules
    (`samples/texts-*`), with vectors of bytes (`samples/bytes-*`), with changed rows
    (`samples/changes-*`), with other languages and tokenizers (`samples/words-*`), with changed
-   columns (`samples/columns-*`) and with old versions (`samples/versions-*`) are.
+   columns (`samples/columns-*`), with phrases (`samples/phrases-*`) and with old versions (`samples/versions-*`) are.
 6. Add a line to the table above.
 
 `blood test pkg/engine/` opens every saved table, compares every row and every kind of query with what
@@ -162,12 +164,15 @@ value: `pkg/core/cells.blood` has its bytes.
 
 For a `Str` field that is not in a list the dimension's place holds its text rules (`artery.core.TextRules`): bit 0 the column
 is picked for text search, 1 case is kept, 2 stems, 3 stop words are left out, 4 accents are folded, bits
-5 and 6 and then 12 to 14 what a word is (0 a run of letters and digits, 1 what is between spaces, 2 the
+5, 6, 12 and 14 what a word is (0 a run of letters and digits, 1 what is between spaces, 2 the
 whole text, 3 every few characters, 4 a name in code), 7 to 11 the language (`artery.core.Language`), and 16 to
-31 the length from which words are left out, 0 for none. Bit 15 is zero. The encoding's place has more: for 3,
+31 the length from which words are left out, 0 for none. Bit 15 says that the text index has positions, and
+bit 13 that English stop words are LanceDB's: without it, "won" is one too. The encoding's place has more: for 3,
 the fewest characters in bits 0 to 7, the most in 8 to 15, and in 16 whether only the start of the text counts; for 4,
 in bits 0 to 3 whether names are split, digits split from letters, split names kept whole, and operators
-words. Whatever else is set, the manifest is refused.
+words. Whatever else is set, the manifest is refused. The metric's place is 0, or one more than the
+number of stop words the column has in place of its language's. Those come right after the field's name, ascending,
+each a length and its bytes.
 Every text index in the segments was built by its column's rules, so changing them rewrites those indexes
 and the manifest in one step. Tables from before have 0 there, which is how they split text.
 
@@ -199,6 +204,7 @@ header and table. Section checksums are checked on request, so readers bounds-ch
 | 9 | Column validity | storage |
 | 10 | Column value index | filter |
 | 11 | Vector codes, optional | vector |
+| 12 | List index, optional | filter |
 
 `field` is the column's position in the file's own schema, 0 for the schema itself. Which column of the
 table that is, the manifest says.
@@ -295,7 +301,7 @@ format, and needs a new rule beside the old one.
   documents or more has four bits for every document instead, with the count, and the same bounds for
   every 4,096 documents. Layout in `pkg/text/build.blood`.
 - **Norms** (7): the exact number of tokens in the segment as a `u64`, the layout of the postings as a
-  `u32` (1), a zero `u32`, then a byte for each document that gives its length to within about 3%.
+  `u32` (1, or 2 with positions), a zero `u32`, then a byte for each document that gives its length to within about 3%.
   Mapping in `pkg/text/norms.blood`. Postings of layout 0, which had blocks for every term, are still
   read.
 
@@ -334,6 +340,18 @@ Bitmaps are in the portable [Roaring format](https://github.com/RoaringBitmap/Ro
 `Str` value is the offset of its text in the section. A number is an `i64` key that sorts as the value
 does: `Bool` is 0 or 1; `F64` is 0 for either zero, the largest `i64` for NaN, and otherwise the bits
 without the sign, negated if the value is negative.
+
+## List index (*built*)
+
+Which rows have an item in their list, for `array_has`, `array_has_any` and `array_has_all`. Lists of `Bool`, whole
+numbers, dates, times and texts have one when the segment has at most 134 million items, counting a repeated item
+once a row. Without it the lists are read.
+
+The layout is that of a column value index, with version 1, key type 4, and the bytes of an item as its value, as
+`pkg/core/cells.blood` has them, without the length of a text. Their order is that of the bytes. The entries are the null rows, the bins,
+and the rows with a null in their list; there are no cuts. A row is in the bin of each of its items, once. A
+bin whose lowest and highest value are the same has only that. Past 1,024 distinct items, neighboring ones share
+a bin until it has 128 rows, and a filter reads the lists of those rows.
 
 ## Log frame (*built*)
 

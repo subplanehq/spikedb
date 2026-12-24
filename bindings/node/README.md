@@ -37,15 +37,20 @@ Change the import. What is here behaves as in `@lancedb/lancedb`, except:
   `hamming` distance. In any other column it is bytes.
 - A vector in a result is a `Float32Array` that also has an Arrow vector's `get` and `toArray`.
 - A vector of the wrong length is an error, not a null.
-- `add`, `update`, `delete` and `mergeInsert` do not return a version, because tables have no versions.
+- Old versions stay for 7 days, as in LanceDB, and take space until `optimize()` finds them older than that. To
+  free the space of deleted rows now, call `optimize({ cleanupOlderThan: new Date() })`. Tagged versions stay. In a
+  browser only the newest version is kept, so `checkout`, `restore`, `listVersions` and `tags` fail there.
+- `restore` also takes a version or a tag, and `optimize` returns nothing.
 - Text search works without an index. `Index.fts` has LanceDB's 18 languages (in a browser only
   English) and its tokenizers `simple`, `whitespace`, `raw`, `ngram`, `code`, and outside browsers `icu` and
   `icu/split`, and refuses others. For `code` it also
-  takes `splitIdentifiers`, `splitOnNumerics`, `preserveOriginal` and `indexOperators`. In English accents go
+  takes `splitIdentifiers`, `splitOnNumerics`, `preserveOriginal` and `indexOperators`. `withPosition` lets you
+  search for phrases, in double quotes or with `PhraseQuery`. `MatchQuery` with `fuzziness`, `BoostQuery`,
+  `MultiMatchQuery` and `BooleanQuery` give LanceDB's results. In English accents go
   before stems, so "resume" also finds "résumé".
 - `apache-arrow` is needed only for `toArrow`, `schema` and `for await`.
 
-Not here: versions and tags, embedding functions, reranking
+Not here: branches, embedding functions, reranking
 with your own code, `distanceRange`, `orderBy`, remote databases, and columns of unsigned 64-bit
 integers, maps and unions. Filters can only ask `IS NULL` of bytes, decimals and vectors. `nprobes` and `refineFactor` are accepted
 and do nothing; use `ef` to trade speed for recall.
