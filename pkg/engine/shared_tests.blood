@@ -211,3 +211,38 @@ test "deletes do not publish while a segment is built, and tidy up afterwards" {
         assert all_ids(mut a)? == [i for i in span(30, 100) if i < 40 || i >= 80]
     }
 }
+
+test "naming a version and removing old ones cost neither a build nor a reload" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("artery")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let db = connect(dir.join("db"))?
+        let a = db.create_table("docs", sample(0, 40))?
+        defer a.close()?
+        a.optimize()?
+        a.add(sample(40, 60))?
+        let b = db.open_table("docs")?
+        defer b.close()?
+        let schema = a.schema.clone()
+        let plan = plan_rewrite(a, [[0]], schema, a.filter_fields, .None)?
+        b.set_tag("first", .Some(b.version()), false)?
+        b.add(sample(60, 80))?
+        assert b.delete("id = 3 OR id = 45 OR id = 70")? == 3
+        b.set_tag("second", .Some(b.version()), false)?
+        assert b.clean(std.u64.MAX)?.0 > 0
+        assert b.delete("id = 4")? == 1
+        let published = try { publish_rewrite(mut a, move plan, schema)? }
+        a.store.end()
+        assert published?
+        let want = [i for i in span(0, 80) if i != 3 && i != 4 && i != 45 && i != 70]
+        assert all_ids(mut a)? == want && all_ids(mut b)? == want
+        assert a.store.tags().len() == 2
+        // Making the table what it was does move rows, so a segment built meanwhile is of no use.
+        let again = plan_rewrite(a, [[0]], schema, a.filter_fields, .None)?
+        b.restore(b.version())?
+        let too_late = try { publish_rewrite(mut a, move again, schema)? }
+        a.store.end()
+        assert !too_late?
+        assert all_ids(mut a)? == want
+    }
+}

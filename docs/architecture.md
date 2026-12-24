@@ -153,7 +153,9 @@ and starts over after a publish. A write takes the lock, refreshes, appends and 
 stay in the log, where deletes of rows that moved get their new ids (`publish_moved`). If someone else
 published first the work is thrown away and done again, the third time under the lock. So that deletes
 and updates do not cause that, `Table.tidy` waits for a later write while someone builds, which shows by
-a shared file lock on the log (`Table.begin_build`).
+a shared file lock on the log (`Table.begin_build`). Naming a version and removing old ones publish too,
+but leave log and segments as they are, which `refresh` notices (`Table.take_over`): what was built still
+fits. `restore` and changes of the columns do cost a build.
 
 An engine `Table` does one thing at a time, so behind each handle `artery.capi` keeps a few
 (`pool.blood`): one a core for searches, one for writes and one for builds. Each holds its own copy of
