@@ -2,7 +2,25 @@ namespace artery.storage
 
 /// Every file call of this package, with failures as `artery.core.Error`.
 priv fn io_error(e: std.sys.IoError, path: str) -> artery.core.Error {
-    .Io { path: path.clone(), what: e.kind.message() }
+    .Io { path: path.clone(), what: reason(e.kind) }
+}
+
+/// Why a file operation failed, in words. WebAssembly has only the kinds that `artery.webfs` reports, so
+/// its module goes without the table of every system's errors.
+pub fn reason(kind: std.sys.IoKind) -> str {
+    if !(std.os.target() is .Wasm) { return kind.message() }
+    match kind {
+        .NotFound => "No such file or directory"
+        .Exists => "File exists"
+        .NotDir => "Not a directory"
+        .IsDir => "Is a directory"
+        .NotEmpty => "Directory not empty"
+        .Invalid => "Invalid argument"
+        .UnexpectedEof => "Unexpected end of file"
+        .WouldBlock => "Resource temporarily unavailable"
+        .Other { code } => if code == std.os.ENOSPC { "No space left on device" } else { "Input/output error" }
+        _ => "Input/output error"
+    }
 }
 
 priv fn open_file(path: str, how: std.sys.OpenHow) -> std.os.Fd needs { std.sys.Fs } fails { artery.core.Error } {

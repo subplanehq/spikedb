@@ -170,3 +170,13 @@ WebAssembly the engine uses the types in `pkg/engine/single.blood`, which stand 
 Blood writes out common steps, such as appending to a string, wherever they are taken, so `tools/wasm-cc`
 turns the largest of them into calls. It finds them by the text Blood 0.0.22 writes: after changing the
 compiler version, compare the size.
+
+Some code is smaller there than in the native library, and gives the same results:
+
+- `tools/wasm-small.c` replaces standard functions that are long because they are fast, such as XXH64 and
+  UTF-8 validation. `tools/wasm-small.test.mjs` tests it.
+- Text search does without rough scores: see `best_docs` in `pkg/text/search.blood`.
+- `artery.storage.reason` and `Table.plan` say less about what went wrong, with the same error kinds.
+
+`bindings/wasm/scripts/order.mjs` puts functions that look alike next to each other, which gzip then
+finds.

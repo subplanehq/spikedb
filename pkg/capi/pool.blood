@@ -36,6 +36,9 @@ priv fn Lanes.of(l: Lanes, lane: Lane) -> view std.sync.Semaphore {
 
 priv fn this_process() -> u32 { if ONE_THREAD { 0 } else { std.os.current_pid() } }
 
+/// Whether `process` is another than this one. WebAssembly has no others.
+priv fn is_other(process: u32) -> bool { !ONE_THREAD && process != this_process() }
+
 priv fn new_pool(db: artery.engine.Database, name: str, move t: artery.engine.Table) -> u64 needs { std.sys.Fs, std.tasks.Tasks } fails { artery.core.Error } {
     let idle: Vec<artery.engine.Table> = Vec.new_linear()
     // Room for all there can be: running out of memory with the handle claimed would lose it.
@@ -66,7 +69,7 @@ priv fn end_pool(move p: Pool) needs { std.sys.Fs } fails { artery.core.Error } 
     std.sync.Shared.release(move shared)
     let failed: Option<artery.core.Error> = .None
     idle.drain_with { move t =>
-        if process != this_process() { t.abandon() } else if (try t.close()) is .Err(e) { failed = .Some(e.clone()) }
+        if is_other(process) { t.abandon() } else if (try t.close()) is .Err(e) { failed = .Some(e.clone()) }
     }
     if failed is .Some(e) { fail e.clone() }
 }
@@ -101,7 +104,7 @@ priv const ONE_THREAD: bool = std.os.target() is .Wasm
 /// Runs `call` on a table of handle `h`.
 priv fn with_table(h: u64, lane: Lane, move call: TableCall) -> u64 needs { std.sys.Fs, std.tasks.Tasks, Shim } fails { artery.core.Error, BadHandle } {
     let (lease, p) = claim(h, TABLE)?
-    if p.process != this_process() {
+    if is_other(p.process) {
         std.hot.box_restore(move lease, move p)
         fail .Invalid { what: "the table was opened before this process was forked: open it again here" }
     }
