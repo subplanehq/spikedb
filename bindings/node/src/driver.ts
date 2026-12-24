@@ -1,15 +1,18 @@
 import { existsSync } from "node:fs";
 import { createRequire } from "node:module";
+import { availableParallelism } from "node:os";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { Changes, Driver } from "./api/driver.js";
 import { ArteryError, errorOf } from "./api/errors.js";
 
 const ABI_VERSION = 1;
+/** So that a few slow calls, such as `optimize`, leave room for searches on a small machine. */
+const LEAST_THREADS = 4;
 
 /** `native/addon.c`. A failed `run` rejects with `[status, message]`. */
 interface Addon {
-  load(path: string): number;
+  load(path: string, threads: number): number;
   run(op: number, handle: bigint, a: Uint8Array | null, b: Uint8Array | null): Promise<bigint | Uint8Array>;
 }
 
@@ -32,7 +35,8 @@ function findLibrary(): string {
   return found;
 }
 
-const utf8 = (text: string): Uint8Array => new TextEncoder().encode(text);
+const encoder = new TextEncoder();
+const utf8 = (text: string): Uint8Array => encoder.encode(text);
 
 /** What waits for the calls made before it on the same handle, and what later calls wait for. */
 interface Queue {
@@ -46,7 +50,7 @@ interface Queue {
 const FREE: ReadonlySet<number> = new Set([Op.schema, Op.count, Op.search, Op.searchVector, Op.optimize, Op.verify]);
 
 /**
- * Calls the engine on Node's worker threads. A call sees every change made before it, awaited or not,
+ * Calls the engine on the threads of `native/addon.c`. A call sees every change made before it, awaited or not,
  * and closing waits for everything. Otherwise calls run side by side, also with `optimize`.
  */
 export class NativeDriver implements Driver {
@@ -57,7 +61,7 @@ export class NativeDriver implements Driver {
   constructor() {
     this.addon = createRequire(import.meta.url)(here("../lib/arterydb.node")) as Addon;
     const path = findLibrary();
-    const version = this.addon.load(path);
+    const version = this.addon.load(path, Math.max(availableParallelism(), LEAST_THREADS));
     if (version !== ABI_VERSION) throw new Error(`${path} has ABI version ${version}, expected ${ABI_VERSION}`);
   }
 

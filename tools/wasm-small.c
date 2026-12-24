@@ -65,6 +65,13 @@ SHARED void wasm_push_number(Text *text, uint64_t n, uint32_t minus) {
     wasm_push(text, at, end - at);
 }
 
+/* Where the first byte from `i` on that is not ASCII is, or `n`. */
+SHARED uint32_t wasm_past_ascii(const uint8_t *s, uint32_t i, uint32_t n) {
+    while (n - i >= 16 && !wasm_i8x16_bitmask(wasm_v128_load(s + i))) i += 16;
+    while (i < n && s[i] < 0x80) i++;
+    return i;
+}
+
 /* Where the first character that is not valid UTF-8 starts, or `n`. */
 SHARED uint32_t wasm_malformed(const uint8_t *s, uint32_t n) {
     uint32_t i = 0;
