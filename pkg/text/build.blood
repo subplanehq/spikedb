@@ -1,12 +1,11 @@
 /// Builds the three sections. A term's postings are its documents, ascending, each with the number
-/// of times it occurs there, in blocks of 128.
+/// of times it occurs there. There are three layouts, told apart by the number of documents.
 ///
-/// Every number is bit-packed at the width its block needs: a document as its distance from the one
-/// before, less one (the first as if after document -1), and a count less one. A list of fewer than
-/// 128 documents is the two widths, a byte each, then the documents and the counts as two bit
-/// streams. A longer list starts with an 8-byte `Bounds` for the whole list, two bytes of it zero.
-/// Then comes an entry for each block, then the blocks. The last block may be short, and is then
-/// two bit streams as well.
+/// Fewer than 128 documents, and more, in blocks of 128: every number is bit-packed at the width its
+/// block needs, a document as its distance from the one before, less one (the first as if after
+/// document -1), and a count less one. The short list is the two widths, a byte each, then the
+/// documents and the counts as two bit streams. The longer list starts with an entry for each block,
+/// then has the blocks. The last block may be short, and is then two bit streams as well.
 ///
 /// | Entry bytes | Field |
 /// |---|---|
@@ -15,12 +14,39 @@
 /// | 8..14 | `Bounds` |
 /// | 14, 15 | widths of documents and counts |
 ///
+/// A term in a sixth of the index or more is dense, unless it has under 128 documents: it has four
+/// bits for every document, 0 to 14 for that count and 15 for any higher. That finds a document
+/// without unpacking anything, and lets 32 be scored at once. In order:
+///
+/// - for every 4096 documents, `Bounds` and two zero bytes;
+/// - for every 256 documents, a `u64`: the width of their higher counts in the low byte, and where
+///   those start after the codes, in bytes, in the rest;
+/// - for every 256 documents, 128 bytes of codes, where document `d` is at `code_place(d)`;
+/// - the counts of 15 and more, less 15, in the order of their codes: a bit stream for each 256.
+///
 /// The section ends with 8 zero bytes, so a bit stream can be read a word at a time.
 namespace artery.text
 
-priv const LIST_HEADER: u64 = 8
 priv const BLOCK_ENTRY: u64 = 16
 priv const POSTINGS_PAD: u64 = 8
+/// Documents that searching takes at a time.
+priv const WINDOW: u64 = 4096
+/// Documents that share an entry in a dense list, and the bytes of their codes.
+priv const CODED: u64 = 256
+priv const CODES: u64 = 128
+/// The code for any count from here up.
+priv const MANY: u32 = 15
+
+/// Whether a term in `df` of `docs` documents has a dense list.
+priv fn is_dense(df: u64, docs: u64) -> bool { df >= BLOCK && df * 6 >= docs }
+
+/// Bytes of `Bounds` at the start of a dense list.
+priv fn bounds_bytes(docs: u64) -> u64 { (docs + WINDOW - 1) / WINDOW * 8 }
+
+/// The byte and bit of document `d % 256`'s code. A 32-byte vector holds 64 documents: 32 neighbors in
+/// the low halves of its bytes, and the next 32 in the high.
+@inline
+priv fn code_place(d: u64) -> (u64, u32) { (d % 256 / 64 * 32 + d % 32, (d % 64 / 32 * 4).to_u32()) }
 
 /// Pairs of count and length norm that no document in a block beats: each has at most the count and
 /// at least the length of some pair. BM25 rises with the count and falls with the length, so the
@@ -44,6 +70,7 @@ priv fn Bounds.of(best: [u32; 256]) -> Bounds {
             n += 1
         }
     }
+    if n == 0 { return Bounds { tf: [0; 3], norm: [0; 3] } }
     // Merge neighbors until three are left, each time the two whose join loosens the bound least.
     while n > 3 {
         let pick: u64 = 0
@@ -173,11 +200,61 @@ pub fn build<C: artery.core.Columns>(text: C, field: u32) -> Encoded fails { art
     Encoded { terms: terms.finish()?, postings, norms }
 }
 
+/// Appends the postings of a dense term.
+priv fn push_dense(docs: [u32], tfs: [u32], norms: [u8], mut out: std.bytes.Bytes) {
+    let total = norms.len() - NORMS_HEADER
+    let blocks = (total + CODED - 1) / CODED
+    let entries = out.len() + bounds_bytes(total)
+    let codes = entries + blocks * 8
+    let i: u64 = 0
+    for w in 0..bounds_bytes(total) / 8 {
+        let best: [u32; 256] = [0; 256]
+        while i < docs.len() && docs[i].to_u64() / WINDOW == w {
+            let norm = norms[NORMS_HEADER + docs[i].to_u64()].to_u64()
+            best[norm] = std.num.max(best[norm], tfs[i])
+            i += 1
+        }
+        Bounds.of(best).push(mut out)
+        out.push_u16_le(0)
+    }
+    out.resize(codes + blocks * CODES, 0)
+    i = 0
+    for block in 0..blocks {
+        // The higher counts, by where their codes are.
+        let more: [u32; 256] = [0; 256]
+        let line: [u8; 128] = [0; 128]
+        let any: u32 = 0
+        while i < docs.len() && docs[i].to_u64() / CODED == block {
+            let (byte, bit) = code_place(docs[i].to_u64())
+            line[byte] |= (std.num.min(tfs[i], MANY) << bit).to_u8()
+            if tfs[i] > MANY {
+                more[byte * 2 + (bit / 4).to_u64()] = tfs[i] - MANY
+                any |= tfs[i] - MANY
+            }
+            i += 1
+        }
+        let n: u64 = 0
+        for at in 0..CODED {
+            if (line[at / 2].to_u32() >> (at % 2 * 4).to_u32()) & 15 == MANY {
+                more[n] = more[at]
+                n += 1
+            }
+        }
+        out.copy_from_slice(codes + block * CODES, line, 0, CODES)
+        out.put_u64_le(entries + block * 8, ((out.len() - codes - blocks * CODES) << 8) | bits_for(any).to_u64())
+        pack_stream(more[0..n], bits_for(any), mut out)
+    }
+}
+
 /// Appends one term's postings.
 priv fn push_list(docs: [u32], tfs: [u32], norms: [u8], mut out: std.bytes.Bytes) fails { artery.core.Error } {
     let n = docs.len()
     let gaps: [u32; 128] = [0; 128]
     let counts: [u32; 128] = [0; 128]
+    if is_dense(n, norms.len() - NORMS_HEADER) {
+        push_dense(docs, tfs, norms, mut out)
+        return
+    }
     if n < BLOCK {
         let widths = gaps_of(docs, tfs, 0, 0, mut gaps, mut counts)
         out.push_byte(widths.0.to_u8())
@@ -188,10 +265,9 @@ priv fn push_list(docs: [u32], tfs: [u32], norms: [u8], mut out: std.bytes.Bytes
     }
     let blocks = (n + BLOCK - 1) / BLOCK
     let head = out.len()
-    let data = head + LIST_HEADER + blocks * BLOCK_ENTRY
+    let data = head + blocks * BLOCK_ENTRY
     let entries = std.bytes.Bytes.with_capacity(blocks * BLOCK_ENTRY)
     out.resize(data, 0)
-    let all: [u32; 256] = [0; 256]
     let after: u32 = 0
     for block in 0..blocks {
         let from = block * BLOCK
@@ -200,7 +276,6 @@ priv fn push_list(docs: [u32], tfs: [u32], norms: [u8], mut out: std.bytes.Bytes
         for i in from..to {
             let norm = norms[NORMS_HEADER + docs[i].to_u64()].to_u64()
             best[norm] = std.num.max(best[norm], tfs[i])
-            all[norm] = std.num.max(all[norm], tfs[i])
         }
         let widths = gaps_of(docs[from..to], tfs[from..to], after, block, mut gaps, mut counts)
         after = docs[to - 1]
@@ -219,10 +294,7 @@ priv fn push_list(docs: [u32], tfs: [u32], norms: [u8], mut out: std.bytes.Bytes
             pack_stream(counts[0..to - from], widths.1, mut out)
         }
     }
-    let bounds = std.bytes.Bytes.new()
-    Bounds.of(all).push(mut bounds)
-    out.copy_from_slice(head, bounds, 0, bounds.len())
-    out.copy_from_slice(head + LIST_HEADER, entries, 0, entries.len())
+    out.copy_from_slice(head, entries, 0, entries.len())
 }
 
 /// Fills `gaps` and `counts` for one block and returns their widths. `after` is the last document
