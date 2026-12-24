@@ -1,0 +1,164 @@
+/// Tables that earlier versions wrote, kept in `samples/` and opened by this one. Each directory is one
+/// writer, and every one of them must keep passing: see "Changing the format" in `docs/format.md`.
+namespace artery.engine
+
+priv const SAMPLES: str = "pkg/engine/samples"
+/// Enough rows for a graph, and for value indexes whose bins hold several values.
+priv const SAMPLE_ROWS: u32 = 1100
+
+/// From 0 to 1, and different for every row.
+priv fn mixed(i: u32, j: u32) -> f32 { ((i * 7919 + j * j * 104_729 + i * j * 31) % 100_003).to_f32() / 100_003.0 }
+
+/// Rows `from..to`. `near` is far from the origin, where a wrong stored length shows. `wide` is long
+/// enough to have codes and mostly zeros, so that the files compress. The words are of several scripts.
+priv fn sample_rows(from: u32, to: u32) -> artery.core.Batch {
+    let words = ["Straße", "ÉCOLE", "東京", "МОСКВА", "e\u{301}te\u{301}", "plain"]
+    let (ids, ranks, weights, flags): (Vec<i64>, Vec<i64>, Vec<f64>, Vec<bool>) = ([], [], [], [])
+    let (tags, texts, near, wide): (Vec<str>, Vec<str>, Vec<f32>, Vec<f32>) = ([], [], [], [])
+    let tagged = artery.core.DocBits.all(to - from)
+    for i in from..to {
+        ids.push(i.to_i64())
+        ranks.push((i * 7919 % 100_003).to_i64())
+        weights.push((i % 97).to_f64() / 4.0 - 10.0)
+        flags.push(i % 3 == 0)
+        tags.push("t${i % 80}")
+        if i % 13 == 0 { tagged.remove(i - from) }
+        texts.push("row$i common ${words[(i % 6).to_u64()]}")
+        for j in 0..8u32 { near.push(8.0 + mixed(i, j)) }
+        for j in 0..192u32 { wide.push(if j % 64 == i % 64 { 1.0 + mixed(i, j) } else { 0.0 }) }
+    }
+    artery.core.Batch {
+        schema: artery.core.Schema {
+            fields: [
+                artery.core.Field { name: "id", kind: .I64 }
+                artery.core.Field { name: "rank", kind: .I64 }
+                artery.core.Field { name: "weight", kind: .F64 }
+                artery.core.Field { name: "flag", kind: .Bool }
+                artery.core.Field { name: "tag", kind: .Str, nullable: true }
+                artery.core.Field { name: "text", kind: .Str }
+                artery.core.Field { name: "near", kind: .Vector { dim: 8, encoding: .I8, metric: .L2 } }
+                artery.core.Field { name: "wide", kind: .Vector { dim: 192, encoding: .F32, metric: .Cosine } }
+            ]
+        }
+        rows: to - from
+        columns: [
+            artery.core.Column { data: .I64(ids) }
+            artery.core.Column { data: .I64(ranks) }
+            artery.core.Column { data: .F64(weights) }
+            artery.core.Column { data: .Bool(flags) }
+            artery.core.Column { data: sample_strings(tags), valid: .Some(move tagged) }
+            artery.core.Column { data: sample_strings(texts) }
+            artery.core.Column { data: .Vector { dim: 8, values: near } }
+            artery.core.Column { data: .Vector { dim: 192, values: wide } }
+        ]
+    }
+}
+
+priv fn sample_strings(words: [str]) -> artery.core.ColumnData {
+    let (ends, bytes): (Vec<u32>, Vec<u8>) = ([], [])
+    for w in words {
+        bytes.push_bytes(std.bytes.of_str(w))
+        ends.push(bytes.len().to_u32())
+    }
+    .Str { ends, bytes }
+}
+
+/// A table with something in every place the format has: two segments, one with deleted rows, and a log
+/// that adds rows and deletes some from a segment and from the log itself.
+priv fn write_sample(db: Database) needs { std.sys.Fs, std.tasks.Tasks } fails { artery.core.Error } {
+    let t = db.create_table("sample", sample_rows(0, SAMPLE_ROWS))?
+    defer t.close()?
+    t.optimize()?
+    let _ = t.delete("id >= 100 AND id < 110")?
+    t.add(sample_rows(SAMPLE_ROWS, SAMPLE_ROWS + 20))?
+    t.optimize()?
+    t.add(sample_rows(SAMPLE_ROWS + 20, SAMPLE_ROWS + 40))?
+    let _ = t.delete("id = 5 OR id = ${SAMPLE_ROWS + 1} OR id = ${SAMPLE_ROWS + 21}")?
+}
+
+/// The ids [[write_sample]] leaves in the table.
+priv fn sample_ids() -> Vec<u32> {
+    [i for i in 0..SAMPLE_ROWS + 40 if i != 5 && (i < 100 || i >= 110) && i != SAMPLE_ROWS + 1 && i != SAMPLE_ROWS + 21]
+}
+
+/// The ids of `b`'s rows, in order.
+priv fn sample_found(b: artery.core.Batch) -> Vec<u32> {
+    let seen = artery.core.DocBits.none(SAMPLE_ROWS + 40)
+    for row in 0..b.rows { seen.insert(artery.core.Columns.int_at(b, 0, row).to_u32()) }
+    docs_of(seen)
+}
+
+/// Every row, every kind of index and every kind of query, against what [[sample_rows]] says.
+priv fn check_sample(mut t: Table) needs { std.sys.Fs, std.tasks.Tasks } fails { artery.core.Error } {
+    let kept = sample_ids()
+    let all = t.search(artery.core.Query { limit: 10_000 })?
+    assert sample_found(all) == kept
+    for row in 0..all.rows {
+        let id = artery.core.Columns.int_at(all, 0, row).to_u32()
+        let want = sample_rows(id, id + 1)
+        assert artery.core.Columns.int_at(all, 1, row) == artery.core.Columns.int_at(want, 1, 0)
+        assert artery.core.Columns.float_at(all, 2, row) == artery.core.Columns.float_at(want, 2, 0)
+        assert artery.core.Columns.bool_at(all, 3, row) == artery.core.Columns.bool_at(want, 3, 0)
+        assert artery.core.Columns.is_null(all, 4, row) == (id % 13 == 0)
+        if id % 13 != 0 { assert artery.core.Columns.bytes_at(all, 4, row) == artery.core.Columns.bytes_at(want, 4, 0) }
+        assert artery.core.Columns.bytes_at(all, 5, row) == artery.core.Columns.bytes_at(want, 5, 0)
+        assert sample_vector(all, 7, row) == sample_vector(want, 7, 0)
+        let (got, near) = (sample_vector(all, 6, row), sample_vector(want, 6, 0))
+        for j in 0..8u64 { assert (got[j] - near[j]).abs() < 0.04 }
+    }
+
+    assert t.count_rows(.Some("rank >= 20000 AND rank < 70000"))? == [i for i in kept if i * 7919 % 100_003 >= 20_000 && i * 7919 % 100_003 < 70_000].len()
+    assert t.count_rows(.Some("weight < 0"))? == [i for i in kept if i % 97 < 40].len()
+    assert t.count_rows(.Some("flag = true"))? == [i for i in kept if i % 3 == 0].len()
+    assert t.count_rows(.Some("tag = 't7'"))? == [i for i in kept if i % 80 == 7 && i % 13 != 0].len()
+    assert t.count_rows(.Some("tag IS NULL"))? == [i for i in kept if i % 13 == 0].len()
+
+    let words = ["straße", "école", "京", "москва", "e\u{301}te\u{301}", "plain"]
+    for w in 0..6u32 {
+        let found = t.search(artery.core.Query { text: .Some(words[w.to_u64()].clone()), limit: 10_000 })?
+        assert sample_found(found) == [i for i in kept if i % 6 == w]
+    }
+    assert sample_found(t.search(artery.core.Query { text: .Some("common"), limit: 10_000 })?) == kept
+
+    for at in [0u32, 77, 333, 640, 1050, SAMPLE_ROWS + 5, SAMPLE_ROWS + 30] {
+        let query = sample_vector(sample_rows(at, at + 1), 6, 0)
+        // The query as `I8` holds it, which is what distances are measured from.
+        let top: f32 = 0.0
+        for x in query { top = std.num.max(top, x) }
+        let scale = top / 127.0
+        let held = [(x / scale).round() * scale for x in query]
+        let filters: [Option<str>; 2] = [.None, .Some("flag = true")]
+        for by in filters {
+            let near = t.search(artery.core.Query { vector: .Some(query.clone()), vector_column: .Some("near"), limit: 5, filter: by.clone() })?
+            assert near.rows == 5 && (by is .Some(_) || artery.core.Columns.int_at(near, 0, 0) == at.to_i64())
+            for row in 0..5u32 {
+                // Logged rows are not encoded yet.
+                if artery.core.Columns.int_at(near, 0, row) >= (SAMPLE_ROWS + 20).to_i64() { continue }
+                let (exact, stored): (f32, Vec<f32>) = (0.0, sample_vector(near, 6, row))
+                for j in 0..8u64 { exact += (stored[j] - held[j]) * (stored[j] - held[j]) }
+                assert (artery.core.Columns.float_at(near, 9, row) - exact.to_f64()).abs() < 0.001
+            }
+        }
+        let wide = t.search(artery.core.Query { vector: .Some(sample_vector(sample_rows(at, at + 1), 7, 0)), vector_column: .Some("wide"), text: .Some("row$at"), limit: 1 })?
+        assert artery.core.Columns.int_at(wide, 0, 0) == at.to_i64()
+    }
+}
+
+priv fn sample_vector(b: artery.core.Batch, column: u64, row: u32) -> Vec<f32> {
+    let .Vector { dim, values } = b.columns[column].data else { return [] }
+    let at = row.to_u64() * dim.to_u64()
+    values[at..at + dim.to_u64()].to_vec()
+}
+
+/// Set `ARTERY_SAMPLE` to a new directory to have this leave a sample there.
+test "a new table passes the checks that saved ones have to" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("artery")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let db = connect(std.sys.Env.var_non_empty("ARTERY_SAMPLE") ?? dir.join("db")?)?
+        write_sample(db)?
+        let t = db.open_table("sample")?
+        defer t.close()?
+        check_sample(mut t)?
+    }
+}
