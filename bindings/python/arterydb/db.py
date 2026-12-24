@@ -9,7 +9,7 @@ from typing import Any
 import pyarrow as pa
 
 from . import _arrow, _handles, _native
-from .exceptions import AlreadyExistsError, NotFoundError
+from .exceptions import NotFoundError
 from .table import Table
 
 
@@ -29,7 +29,7 @@ class DBConnection:
     def table_names(self) -> list[str]:
         """All table names, sorted."""
         with self._db.lock:
-            result = _native.call_handle("artery_table_names", self._db.raw)
+            result = _native.call_out("artery_table_names", self._db.raw)
         return json.loads(_native.take_result(result))
 
     def list_tables(self) -> list[str]:
@@ -59,13 +59,7 @@ class DBConnection:
             return self.open_table(name)
         rows = _arrow.stored_schema(schema).empty_table() if data is None else _arrow.to_table(data, schema)
         buffer, arguments = _native.rows(rows)
-        try:
-            handle = _handles.create(self._db, name, arguments)
-        except AlreadyExistsError:
-            if mode != "overwrite":
-                raise
-            _handles.drop(self._db, name)
-            handle = _handles.create(self._db, name, arguments)
+        handle = _handles.create(self._db, name, arguments, mode == "overwrite")
         del buffer
         return Table(self, _handles.SharedTable(self._db, name, handle))
 
