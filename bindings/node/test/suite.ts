@@ -177,6 +177,28 @@ export function suite({ Index, rerankers, Vector }: Package, connect: (name: str
     assert.equal((await table.search("word7", "fts").limit(100).toArray()).length, 40);
   });
 
+  test("matches other forms of a word, and searches the column that was indexed", async () => {
+    const table = await (await fresh()).createTable("t", [
+      { id: 1, file: "hr.txt", text: "Refunds at the café" },
+      { id: 2, file: "b.txt", text: "HR hires" },
+    ]);
+    const find = async (words: string) => (await table.search(words, "fts").toArray()).map((row) => row.id).sort();
+    assert.deepEqual(await find("refund"), [1]);
+    assert.deepEqual(await find("cafe"), [1]);
+    assert.deepEqual(await find("the"), []);
+    assert.deepEqual(await find("hr"), [1, 2]);
+    await table.createIndex("text", { config: Index.fts() });
+    assert.deepEqual(await find("hr"), [2]);
+    await table.createIndex("text", { config: Index.fts({ stem: false, removeStopWords: false, asciiFolding: false }) });
+    assert.deepEqual(await find("refund"), []);
+    assert.deepEqual(await find("cafe"), []);
+    assert.deepEqual(await find("the"), [1]);
+    await table.createIndex("text", { config: Index.fts({ baseTokenizer: "raw", lowercase: false }) });
+    assert.deepEqual(await find("HR hires"), [2]);
+    assert.throws(() => Index.fts({ language: "French" }), /French/);
+    assert.throws(() => Index.fts({ baseTokenizer: "icu" as "raw" }), /icu/);
+  });
+
   test("infers types as LanceDB does, and says why it cannot", async () => {
     const db = await fresh();
     const table = await db.createTable("t", [{ a: 1 }, { a: 2, b: "x", embedding: [1, 2], f: Float32Array.of(1) }]);

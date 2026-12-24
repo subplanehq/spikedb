@@ -109,6 +109,51 @@ def test_full_text_search(table):
     assert ids(table.search("cat").limit(3)) == [3]
 
 
+FORMS = ["Refunds for the running customers", "a refund because others paid", "Le Café est fermé", "x" * 39 + " " + "y" * 40]
+
+
+@pytest.mark.parametrize("options, found", [
+    ({}, {"refund": [0, 1], "run": [0], "customer": [0], "cafe": [2], "the": [], "x" * 39: [3], "y" * 40: []}),
+    ({"stem": False}, {"refund": [1], "refunds": [0], "CAFE": [2], "the": []}),
+    ({"remove_stop_words": False}, {"the": [0], "refund": [0, 1]}),
+    ({"ascii_folding": False}, {"cafe": [], "café": [2]}),
+    ({"lower_case": False, "stem": False}, {"refunds": [], "Refunds": [0]}),
+    ({"max_token_length": None}, {"y" * 40: [3]}),
+    ({"max_token_length": 7}, {"refund": [1], "running": []}),
+    ({"base_tokenizer": "whitespace"}, {"refund": [0, 1]}),
+    ({"base_tokenizer": "raw", "stem": False}, {"le cafe est ferme": [2], "cafe": []}),
+])
+def test_text_index_settings(db, options, found):
+    table = db.create_table("t", data=[{"id": i, "text": t} for i, t in enumerate(FORMS)])
+    table.create_fts_index("text", **options)
+    assert {q: sorted(ids(table.search(q, query_type="fts"))) for q in found} == found
+
+
+def test_text_search_looks_in_the_indexed_columns(db):
+    rows = [{"id": 0, "file": "hr.pdf", "text": "parking"}, {"id": 1, "file": "a.pdf", "text": "the hr team"}]
+    table = db.create_table("t", data=rows)
+    table.create_fts_index("text")
+    assert ids(table.search("hr", query_type="fts")) == [1]
+    table.create_fts_index("file")
+    assert sorted(ids(table.search("hr", query_type="fts"))) == [0, 1]
+    assert ids(table.search("hr", query_type="fts", fts_columns="file")) == [0]
+
+
+def test_an_index_made_on_an_empty_table_applies_to_later_rows(db):
+    table = db.create_table("t", schema=pa.schema([("id", pa.int64()), ("text", pa.string())]))
+    table.create_fts_index("text", stem=False)
+    table.add([{"id": 0, "text": "refunds"}])
+    table.optimize()
+    assert ids(table.search("refund", query_type="fts")) == []
+    assert ids(table.search("refunds", query_type="fts")) == [0]
+
+
+def test_a_repeated_query_word_counts_twice(table):
+    table.create_fts_index("text")
+    once, twice = (table.search(q, query_type="fts").to_list()[0]["_score"] for q in ("cat", "cat cat"))
+    assert twice == pytest.approx(2 * once, rel=1e-3)
+
+
 def test_hybrid_search(table):
     table.create_fts_index("text")
     query = table.search(query_type="hybrid").vector([1.0, 1.0]).text("red").limit(3)

@@ -31,8 +31,8 @@ fn run_of(c: u32) -> Run {
     let start = STARTS[slot]
     let at = OFFSETS[slot].to_u64()
     while at < LETTERS.len() {
-        let head = take(mut at)
-        let run = Run { start, len: head / 5, kind: head % 5, shift: if head % 5 == SHIFTED { take(mut at) } else { 0 } }
+        let head = take(LETTERS, mut at)
+        let run = Run { start, len: head / 5, kind: head % 5, shift: if head % 5 == SHIFTED { take(LETTERS, mut at) } else { 0 } }
         if c - start < run.len { return run }
         start += run.len
     }
@@ -52,13 +52,13 @@ fn Run.letter(run: Run, c: u32) -> Letter {
     .Letter { folded: c + ((run.shift >> 1) ^ (0 - (run.shift & 1))) }
 }
 
-/// The number at `at` in the table: seven bits a byte, the low ones first.
+/// The number at `at` in `table`: seven bits a byte, the low ones first.
 @inline @overflow(wrap)
-priv fn take(mut at: u64) -> u32 {
+priv fn take(table: [u8], mut at: u64) -> u32 {
     let out: u32 = 0
     let shift: u32 = 0
-    while at < LETTERS.len() && shift < 32 {
-        let b = LETTERS[at].to_u32()
+    while at < table.len() && shift < 32 {
+        let b = table[at].to_u32()
         at += 1
         out |= (b & 127) << shift
         if b < 128 { break }
@@ -89,7 +89,7 @@ const OFFSETS: [u16; 20] = [
 
 /// `c` without its case. For [[artery.filter]] in the browser, so that a second table need not be downloaded, as
 /// are those below.
-pub fn fold(c: u32) -> u32 { match run_of(c).letter(c) { .Letter { folded } => folded, _ => c } }
+pub fn without_case(c: u32) -> u32 { match run_of(c).letter(c) { .Letter { folded } => folded, _ => c } }
 
 pub fn is_letter(c: u32) -> bool { run_of(c).letter(c) is .Letter { .. } }
 
@@ -97,11 +97,11 @@ pub fn is_letter(c: u32) -> bool { run_of(c).letter(c) is .Letter { .. } }
 @overflow(wrap)
 pub fn upper(c: u32) -> u32 {
     if c == 0x131 { return 'I' }
-    let small = fold(c)
+    let small = without_case(c)
     let (start, at) = (0u32, 0u64)
     while at < LETTERS.len() {
-        let head = take(mut at)
-        let run = Run { start, len: head / 5, kind: head % 5, shift: if head % 5 == SHIFTED { take(mut at) } else { 0 } }
+        let head = take(LETTERS, mut at)
+        let run = Run { start, len: head / 5, kind: head % 5, shift: if head % 5 == SHIFTED { take(LETTERS, mut at) } else { 0 } }
         start += run.len
         if run.kind != PAIRS && run.kind != SHIFTED { continue }
         // Where the capital would be, if this run has it. The micro sign and the iota below fold too, but
@@ -113,4 +113,4 @@ pub fn upper(c: u32) -> u32 {
 }
 
 /// The small letter for `c`, or `c` itself if it has a capital: `ς` folds to `σ`, but both are small.
-pub fn lower(c: u32) -> u32 { if upper(c) == c { fold(c) } else { c } }
+pub fn lower(c: u32) -> u32 { if upper(c) == c { without_case(c) } else { c } }

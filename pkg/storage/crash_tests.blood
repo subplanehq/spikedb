@@ -5,7 +5,7 @@ namespace artery.storage.tests
 
 /// A segment as (id, first value, rows, deleted rows), and the log as [[log_of]] reads it.
 @derive(Eq, Show)
-priv struct Model { segments: Vec<(u32, i64, u32, u32)>, log: Vec<i64>, published: u64, next: u32 }
+priv struct Model { segments: Vec<(u32, i64, u32, u32)>, log: Vec<i64>, published: u64, next: u32, max_len: u32 = 40 }
 
 @derive(Copy, Show)
 priv enum Step {
@@ -15,6 +15,8 @@ priv enum Step {
     /// Trims all but the newest `keep` operations. Optionally adds a segment, drops the oldest one,
     /// and deletes the first row of the newest.
     Publish { keep: u64, add: u32, drop: bool, delete: bool }
+    /// Publishes other rules for the text, with a segment that follows them if `add` is not 0.
+    Rules { max_len: u32, add: u32 }
     /// Replaces the log with one insert.
     Rewrite { start: i64, rows: u32 }
     /// Replaces the whole table with one insert, or with nothing if `rows` is 0.
@@ -50,6 +52,10 @@ priv fn Model.after(m: Model, step: Step) -> Model {
                 next.segments[last].3 = 1
             }
         }
+        .Rules { max_len, add } => {
+            next = m.after(.Publish { keep: std.u64.MAX, add, drop: false, delete: false })
+            next.max_len = max_len
+        }
         .Rewrite { start, .. } => if !next.log.is_empty() {
             next.published += next.log.len()
             next.log = [start]
@@ -58,6 +64,7 @@ priv fn Model.after(m: Model, step: Step) -> Model {
             next.segments = []
             next.published += next.log.len()
             next.log = if rows > 0 { [start] } else { [] }
+            next.max_len = 40
         }
         .Flush | .Reopen => ()
     }
@@ -74,16 +81,34 @@ priv fn read_model(mut t: artery.storage.Table) -> Model needs { std.sys.Fs } fa
         let deleted = match s.deleted { .Some(bits) => bits.count(), .None => 0 }
         segments.push((s.id, first, s.head.docs, deleted))
     }
-    Model { segments, log: log_of(mut t)?, published: t.published_seq(), next: t.next_segment_id() }
+    Model { segments, log: log_of(mut t)?, published: t.published_seq(), next: t.next_segment_id(), max_len: t.schema().fields[1].text.max_len }
+}
+
+/// The table's schema with this limit on words.
+priv fn limited(t: artery.storage.Table, max_len: u32) -> artery.core.Schema {
+    let out = t.schema().to_owned()
+    out.fields[1].text.max_len = max_len
+    out
+}
+
+/// [[rows]] and [[segment]] with the schema given.
+priv fn rows_as(schema: artery.core.Schema, start: i64, n: u32) -> artery.core.Batch {
+    let out = rows(start, n)
+    out.schema = schema.clone()
+    out
+}
+
+priv fn segment_as(schema: artery.core.Schema, start: i64, n: u32) -> std.bytes.Bytes fails { artery.core.Error } {
+    artery.format.encode_segment(n, artery.storage.encode_columns(rows_as(schema, start, n))?)
 }
 
 priv fn perform(mut t: artery.storage.Table, before: Model, step: Step) needs { std.sys.Fs } fails { artery.core.Error } {
     match step {
-        .Insert { start, rows: n } => { let _ = t.append(.Insert(rows(start, n)))? }
+        .Insert { start, rows: n } => { let _ = t.append(.Insert(rows_as(t.schema(), start, n)))? }
         .Delete { rows: n } => { let _ = t.append(.Delete([artery.core.RowId { segment: 0, doc: i } for i in 0..n]))? }
         .Publish { add, drop, .. } => {
             let after = before.after(step)
-            let files: Vec<std.bytes.Bytes> = if add > 0 { [segment(before.next.to_i64() * 1000, add)?] } else { [] }
+            let files: Vec<std.bytes.Bytes> = if add > 0 { [segment_as(t.schema(), before.next.to_i64() * 1000, add)?] } else { [] }
             let dropped: Vec<u32> = if drop && !before.segments.is_empty() { [before.segments[0].0] } else { [] }
             let deleted: Vec<(u32, artery.core.DocBits)> = []
             for s in after.segments {
@@ -95,7 +120,12 @@ priv fn perform(mut t: artery.storage.Table, before: Model, step: Step) needs { 
             }
             t.publish(files, dropped, deleted, after.published)?
         }
-        .Rewrite { start, rows: n } => if !before.log.is_empty() { t.replace_log([.Insert(rows(start, n))], [])? }
+        .Rules { max_len, add } => {
+            let wanted = limited(t, max_len)
+            let files: Vec<std.bytes.Bytes> = if add > 0 { [segment_as(wanted, before.next.to_i64() * 1000, add)?] } else { [] }
+            t.publish_moved(files, [], [], before.published, [], wanted)?
+        }
+        .Rewrite { start, rows: n } => if !before.log.is_empty() { t.replace_log([.Insert(rows_as(t.schema(), start, n))], [])? }
         .Replace { start, rows: n } => {
             let ops: Vec<artery.storage.Op> = if n > 0 { [.Insert(rows(start, n))] } else { [] }
             t.replace_all(schema(), ops)?
@@ -190,18 +220,20 @@ priv fn World.crash(mut w: World, seed: u64) needs { std.sys.Fs, std.sim.Disk } 
 }
 
 /// Every kind of step, with batches small enough to share a sector and large enough to span several.
-priv const SCRIPT: [Step; 21] = [
+priv const SCRIPT: [Step; 23] = [
     .Insert { start: 1, rows: 1 }
     .Insert { start: 2, rows: 40 }
     .Publish { keep: 1, add: 3, drop: false, delete: false }
     .Delete { rows: 2 }
     .Reopen
     .Insert { start: 3, rows: 30 }
+    .Rules { max_len: 7, add: 2 }
     .Flush
     .Publish { keep: 2, add: 2, drop: true, delete: true }
     .Insert { start: 4, rows: 2 }
     .Insert { start: 5, rows: 25 }
     .Publish { keep: 2, add: 0, drop: false, delete: true }
+    .Rules { max_len: 0, add: 0 }
     .Publish { keep: 0, add: 4, drop: true, delete: false }
     .Insert { start: 6, rows: 3 }
     .Delete { rows: 1 }
@@ -303,13 +335,14 @@ test "a disk error at any write is reported and loses nothing" (seed: u64) {
 
 /// A step chosen at random. Values never repeat within a run, so no two states look alike.
 priv fn random_step(mut rng: std.Tape, at: u64) -> Step {
-    match rng.pick(10) {
+    match rng.pick(11) {
         0 | 1 | 2 => .Insert { start: at.to_i64() + 1, rows: rng.pick(60).to_u32() + 1 }
         3 => .Delete { rows: rng.pick(200).to_u32() + 1 }
         4 | 5 => .Publish { keep: rng.pick(4), add: rng.pick(3).to_u32() * 20, drop: rng.pick(3) == 0, delete: rng.pick(3) == 0 }
         6 => .Flush
+        8 => .Rules { max_len: rng.pick(9).to_u32(), add: rng.pick(2).to_u32() * 9 }
         7 => .Rewrite { start: at.to_i64() + 1, rows: rng.pick(60).to_u32() + 1 }
-        8 => .Replace { start: at.to_i64() + 1, rows: rng.pick(3).to_u32() * 25 }
+        9 => .Replace { start: at.to_i64() + 1, rows: rng.pick(3).to_u32() * 25 }
         _ => .Reopen
     }
 }

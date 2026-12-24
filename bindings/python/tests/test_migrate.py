@@ -58,6 +58,16 @@ def test_the_index_metric_carries_over(source):
     assert nearest["_distance"] == pytest.approx(0.0, abs=1e-6) and nearest["id"] == 0
 
 
+def test_text_settings_carry_over(source):
+    table = lancedb.connect(source).create_table("notes", [{"file": "hr.pdf", "text": "Refunds"}, {"file": "b", "text": "hr"}])
+    table.create_index("text", config=lancedb.index.FTS(stem=False, max_token_length=None))
+    assert migrate.main([str(source)]) == 0
+    copied = arterydb.connect(source).open_table("notes")
+    for query, files in (("hr", ["b"]), ("refund", []), ("refunds", ["hr.pdf"])):
+        for t in (table, copied):
+            assert [row["file"] for row in t.search(query, query_type="fts").to_list()] == files
+
+
 def test_a_smaller_encoding_keeps_the_nearest_row(source):
     assert migrate.main([str(source), "--encoding", "i8"]) == 0
     copied = arterydb.connect(source).open_table("docs")

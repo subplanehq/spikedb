@@ -54,7 +54,7 @@ priv fn flat<D: artery.core.DocSet>(rows: Vec<str>, terms: [str], stats: artery.
     let unit = std.f64.exp2(std.f64.floor(std.f64.log2(sum.to_f64())) - 22.0)
     for doc in 0..rows.len() {
         if !docs.contains(doc.to_u32()) { continue }
-        let words = artery.text.tokenize(rows[doc])?
+        let words = artery.text.tokenize(rows[doc], artery.core.TextRules.plain())?
         let len = artery.text.norm_len(artery.text.norm_of(words.len().to_u32())).to_f64()
         let norm = (bm25.k1.to_f64() * (1.0 - bm25.b.to_f64() + bm25.b.to_f64() * (len / average))).to_f32()
         let units = 0.0f64
@@ -80,22 +80,22 @@ priv fn flat<D: artery.core.DocSet>(rows: Vec<str>, terms: [str], stats: artery.
 }
 
 test "words are lowercased letters and digits" {
-    assert artery.text.tokenize("Zero-copy  mmap'd HNSW, v2.0!")? == ["zero", "copy", "mmap", "d", "hnsw", "v2", "0"]
-    assert artery.text.tokenize("")?.is_empty() && artery.text.tokenize(" ,.; ")?.is_empty()
-    assert artery.text.tokenize("ÉCOLE Straße ΟΔΟΣ οδος")? == ["école", "straße", "οδοσ", "οδοσ"]
+    assert artery.text.tokenize("Zero-copy  mmap'd HNSW, v2.0!", artery.core.TextRules.plain())? == ["zero", "copy", "mmap", "d", "hnsw", "v2", "0"]
+    assert artery.text.tokenize("", artery.core.TextRules.plain())?.is_empty() && artery.text.tokenize(" ,.; ", artery.core.TextRules.plain())?.is_empty()
+    assert artery.text.tokenize("ÉCOLE Straße ΟΔΟΣ οδος", artery.core.TextRules.plain())? == ["école", "straße", "οδοσ", "οδοσ"]
 }
 
 test "marks stay in their word, and Han and hiragana stand alone" {
-    assert artery.text.tokenize("re\u{301}sume\u{301}")? == ["re\u{301}sume\u{301}"]
-    assert artery.text.tokenize("हिन्दी भाषा")? == ["हिन्दी", "भाषा"]
-    assert artery.text.tokenize("東京tower の カメラ")? == ["東", "京", "tower", "の", "カメラ"]
+    assert artery.text.tokenize("re\u{301}sume\u{301}", artery.core.TextRules.plain())? == ["re\u{301}sume\u{301}"]
+    assert artery.text.tokenize("हिन्दी भाषा", artery.core.TextRules.plain())? == ["हिन्दी", "भाषा"]
+    assert artery.text.tokenize("東京tower の カメラ", artery.core.TextRules.plain())? == ["東", "京", "tower", "の", "カメラ"]
 }
 
 test "words too long to be words are dropped" {
     let long = ""
     for _ in 0..256u64 { long.push("a") }
-    assert artery.text.tokenize("x $long y")? == ["x", "y"]
-    assert artery.text.tokenize(long[1..256])?.len() == 1
+    assert artery.text.tokenize("x $long y", artery.core.TextRules.plain())? == ["x", "y"]
+    assert artery.text.tokenize(long[1..256], artery.core.TextRules.plain())?.len() == 1
 }
 
 test "ASCII splits into the same words 64 bytes at a time" (seed: u64) {
@@ -108,13 +108,14 @@ test "ASCII splits into the same words 64 bytes at a time" (seed: u64) {
         for _ in 0..rng.pick(700) { text.push(if rng.pick(odd) == 0 { rng.pick(128).to_u8() } else { usual[rng.pick(8)] }) }
         let fast = artery.text.Row.new()
         let slow = artery.text.Row.new()
-        assert fast.split_ascii(text)
-        slow.split_any(text)
+        let (lower, most) = (rng.pick(2) == 0, 1 + rng.pick(255))
+        assert fast.split_ascii(text, lower, most)
+        slow.split_any(text, lower, most)
         assert fast.len() == slow.len()
         for i in 0..fast.len() { assert fast.word(i) == slow.word(i) }
     }
     let row = artery.text.Row.new()
-    assert !row.split([97u8, 255]) && row.split([97u8, 32, 98]) && row.len() == 2
+    assert !row.split([97u8, 255], artery.core.TextRules.plain()) && row.split([97u8, 32, 98], artery.core.TextRules.plain()) && row.len() == 2
 }
 
 test "length norms never decrease and stay within 3.2%" {
@@ -154,13 +155,13 @@ test "packed numbers read back at every width" (seed: u64) {
 test "every term is found with its count, and others are not" (seed: u64) {
     let rng = std.tape.fresh(seed)
     let rows = sample(mut rng, 300, 2000, 30)
-    let e = artery.text.build(column(rows, false), 0)?
+    let e = artery.text.build(column(rows, false), 0, artery.core.TextRules.plain())?
     let index = artery.text.Index.open(e.terms, e.postings, e.norms, 300)?
     let terms = ["w${i}" for i in 0..2100u64]
     let want: Vec<u64> = Vec.filled(terms.len(), 0)
     let tokens: u64 = 0
     for row in rows {
-        let words = artery.text.tokenize(row)?
+        let words = artery.text.tokenize(row, artery.core.TextRules.plain())?
         tokens += words.len()
         let seen: Set<str> = Set.new()
         for w in words { if seen.insert(w.clone()) { want[std.num.parse_u64(w[1..w.len()])?] += 1 } }
@@ -174,7 +175,7 @@ test "search agrees with scoring every row" (seed: u64) {
     let rng = std.tape.fresh(seed)
     let n = [1u64, 5, 127, 128, 129, 700, 5000, 9000][seed % 8]
     let rows = sample(mut rng, n, 300, 12)
-    let e = artery.text.build(column(rows, true), 0)?
+    let e = artery.text.build(column(rows, true), 0, artery.core.TextRules.plain())?
     let index = artery.text.Index.open(e.terms, e.postings, e.norms, n.to_u32())?
     for round in 0..12u64 {
         let terms: Vec<str> = []
@@ -209,7 +210,7 @@ test "words in most rows and words repeated hundreds of times still search exact
         if i > 4500 { row.push("late ") }
         rows.push(row)
     }
-    let e = artery.text.build(column(rows, false), 0)?
+    let e = artery.text.build(column(rows, false), 0, artery.core.TextRules.plain())?
     let index = artery.text.Index.open(e.terms, e.postings, e.norms, n.to_u32())?
     let docs = artery.core.AllDocs { n: n.to_u32() }
     let some = artery.core.DocBits.none(n.to_u32())
@@ -229,11 +230,11 @@ test "words in most rows and words repeated hundreds of times still search exact
 test "postings of the first layout are still read" (seed: u64) {
     let rng = std.tape.fresh(seed)
     let rows = sample(mut rng, 1500, 60, 12)
-    let e = artery.text.build(column(rows, false), 0)?
+    let e = artery.text.build(column(rows, false), 0, artery.core.TextRules.plain())?
     let lists: Map<str, Vec<u64>> = Map.new()
     for doc in 0..rows.len() {
         let counts: Map<str, u32> = Map.new()
-        for word in artery.text.tokenize(rows[doc])? { counts.insert(word.clone(), (counts.get(word) ?? 0) + 1) }
+        for word in artery.text.tokenize(rows[doc], artery.core.TextRules.plain())? { counts.insert(word.clone(), (counts.get(word) ?? 0) + 1) }
         for entry in counts.into_entries() {
             let list = lists.remove(entry.0) ?? []
             list.push(artery.text.posting(doc.to_u32(), entry.1))
@@ -270,11 +271,11 @@ test "postings of the first layout are still read" (seed: u64) {
 test "a row scores the same whichever segment holds it" {
     let rows = ["red fox", "red red hen", "blue fox and a long tail of words", "grey wolf"]
     let terms = ["red", "fox"]
-    let whole = artery.text.build(column(rows, false), 0)?
+    let whole = artery.text.build(column(rows, false), 0, artery.core.TextRules.plain())?
     let one = artery.text.Index.open(whole.terms, whole.postings, whole.norms, 4)?
     let all = one.search(terms, stats_of(one, terms)?, artery.text.Bm25 {}, artery.core.AllDocs { n: 4 }, 10)?
-    let ea = artery.text.build(column(rows[0..1], false), 0)?
-    let eb = artery.text.build(column(rows[1..4], false), 0)?
+    let ea = artery.text.build(column(rows[0..1], false), 0, artery.core.TextRules.plain())?
+    let eb = artery.text.build(column(rows[1..4], false), 0, artery.core.TextRules.plain())?
     let a = artery.text.Index.open(ea.terms, ea.postings, ea.norms, 1)?
     let b = artery.text.Index.open(eb.terms, eb.postings, eb.norms, 3)?
     let stats = stats_of(a, terms)?
@@ -289,12 +290,12 @@ test "a row scores the same whichever segment holds it" {
 
 test "an empty column, an empty query and k of zero find nothing" {
     let none: Vec<str> = []
-    let e = artery.text.build(column(none, false), 0)?
+    let e = artery.text.build(column(none, false), 0, artery.core.TextRules.plain())?
     let index = artery.text.Index.open(e.terms, e.postings, e.norms, 0)?
     let terms = ["a"]
     assert index.search(terms, stats_of(index, terms)?, artery.text.Bm25 {}, artery.core.AllDocs { n: 0 }, 5)?.is_empty()
     let rows = ["a", ""]
-    let f = artery.text.build(column(rows, true), 0)?
+    let f = artery.text.build(column(rows, true), 0, artery.core.TextRules.plain())?
     let two = artery.text.Index.open(f.terms, f.postings, f.norms, 2)?
     let docs = artery.core.AllDocs { n: 2 }
     let nothing: Vec<str> = []
@@ -305,7 +306,7 @@ test "an empty column, an empty query and k of zero find nothing" {
 
 test "unusable settings and statistics are refused" {
     let rows = ["a b", "a"]
-    let e = artery.text.build(column(rows, false), 0)?
+    let e = artery.text.build(column(rows, false), 0, artery.core.TextRules.plain())?
     let index = artery.text.Index.open(e.terms, e.postings, e.norms, 2)?
     let terms = ["a"]
     let docs = artery.core.AllDocs { n: 2 }
@@ -321,7 +322,7 @@ test "unusable settings and statistics are refused" {
 test "damaged sections fail or answer, but never trap" (seed: u64) {
     let rng = std.tape.fresh(seed)
     let rows = sample(mut rng, 600, 80, 12)
-    let e = artery.text.build(column(rows, false), 0)?
+    let e = artery.text.build(column(rows, false), 0, artery.core.TextRules.plain())?
     let terms = ["w0", "w1", "w5", "w40", "w79"]
     let docs = artery.core.AllDocs { n: 600 }
     for round in 0..400u64 {
@@ -342,4 +343,17 @@ test "damaged sections fail or answer, but never trap" (seed: u64) {
             assert (try index.search(terms, stats, artery.text.Bm25 {}, docs, 10)) is .Ok(_) | .Err(.Corrupt { .. }) | .Err(.Invalid { .. })
         }
     }
+}
+
+test "forms of a word are counted as one, and stop words not at all" {
+    let rows = ["the refund of refunds", "Café", "cafes and the cafe", "of the", "refunding a café"]
+    let rules = artery.core.TextRules {}
+    let e = artery.text.build(column(rows, false), 0, rules)?
+    let index = artery.text.Index.open(e.terms, e.postings, e.norms, 5)?
+    assert std.bytes.load_u64_le(e.norms, 0) == 7
+    for (word, docs) in [("refund", 2u32), ("cafe", 3)] { assert index.find(word)? is .Some(found) && found.docs == docs }
+    for word in ["refunds", "the", "café", "cafes", "of"] { assert index.find(word)? is .None }
+    let terms = artery.text.tokenize("REFUNDED", rules)?
+    let hits = index.search(terms, stats_of(index, terms)?, artery.text.Bm25 {}, artery.core.AllDocs { n: 5 }, 10)?
+    assert [h.doc for h in hits] == [0, 4]
 }

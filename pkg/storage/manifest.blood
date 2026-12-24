@@ -3,9 +3,9 @@
 namespace artery.storage
 
 priv const MANIFEST_MAGIC: [u8; 8] = b"ARTERYM\0"
-/// Version 1 knows five column types and nothing more of a column. It is still written for tables that need no more,
-/// so that earlier versions of ArteryDB can read them.
-priv const MANIFEST_VERSION: u32 = 2
+/// Version 1 knows five column types and nothing more of a column, version 2 the rest but text rules. See
+/// [[version_for]].
+priv const MANIFEST_VERSION: u32 = 3
 priv const MANIFEST_HEADER: u64 = 72
 
 /// One live segment. `head` is the checksum in the segment's own header, so a manifest cannot be
@@ -25,7 +25,7 @@ priv struct Manifest {
 priv fn encode_manifest(m: Manifest) -> std.bytes.Bytes {
     let out = std.bytes.Bytes.new()
     out.push_bytes(MANIFEST_MAGIC)
-    out.push_u32_le(if is_basic(m.schema) { 1 } else { MANIFEST_VERSION })
+    out.push_u32_le(version_for(m.schema))
     out.push_u32_le(0)
     out.push_u64_le(0)
     out.push_u64_le(0)
