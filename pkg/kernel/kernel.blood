@@ -256,7 +256,7 @@ pub fn hamming(a: [u8], b: [u8]) -> u32 {
 
 /// A vector the float loops can read eight lanes at a time.
 priv trait Lanes {
-    /// The 64 elements from `i` on. Cutting a block out checks its bounds once, and the compiler then
+    /// The `STEP` elements from `i` on. Cutting a block out checks its bounds once, and the compiler then
     /// drops the check on each load from it.
     fn block(s: Self, i: u64) -> Self from { s };
     fn eight(s: Self, i: u64) -> simd<f32, 8>;
@@ -268,19 +268,19 @@ priv trait Lanes {
 @derive(Copy) priv struct Row16 { bytes: [u8] }
 
 impl Lanes for Floats {
-    @inline(always) fn block(s: Self, i: u64) -> Self { Floats { xs: s.xs[i..i + 64] } }
+    @inline(always) fn block(s: Self, i: u64) -> Self { Floats { xs: s.xs[i..i + STEP] } }
     @inline(always) fn eight(s: Self, i: u64) -> simd<f32, 8> { std.simd.f32x8.load_slice(s.xs, i) }
     @inline(always) fn one(s: Self, i: u64) -> f32 { s.xs[i] }
 }
 
 impl Lanes for Row32 {
-    @inline(always) fn block(s: Self, i: u64) -> Self { Row32 { bytes: s.bytes[i * 4..i * 4 + 256] } }
+    @inline(always) fn block(s: Self, i: u64) -> Self { Row32 { bytes: s.bytes[i * 4..(i + STEP) * 4] } }
     @inline(always) fn eight(s: Self, i: u64) -> simd<f32, 8> { std.simd.f32x8.load(s.bytes, i * 4) }
     @inline(always) fn one(s: Self, i: u64) -> f32 { std.f32.from_bits(std.bytes.load_u32_le(s.bytes, i * 4)) }
 }
 
 impl Lanes for Row16 {
-    @inline(always) fn block(s: Self, i: u64) -> Self { Row16 { bytes: s.bytes[i * 2..i * 2 + 128] } }
+    @inline(always) fn block(s: Self, i: u64) -> Self { Row16 { bytes: s.bytes[i * 2..(i + STEP) * 2] } }
     @inline(always) fn eight(s: Self, i: u64) -> simd<f32, 8> {
         if std.os.target_os() != 3u8 { return std.simd.f16x8.load(s.bytes, i * 2).to_f32() }
         widen_f16x8(s.bytes, i * 2)
@@ -297,6 +297,8 @@ priv fn mul_add(a: simd<f32, 8>, b: simd<f32, 8>, c: simd<f32, 8>) -> simd<f32, 
 /// WebAssembly splits each `f32x8` in two, and engines on x86-64 give it 16 registers: eight sums would
 /// not fit beside what is being added to them.
 priv const FEW_REGISTERS: bool = std.os.target_os() == 3u8
+/// How many elements a turn of the float loops takes: eight for each sum.
+priv const STEP: u64 = if FEW_REGISTERS { 32 } else { 64 }
 
 /// The float loops keep eight sums going: a fused multiply-add takes about four cycles and two can
 /// start in each, so fewer sums would leave the processor waiting for itself.
@@ -309,24 +311,19 @@ priv fn dot<A: Lanes + std.Copy, B: Lanes + std.Copy>(a: A, b: B, n: u64) -> f32
     let (s0, s1, s2, s3) = (zero, zero, zero, zero)
     let (s4, s5, s6, s7) = (zero, zero, zero, zero)
     let i: u64 = 0
-    while i + 64 <= n {
+    while i + STEP <= n {
         let (x, y) = (a.block(i), b.block(i))
         s0 = mul_add(x.eight(0), y.eight(0), s0)
         s1 = mul_add(x.eight(8), y.eight(8), s1)
         s2 = mul_add(x.eight(16), y.eight(16), s2)
         s3 = mul_add(x.eight(24), y.eight(24), s3)
-        if FEW_REGISTERS {
-            s0 = mul_add(x.eight(32), y.eight(32), s0)
-            s1 = mul_add(x.eight(40), y.eight(40), s1)
-            s2 = mul_add(x.eight(48), y.eight(48), s2)
-            s3 = mul_add(x.eight(56), y.eight(56), s3)
-        } else {
+        if !FEW_REGISTERS {
             s4 = mul_add(x.eight(32), y.eight(32), s4)
             s5 = mul_add(x.eight(40), y.eight(40), s5)
             s6 = mul_add(x.eight(48), y.eight(48), s6)
             s7 = mul_add(x.eight(56), y.eight(56), s7)
         }
-        i += 64
+        i += STEP
     }
     while i + 8 <= n {
         s0 = mul_add(a.eight(i), b.eight(i), s0)
@@ -346,24 +343,19 @@ priv fn l2<A: Lanes + std.Copy, B: Lanes + std.Copy>(a: A, b: B, n: u64) -> f32 
     let (s0, s1, s2, s3) = (zero, zero, zero, zero)
     let (s4, s5, s6, s7) = (zero, zero, zero, zero)
     let i: u64 = 0
-    while i + 64 <= n {
+    while i + STEP <= n {
         let (x, y) = (a.block(i), b.block(i))
         s0 = add_square(x, y, 0, s0)
         s1 = add_square(x, y, 8, s1)
         s2 = add_square(x, y, 16, s2)
         s3 = add_square(x, y, 24, s3)
-        if FEW_REGISTERS {
-            s0 = add_square(x, y, 32, s0)
-            s1 = add_square(x, y, 40, s1)
-            s2 = add_square(x, y, 48, s2)
-            s3 = add_square(x, y, 56, s3)
-        } else {
+        if !FEW_REGISTERS {
             s4 = add_square(x, y, 32, s4)
             s5 = add_square(x, y, 40, s5)
             s6 = add_square(x, y, 48, s6)
             s7 = add_square(x, y, 56, s7)
         }
-        i += 64
+        i += STEP
     }
     while i + 8 <= n {
         s0 = add_square(a, b, i, s0)
