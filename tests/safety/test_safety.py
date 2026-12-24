@@ -50,7 +50,17 @@ STEPS = [
 
 # Making and removing tables. No graph, so this is quick.
 TABLES = [["create", 0, 30], ["add", 30, 35], ["optimize"], ["reopen"], ["drop"], ["create", 100, 150], ["add", 200, 203]]
-SESSIONS = pytest.mark.parametrize("steps", [STEPS, TABLES], ids=["writes", "tables"])
+# Replacing them, with a segment and a log, just a log, or nothing there.
+OVERWRITES = [
+    ["overwrite", 0, 30], ["add", 30, 35], ["optimize"], ["delete", 2, 4], ["overwrite", 100, 150], ["add", 200, 203],
+    ["overwrite", 300, 340], ["reopen"], ["overwrite", 400, 420], ["drop"], ["overwrite", 500, 507],
+]
+# Python still drops the old table and then makes the new one.
+SESSIONS = pytest.mark.parametrize(
+    "package, steps",
+    [(PYTHON, STEPS), (PYTHON, TABLES), (NODE, STEPS), (NODE, TABLES), (NODE, OVERWRITES)],
+    ids=["python-writes", "python-tables", "node-writes", "node-tables", "node-overwrites"],
+)
 
 
 @pytest.fixture(scope="session")
@@ -110,7 +120,6 @@ def spread(task, parts: list[tuple]) -> list[str]:
         return [b for found in [pool.submit(task, *p) for p in parts] for b in found.result()]
 
 
-@PACKAGES
 @SESSIONS
 def test_a_power_loss_after_any_change_loses_nothing_that_was_promised(package, steps, preload, scratch):
     trace = scratch / "trace"
@@ -148,14 +157,12 @@ def sweep(package, preload: Path, scratch: Path, steps: list, settings) -> tuple
     return spread(_check, parts), words
 
 
-@PACKAGES
 @SESSIONS
 def test_killing_the_process_in_any_change_loses_nothing_that_was_promised(package, steps, preload, scratch):
     bad, _ = sweep(package, preload, scratch, steps, lambda at: {"kill_at": at})
     assert bad == []
 
 
-@PACKAGES
 @SESSIONS
 def test_a_disk_error_in_any_change_is_reported_and_loses_nothing(package, steps, preload, scratch):
     bad, words = sweep(package, preload, scratch, [*steps, ["heal"]], lambda at: {"fail_at": at})

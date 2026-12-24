@@ -6,6 +6,8 @@ export interface Driver {
   disconnect(db: bigint): Promise<void>;
   tableNames(db: bigint): Promise<string[]>;
   createTable(db: bigint, name: string, arrow: Uint8Array): Promise<bigint>;
+  /** `createTable`, but in place of the table of that name, if there is one. */
+  replaceTable(db: bigint, name: string, arrow: Uint8Array): Promise<bigint>;
   openTable(db: bigint, name: string): Promise<bigint>;
   dropTable(db: bigint, name: string): Promise<void>;
   closeTable(table: bigint): Promise<void>;

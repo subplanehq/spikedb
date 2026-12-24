@@ -15,7 +15,7 @@ State = frozenset | None
 
 def after(state: State, step: list) -> State:
     what, *arguments = step
-    if what == "create":
+    if what in ("create", "overwrite"):
         return frozenset(range(*arguments))
     if what == "drop" or state is None:
         return None

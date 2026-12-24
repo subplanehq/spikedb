@@ -90,20 +90,39 @@ export class Table implements AsyncDisposable {
 
   /** The table's columns, as an Arrow schema. Needs the `apache-arrow` package. */
   async schema(): Promise<Schema> {
-    const { fields } = this.live();
+    const { fields } = await this.reload();
     return (await toArrow({ fields, batches: [] }, fields.map(({ name }, from) => ({ from, name })))).schema;
   }
 
   /** Adds rows. They are on disk, and searchable, when this resolves. */
   async add(data: Data, options?: { mode?: "append" }): Promise<{ numRows: number }> {
-    const { fields, handle } = this.live();
+    const { handle } = this.live();
     if (options?.mode && options.mode !== "append") {
       throw new ArteryError("Unsupported", 'To replace every row, use createTable with mode "overwrite"');
     }
-    const rows = moreRows(data, fields);
-    if (rows.batches.length === 0) throw new ArteryError("Invalid", "There are no rows to add");
-    await this.driver.add(handle, encode(rows));
-    return { numRows: rows.batches[0]!.rows };
+    const send = async (fields: ColumnField[]): Promise<{ numRows: number }> => {
+      const rows = moreRows(data, fields);
+      if (rows.batches.length === 0) throw new ArteryError("Invalid", "There are no rows to add");
+      await this.driver.add(handle, encode(rows));
+      return { numRows: rows.batches[0]!.rows };
+    };
+    const { fields } = this.shared;
+    try {
+      return await send(fields);
+    } catch (error) {
+      // Another process may have replaced the table by one with other columns.
+      const now = await this.reload().catch(() => null);
+      if (!now || JSON.stringify(now.fields) === JSON.stringify(fields)) throw error;
+      return send(now.fields);
+    }
+  }
+
+  /**
+   * Reads the columns again.
+   * @internal
+   */
+  async reload(): Promise<Shared> {
+    return this.live().load();
   }
 
   /** How many rows there are, or how many match a `where` expression. */
@@ -147,7 +166,7 @@ export class Table implements AsyncDisposable {
    * works without one, by scanning.
    */
   async createIndex(column: string, options?: Partial<IndexOptions>): Promise<void> {
-    const { fields, handle } = this.live();
+    const { fields, handle } = await this.reload();
     const field = fields.find((f) => f.name === column);
     if (!field) throw new ArteryError("NotFound", `There is no column '${column}'`);
     if (field.kind.type === "vector") {

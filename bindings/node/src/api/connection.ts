@@ -20,6 +20,9 @@ export interface TableNamesOptions {
 /** Tables open in this process, by database and name. Opening one waits for its predecessor to close. */
 const opened = new WeakMap<Driver, Map<string, Promise<Shared>>>();
 
+/** The last replacement under way of a table. They take turns, since each may have to close what the last one opened. */
+const replacing = new Map<string, Promise<unknown>>();
+
 export async function connectWith(driver: Driver, uri: string): Promise<Connection> {
   const path = driver.resolve(uri);
   return new Connection(driver, path, await driver.connect(path));
@@ -102,20 +105,41 @@ export class Connection implements AsyncDisposable {
     if (!["create", "overwrite", "exist_ok"].includes(mode)) {
       throw new ArteryError("Invalid", `mode must be create, overwrite or exist_ok, not ${mode}`);
     }
+    if (mode === "overwrite") return this.replace(db, name, encode(rows));
     const exists = (await this.driver.tableNames(db)).includes(name);
     if (exists && mode === "create") throw new ArteryError("Exists", `Table '${name}' already exists`);
     if (exists && mode === "exist_ok") return this.openTable(name);
-    const arrow = encode(rows);
-    if (exists) {
-      // The engine checks the rows before it finds the name taken, so rows it refuses do not cost the old table.
-      const made = await this.driver.createTable(db, name, arrow).catch((error) => {
-        if (error?.kind !== "Exists") throw error;
-        return null;
-      });
-      if (made !== null) return this.share(name, async () => made);
-      await this.dropTable(name);
+    return this.share(name, () => this.driver.createTable(db, name, encode(rows)));
+  }
+
+  /** The table is the old one or the new one at any moment. `Table`s open on it go on with the new one. */
+  private replace(db: bigint, name: string, arrow: Uint8Array): Promise<Table> {
+    const key = this.key(name);
+    const table = (replacing.get(key) ?? Promise.resolve()).then(() => this.replaceNow(db, name, arrow));
+    const done: Promise<void> = table.then(() => {}, () => {}).then(() => {
+      if (replacing.get(key) === done) replacing.delete(key);
+    });
+    replacing.set(key, done);
+    return table;
+  }
+
+  private async replaceNow(db: bigint, name: string, arrow: Uint8Array): Promise<Table> {
+    const made = await this.driver.replaceTable(db, name, arrow).catch(async (error) => {
+      if (error?.kind !== "Locked") throw error;
+      // In a browser and on Windows a table is open once, so the open one has to go first.
+      await this.closeShared(name);
+      return this.driver.replaceTable(db, name, arrow);
+    });
+    let used = false;
+    const table = await this.share(name, async () => {
+      used = true;
+      return made;
+    });
+    if (!used) {
+      await this.driver.closeTable(made);
+      await table.reload();
     }
-    return this.share(name, () => this.driver.createTable(db, name, arrow));
+    return table;
   }
 
   private get tables(): Map<string, Promise<Shared>> {

@@ -1,0 +1,117 @@
+/// Replacing a whole table, by name.
+namespace artery.storage.tests
+
+priv const OTHER: artery.core.Schema = artery.core.Schema { fields: [artery.core.Field { name: "n", kind: .I64 }] }
+
+priv fn numbers(values: [i64]) -> artery.storage.Op {
+    .Insert(artery.core.Batch { schema: OTHER.clone(), rows: values.len().to_u32(), columns: [artery.core.Column { data: .I64(values.to_vec()) }] })
+}
+
+/// A table with a segment, a deleted row and a log.
+priv fn old_table() needs { std.sys.Fs } fails { artery.core.Error } {
+    let t = artery.storage.Table.create(DIR, schema(), SHARED)?
+    defer t.close()?
+    let _ = t.begin()?
+    let _ = t.append(.Insert(rows(1, 40)))?
+    let dead = artery.core.DocBits.none(40)
+    dead.insert(3)
+    t.publish([segment(1, 40)?], [], [(0, move dead)], 1)?
+    let _ = t.append(.Insert(rows(2, 30)))?
+    t.end()
+}
+
+priv fn replace_it(options: artery.storage.Options) needs { std.sys.Fs } fails { artery.core.Error } {
+    artery.storage.Table.close(artery.storage.replace_table("/db", "docs", OTHER, [numbers([5, 6, 7])], options)?)?
+}
+
+/// Whether the table is the one [[replace_it]] makes. If not it has to be the one of [[old_table]].
+priv fn is_replaced() -> bool needs { std.sys.Fs } fails { artery.core.Error } {
+    let t = artery.storage.Table.open(DIR, SHARED)?
+    defer t.close()?
+    t.verify()?
+    if t.schema() == OTHER {
+        if !(t.segments().is_empty() && log_of(mut t)? == [5]) { fail .Invalid { what: "a mixture" } }
+        return true
+    }
+    if t.segments().len() != 1 || log_of(mut t)? != [2] { fail .Invalid { what: "a mixture" } }
+    false
+}
+
+test "replacing a table leaves the old one or the new one, whatever goes wrong when" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        old_table()?
+        let _ = std.sim.Disk.run(.Cut { at: 0, before: false })?
+        replace_it(SHARED)?
+        assert is_replaced()?
+        let left = [e.name.clone() for e in std.sys.Fs.list(DIR)?]
+        left.sort()
+        assert left == ["CURRENT", "LOCK", "MANIFEST-3", "wal-3.end", "wal-3.log"]
+        let edges = match std.sim.Disk.run(.CutState)? { .Cut { edges, .. } => edges, _ => 0 }
+        assert edges > 5
+        let (new, old) = (0u64, 0u64)
+        for at in 1..=edges {
+            for how in 0..10u64 {
+                let _ = std.sim.Disk.run(.Reset)?
+                old_table()?
+                // A third each: a write fails, the disk is full from there on, or the power goes at once.
+                let kind = how % 3
+                std.sim.Disk.faults(.{ eio_at: if kind == 0 { at } else { 0 }, space: if kind == 1 { 200 * at } else { 0 } })
+                let _ = std.sim.Disk.run(.Cut { at: if kind == 2 { at } else { 0 }, before: how % 2 == 1 })?
+                let done = try { replace_it(SHARED)? }
+                let refused = done is .Err(e) && !(e is .Poisoned)
+                std.sim.Disk.faults(.{ eio_at: 0, space: 0 })
+                if kind != 2 && refused { assert !is_replaced()? }
+                let _ = std.sim.Disk.run(.CutCrash { seed: how * 1000 + at })?
+                if is_replaced()? {
+                    assert !(kind != 2 && refused)
+                    new += 1
+                } else {
+                    assert !(done is .Ok(_))
+                    old += 1
+                    replace_it(SHARED)?
+                    assert is_replaced()?
+                }
+            }
+        }
+        assert new > 0 && old > 0
+    }
+}
+
+test "a table that cannot be opened is replaced too, and one that is not there is made" {
+    provide { std.sys.MemFs } {
+        for damage in 0..6u32 {
+            if damage > 0 { old_table()? }
+            match damage {
+                1 => std.sys.Fs.write("$DIR/MANIFEST-2", std.bytes.of_str("nonsense"))?
+                2 => std.sys.Fs.remove("$DIR/seg-0.art")?
+                3 => std.sys.Fs.write("$DIR/wal-2.log", [])?
+                4 => std.sys.Fs.write("$DIR/CURRENT", [])?
+                _ => ()
+            }
+            replace_it(if damage == 5 { .{} } else { SHARED })?
+            assert is_replaced()?
+            artery.storage.drop_table("/db", "docs", false)?
+        }
+        // Whoever keeps a table to itself keeps it.
+        let t = artery.storage.Table.create(DIR, schema(), .{})?
+        defer t.close()?
+        assert (try replace_it(.{})) is .Err(.Locked { .. })
+    }
+}
+
+test "other open tables find a replaced one, and go on writing to it" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        old_table()?
+        let a = artery.storage.Table.open(DIR, SHARED)?
+        defer a.close()?
+        replace_it(SHARED)?
+        assert (try { news(a.refresh()?)? }) == .Ok(.None) && a.schema() == OTHER
+        let _ = a.begin()?
+        assert (try a.append(.Insert(rows(1, 1)))) is .Err(.Invalid { .. })
+        let _ = a.append(numbers([8]))?
+        a.end()
+        let b = artery.storage.Table.open(DIR, SHARED)?
+        defer b.close()?
+        assert log_of(mut b)? == [5, 8] && b.next_segment_id() == 1
+    }
+}
