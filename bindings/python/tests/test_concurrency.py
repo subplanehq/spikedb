@@ -346,3 +346,18 @@ def test_running_out_of_memory_is_an_error_and_frees_the_table(tmp_path):
                           env={**os.environ, "PYTHONPATH": os.pathsep.join(sys.path)})
     assert done.returncode == 0, done.stderr
     table.add(empty)
+
+
+def test_overwriting_where_a_table_can_be_open_only_once(tmp_path, monkeypatch):
+    db = arterydb.connect(tmp_path)
+    table = db.create_table("t", batch(0, 0))
+    call_out = _native.call_out
+
+    def call_out_on_windows(name, *args):
+        if name == "artery_replace_table" and not _handles._open[db._db.path, "t"].closed:
+            raise arterydb.exceptions.LockedError("open already")
+        return call_out(name, *args)
+
+    monkeypatch.setattr(_native, "call_out", call_out_on_windows)
+    new = db.create_table("t", batch(1, 0), mode="overwrite")
+    assert ids(new) == ids(table) == [row["id"] for row in batch(1, 0)]
