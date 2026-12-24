@@ -108,12 +108,15 @@ pub fn norm2(xs: [f32]) -> f32 { dot(Floats { xs }, Floats { xs }, xs.len()) }
 
 /// Reads one byte in every 64 of `row`. Blood has no prefetch, but the processor runs loads that do
 /// not depend on each other side by side, so warming a handful of scattered rows and then scoring
-/// them waits for memory about once instead of once a row.
+/// them waits for memory about once instead of once a row. The last byte is read too: a row that
+/// does not start on a multiple of 64 reaches one line further than its length.
 @inline
 pub fn warm(row: [u8]) {
-    let seen: u8 = 0
+    let n = row.len()
+    if n == 0 { return }
+    let seen = row[n - 1]
     let i: u64 = 0
-    while i < row.len() {
+    while i < n {
         seen |= row[i]
         i += 64
     }
