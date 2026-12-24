@@ -135,7 +135,7 @@ export PATH="$HOME/.blood/bin:$PATH"
 tools/check.sh                         # check, lint, test, and build the C library and Wasm module
 ```
 
-You also need Clang 16+, `wasm-ld`, and Python 3.10+ with pytest. [docs/architecture.md](docs/architecture.md) maps the code, [docs/format.md](docs/format.md) defines the files on disk, and [docs/abi.md](docs/abi.md) the C ABI.
+You also need Clang 16+, `wasm-ld`, Python 3.10+ with pytest, and Node 22.18+. The TypeScript packages are in [bindings/node](bindings/node/README.md) and [bindings/wasm](bindings/wasm/README.md). [docs/architecture.md](docs/architecture.md) maps the code, [docs/format.md](docs/format.md) defines the files on disk, and [docs/abi.md](docs/abi.md) the C ABI.
 
 ---
 

@@ -1,0 +1,219 @@
+/** What the package promises, whichever engine build is underneath. `bindings/wasm` runs it too. */
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { Field, FixedSizeList, Float32, Int32, Schema, tableFromArrays, Utf8 } from "apache-arrow";
+import type * as arterydb from "arterydb";
+
+type Package = Omit<typeof arterydb, "connect">;
+
+const DOCS = [
+  { id: 1, text: "memory mapped graph", vector: [1, 0], tag: "systems", ok: true, big: 5n },
+  { id: 2, text: "crash recovery memory", vector: [0, 1], tag: "storage", ok: false, big: 6n },
+  { id: 3, text: "other words", vector: [1, 1], tag: "systems", ok: true, big: 7n },
+];
+
+const close = (a: number, b: number): boolean => Math.abs(a - b) < 1e-5;
+
+/** `connect` opens the database `name`, the same one each time within a run. */
+export function suite({ Index, rerankers, Vector }: Package, connect: (name: string) => Promise<arterydb.Connection>): void {
+  let count = 0;
+  const fresh = () => connect(`db${count++}`);
+  const withDocs = async () => {
+    const db = await fresh();
+    return { db, table: await db.createTable("docs", DOCS) };
+  };
+
+  test("returns rows as they went in", async () => {
+    const { table } = await withDocs();
+    const rows = await table.query().toArray();
+    assert.deepEqual(JSON.parse(JSON.stringify(rows.map(({ big, ...row }) => row))), DOCS.map(({ big, ...row }) => row));
+    assert.deepEqual(rows.map((row) => row.big), [5n, 6n, 7n]);
+    assert.ok(rows[0].vector instanceof Vector);
+    assert.deepEqual([...rows[0].vector.toArray()], [1, 0]);
+  });
+
+  test("searches by vector, nearest first", async () => {
+    const { table } = await withDocs();
+    const found = await table.search([1, 0]).limit(2).toArray();
+    assert.deepEqual(found.map((row) => [row.id, row._distance]), [[1, 0], [3, 1]]);
+    assert.ok(!("_rowid" in found[0]));
+
+    const filtered = await table.search(Float32Array.of(1, 0)).where("tag = 'storage'").select(["id"]).toArray();
+    assert.deepEqual(filtered, [{ id: 2, _distance: 2 }]);
+
+    const cosine = await table.vectorSearch(Promise.resolve([2, 0])).distanceType("cosine").toArray();
+    assert.deepEqual(cosine.map((row) => row.id), [1, 3, 2]);
+    assert.ok(close(cosine[1]._distance, 1 - Math.SQRT1_2));
+    const dot = await table.search([1, 0]).distanceType("dot").limit(1).toArray();
+    assert.equal(dot[0]._distance, 0);
+  });
+
+  test("searches by text, and by both at once", async () => {
+    const { table } = await withDocs();
+    const text = await table.search("memory").select("id").toArray();
+    assert.deepEqual(text.map((row) => row.id).sort(), [1, 2]);
+    assert.ok(text.every((row) => row._score > 0));
+    assert.equal((await table.search("memory", "fts", ["tag"]).toArray()).length, 0);
+
+    const hybrid = () => table.query().fullTextSearch("memory").nearestTo([1, 0]).select(["id"]);
+    const fused = await hybrid().rerank(await rerankers.RRFReranker.create()).toArray();
+    assert.equal(fused[0].id, 1);
+    assert.ok(close(fused[0]._relevance_score, 2 / 61));
+    assert.deepEqual(await hybrid().toArray(), fused);
+    const weighted = await hybrid().rerank(await rerankers.LinearCombinationReranker.create(1)).toArray();
+    assert.equal(weighted[0].id, 1);
+  });
+
+  test("selects, renames, limits and skips", async () => {
+    const { table } = await withDocs();
+    assert.deepEqual(await table.query().select({ x: "id" }).limit(1).toArray(), [{ x: 1 }]);
+    assert.deepEqual(await table.query().select(["id"]).limit(1).offset(1).toArray(), [{ id: 2 }]);
+    assert.deepEqual(await table.query().select(["id"]).limit(0).toArray(), []);
+    assert.deepEqual((await table.search([1, 0]).offset(1).limit(1).toArray()).map((row) => row.id), [3]);
+    const [row] = await table.query().select(["id"]).withRowId().toArray();
+    assert.equal(typeof row._rowid, "bigint");
+    assert.deepEqual(Object.keys((await table.query().select(["_rowid"]).toArray())[0]), ["_rowid"]);
+    await assert.rejects(table.search([1, 0]).limit(0).toArray(), /limit/);
+    await assert.rejects(table.query().select(["nope"]).toArray());
+
+    const many = await (await fresh()).createTable("many", Array.from({ length: 30 }, (_, id) => ({ id, vector: [id, 0] })));
+    assert.equal((await many.search([0, 0]).toArray()).length, 10);
+    assert.equal((await many.query().toArray()).length, 30);
+    assert.equal((await many.search([0, 0]).limit(-1).toArray()).length, 30);
+  });
+
+  test("adds, counts and deletes", async () => {
+    const { table } = await withDocs();
+    assert.deepEqual(await table.add([{ id: 4, vector: [2, 2] }]), { numRows: 1 });
+    assert.equal(await table.countRows(), 4);
+    assert.equal(await table.countRows("tag = 'systems'"), 2);
+    const [added] = await table.query().where("id = 4").toArray();
+    assert.equal(added.text, null);
+    assert.deepEqual(await table.delete("tag = 'systems'"), { numDeletedRows: 2 });
+    assert.deepEqual((await table.search([1, 0]).toArray()).map((row) => row.id), [2, 4]);
+    await table.optimize();
+    assert.deepEqual((await table.search([1, 0]).toArray()).map((row) => row.id), [2, 4]);
+  });
+
+  test("keeps answers the same once indexed", async () => {
+    const db = await fresh();
+    let seed = 7;
+    const random = () => (seed = (seed * 48271) % 2147483647) / 2147483647;
+    const rows = Array.from({ length: 2000 }, (_, id) => ({
+      id, text: `word${id % 50} common`, even: id % 2 === 0, vector: Array.from({ length: 16 }, random),
+    }));
+    const table = await db.createTable("big", rows);
+    const probes = rows.slice(0, 20).map((row) => row.vector);
+    const run = () => Promise.all(probes.map(async (v) => (await table.search(v).where("even = true").select(["id"]).toArray()).map((r) => r.id)));
+    const exact = await run();
+    for (const config of [Index.ivfFlat(), Index.hnswSq({ distanceType: "l2" })]) {
+      await table.createIndex("vector", { config });
+      const found = await run();
+      const hits = exact.flatMap((ids, i) => ids.filter((id) => found[i]!.includes(id))).length;
+      assert.ok(hits >= 190, `${hits} of 200 true neighbors`);
+    }
+    await table.createIndex("text", { config: Index.fts() });
+    assert.equal((await table.search("word7", "fts").limit(100).toArray()).length, 40);
+  });
+
+  test("infers types as LanceDB does, and says why it cannot", async () => {
+    const db = await fresh();
+    const table = await db.createTable("t", [{ a: 1 }, { a: 2, b: "x", embedding: [1, 2], f: Float32Array.of(1) }]);
+    const schema = (await table.schema()).fields.map((f) => `${f.name}: ${f.type}`);
+    assert.deepEqual(schema, ["a: Float64", "b: Utf8", "embedding: FixedSizeList[2]<Float32>", "f: FixedSizeList[1]<Float32>"]);
+    assert.equal((await table.query().toArray())[0].b, null);
+
+    await assert.rejects(db.createTable("e", []), /At least one record or a schema/);
+    await assert.rejects(db.createTable("e", [{ a: null }]), /infer data type for field a/);
+    await assert.rejects(db.createTable("e", [{ a: 1 }, { a: "s" }]), /'a' holds numbers, but row 1 has a string/);
+    await assert.rejects(db.createTable("e", [{ list: [1, 2] }]), { kind: "Unsupported" });
+    await assert.rejects(db.createTable("e", [{ vector: [1, 2] }, { vector: [1] }]), { kind: "Dimension" });
+    await assert.rejects(table.add([{ zzz: 1 }]), /Found field not in schema: zzz at row 0/);
+    await assert.rejects(table.add([{ embedding: [1, 2, 3] }]), { kind: "Dimension" });
+    await assert.rejects(table.add([]), { kind: "Invalid" });
+  });
+
+  test("takes and gives Arrow", async () => {
+    const db = await fresh();
+    const vectors = new FixedSizeList(2, new Field("item", new Float32(), true));
+    const schema = new Schema([new Field("id", new Int32()), new Field("s", new Utf8(), true), new Field("vector", vectors, true)]);
+    const table = await db.createEmptyTable("t", schema);
+    assert.equal(await table.countRows(), 0);
+    await table.add([{ id: 1, s: "a", vector: [1, 2] }]);
+    await table.add(tableFromArrays({ id: Int32Array.of(2, 3), s: ["b", "c"] }));
+    const arrow = await table.toArrow();
+    assert.equal(arrow.numRows, 3);
+    assert.deepEqual([...arrow.getChild("s")!], ["a", "b", "c"]);
+    assert.deepEqual((await table.query().toArray()).map((row) => row.id), [1n, 2n, 3n]);
+
+    const copy = await db.createTable("copy", arrow);
+    assert.deepEqual(await copy.query().toArray(), await table.query().toArray());
+    const near = await copy.search([1, 2]).limit(1).toArrow();
+    assert.deepEqual(near.schema.fields.map((f) => f.name), ["id", "s", "vector", "_distance"]);
+    let rows = 0;
+    for await (const batch of copy.query()) rows += batch.numRows;
+    assert.equal(rows, 3);
+  });
+
+  test("creates, lists, reopens and drops tables", async () => {
+    const { db, table } = await withDocs();
+    await assert.rejects(db.createTable("docs", DOCS), { kind: "Exists", message: "Table 'docs' already exists" });
+    await assert.rejects(db.openTable("nope"), { kind: "NotFound" });
+    await assert.rejects(db.dropTable("nope"), { kind: "NotFound" });
+    for (const name of ["", "a/b", ".."]) await assert.rejects(db.createTable(name, DOCS), { kind: "Invalid" });
+
+    const kept = await db.createTable("docs", DOCS.slice(1), { existOk: true });
+    assert.equal(await kept.countRows(), 3);
+    const replaced = await db.createTable({ name: "docs", data: DOCS.slice(1), mode: "overwrite" });
+    assert.equal(await replaced.countRows(), 2);
+    assert.equal(table.isOpen(), false);
+    await assert.rejects(table.countRows(), { kind: "Closed", message: "Table docs is closed" });
+
+    await db.createTable("a", DOCS);
+    assert.deepEqual(await db.tableNames(), ["a", "docs"]);
+    assert.deepEqual(await db.tableNames({ startAfter: "a" }), ["docs"]);
+    assert.deepEqual(await db.tableNames({ limit: 1 }), ["a"]);
+    await db.dropAllTables();
+    assert.deepEqual(await db.tableNames(), []);
+    await db.close();
+    await assert.rejects(db.tableNames(), { kind: "Closed", message: "Connection is closed" });
+  });
+
+  test("one table may be open many times", async () => {
+    const db = await connect("shared");
+    const first = await db.createTable("docs", DOCS);
+    const again = await Promise.all([db.openTable("docs"), (await connect("shared")).openTable("docs")]);
+    await again[0].add([{ id: 9 }]);
+    assert.equal(await first.countRows(), 4);
+    await first.close();
+    await first.close();
+    assert.equal(await again[1].countRows(), 4);
+    await Promise.all(again.map((table) => table.close()));
+    const later = await db.openTable("docs");
+    assert.equal(await later.countRows(), 4);
+    // Closing and opening at the same time never finds the table locked.
+    for (let i = 0; i < 20; i++) {
+      const [next] = await Promise.all([db.openTable("docs"), db.openTable("docs").then((t) => t.close())]);
+      await next.close();
+    }
+  });
+
+  test("calls started together all finish", async () => {
+    const { table } = await withDocs();
+    const adds = Array.from({ length: 20 }, (_, i) => table.add([{ id: 10 + i, vector: [i, i] }]));
+    const searches = Array.from({ length: 50 }, () => table.search([1, 0]).limit(1).toArray());
+    for (const found of await Promise.all(searches)) assert.equal(found[0].id, 1);
+    await Promise.all(adds);
+    assert.equal(await table.countRows(), 23);
+  });
+
+  test("reports what the engine refuses", async () => {
+    const { table } = await withDocs();
+    await assert.rejects(table.query().where("tag = = 1").toArray(), { kind: "Parse" });
+    await assert.rejects(table.search([1, 2, 3]).toArray(), { kind: "Dimension" });
+    await assert.rejects(table.delete(" "), { kind: "Invalid" });
+    await assert.rejects(table.search([]).toArray(), { kind: "Invalid" });
+    await assert.rejects(table.search(["a"] as never).toArray(), { kind: "Invalid" });
+    assert.equal(await table.countRows(), 3, "a failed call leaves the table usable");
+  });
+}
