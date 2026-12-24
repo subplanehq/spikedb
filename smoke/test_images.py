@@ -104,7 +104,6 @@ def test_thumbnails_kept_beside_the_vectors(db):
     assert table.search([1.0, 2.0]).to_list()[0]["thumbnail"] == b"\x89PNG\x00"
 
 
-@pytest.mark.gap("there is no hamming distance")
 def test_perceptual_hashes(db):
     hashes = pa.array([[0, 0], [255, 0], [1, 0]], pa.list_(pa.uint8(), 2))
     table = db.create_table("images", data=pa.table({"id": [0, 1, 2], "vector": hashes}))

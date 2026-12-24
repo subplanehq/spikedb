@@ -164,7 +164,8 @@ class Table:
     ) -> None:
         """Rebuilds the vector index, optionally with another metric or encoding.
 
-        `metric` is `l2`, `cosine` or `dot`, and `encoding` is `f32`, `f16`, `i8` or `bit`. Left out,
+        `metric` is `l2`, `cosine` or `dot`, and `encoding` is `f32`, `f16`, `i8` or `bit`. A column of
+        uint8 vectors has `hamming` and `u8`, and no others. Left out,
         each keeps its value. LanceDB's newer form works too: `create_index("column", config=IvfPq())`,
         with a configuration from `arterydb.index`.
 

@@ -45,7 +45,7 @@ priv fn code_stride(dim: u32, bits: u32) -> u64 {
 /// a graph within 1.2 times the size of the rows. That is `F32` from about 192 elements and `F16` from
 /// about 512, and never `I8`: codes would speed it up by a third, but add a sixth at 768 elements.
 pub fn codes_help(encoding: artery.core.Encoding, dim: u32) -> bool {
-    !(encoding is .Bit) && code_stride(dim, code_bits(dim)) * 10 <= artery.format.row_stride(encoding, dim)
+    !(encoding is .Bit | .U8) && code_stride(dim, code_bits(dim)) * 10 <= artery.format.row_stride(encoding, dim)
 }
 
 /// The step between levels of a code of `bits` bits, in standard deviations: the best for a normal
@@ -102,7 +102,7 @@ pub fn encode_codes(v: Vectors) -> std.bytes.Bytes {
         let size2 = side.base
         let made = match h.metric {
             .L2 => CodeSide { gain: -2.0 * side.gain, base: size2, total: side.total }
-            .Dot | .Cosine => CodeSide { gain: -side.gain, base: mean2 - toward, total: side.total }
+            .Dot | .Cosine | .Hamming => CodeSide { gain: -side.gain, base: mean2 - toward, total: side.total }
         }
         let usable = size2.is_finite() && made.gain.is_finite() && made.base.is_finite()
         out.put_u32_le(at + coded, (if usable { made.gain } else { 0.0 }).to_bits())
@@ -242,7 +242,7 @@ priv fn Codes.prepare(c: Codes, move xs: Vec<f32>) -> CodeScorer {
         low = if x < low { x } else { low }
         high = if x > high { x } else { high }
     }
-    let shift = match c.metric { .L2 => artery.kernel.norm2(xs), .Dot | .Cosine => 1.0 - toward }
+    let shift = match c.metric { .L2 => artery.kernel.norm2(xs), .Dot | .Cosine | .Hamming => 1.0 - toward }
     let step = (high - low) / 15.0
     let per = if step > 0.0 { 1.0 / step } else { 0.0 }
     let planes: Vec<u8> = Vec.filled((c.dim.to_u64() + 255) / 256 * artery.kernel.BIT_BLOCK, 0)

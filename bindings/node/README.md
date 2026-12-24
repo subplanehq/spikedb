@@ -34,6 +34,8 @@ Change the import. What is here behaves as in `@lancedb/lancedb`, except:
 - A `Date` in a new table makes a timestamp column, and a `Uint8Array` a column of bytes. As in LanceDB,
   moments come back as milliseconds since 1970.
 - A decimal is a string, such as `"12.34"`, both ways.
+- A `Uint8Array` in a column whose name has `vector` or `embedding` in it is a vector of bytes, compared by
+  `hamming` distance. In any other column it is bytes.
 - A vector in a result is a `Float32Array` that also has an Arrow vector's `get` and `toArray`.
 - A vector of the wrong length is an error, not a null.
 - `add`, `update`, `delete` and `mergeInsert` do not return a version, because tables have no versions.

@@ -17,7 +17,7 @@ if TYPE_CHECKING:
 
 _DEFAULT_LIMIT = 10
 _MAX_LIMIT = 2**32 - 1
-METRICS = ("l2", "cosine", "dot")
+METRICS = ("l2", "cosine", "dot", "hamming")
 _QUERY_TYPES = ("auto", "vector", "fts", "hybrid")
 _ROW_ID = "_rowid"
 _COMPUTED = (_ROW_ID, "_distance", "_score", "_relevance_score")

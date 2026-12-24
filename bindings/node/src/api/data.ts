@@ -6,7 +6,7 @@ import { type Batch, bit, type Column, type ColumnField, encode, type Kind, numb
 export type Data = Record<string, unknown>[] | ArrowTable;
 export type SchemaLike = Schema;
 
-/** A vector in a result: a `Float32Array` that also answers to the methods of an Arrow vector. */
+/** A vector in a result: a `Float32Array`, also for a vector of bytes, that also answers to the methods of an Arrow vector. */
 export class Vector extends Float32Array {
   static get [Symbol.species](): Float32ArrayConstructor {
     return Float32Array;
@@ -128,9 +128,11 @@ function kindOf(name: string, type: ArrowType, metadata: Map<string, string>, in
     case ARROW.list: return { type: "list", size: 0, item: fieldOf(type.children![0]!, name, true) };
     case ARROW.fixedList: {
       const item = type.children![0]!;
+      const ofBytes = item.type.typeId === ARROW.int && item.type.bitWidth === 8 && item.type.isSigned === false;
+      if (!inList && ofBytes) return { type: "vector", dim: type.listSize!, bytes: true };
       if (inList || item.type.typeId !== ARROW.float) return { type: "list", size: type.listSize!, item: fieldOf(item, name, true) };
       if (item.type.precision === 0 && !metadata.has("artery.encoding")) metadata.set("artery.encoding", "f16");
-      return { type: "vector", dim: type.listSize! };
+      return { type: "vector", dim: type.listSize!, bytes: false };
     }
   }
   throw new ArteryError("Unsupported", `Column '${name}' has type ${String(type)}, which ArteryDB cannot store`);
@@ -166,11 +168,14 @@ function inferKind(path: string, values: unknown[], at: number, inList: boolean)
     case "string": return { type: "text" };
   }
   if (value instanceof Date) return { type: "timestamp", unit: 1, zone: "" };
-  if (value instanceof Uint8Array) return { type: "bytes" };
+  if (value instanceof Uint8Array) {
+    const vector = !inList && value.length > 0 && /vector|embedding/i.test(path);
+    return vector ? { type: "vector", dim: value.length, bytes: true } : { type: "bytes" };
+  }
   const list = items(value);
   if (list) {
     const vector = !inList && list.length > 0 && numbers(value);
-    if (vector && (/vector|embedding/i.test(path) || !Array.isArray(value))) return { type: "vector", dim: list.length };
+    if (vector && (/vector|embedding/i.test(path) || !Array.isArray(value))) return { type: "vector", dim: list.length, bytes: false };
     const all = values.flatMap((one) => Array.from(items(one) ?? []));
     if (all.every((one) => one === null || one === undefined)) return null;
     return { type: "list", size: 0, item: inferField("item", path, all, true) };
@@ -202,7 +207,7 @@ function items(value: unknown): ArrayLike<unknown> | null {
 
 /** `value` as a list of numbers, if it is one. Arrow vectors have `toArray`. */
 function numbers(value: unknown): ArrayLike<number> | null {
-  if (value instanceof Float32Array || value instanceof Float64Array) return value;
+  if (value instanceof Float32Array || value instanceof Float64Array || value instanceof Uint8Array) return value;
   if (Array.isArray(value)) return typeof value[0] === "number" ? value : null;
   if (typeof value === "object" && value !== null && "toArray" in value) {
     return numbers((value as { toArray(): unknown }).toArray());
@@ -340,7 +345,7 @@ function fill({ name, kind }: ColumnField, rows: number, get: (row: number) => u
       return done({ values });
     }
     case "vector": {
-      const values = new Float32Array(rows * kind.dim);
+      const values = new (kind.bytes ? Uint8Array : Float32Array)(rows * kind.dim);
       each((value, row) => {
         const list = numbers(value);
         if (!list) return false;
@@ -349,6 +354,10 @@ function fill({ name, kind }: ColumnField, rows: number, get: (row: number) => u
           throw new ArteryError("Dimension", why);
         }
         if (Array.isArray(list)) for (const n of list) element(n, `Column '${path}', row ${row},`);
+        // A byte array would keep the low bits of any other number.
+        if (kind.bytes && Array.prototype.some.call(list, (n: number) => !(n >= 0 && n <= 255 && Number.isInteger(n)))) {
+          throw new ArteryError("Invalid", `Column '${path}', row ${row}, holds a number that is not a whole one from 0 to 255`);
+        }
         values.set(list, row * kind.dim);
         return true;
       });
@@ -541,7 +550,7 @@ function reader(kind: Kind, { values, offsets, inside }: Column): (row: number) 
     case "bytes": return (row) => piece(offsets![row]!, offsets![row + 1]!);
     case "fixed": return (row) => piece(row * kind.size, (row + 1) * kind.size);
     case "decimal": return (row) => fromDecimal(kind, piece((row * kind.bits) / 8, ((row + 1) * kind.bits) / 8));
-    case "vector": return (row) => new Vector((values as Float32Array).slice(row * kind.dim, (row + 1) * kind.dim));
+    case "vector": return (row) => new Vector((values as Float32Array | Uint8Array).subarray(row * kind.dim, (row + 1) * kind.dim));
     case "date": return kind.bits === 32 ? (row) => (values[row] as number) * DAY : (row) => Number(values[row]);
     case "timestamp": {
       if (kind.unit === 0) return (row) => Number(values[row]) * 1000;
