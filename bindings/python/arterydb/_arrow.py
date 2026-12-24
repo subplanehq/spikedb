@@ -1,7 +1,7 @@
 """Turns what callers pass as rows into the Arrow types the library stores.
 
-The library stores bool, int64, float64, utf8 and fixed-size float32 vectors. Narrower numbers are
-widened. Anything that would lose information is refused, by column name.
+A list of numbers with a fixed length is a vector, at the top level of a row, and vectors are float32.
+Other types are stored as they are. Anything that would lose information is refused, by column name.
 
 `pyarrow.compute` is imported where rows come in, because it is a quarter of the package's import
 time and searching does not need it.
@@ -19,7 +19,13 @@ from .exceptions import DimensionError, InvalidInputError
 
 
 def is_vector(kind: pa.DataType) -> bool:
-    return pa.types.is_fixed_size_list(kind)
+    return pa.types.is_fixed_size_list(kind) and pa.types.is_float32(kind.value_type)
+
+
+def is_unindexed(kind: pa.DataType) -> bool:
+    """Whether filters can only ask if a value is null."""
+    nested = pa.types.is_nested(kind) and not is_vector(kind)
+    return nested or pa.types.is_binary(kind) or pa.types.is_fixed_size_binary(kind) or pa.types.is_null(kind)
 
 
 def _is_list(kind: pa.DataType) -> bool:
@@ -30,25 +36,49 @@ def _is_number(kind: pa.DataType) -> bool:
     return pa.types.is_floating(kind) or pa.types.is_integer(kind)
 
 
-def stored_type(field: pa.Field) -> pa.DataType | None:
-    """The type a column is stored as. `None` if it is a list of numbers of unknown length."""
-    kind = field.type
-    if pa.types.is_dictionary(kind):
-        kind = kind.value_type
-    if pa.types.is_boolean(kind):
-        return pa.bool_()
-    if pa.types.is_integer(kind):
+def _suggests_vector(name: str) -> bool:
+    """Whether LanceDB takes a list of numbers in a column of this name for a vector."""
+    name = name.lower()
+    return "vector" in name or "embedding" in name
+
+
+def stored_type(kind: pa.DataType, name: str) -> pa.DataType:
+    """The type a column or anything in it is stored as: the same but for the layouts of one type that
+    Arrow has several of, and unsigned 64-bit integers, which become signed."""
+    types = pa.types
+    if isinstance(kind, pa.BaseExtensionType):
+        storage = stored_type(kind.storage_type, name)
+        return kind if storage == kind.storage_type and not is_vector(storage) else storage
+    if types.is_dictionary(kind):
+        return stored_type(kind.value_type, name)
+    if types.is_uint64(kind):
         return pa.int64()
-    if pa.types.is_floating(kind):
-        return pa.float64()
-    if pa.types.is_string(kind) or pa.types.is_large_string(kind) or pa.types.is_string_view(kind):
+    if types.is_string(kind) or types.is_large_string(kind) or types.is_string_view(kind):
         return pa.string()
-    if _is_list(kind) and _is_number(kind.value_type):
-        return pa.list_(pa.float32(), kind.list_size) if is_vector(kind) else None
-    raise InvalidInputError(
-        f"column '{field.name}' has type {field.type}, which ArteryDB does not store; "
-        "it stores booleans, integers, floats, strings and vectors"
-    )
+    if types.is_binary(kind) or types.is_large_binary(kind) or types.is_binary_view(kind):
+        return pa.binary()
+    if types.is_struct(kind):
+        return pa.struct([field.with_type(stored_type(field.type, f"{name}.{field.name}")) for field in kind])
+    if types.is_fixed_size_list(kind):
+        return pa.list_(kind.value_field.with_type(stored_type(kind.value_type, name)), kind.list_size)
+    if types.is_list(kind) or types.is_large_list(kind) or types.is_list_view(kind) or types.is_large_list_view(kind):
+        return pa.list_(kind.value_field.with_type(stored_type(kind.value_type, name)))
+    if types.is_decimal(kind):
+        return kind if kind.bit_width >= 128 else pa.decimal128(kind.precision, kind.scale)
+    if (
+        types.is_null(kind) or types.is_boolean(kind) or types.is_integer(kind) or types.is_floating(kind)
+        or types.is_date(kind) or types.is_time(kind) or types.is_timestamp(kind) or types.is_duration(kind)
+        or types.is_fixed_size_binary(kind)
+    ):  # fmt: skip
+        return kind
+    raise InvalidInputError(f"column '{name}' has type {kind}, which ArteryDB does not store")
+
+
+def _stored_field(field: pa.Field) -> pa.Field:
+    kind = stored_type(field.type, field.name)
+    if pa.types.is_fixed_size_list(kind) and _is_number(kind.value_type):
+        kind = pa.list_(pa.float32(), kind.list_size)
+    return field.with_type(kind)
 
 
 def as_schema(schema: Any) -> pa.Schema:
@@ -58,16 +88,7 @@ def as_schema(schema: Any) -> pa.Schema:
 
 def stored_schema(schema: pa.Schema) -> pa.Schema:
     """`schema` in stored types, keeping nullability and per-field metadata."""
-    fields = []
-    for field in schema:
-        kind = stored_type(field)
-        if kind is None:
-            raise InvalidInputError(
-                f"column '{field.name}' needs a fixed vector length; declare it as "
-                "pa.list_(pa.float32(), dim)"
-            )
-        fields.append(field.with_type(kind))
-    return pa.schema(fields)
+    return pa.schema([_stored_field(field) for field in schema])
 
 
 def to_table(
@@ -109,11 +130,14 @@ def _repair(table: pa.Table, schema: pa.Schema | None, how: str, fill_value: flo
     for i, field in enumerate(table.schema):
         if not (_is_list(field.type) and _is_number(field.type.value_type)):
             continue
-        rows = table.column(i).to_pylist()
         at = -1 if schema is None else schema.get_field_index(field.name)
-        if at >= 0 and is_vector(schema.field(at).type):
-            dim = schema.field(at).type.list_size
-        elif is_vector(field.type):
+        target = field if at < 0 else _stored_field(schema.field(at))
+        if not (is_vector(target.type) or pa.types.is_fixed_size_list(field.type) or (at < 0 and _suggests_vector(field.name))):
+            continue
+        rows = table.column(i).to_pylist()
+        if is_vector(target.type):
+            dim = target.type.list_size
+        elif pa.types.is_fixed_size_list(field.type):
             dim = field.type.list_size
         else:
             lengths = Counter(len(row) for row in rows if row is not None)
@@ -183,16 +207,15 @@ def _infer(table: pa.Table) -> pa.Table:
     for field, column in zip(table.schema, table.columns):
         if pa.types.is_null(field.type):
             raise InvalidInputError(f"column '{field.name}' has only nulls; pass a schema to give it a type")
-        kind = stored_type(field)
-        if kind is None:
+        if _is_list(field.type) and _is_number(field.type.value_type) and not pa.types.is_fixed_size_list(field.type) and _suggests_vector(field.name):
             lengths = pc.unique(pc.drop_null(pc.list_value_length(column))).to_pylist()
             if len(lengths) != 1:
                 raise DimensionError(
                     f"Vector column '{field.name}' has variable length vectors: "
                     f"found lengths {sorted(lengths)}"
                 )
-            kind = pa.list_(pa.float32(), lengths[0])
-        field = field.with_type(kind)
+            field = field.with_type(pa.list_(pa.float32(), lengths[0]))
+        field = _stored_field(field)
         fields.append(field)
         columns.append(_convert(column, field))
     return pa.table(columns, schema=pa.schema(fields))
@@ -203,6 +226,7 @@ def _convert(column: pa.ChunkedArray, field: pa.Field) -> pa.ChunkedArray:
         return column
     if is_vector(field.type) and _is_list(column.type):
         _check_vectors(column, field)
+    _check_names(column.type, field.type, field.name)
     try:
         column = column.cast(field.type)
     except (pa.ArrowInvalid, pa.ArrowNotImplementedError) as error:
@@ -210,6 +234,17 @@ def _convert(column: pa.ChunkedArray, field: pa.Field) -> pa.ChunkedArray:
     if not field.nullable and column.null_count:
         raise InvalidInputError(f"column '{field.name}' is not nullable but has nulls")
     return column
+
+
+def _check_names(given: pa.DataType, wanted: pa.DataType, name: str) -> None:
+    """Refuses fields that a struct does not have. Arrow would leave them out."""
+    if pa.types.is_struct(given) and pa.types.is_struct(wanted):
+        for field in given:
+            if wanted.get_field_index(field.name) < 0:
+                raise InvalidInputError(f"field '{name}.{field.name}' does not exist in table schema")
+            _check_names(field.type, wanted.field(field.name).type, f"{name}.{field.name}")
+    elif _is_list(given) and _is_list(wanted):
+        _check_names(given.value_type, wanted.value_type, name)
 
 
 def _check_vectors(column: pa.ChunkedArray, field: pa.Field) -> None:

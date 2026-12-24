@@ -1,0 +1,337 @@
+/// Lists between Arrow, which keeps the values of all rows together, and the cells of
+/// [[artery.core.CellReader]], which keep each row's by themselves.
+namespace artery.capi
+
+/// A part of a record batch's body.
+@derive(Copy)
+priv struct Span { at: u64 = 0, len: u64 = 0 }
+
+/// An Arrow array inside a list, or the list itself, with every offset checked.
+priv struct Array {
+    /// 0 when the values take no fixed number of bytes.
+    width: u64 = 0
+    size: u64 = 0
+    len: u64
+    kind: ArrayKind
+    /// Empty when no value is null.
+    valid: Vec<u8> = []
+    /// Where values start and end in `data` or in the array inside, one more than there are values.
+    offsets: Vec<u64> = []
+    data: Span = Span {}
+    inside: Vec<Array> = []
+}
+
+@derive(Copy)
+priv enum ArrayKind { Null, Bits, Fixed, Text, Struct, List }
+
+/// More values than this in one array would overflow the sums below, and no body holds them.
+priv const MAX_VALUES: u64 = 0xffff_ffff
+
+/// Reads the buffers of an array whose node, and bitmap `valid`, have been read.
+priv fn read_array(meta: [u8], mut c: Cursor, body: [u8], layout: Layout, len: u64, bitmap: [u8]) -> Array fails { artery.core.Error } {
+    let valid = bitmap.to_vec()
+    match layout {
+        .Null | .Vector { .. } => Array { len, kind: .Null }
+        .Bits => Array { len, kind: .Bits, valid, data: next_span(meta, mut c, body, (len + 7) / 8)? }
+        .Int { width, .. } | .Float { width } | .Fixed { width } => Array { len, kind: .Fixed, width, valid, data: next_span(meta, mut c, body, len * width)? }
+        .Text { width } => {
+            let offsets = read_offsets(meta, mut c, body, width, len)?
+            let data = next_span(meta, mut c, body, 0)?
+            if offsets[len] > data.len { fail damaged() }
+            Array { len, kind: .Text, valid, offsets, data }
+        }
+        .Struct { inside } => {
+            let all: Vec<Array> = []
+            for one in inside { all.push(read_inside(meta, mut c, body, one, .Some(len))?) }
+            Array { len, kind: .Struct, valid, inside: all }
+        }
+        .List { width, item } => {
+            let offsets = read_offsets(meta, mut c, body, width, len)?
+            let inside = read_inside(meta, mut c, body, item.view_of()[0], .None)?
+            if offsets[len] > inside.len { fail damaged() }
+            Array { len, kind: .List, valid, offsets, inside: [move inside] }
+        }
+        .FixedList { size, item } => {
+            if len * size > MAX_VALUES { fail damaged() }
+            Array { len, kind: .List, valid, size, inside: [read_inside(meta, mut c, body, item.view_of()[0], .Some(len * size))?] }
+        }
+    }
+}
+
+/// Reads an array from its node on. `len` is how many values it must have, if that is known.
+priv fn read_inside(meta: [u8], mut c: Cursor, body: [u8], layout: Layout, len: Option<u64>) -> Array fails { artery.core.Error } {
+    let node = c
+    let (got, _) = next_pair(meta, mut node.node, node.nodes_end)?
+    if got > MAX_VALUES || got != (len ?? got) { fail damaged() }
+    if layout is .Null {
+        c = node
+        return Array { len: got, kind: .Null }
+    }
+    let valid = next_valid(meta, mut c, body, got)?
+    read_array(meta, mut c, body, layout, got, valid)?
+}
+
+/// The next buffer, which must have at least `least` bytes.
+priv fn next_span(meta: [u8], mut c: Cursor, body: [u8], least: u64) -> Span fails { artery.core.Error } {
+    let (at, len) = next_pair(meta, mut c.buffer, c.buffers_end)?
+    let _ = part(body, at, len)?
+    if len < least { fail damaged() }
+    Span { at, len }
+}
+
+priv fn read_offsets(meta: [u8], mut c: Cursor, body: [u8], width: u64, len: u64) -> Vec<u64> fails { artery.core.Error } {
+    // With no values the offsets may be missing.
+    let span = next_span(meta, mut c, body, if len == 0 { 0 } else { (len + 1) * width })?
+    if len == 0 { return [0] }
+    let out: Vec<u64> = []
+    out.reserve(len + 1)
+    for i in 0..len + 1 {
+        let offset = int_at(body, span.at + i * width, width, false).to_u64()
+        if i > 0 && offset < out[i - 1] { fail damaged() }
+        out.push(offset)
+    }
+    out
+}
+
+/// Appends value `i`, which is not null, as `cells.blood` lays it out.
+priv fn put_cell(mut out: Vec<u8>, body: [u8], a: Array, i: u64) {
+    match a.kind {
+        .Null => ()
+        .Bits => out.push(if bit_at(body[a.data.at..], i) { 1 } else { 0 })
+        .Fixed => out.push_bytes(body[a.data.at + i * a.width..a.data.at + (i + 1) * a.width])
+        .Text => {
+            put_u32(mut out, (a.offsets[i + 1] - a.offsets[i]).to_u32())
+            out.push_bytes(body[a.data.at + a.offsets[i]..a.data.at + a.offsets[i + 1]])
+        }
+        .Struct => for one in a.inside {
+            let there = is_there(one, i)
+            out.push(if there { 1 } else { 0 })
+            if there { put_cell(mut out, body, one, i) }
+        }
+        .List => {
+            let from = if a.size == 0 { a.offsets[i] } else { i * a.size }
+            let to = if a.size == 0 { a.offsets[i + 1] } else { (i + 1) * a.size }
+            if a.size == 0 { put_u32(mut out, (to - from).to_u32()) }
+            let item = a.inside[0]
+            let optional = item.kind is .Null || (item.kind is .Fixed && item.width == 0) || (item.kind is .Struct && item.inside.is_empty())
+            for j in from..to {
+                if optional { break }
+                optional = !is_there(item, j)
+            }
+            out.push(if optional { 1 } else { 0 })
+            if !optional && item.kind is .Fixed {
+                out.push_bytes(body[item.data.at + from * item.width..item.data.at + to * item.width])
+                return
+            }
+            for j in from..to {
+                let there = is_there(item, j)
+                if optional { out.push(if there { 1 } else { 0 }) }
+                if there { put_cell(mut out, body, item, j) }
+            }
+        }
+    }
+}
+
+priv fn is_there(a: Array, i: u64) -> bool { !(a.kind is .Null) && has(a.valid, i) }
+
+priv fn put_u32(mut out: Vec<u8>, x: u32) {
+    for shift in [0u32, 8, 16, 24] { out.push(((x >> shift) & 0xff).to_u8()) }
+}
+
+/// An Arrow array being put together from cells.
+priv struct Builder {
+    len: u64 = 0
+    nulls: Vec<u64> = []
+    /// Where each value ends in `data` or in the array inside.
+    ends: Vec<u32> = []
+    /// A byte for each `Bool`, and otherwise what goes in the buffer.
+    data: std.bytes.Bytes
+    inside: Vec<Builder> = []
+}
+
+priv fn new_builder(fields: [artery.core.Field], i: u64) -> Builder {
+    let inside: Vec<Builder> = []
+    match fields[i].meaning {
+        .Some(.Struct { .. }) => {
+            let j = i + 1
+            while j < i + artery.core.field_span(fields, i) {
+                inside.push(new_builder(fields, j))
+                j += artery.core.field_span(fields, j)
+            }
+        }
+        .Some(.List { items, .. }) => inside.push(new_builder(items, 0))
+        _ => ()
+    }
+    Builder { data: std.bytes.Bytes.new(), inside }
+}
+
+/// A column of lists as one array.
+priv fn build_lists(f: artery.core.Field, c: artery.core.Column) -> Builder fails { artery.core.Error } {
+    let fields = [f.clone()]
+    let out = new_builder(fields, 0)
+    let .Str { ends, bytes } = c.data else { return out }
+    let from: u64 = 0
+    for row in 0..ends.len() {
+        let end = ends[row].to_u64()
+        let there = match c.valid { .Some(valid) => valid.contains(row.to_u32()), .None => true }
+        if there {
+            let r = artery.core.CellReader.new(bytes[from..end])
+            push_value(mut out, fields, 0, mut r)?
+        } else {
+            push_null(mut out, fields, 0)
+        }
+        from = end
+    }
+    out
+}
+
+priv fn push_null(mut b: Builder, fields: [artery.core.Field], i: u64) {
+    b.nulls.push(b.len)
+    b.len += 1
+    if artery.core.cell_width(fields[i]) is .Some(width) {
+        b.data.resize(b.data.len() + width, 0)
+        return
+    }
+    match fields[i].meaning {
+        .Some(.Struct { .. }) => {
+            let j = i + 1
+            for one in mut b.inside {
+                push_null(mut one, fields, j)
+                j += artery.core.field_span(fields, j)
+            }
+        }
+        .Some(.List { size, items }) => {
+            if size == 0 { b.ends.push(b.inside[0].len.to_u32()) }
+            for _ in 0..size { push_null(mut b.inside[0], items, 0) }
+        }
+        _ => b.ends.push(b.data.len().to_u32())
+    }
+}
+
+priv fn push_value(mut b: Builder, fields: [artery.core.Field], i: u64, mut r: artery.core.CellReader) fails { artery.core.Error } {
+    b.len += 1
+    if artery.core.cell_width(fields[i]) is .Some(width) {
+        b.data.push_bytes(r.take(width)?)
+        return
+    }
+    match fields[i].meaning {
+        .Some(.Struct { .. }) => {
+            let j = i + 1
+            for k in 0..b.inside.len() {
+                if r.flag()? { push_value(mut b.inside[k], fields, j, mut r)? } else { push_null(mut b.inside[k], fields, j) }
+                j += artery.core.field_span(fields, j)
+            }
+        }
+        .Some(.List { size, items }) => {
+            let (n, optional) = r.list(size)?
+            if !optional && n > 0 && artery.core.takes_nothing(items) { fail .Corrupt { what: "a list is damaged", at: 0 } }
+            if !optional && artery.core.cell_width(items[0]) is .Some(width) {
+                if n > MAX_VALUES { fail .Corrupt { what: "a list is damaged", at: 0 } }
+                b.inside[0].data.push_bytes(r.take(n * width)?)
+                b.inside[0].len += n
+            } else {
+                for _ in 0..n {
+                    if !optional || r.flag()? { push_value(mut b.inside[0], items, 0, mut r)? } else { push_null(mut b.inside[0], items, 0) }
+                }
+            }
+            if b.inside[0].len > std.i32.MAX.to_u64() { fail .Invalid { what: "more than 2 billion values in the lists of '${fields[i].name}'" } }
+            if size == 0 { b.ends.push(b.inside[0].len.to_u32()) }
+        }
+        _ => {
+            b.data.push_bytes(r.text()?)
+            if b.data.len() > std.i32.MAX.to_u64() { fail .Invalid { what: "more than 2 GB of text in '${fields[i].name}'" } }
+            b.ends.push(b.data.len().to_u32())
+        }
+    }
+}
+
+/// Appends the node of each array, and returns how many buffers they have.
+priv fn count_arrays(b: Builder, fields: [artery.core.Field], i: u64, mut nodes: Vec<(u64, u64)>) -> u64 {
+    nodes.push((b.len, b.nulls.len()))
+    let n = buffer_count(fields[i])
+    match fields[i].meaning {
+        .Some(.Struct { .. }) => {
+            let j = i + 1
+            for one in b.inside {
+                n += count_arrays(one, fields, j, mut nodes)
+                j += artery.core.field_span(fields, j)
+            }
+        }
+        .Some(.List { items, .. }) => { n += count_arrays(b.inside[0], items, 0, mut nodes) }
+        _ => ()
+    }
+    n
+}
+
+/// How many buffers Arrow has for a field, without those of what is in it.
+priv fn buffer_count(f: artery.core.Field) -> u64 {
+    match f.meaning {
+        .Some(.Null) => 0
+        .Some(.Struct { .. }) => 1
+        .Some(.List { size, .. }) => if size == 0 { 2 } else { 1 }
+        .Some(.Fixed { .. } | .Decimal { .. }) => 2
+        _ => match f.kind { .Bool | .I64 | .F64 => 2, .Str | .Bytes | .Vector { .. } => 3 }
+    }
+}
+
+priv fn put_arrays(mut out: std.bytes.Bytes, mut body: Body, b: Builder, fields: [artery.core.Field], i: u64) {
+    if fields[i].meaning is .Some(.Null) { return }
+    let from = out.len()
+    if !b.nulls.is_empty() {
+        out.resize(from + (b.len + 7) / 8, 255)
+        for row in b.nulls {
+            let at = from + row / 8
+            out.set(at, out.view_of()[at] & ~(1u8 << (row % 8).to_u8()))
+        }
+    }
+    end_buffer(mut out, mut body, from)
+    from = out.len()
+    match fields[i].meaning {
+        .Some(.Struct { .. }) => {
+            let j = i + 1
+            for one in b.inside {
+                put_arrays(mut out, mut body, one, fields, j)
+                j += artery.core.field_span(fields, j)
+            }
+            return
+        }
+        .Some(.List { size, items }) => {
+            if size == 0 {
+                put_ends(mut out, b.ends)
+                end_buffer(mut out, mut body, from)
+            }
+            put_arrays(mut out, mut body, b.inside[0], items, 0)
+            return
+        }
+        _ => ()
+    }
+    if fields[i].kind is .Bool {
+        put_bits(mut out, [x != 0 for x in b.data.view_of()])
+    } else {
+        if artery.core.cell_width(fields[i]) is .None {
+            put_ends(mut out, b.ends)
+            end_buffer(mut out, mut body, from)
+            from = out.len()
+        }
+        out.push_bytes(b.data)
+    }
+    end_buffer(mut out, mut body, from)
+}
+
+/// Arrow's offsets: 0, then where each value ends.
+priv fn put_ends(mut out: std.bytes.Bytes, ends: [u32]) {
+    out.reserve(ends.len() * 4 + 4)
+    out.push_u32_le(0)
+    for end in ends { out.push_u32_le(end) }
+}
+
+priv fn put_bits(mut out: std.bytes.Bytes, v: [bool]) {
+    let bits: u8 = 0
+    for i in 0..v.len() {
+        if v[i] { bits |= 1u8 << (i % 8).to_u8() }
+        if i % 8 == 7 || i + 1 == v.len() {
+            out.push_byte(bits)
+            bits = 0
+        }
+    }
+}

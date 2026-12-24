@@ -7,17 +7,120 @@ pub enum ColumnType {
     F64
     /// UTF-8 text.
     Str
+    /// Bytes of any kind, held as text is. [[Meaning]] says what they are.
+    Bytes
     /// Rows arrive as `f32` and are stored as `encoding`. `metric` is the one the index is built
     /// for, and what a query that names none uses.
     Vector { dim: u32, encoding: Encoding, metric: Metric = .L2 }
 }
 
+/// What a caller sees of a column, where that is more than its [[ColumnType]] says.
 @derive(Eq, Show)
-pub struct Field { pub name: str, pub kind: ColumnType, pub nullable: bool = false }
+pub enum Meaning {
+    /// `I64`: an integer of 8, 16 or 32 bits.
+    Int { bits: u32, signed: bool }
+    /// `F64`: a float of 16 or 32 bits, held exactly.
+    Float { bits: u32 }
+    /// `I64`: days since 1970, or milliseconds when `bits` is 64.
+    Date { bits: u32 }
+    /// `I64`: time since midnight.
+    Time { unit: TimeUnit }
+    /// `I64`: time since 1970, in UTC when `zone` is not empty and by the clock on the wall when it is.
+    Timestamp { unit: TimeUnit, zone: str }
+    /// `I64`.
+    Duration { unit: TimeUnit }
+    /// `Bytes`: a little-endian integer of `bits` bits, 128 or 256, to be divided by `10^scale`.
+    Decimal { bits: u32, precision: u32, scale: i32 }
+    /// `Bytes`: every value has this length.
+    Fixed { size: u32 }
+    /// `Bool`, always true: whether the struct itself is there. The next `fields` fields are what is in
+    /// it, at any depth, each named by its path from the top, as in `address.city`.
+    Struct { fields: u32 }
+    /// `Bytes`: a list, laid out as `cells.blood` says. `items` describes one item: a field, and after
+    /// a struct the fields in it. A list of a fixed length says it in `size`, which is 0 otherwise.
+    List { size: u32, items: Vec<Field> }
+    /// `Bool`: a column of nulls and nothing else.
+    Null
+}
+
+@derive(Copy, Eq, Show)
+pub enum TimeUnit { Second, Milli, Micro, Nano }
+
+/// The on-disk tag, which is Arrow's. Never renumber.
+pub fn TimeUnit.tag(u: TimeUnit) -> u32 { match u { .Second => 0, .Milli => 1, .Micro => 2, .Nano => 3 } }
+
+pub fn TimeUnit.from_tag(tag: u32) -> Option<TimeUnit> {
+    match tag { 0 => .Some(.Second), 1 => .Some(.Milli), 2 => .Some(.Micro), 3 => .Some(.Nano), _ => .None }
+}
+
+@derive(Eq, Show)
+pub struct Field {
+    pub name: str
+    pub kind: ColumnType
+    pub nullable: bool = false
+    pub meaning: Option<Meaning> = .None
+    /// What the caller noted on the column, kept for them. Nothing here is read.
+    pub notes: Vec<(str, str)> = []
+}
 
 /// A field's position here is its id everywhere else: section tables, predicates and readers.
 @derive(Eq, Show)
 pub struct Schema { pub fields: Vec<Field> }
+
+/// How many fields the one at `i` takes up: itself, and what is in it if it is a struct.
+pub fn field_span(fields: [Field], i: u64) -> u64 {
+    match fields[i].meaning { .Some(.Struct { fields: n }) => n.to_u64() + 1, _ => 1 }
+}
+
+/// Lists and structs in each other go no deeper than this.
+pub const MAX_NESTING: u32 = 32
+
+/// Checks that names are present and distinct, that vectors have a usable dimension, and that every
+/// [[Meaning]] goes with its type.
+pub fn Schema.validate(s: Schema) fails { Error } {
+    for i in 0..s.fields.len() {
+        let field = s.fields[i]
+        if field.name.is_empty() { fail .Invalid { what: "field $i has no name" } }
+        if s.index_of(field.name) != .Some(i.to_u32()) { fail .Invalid { what: "duplicate field '${field.name}'" } }
+        if field.kind is .Vector { dim, .. } {
+            if dim == 0 || dim > MAX_DIM { fail .Invalid { what: "'${field.name}' has $dim dimensions" } }
+        }
+    }
+    check_fields(s.fields, 0)?
+}
+
+priv fn check_fields(fields: [Field], depth: u32) fails { Error } {
+    if depth > MAX_NESTING { fail .Invalid { what: "columns are nested more than $MAX_NESTING deep" } }
+    for i in 0..fields.len() {
+        let field = fields[i]
+        if depth > 0 && field.kind is .Vector { .. } { fail .Invalid { what: "'${field.name}' is a vector inside a list" } }
+        let .Some(meaning) = field.meaning else { continue }
+        let fits = match meaning {
+            .Int { bits, .. } => field.kind is .I64 && (bits == 8 || bits == 16 || bits == 32)
+            .Float { bits } => field.kind is .F64 && (bits == 16 || bits == 32)
+            .Date { bits } => field.kind is .I64 && (bits == 32 || bits == 64)
+            .Time { .. } | .Timestamp { .. } | .Duration { .. } => field.kind is .I64
+            .Decimal { bits, .. } => field.kind is .Bytes && (bits == 128 || bits == 256)
+            .Fixed { .. } => field.kind is .Bytes
+            .Null => field.kind is .Bool
+            .Struct { fields: n } => {
+                let end = i + 1 + n.to_u64()
+                if !(field.kind is .Bool) || end > fields.len() { false } else {
+                    for j in i + 1..end {
+                        let inside = fields[j].name.starts_with(field.name) && fields[j].name.len() > field.name.len() + 1
+                            && fields[j].name.byte(field.name.len()) == '.'
+                        if !inside || j + field_span(fields, j) > end { break false }
+                    } else { true }
+                }
+            }
+            .List { items, .. } => {
+                check_fields(items, depth + 1)?
+                field.kind is .Bytes && !items.is_empty() && field_span(items, 0) == items.len()
+            }
+        }
+        if !fits { fail .Invalid { what: "'${field.name}' has a type that its values are not held as" } }
+    }
+}
 
 pub fn Schema.index_of(s: Schema, name: str) -> Option<u32> {
     for i in 0..s.fields.len() {
@@ -49,14 +152,8 @@ pub fn Batch.validate(b: Batch) fails { Error } {
     if b.columns.len() != b.schema.fields.len() {
         fail .Invalid { what: "${b.columns.len()} columns for ${b.schema.fields.len()} fields" }
     }
-    for i in 0..b.columns.len() {
-        let field = b.schema.fields[i]
-        if field.name.is_empty() { fail .Invalid { what: "field $i has no name" } }
-        if b.schema.index_of(field.name) != .Some(i.to_u32()) {
-            fail .Invalid { what: "duplicate field '${field.name}'" }
-        }
-        b.columns[i].validate(field, b.rows)?
-    }
+    b.schema.validate()?
+    for i in 0..b.columns.len() { b.columns[i].validate(b.schema.fields[i], b.rows)? }
 }
 
 /// [[Batch.validate]] for one column that is to hold `rows` rows of `field`.
@@ -66,19 +163,24 @@ pub fn Column.validate(c: Column, field: Field, rows: u32) fails { Error } {
         .Bool(v) if field.kind is .Bool => v.len()
         .I64(v) if field.kind is .I64 => v.len()
         .F64(v) if field.kind is .F64 => v.len()
-        .Str { ends, bytes } if field.kind is .Str => {
+        .Str { ends, bytes } if field.kind is .Str | .Bytes => {
             let last: u32 = 0
             for end in ends {
                 if end < last { fail .Invalid { what: "'${field.name}' has offsets that go backwards" } }
                 last = end
             }
             if last.to_u64() != bytes.len() { fail .Invalid { what: "'${field.name}' has offsets past its text" } }
+            if field.kind is .Bytes {
+                check_cells(field, ends, bytes, c.valid)?
+                ends.len()
+            } else {
             if !std.bytes.is_valid_utf8(bytes) { fail .Invalid { what: "'${field.name}' is not UTF-8" } }
             // Whole, the text can be UTF-8 while a row's end cuts a character in two.
             for end in ends {
                 if end < last && bytes[end.to_u64()] & 0xc0 == 0x80 { fail .Invalid { what: "'${field.name}' has offsets inside a character" } }
             }
             ends.len()
+            }
         }
         .Vector { dim, values } => {
             let .Vector { dim: want, .. } = field.kind else { fail .Invalid { what: "'${field.name}' is not a vector column" } }
