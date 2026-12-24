@@ -354,25 +354,10 @@ pub fn build<C: artery.core.Columns>(text: C, field: u32, rules: artery.core.Tex
     }
     // Frees them.
     pairs = []
-    // The same for the places. `after[term]` comes to be where those of `term` end.
+    // The same for the places. `after[term]` says where those of `term` end.
     let after: Vec<u64> = []
     let places: Vec<u32> = []
-    if rules.positions {
-        after = Vec.filled(words.terms.len(), 0)
-        for spot in spots { after[doc_of(spot).to_u64()] += 1 }
-        let sum: u64 = 0
-        for n in mut after {
-            sum += n
-            n = sum - n
-        }
-        places = Vec.filled(sum, 0)
-        for spot in spots {
-            let term = doc_of(spot).to_u64()
-            places[after[term]] = tf_of(spot)
-            after[term] += 1
-        }
-        spots = []
-    }
+    if rules.positions { group_places(move spots, words.terms.len(), mut after, mut places) }
 
     let terms = TermsWriter.new()
     let postings = std.bytes.Bytes.new()
@@ -390,6 +375,23 @@ pub fn build<C: artery.core.Columns>(text: C, field: u32, rules: artery.core.Tex
     }
     postings.push_u64_le(0)
     Encoded { terms: terms.finish()?, postings, norms }
+}
+
+/// The places in `spots` term by term, and in `after` where each of the `n` terms' end.
+@inline(never) priv fn group_places(move spots: Vec<u64>, n: u64, mut after: Vec<u64>, mut places: Vec<u32>) {
+    after = Vec.filled(n, 0)
+    for spot in spots { after[doc_of(spot).to_u64()] += 1 }
+    let sum: u64 = 0
+    for one in mut after {
+        sum += one
+        one = sum - one
+    }
+    places = Vec.filled(sum, 0)
+    for spot in spots {
+        let term = doc_of(spot).to_u64()
+        places[after[term]] = tf_of(spot)
+        after[term] += 1
+    }
 }
 
 /// Appends the postings of a dense term.

@@ -16,8 +16,19 @@ struct TextSearch {
     allowed: view Vec<Option<artery.core.DocBits>>
 }
 
+/// Whether this looks for any of some words as they are, which is all that the browser package's core can do.
+priv fn is_plain(words: artery.core.Words) -> bool { words is .Match { all, fuzzy, .. } && !all && fuzzy.edits == 0 }
+
 /// Adds the columns that `words` are looked for in to `out`, each once.
 fn add_text_fields(schema: artery.core.Schema, words: artery.core.Words, column: Option<str>, mut out: Vec<u64>) fails { artery.core.Error } {
+    if !is_plain(words) {
+        artery.core.need_extras()?
+        return add_rare_fields(schema, words, column, mut out)?
+    }
+    if words is .Match { column: own, .. } { for f in text_fields(schema, if own is .Some(_) { own.clone() } else { column.clone() })? { if !out.contains(f) { out.push(f) } } }
+}
+
+@inline(never) priv fn add_rare_fields(schema: artery.core.Schema, words: artery.core.Words, column: Option<str>, mut out: Vec<u64>) fails { artery.core.Error } {
     match words {
         .Match { column: own, .. } => {
             for f in text_fields(schema, if own is .Some(_) { own.clone() } else { column.clone() })? { if !out.contains(f) { out.push(f) } }
@@ -30,18 +41,18 @@ fn add_text_fields(schema: artery.core.Schema, words: artery.core.Words, column:
         }
         .Best(of) => {
             if of.is_empty() { fail .Invalid { what: "the best of no searches" } }
-            for part in of { add_text_fields(schema, part, column, mut out)? }
+            for part in of { add_rare_fields(schema, part, column, mut out)? }
         }
         .Less { yes, less, by } => {
             if !(by >= 0.0 && by <= std.f32.MAX) { fail .Invalid { what: "what a score goes down by must be 0 or more" } }
-            add_text_fields(schema, yes, column, mut out)?
-            add_text_fields(schema, less, column, mut out)?
+            add_rare_fields(schema, yes, column, mut out)?
+            add_rare_fields(schema, less, column, mut out)?
         }
         .Boolean { must, should, never } => {
             if must.is_empty() && should.is_empty() { fail .Invalid { what: "a search for nothing but what must not be there" } }
-            for part in must { add_text_fields(schema, part, column, mut out)? }
-            for part in should { add_text_fields(schema, part, column, mut out)? }
-            for part in never { add_text_fields(schema, part, column, mut out)? }
+            for part in must { add_rare_fields(schema, part, column, mut out)? }
+            for part in should { add_rare_fields(schema, part, column, mut out)? }
+            for part in never { add_rare_fields(schema, part, column, mut out)? }
         }
     }
 }
@@ -97,7 +108,7 @@ priv enum Join {
 }
 
 /// Every row found, in order.
-priv fn TextSearch.combine(s: TextSearch, words: artery.core.Words) -> Vec<artery.core.Scored> fails { artery.core.Error } {
+@inline(never) priv fn TextSearch.combine(s: TextSearch, words: artery.core.Words) -> Vec<artery.core.Scored> fails { artery.core.Error } {
     match words {
         .Match { .. } | .Phrase { .. } => s.find(words, .None)?
         .Best(of) => s.fold(of, .Best)?
@@ -185,6 +196,15 @@ priv fn TextSearch.find_in(s: TextSearch, words: artery.core.Words, start: u64, 
 
 /// The terms to look for in one column. `.None` if there is nothing they could find.
 priv fn TextSearch.terms_of(s: TextSearch, words: artery.core.Words, start: u64, end: u64) -> Option<artery.text.Wanted> fails { artery.core.Error } {
+    if !is_plain(words) { return s.rare_terms_of(words, start, end)? }
+    let .Match { text, .. } = words else { return .None }
+    // A word that is there twice, or in two forms, counts twice, as in LanceDB.
+    let terms = artery.text.tokenize(text, s.schema.fields[s.parts[start].field].text, s.text_data)?
+    artery.core.sort(mut terms)
+    if terms.is_empty() { .None } else { .Some(artery.text.Wanted { places: Vec.filled(terms.len(), 0), terms, how: .Any }) }
+}
+
+@inline(never) priv fn TextSearch.rare_terms_of(s: TextSearch, words: artery.core.Words, start: u64, end: u64) -> Option<artery.text.Wanted> fails { artery.core.Error } {
     let rules: view artery.core.TextRules = s.schema.fields[s.parts[start].field].text
     let places: Vec<u32> = []
     if words is .Phrase { text, slop, .. } {
@@ -194,9 +214,8 @@ priv fn TextSearch.terms_of(s: TextSearch, words: artery.core.Words, start: u64,
     let .Match { text, all, fuzzy, .. } = words else { return .None }
     let how: artery.text.How = if all { .All } else { .Any }
     if fuzzy.edits == 0 {
-        // A word that is there twice, or in two forms, counts twice, as in LanceDB.
+        // Only for all of them: see [[TextSearch.terms_of]].
         let terms = artery.text.tokenize_at(text, rules, s.text_data, mut places)?
-        if !all { artery.core.sort(mut terms) }
         return if terms.is_empty() { .None } else { .Some(artery.text.Wanted { terms, places, how }) }
     }
     let as_is = artery.core.TextRules { lower_case: false, ..artery.core.TextRules.plain() }
