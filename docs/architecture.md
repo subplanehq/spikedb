@@ -35,10 +35,13 @@ against today:
 
 | Trait | Implemented by | Used by | Works now |
 |---|---|---|---|
-| `Scorer`: query to document distance | `artery.vector` | `artery.graph`, `flat_search` | `artery.vector`, `F32` only |
-| `Points`: document to document distance | `artery.vector` | `artery.graph.build` | write a small one in your test |
+| `Scorer`: query to document distance | `artery.vector` | `artery.graph`, `flat_search` | yes |
+| `Points`: document to document distance | `artery.vector` | `artery.graph.build` | yes |
 | `DocSet`: which documents may be returned | `DocBits`, `AllDocs` | `artery.graph`, `artery.text` | yes |
 | `Columns`: typed values by field and document | `Batch`, `artery.storage` | `artery.filter`, `artery.text` | `Batch` |
+
+Score lists of documents through `Scorer.dist_many`: rows in a large segment are cache misses, and it
+overlaps them, which roughly halves the time per row.
 
 Indexes see `u32` document numbers inside one segment. Only the engine and fusion see `RowId`.
 
