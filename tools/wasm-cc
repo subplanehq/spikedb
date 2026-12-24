@@ -5,7 +5,8 @@ Blood hands each part of the program to a C compiler as LLVM IR. This changes th
 clang write bitcode, so that the linker optimizes the whole module at once:
 
 - Everything is built for the least size, and inlined only where that makes it smaller, except the
-  functions in HOT and what they call in their loops.
+  functions in HOT and what they call in their loops. Larger functions stay apart even when only one
+  place calls them: joined, they need more local variables, whose numbers compress worse.
 - A failed check stops the module without recording where. JavaScript never sees that record. To find
   a trap, build without this script.
 """
@@ -28,6 +29,8 @@ HOT = re.compile(
 DEFINE = re.compile(r'define [^@]*@("[^"]+"|[\w$.]+)\(')
 CALL = re.compile(r'(  (?:%\S+ = )?(?:tail )?call [^@]*@("[^"]+"|[\w$.]+)\(.*\))(?: #\d+)?((?:, ![^,]*)*)$')
 TRAP = re.compile(r"  call void @__blood_(trap_\w+|rt_trap)\(")
+# Lines of IR past which a function that is not hot stays apart.
+LARGE = 200
 # Blood numbers its own attributes from 0.
 SPEED, STOP, INLINE = "#9000", "#9001", "#9002"
 
@@ -35,13 +38,15 @@ SPEED, STOP, INLINE = "#9000", "#9001", "#9002"
 def rewrite(ir: str) -> str:
     lines = ir.split("\n")
     # What Blood always inlines, and what each function calls.
-    always, calls, name = set(), {}, ""
-    for line in lines:
+    always, calls, large, name, start = set(), {}, set(), "", 0
+    for number, line in enumerate(lines):
         if line.startswith("define "):
-            name = DEFINE.match(line)[1]
+            name, start = DEFINE.match(line)[1], number
             calls[name] = set()
             if " alwaysinline" in line:
                 always.add(name)
+        elif line == "}" and number - start > LARGE:
+            large.add(name)
         elif name and (call := CALL.match(line)):
             calls[name].add(call[2])
 
@@ -55,10 +60,13 @@ def rewrite(ir: str) -> str:
     out, fast = [], False
     for line in lines:
         if line.startswith("define "):
-            fast = DEFINE.match(line)[1] in hot
+            name = DEFINE.match(line)[1]
+            fast = name in hot
             line = line.replace(" alwaysinline", "").replace(" noinline", "")
             if fast:
                 line = line.replace(" #0", f" {SPEED}")
+            elif name in large:
+                line = line.replace(" #0", " noinline #0")
         elif TRAP.match(line):
             line = f"  call void @llvm.trap() {STOP}"
         elif fast and (call := CALL.match(line)) and call[2] in always:
