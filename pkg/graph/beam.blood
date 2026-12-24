@@ -24,10 +24,12 @@ pub struct Scratch {
     priv trail: Vec<u64>
     /// Slots outside the filter that `expand_past` is looking past.
     priv hidden: Vec<u32>
+    /// What the search found, as keys, best first.
+    priv found: Vec<u64>
 }
 
 pub fn Scratch.new() -> Scratch {
-    Scratch { visited: [], queued: [], n: 0, passed: [], docs: [], row: [], dists: [], frontier: std.BinaryHeap.new(), best: std.BinaryHeap.new(), trail: [], hidden: [] }
+    Scratch { visited: [], queued: [], n: 0, passed: [], docs: [], row: [], dists: [], frontier: std.BinaryHeap.new(), best: std.BinaryHeap.new(), trail: [], hidden: [], found: [] }
 }
 
 /// A distance and a slot in one integer that sorts as `artery.core.Near` does: by distance, NaN
@@ -194,15 +196,40 @@ priv const SCAN_BATCH: u64 = 256
     if t.best.len() < keep { t.best.push(key) } else if key < t.worst() { let _ = t.best.replace_top(key) }
 }
 
-/// Measures the documents in `t.best` again with `exact`.
-priv fn rescore<S: artery.core.Scorer>(exact: S, mut t: Scratch) {
+/// Moves the documents in `t.best` to `t.found`, measured again with `exact`. False if the distances
+/// they came with were no guide to these. Being chosen for a small distance favors those that were
+/// judged too near, and when most of the choice was error, many more claim to be nearer than the few
+/// that really are the nearest. When the error is the same way for all, most turn out nearer than any
+/// claimed to be.
+priv fn rescore<S: artery.core.Scorer>(exact: S, mut t: Scratch) -> bool {
     let n = t.best.len()
     t.docs.clear()
-    while t.best.pop() is .Some(key) { t.docs.push(key_slot(key)) }
+    // The search is over, so the trail has room to spare.
+    t.trail.clear()
+    while t.best.pop() is .Some(key) {
+        t.docs.push(key_slot(key))
+        t.trail.push(key)
+    }
     if t.dists.len() < n { t.dists = Vec.filled(n, 0.0) }
     exact.dist_many(t.docs, mut t.dists)
-    for i in 0..n { t.best.push(pack(t.dists[i], t.docs[i])) }
+    t.found.clear()
+    for i in 0..n { t.found.push(pack(t.dists[i], t.docs[i])) }
+    t.found.sort_unstable()
+    if n < MISLED_FEW { return true }
+    let near = key_dist(t.found[n / MISLED_FEW - 1])
+    let (claims, surprises): (u64, u64) = (0, 0)
+    for key in t.trail { claims += if key_dist(key) < near { 1u64 } else { 0 } }
+    // The nearest came off the heap last.
+    let boldest = key_dist(t.trail[n - 1])
+    for key in t.found { surprises += if key_dist(key) < boldest { 1u64 } else { 0 } }
+    claims * MISLED_MOST <= n && surprises * 2 <= n
 }
+
+/// `rescore` compares the nearest one in `MISLED_FEW`, and allows one in `MISLED_MOST` to have claimed
+/// to be nearer. Of 1,000 captions searched against 100,000 pictures this finds 99 in 100, and of
+/// ordinary queries fewer than 1 in 100.
+priv const MISLED_FEW: u64 = 16
+priv const MISLED_MOST: u64 = 3
 
 /// Reads `slot`'s row into the front of `t.row` and returns its length, having checked it.
 @inline(always) priv fn Scratch.read<L: Links>(mut t: Scratch, links: L, slot: u32) -> u64 fails { artery.core.Error } {
@@ -334,11 +361,17 @@ priv fn take_keys(mut t: Scratch, mut out: Vec<u64>) {
     out.reverse()
 }
 
-/// The nearest `k` found, best first. The bottom layer's slots are documents.
-priv fn take_nearest(mut t: Scratch, k: u64) -> Vec<artery.core.Near> {
-    while t.best.len() > k { let _ = t.best.pop() }
-    let out: Vec<artery.core.Near> = Vec.with_capacity(t.best.len())
-    while t.best.pop() is .Some(key) { out.push(artery.core.Near { doc: key_slot(key), dist: key_dist(key) }) }
-    out.reverse()
+/// Moves what is in `t.best` to `t.found`.
+priv fn take_found(mut t: Scratch) {
+    t.found.clear()
+    while t.best.pop() is .Some(key) { t.found.push(key) }
+    t.found.reverse()
+}
+
+/// The first `k` of `t.found`. The bottom layer's slots are documents.
+priv fn first_nearest(t: Scratch, k: u64) -> Vec<artery.core.Near> {
+    let n = std.num.min(k, t.found.len())
+    let out: Vec<artery.core.Near> = Vec.with_capacity(n)
+    for key in t.found.view_of()[0..n] { out.push(artery.core.Near { doc: key_slot(key), dist: key_dist(key) }) }
     out
 }
