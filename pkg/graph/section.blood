@@ -62,6 +62,10 @@ priv trait Links {
     fn neighbor(s: Self, slot: u32, i: u64) -> u32;
     /// The document at `slot`, unchecked. Traps unless `slot < count()`.
     fn doc(s: Self, slot: u32) -> u32;
+    /// Whether this is the bottom layer, where `doc(slot)` is `slot`.
+    fn is_bottom(s: Self) -> bool;
+    /// Starts bringing `slot`'s row into cache. Traps unless `slot < count()`.
+    fn warm(s: Self, slot: u32);
 }
 
 /// A layer read in place from the section.
@@ -98,5 +102,17 @@ impl Links for StoredLayer {
     }
     @inline fn doc(s: Self, slot: u32) -> u32 {
         if s.docs_at == 0 { slot } else { std.bytes.load_u32_le(s.bytes, s.docs_at + slot.to_u64() * 4) }
+    }
+    @inline fn is_bottom(s: Self) -> bool { s.docs_at == 0 }
+    @inline fn warm(s: Self, slot: u32) {
+        let row = s.rows_at + slot.to_u64() * s.width * 4
+        // A row starts on any multiple of four, so it may reach one line further than its length.
+        let last = row + s.width * 4 - 1
+        let (at, seen) = (row, s.bytes[last])
+        while at < last {
+            seen |= s.bytes[at]
+            at += 64
+        }
+        let _ = seen.black_box()
     }
 }
