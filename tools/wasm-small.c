@@ -27,15 +27,17 @@ static View view_of(const Text *text) {
     return (View){text->bytes, text->len};
 }
 
-/* Whether the browser package's second file is there, which JavaScript says and is told. */
-static volatile int32_t ready, wanted;
-SHARED int32_t wasm_has_extras(void) {
-    if (!ready) wanted = 1;
-    return ready;
+/* Which of the browser package's other files are there, which JavaScript says, and which a call has
+ * missed, which it is told. Bits, as in pkg/core/extras.blood. */
+static volatile int32_t ready, missed;
+SHARED int32_t wasm_has_part(int32_t part) {
+    if (ready & part) return 1;
+    missed |= part;
+    return 0;
 }
-__attribute__((export_name("artery_extras"))) int32_t artery_extras(int32_t there) {
-    int32_t asked = wanted;
-    wanted = 0;
+__attribute__((export_name("artery_parts"))) int32_t artery_parts(int32_t there) {
+    int32_t asked = missed;
+    missed = 0;
     ready |= there;
     return asked;
 }

@@ -198,10 +198,10 @@ SWAPPED = re.compile(
     re.S | re.M,
 )
 APPEND = re.compile(r"^define hidden [^@]*(@blood\$std\.bytes\.Bytes\.push_bytes\$\w+)\(", re.M)
-# Whether the browser package has loaded its extras.
-EXTRAS = re.compile(r"^(define [^@]*@blood\$artery\.core_artery\.core\.has_extras\$[^\n]*\{\n).*?^\}$", re.S | re.M)
+# Whether the browser package has loaded one of its files.
+EXTRAS = re.compile(r"^(define [^@]*@blood\$artery\.core_artery\.core\.has_part\$[^(]*\(i32[^%]*(%[\w.]+)[^\n]*\{\n).*?^\}$", re.S | re.M)
 SMALL_TYPES = """
-declare i32 @wasm_has_extras() nounwind
+declare i32 @wasm_has_part(i32) nounwind
 declare i64 @wasm_view(ptr) nounwind
 declare i32 @wasm_differ(ptr, ptr, i32) nounwind
 declare i32 @wasm_equal(ptr, ptr) nounwind
@@ -353,7 +353,7 @@ def rewrite(ir: str) -> str:
     append = APPEND.search(ir)
     ir = SWAPPED.sub(lambda m: m[1] + SMALL[m[2]] + "}", ir) + SMALL_TYPES
     ir = EXTRAS.sub(r"""\1
-  %there = call i32 @wasm_has_extras()
+  %there = call i32 @wasm_has_part(i32 \2)
   %yes = icmp ne i32 %there, 0
   ret i1 %yes
 }""", ir)

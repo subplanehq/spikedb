@@ -5,6 +5,7 @@ import { readFileSync, rmSync, writeFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { gzipSync } from "node:zlib";
 import { build } from "esbuild";
+import { sorted } from "./data.mjs";
 import { named } from "./order.mjs";
 import { split } from "./split.mjs";
 
@@ -29,8 +30,10 @@ const binaryen = (tool, from, to, ...passes) => execFileSync(process.execPath, [
 
 const whole = at("../dist/whole.wasm");
 const text = at("../dist/whole.wat");
+const { module: linked, ranges } = sorted(readFileSync(at("../../../target/arterydb.wasm")));
+writeFileSync(whole, linked);
 binaryen(
-  "wasm-opt", at("../../../target/arterydb.wasm"), whole, "-g",
+  "wasm-opt", whole, whole, "-g",
   // Nothing lives in the first kilobyte, the far end of the stack, so an address plus a small constant
   // never wraps around and can go into the load itself. Do not add --ignore-implicit-traps or
   // --traps-never-happen: they move loads ahead of the checks that keep them in bounds.
@@ -38,9 +41,9 @@ binaryen(
   "-Oz", "--flatten", "--rereloop", "-Oz", "-Oz",
 );
 binaryen("wasm-dis", whole, text);
-const { core, extras } = split(readFileSync(text, "utf8"));
-for (const [file, part] of [["arterydb.wasm", core], ["arterydb-extras.wasm", extras]]) {
-  const module = at(`../dist/${file}`);
+const files = { core: "arterydb.wasm", text: "arterydb-text.wasm", extras: "arterydb-extras.wasm" };
+for (const [file, part] of Object.entries(split(readFileSync(text, "utf8"), ranges))) {
+  const module = at(`../dist/${files[file]}`);
   writeFileSync(text, part);
   binaryen("wasm-as", text, module);
   writeFileSync(module, named(readFileSync(module)));
@@ -50,5 +53,5 @@ rmSync(whole);
 rmSync(text);
 
 const size = (file) => gzipSync(readFileSync(at(`../dist/${file}`)), { level: 9 }).length;
-const [script, engine, later] = [size("index.js"), size("arterydb.wasm"), size("arterydb-extras.wasm")];
-console.log(`gzipped: ${engine} bytes of WebAssembly + ${script} of JavaScript = ${engine + script} (target ${TARGET}), and ${later} loaded when needed`);
+const [script, engine, search, extras] = ["index.js", ...Object.values(files)].map(size);
+console.log(`gzipped: ${engine} bytes of WebAssembly + ${script} of JavaScript = ${engine + script} (target ${TARGET}), and when needed ${search} for text search and ${extras} of extras`);

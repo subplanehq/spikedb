@@ -219,9 +219,10 @@ Some code is smaller there than in the native library, and gives the same result
 `bindings/wasm/scripts/order.mjs` puts functions that look alike next to each other, which gzip then
 finds.
 
-What most pages never use is in a second file. `bindings/wasm/scripts/split.mjs` names the functions that
-begin it and moves there whatever only they reach; in the core each is a jump through a place in the
-function table that the second file fills in. Before anything that reaches one, and before the call has
-changed anything, the engine calls `artery.core.need_extras`, which fails when the file is not there yet.
-`src/engine.ts` then fetches it and makes the same call again. The two share addresses, so the name under
-which the second file asks for the core's memory is a hash of the build.
+Text search and what most pages never use are in files of their own. `bindings/wasm/scripts/split.mjs`
+names the functions that begin each and moves there whatever only they reach; in the core each is a jump
+through a place in the function table that its file fills in. `data.mjs` does the same for constants, from
+the linker's notes on which function uses which. Before anything that reaches one of those functions, and
+before the call has changed anything, the engine calls `artery.core.need_text` or `need_extras`, which fails
+when the file is not there yet. `src/engine.ts` then fetches it and makes the same call again. The files share
+addresses, so the name under which they ask for the core's memory is a hash of the build.

@@ -1,18 +1,28 @@
-/// The browser package comes in two files: a core with what most pages need, and extras fetched the first
-/// time a call asks for them. `bindings/wasm/scripts/split.mjs` lists the functions that begin the extras.
-/// Whatever calls one of them has to call [[need_extras]] first, before the call has changed anything:
-/// once the extras are there, JavaScript makes the same call again.
+/// The browser package comes in three files: a core with what most pages need, one for text search, and
+/// extras for the rest. The last two are fetched the first time a call asks for them.
+/// `bindings/wasm/scripts/split.mjs` lists the functions that begin each. Whatever calls one of them has
+/// to call [[need_extras]] or [[need_text]] first, before the call has changed anything: once the file is
+/// there, JavaScript makes the same call again.
 namespace artery.core
 
-/// Fails if this is the browser package's core by itself.
-pub fn need_extras() fails { Error } {
-    if std.os.target() is .Wasm && !has_extras() { fail .Unsupported { what: "this needs arterydb-extras.wasm" } }
+// Bits, which `src/engine.ts` in the browser package knows too. The extras use the text file.
+priv const TEXT: u32 = 1
+priv const EXTRAS: u32 = 2
+
+/// Fails if the browser package has not loaded its extras. Everything in the text file may be used after it too.
+pub fn need_extras() fails { Error } { need(EXTRAS)? }
+
+/// Fails if the browser package has not loaded its file for text search.
+pub fn need_text() fails { Error } { need(TEXT)? }
+
+priv fn need(part: u32) fails { Error } {
+    if std.os.target() is .Wasm && !has_part(part) { fail .Unsupported { what: "a file of the package is not loaded" } }
 }
 
 /// `tools/wasm-cc` gives this another body, which asks `tools/wasm-small.c`.
-@inline(never) priv fn has_extras() -> bool { true }
+@inline(never) priv fn has_part(_part: u32) -> bool { true }
 
-/// The same for a table with lists or with the positions of words, which only the extras can read or write.
+/// [[need_extras]] for a table with lists or with the positions of words, which only the extras can read or write.
 pub fn need_extras_for(schema: Schema) fails { Error } {
     for field in schema.fields {
         if field.meaning is .Some(.List { .. }) || (field.kind is .Str && field.text.positions) { need_extras()? }

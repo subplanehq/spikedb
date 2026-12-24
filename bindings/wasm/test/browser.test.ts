@@ -87,7 +87,7 @@ test("searches in the page, in memory", { skip }, async () => {
   await page.close();
 });
 
-test("fetches the engine's second file when a call needs it, and says so if it cannot", { skip }, async () => {
+test("fetches the engine's other files when a call needs it, and says so if it cannot", { skip }, async () => {
   const page = await visit();
   await page.route("**/arterydb-extras.wasm", (route) => route.abort());
   const run = () => page.evaluate(async () => {
@@ -104,16 +104,17 @@ test("fetches the engine's second file when a call needs it, and says so if it c
   await page.close();
 });
 
-test("once both files are loaded, a page works offline", { skip }, async () => {
+test("once every file is loaded, a page works offline", { skip }, async () => {
   const page = await visit();
   const fetched = () => page.evaluate(() => performance.getEntriesByType("resource").map((entry) => entry.name.split("/").pop()));
   await page.evaluate(async () => {
     const db = await (await import("/dist/index.js" as string)).connect("db");
     await (await db.createTable("docs", [{ id: 1, vector: [1, 0] }])).search([1, 0]).toArray();
   });
-  assert.ok(!(await fetched()).includes("arterydb-extras.wasm"));
+  const wasm = async () => (await fetched()).filter((name) => name?.endsWith(".wasm")).sort();
+  assert.deepEqual(await wasm(), ["arterydb.wasm"]);
   await page.evaluate(async () => (await import("/dist/index.js" as string)).preload());
-  assert.ok((await fetched()).includes("arterydb-extras.wasm"));
+  assert.deepEqual(await wasm(), ["arterydb-extras.wasm", "arterydb-text.wasm", "arterydb.wasm"]);
   await context.setOffline(true);
   try {
     assert.equal(await page.evaluate(async () => {

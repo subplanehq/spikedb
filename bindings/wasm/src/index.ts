@@ -1,5 +1,5 @@
 import { type Connection, connectWith } from "../../node/src/api/connection.js";
-import { Engine } from "./engine.js";
+import { Engine, type Files } from "./engine.js";
 import type { Store } from "./files.js";
 import { MemoryStorage } from "./memory.js";
 import type { BrowserStorage } from "./opfs.js";
@@ -41,7 +41,9 @@ class Loaded {
 }
 
 const core = new Loaded(() => new URL("./arterydb.wasm", import.meta.url));
+const text = new Loaded(() => new URL("./arterydb-text.wasm", import.meta.url));
 const extras = new Loaded(() => new URL("./arterydb-extras.wasm", import.meta.url));
+const files: Files = { text: text.get, extras: extras.get };
 const engines = new WeakMap<Store, Engine>();
 const shared = new MemoryStorage();
 
@@ -49,18 +51,19 @@ const shared = new MemoryStorage();
  * Loads the engine from somewhere other than beside this script. Call it before the first `connect`.
  * Edge runtimes, which compile modules when you deploy, pass the modules they import.
  *
- * `more` is `arterydb-extras.wasm`, which is only loaded when a call needs it. Without `more` it is
- * looked for beside this script.
+ * `more` has `arterydb-text.wasm` and `arterydb-extras.wasm`, which are only loaded when a call needs them.
+ * Those not given are looked for beside this script.
  */
-export async function init(source: ModuleSource, more?: ModuleSource): Promise<void> {
+export async function init(source: ModuleSource, more: { text?: ModuleSource; extras?: ModuleSource } = {}): Promise<void> {
   core.from(source);
-  if (more !== undefined) extras.from(more);
+  if (more.text !== undefined) text.from(more.text);
+  if (more.extras !== undefined) extras.from(more.extras);
   await core.get();
 }
 
-/** Loads both files of the engine now, so that no later call needs the network. */
+/** Loads all files of the engine now, so that no later call needs the network. */
 export async function preload(): Promise<void> {
-  await Promise.all([core.get(), extras.get()]);
+  await Promise.all([core.get(), text.get(), extras.get()]);
 }
 
 /** Opens a directory of tables, creating it if it is missing. */
@@ -69,7 +72,7 @@ export async function connect(uri: string | ConnectOptions, options?: Omit<Conne
   const compiled = await core.get();
   let engine = engines.get(storage);
   if (!engine?.running) {
-    engine = new Engine(compiled, storage, extras.get);
+    engine = new Engine(compiled, storage, files);
     engines.set(storage, engine);
   }
   return connectWith(engine, path);
