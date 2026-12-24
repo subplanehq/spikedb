@@ -6,6 +6,16 @@ pub trait DocSet {
     fn contains(s: Self, doc: u32) -> bool;
     /// How many documents the set holds: planners use it to choose brute force over the graph.
     fn count(s: Self) -> u32;
+    /// Documents `64 * i..64 * i + 64`, the first in the low bit. Text search tests candidates 64 at
+    /// a time through this, so override it when the set is already words.
+    fn word(s: Self, i: u32) -> u64 {
+        let out: u64 = 0
+        for bit in 0..64u64 {
+            let doc = i.to_u64() * 64 + bit
+            if doc <= 0xffff_ffff && Self.contains(s, doc.to_u32()) { out |= 1u64 << bit }
+        }
+        out
+    }
 }
 
 /// Every document in `0..n`: no filter and no deletes.
@@ -15,6 +25,11 @@ pub struct AllDocs { pub n: u32 }
 impl DocSet for AllDocs {
     @inline fn contains(s: Self, doc: u32) -> bool { doc < s.n }
     fn count(s: Self) -> u32 { s.n }
+    @inline fn word(s: Self, i: u32) -> u64 {
+        let from = i.to_u64() * 64
+        let n = s.n.to_u64()
+        if from + 64 <= n { 0xffff_ffff_ffff_ffff } else if from >= n { 0 } else { (1u64 << (n - from)) - 1 }
+    }
 }
 
 /// A flat bitmap over `0..len`. Filters evaluate to one of these whatever they store on disk,
@@ -109,4 +124,7 @@ impl DocSet for DocBits {
         doc < s.n && (s.words[(doc / 64).to_u64()] >> (doc % 64)) & 1 == 1
     }
     fn count(s: Self) -> u32 { s.ones }
+    @inline fn word(s: Self, i: u32) -> u64 {
+        if i.to_u64() < s.words.len() { s.words[i.to_u64()] } else { 0 }
+    }
 }

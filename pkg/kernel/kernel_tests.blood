@@ -33,7 +33,57 @@ test "tuned kernels agree with the scalar ones at every length" (seed: u64) {
         assert near(artery.kernel.l2_f32(q, full), artery.kernel.scalar.l2_f32(q, full))
         assert near(artery.kernel.dot_f16(q, half), artery.kernel.scalar.dot_f16(q, half))
         assert near(artery.kernel.l2_f16(q, half), artery.kernel.scalar.l2_f16(q, half))
+        let p = std.bytes.Bytes.new()
+        for x in q { p.push_u32_le(x.to_bits()) }
+        assert artery.kernel.dot_f32_rows(p, full) == artery.kernel.dot_f32(q, full)
+        assert artery.kernel.l2_f32_rows(p, full) == artery.kernel.l2_f32(q, full)
+        assert artery.kernel.norm2(q) == artery.kernel.dot_f32(q, p)
+        let widened: Vec<f32> = [std.f16.from_bits(std.bytes.load_u16_le(half, i * 2)).to_f32() for i in 0..n]
+        assert artery.kernel.dot_f16_rows(half, half) == artery.kernel.dot_f16(widened, half)
+        assert artery.kernel.l2_f16_rows(half, half) == 0.0
         assert artery.kernel.dot_i8(a, b) == artery.kernel.scalar.dot_i8(a, b)
         assert artery.kernel.hamming(a, b) == artery.kernel.scalar.hamming(a, b)
     }
+}
+
+/// The largest sum a column can produce: every product is 16,384 and no lane may wrap.
+test "dot_i8 is exact at the widest vector" {
+    let a: Vec<u8> = Vec.filled(65_535, 0x80)
+    assert artery.kernel.dot_i8(a, a) == 1_073_725_440
+    let b: Vec<u8> = Vec.filled(65_535, 0x7f)
+    assert artery.kernel.hamming(a, b) == 524_280
+}
+
+test "bytes past the first argument's length are ignored" {
+    assert artery.kernel.dot_i8(b"\x01\x02", b"\x03\x04\x7f") == 11
+    assert artery.kernel.hamming(b"\x01", b"\x03\xff") == 1
+}
+
+test "plain f16 widening matches the hardware for every bit pattern" {
+    for bits in 0..65_536u32 {
+        let (soft, hard) = (artery.kernel.widen_f16(bits.to_u16()), std.f16.from_bits(bits.to_u16()).to_f32())
+        assert soft.to_bits() == hard.to_bits() || (soft.is_nan() && hard.is_nan())
+    }
+}
+
+priv fn narrows(bits: u32) -> bool {
+    let x = std.f32.from_bits(bits)
+    let (soft, hard) = (artery.kernel.narrow_f16(x), x.to_f16())
+    soft == hard.to_bits() || (x.is_nan() && soft & 0x7fff > 0x7c00)
+}
+
+/// Every place rounding can turn: each `f16`, the midpoint above it, and their neighbors.
+test "plain f16 narrowing matches the hardware" (seed: u64) {
+    for bits in 0..0x7c00u32 {
+        let x = std.f16.from_bits(bits.to_u16()).to_f32()
+        let next = if bits == 0x7bff { 65_536.0f32 } else { std.f16.from_bits((bits + 1).to_u16()).to_f32() }
+        let mid = ((x + next) / 2.0).to_bits()
+        let at = x.to_bits()
+        for sign in [0u32, 0x8000_0000] {
+            assert narrows(at | sign) && narrows(at + 1 | sign) && narrows(mid | sign)
+            assert narrows(mid - 1 | sign) && narrows(mid + 1 | sign)
+        }
+    }
+    let rng = std.tape.fresh(seed)
+    for _ in 0..20_000u64 { assert narrows(rng.pick(0x1_0000_0000).to_u32()) }
 }

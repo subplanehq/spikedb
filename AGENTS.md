@@ -10,7 +10,7 @@ tools/install-blood.sh                 # the pinned Blood compiler, into ~/.bloo
 export PATH="$HOME/.blood/bin:$PATH"
 blood pkg fetch                        # dependencies, once per checkout
 blood test pkg/graph/                  # one package, while you work
-tools/check.sh                         # everything CI runs, once before you push
+tools/check.sh                         # every check, before you push and merge: there is no CI
 ```
 
 `blood check` and `blood lint pkg/` are fast. Fix lint warnings; `unused_needs` advice on a function that
@@ -43,3 +43,6 @@ Blood is new and pre-alpha, so check rather than guess: `blood guide list`, `blo
 - `defer close(move x)?` keeps a linear value released when a later `?` fails.
 - `@target_feature` is refused outside `std`, so one build cannot switch to AVX-512 at run time.
   `BLOOD_CPU=x86-64-v4` or `BLOOD_CPU=icelake-server` (adds VNNI) compiles a whole library for it.
+- `f16` conversions do not link on WebAssembly: use `artery.kernel.f16_at` and `narrow_f16`. `fma` is an
+  emulated call there, so write `a * b + c`.
+- `blood build` is what finds link errors like that one. `blood check` and native tests do not.

@@ -1,0 +1,39 @@
+/// `blood bench pkg/vector/`: encoding and scoring 768-element vectors.
+namespace artery.vector.bench
+
+priv const DIM: u64 = 768
+priv const ROWS: u64 = 64
+
+priv fn floats(n: u64) -> Vec<f32> { [(i * 7919 % 2003).to_f32() / 1000.0 - 1.0 for i in 0..n] }
+
+priv fn encode_one(mut b: std.perf.Bencher, encoding: artery.core.Encoding) -> u64 {
+    let values = floats(DIM)
+    while b.step() {
+        let e = try { artery.vector.encode(values, DIM.to_u32(), encoding, .Cosine)? } catch { _ => { assert false; return 0 } }
+        let _ = e.rows.len().black_box()
+    }
+    DIM
+}
+
+/// A batch the size of a graph node's neighbor list, all in cache.
+priv fn score_list(mut b: std.perf.Bencher, encoding: artery.core.Encoding) -> u64 {
+    let e = try { artery.vector.encode(floats(DIM * ROWS), DIM.to_u32(), encoding, .Cosine)? } catch { _ => { assert false; return 0 } }
+    let v = try { artery.vector.Vectors.open(e.rows, e.side, ROWS.to_u32())? } catch { _ => { assert false; return 0 } }
+    let s = try { v.query(floats(DIM), .Cosine)? } catch { _ => { assert false; return 0 } }
+    let docs: Vec<u32> = [(i * 37 % ROWS).to_u32() for i in 0..32u64]
+    let out: Vec<f32> = Vec.filled(32, 0.0)
+    while b.step() {
+        s.dist_many(docs, mut out)
+        let _ = out[31].black_box()
+    }
+    32
+}
+
+pub fn bench_encode_f32(mut b: std.perf.Bencher) -> u64 { encode_one(mut b, .F32) }
+pub fn bench_encode_f16(mut b: std.perf.Bencher) -> u64 { encode_one(mut b, .F16) }
+pub fn bench_encode_i8(mut b: std.perf.Bencher) -> u64 { encode_one(mut b, .I8) }
+pub fn bench_encode_bit(mut b: std.perf.Bencher) -> u64 { encode_one(mut b, .Bit) }
+pub fn bench_score_32_f32(mut b: std.perf.Bencher) -> u64 { score_list(mut b, .F32) }
+pub fn bench_score_32_f16(mut b: std.perf.Bencher) -> u64 { score_list(mut b, .F16) }
+pub fn bench_score_32_i8(mut b: std.perf.Bencher) -> u64 { score_list(mut b, .I8) }
+pub fn bench_score_32_bit(mut b: std.perf.Bencher) -> u64 { score_list(mut b, .Bit) }

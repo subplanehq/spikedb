@@ -109,8 +109,8 @@ Writing ArteryDB in **Blood** instead of Rust or C++ isn't a novelty—it unlock
 ## Roadmap
 
 ### Phase 1: The Bare-Metal Core (Pure Blood)
-* [ ] SoA-backed vector storage with `float32`, `float16`, `int8`, and 1-bit binary quantization
-* [ ] SIMD distance kernels (Cosine, L2, Dot Product)
+* [x] SoA-backed vector storage with `float32`, `float16`, `int8`, and 1-bit binary quantization
+* [x] SIMD distance kernels (Cosine, L2, Dot Product)
 * [ ] Zero-copy `mmap` HNSW & Vamana graph index with deterministic crash-safe WAL
 * [ ] Formal invariant & power-loss simulation suite via Blood `verify` + typed effects
 
