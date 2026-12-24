@@ -155,7 +155,7 @@ priv fn search_vectors(
     }
     let by = metric.unwrap_or(indexed)
     let f = field.to_u32()
-    let hits: Vec<(artery.core.RowId, f32)> = []
+    let best: artery.core.TopK<artery.core.Scored> = artery.core.TopK.new(k.to_u64())
     let segments = t.store.segments()
     let n = segments.len()
     for i in 0..n {
@@ -170,7 +170,7 @@ priv fn search_vectors(
             .Some(bits) => nearest(scorer, graph, bits, k, ef, mut t.scratch)?
             .None => nearest(scorer, graph, artery.core.AllDocs { n: segments[i].head.docs }, k, ef, mut t.scratch)?
         }
-        for x in found { hits.push((artery.core.RowId { segment: segments[i].id, doc: x.doc }, x.dist)) }
+        for x in found { best.push(nearer(segments[i].id, x)) }
     }
     if t.fresh.len > 0 {
         if t.fresh_vectors[field] is .None {
@@ -190,15 +190,15 @@ priv fn search_vectors(
                 .Some(bits) => nearest(scorer, .None, bits, k, ef, mut t.scratch)?
                 .None => nearest(scorer, .None, artery.core.AllDocs { n: t.fresh.len }, k, ef, mut t.scratch)?
             }
-            for x in found { hits.push((artery.core.RowId { segment: artery.storage.LOG_SEGMENT, doc: x.doc }, x.dist)) }
+            for x in found { best.push(nearer(artery.storage.LOG_SEGMENT, x)) }
         }
     }
-    hits.sort_by { a, b =>
-        let by = artery.core.Near { doc: 0, dist: a.1 }.cmp(artery.core.Near { doc: 0, dist: b.1 })
-        if by is .Equal { a.0.cmp(b.0) } else { by }
-    }
-    hits.truncate(k.to_u64())
-    hits
+    [(s.row, -s.score) for s in best.finish()]
+}
+
+/// A hit as [[artery.core.Scored]] orders it, where more is better.
+priv fn nearer(segment: u32, x: artery.core.Near) -> artery.core.Scored {
+    artery.core.Scored { row: artery.core.RowId { segment, doc: x.doc }, score: -x.dist }
 }
 
 /// The rows whose vector is not null. `.None` when none is.
@@ -280,13 +280,9 @@ priv fn search_text(
             }
         }
     }
-    let hits = best.into_entries()
-    hits.sort_by { a, b =>
-        let by = artery.core.Match { doc: 0, score: a.1 }.cmp(artery.core.Match { doc: 0, score: b.1 })
-        if by is .Equal { a.0.cmp(b.0) } else { by }
-    }
-    hits.truncate(k.to_u64())
-    hits
+    let top: artery.core.TopK<artery.core.Scored> = artery.core.TopK.new(k.to_u64())
+    for (row, score) in best.into_entries() { top.push(artery.core.Scored { row, score }) }
+    [(s.row, s.score) for s in top.finish()]
 }
 
 /// Positions of the selected columns. The ones a result always carries may be named too.
