@@ -24,6 +24,9 @@ priv linear struct OpenTable { table: artery.engine.Table, process: u32 }
 
 priv fn this_process() -> u32 { if std.os.target() is .Wasm { 0 } else { std.os.current_pid() } }
 
+/// Whether `process` is another than this one. WebAssembly has no others.
+priv fn is_other(process: u32) -> bool { !(std.os.target() is .Wasm) && process != this_process() }
+
 priv struct ResultBytes { bytes: std.bytes.Bytes }
 
 priv const DATABASE: std.hot.BoxKey<artery.engine.Database> = std.hot.box_key<artery.engine.Database>()
@@ -159,7 +162,7 @@ priv fn perform(call: Call) -> u64 needs { std.sys.Fs, std.tasks.Tasks } fails {
         .Close { table } => {
             let .Some(t) = std.hot.try_box_into_inner<OpenTable>(table) else { fail BadHandle {} }
             let OpenTable { table: open, process } = move t
-            if process == this_process() { open.close()? } else { open.abandon() }
+            if is_other(process) { open.abandon() } else { open.close()? }
             0
         }
         .Add { table, arrow } => change(table, .Add(read_arrow(arrow)?))?
@@ -216,7 +219,7 @@ pub fn drop_table(db: u64, name: [u8]) -> i32 {
 }
 
 priv fn check_process(t: OpenTable) fails { artery.core.Error } {
-    if t.process != this_process() {
+    if is_other(t.process) {
         fail .Invalid { what: "the table was opened before this process was forked: open it again here" }
     }
 }

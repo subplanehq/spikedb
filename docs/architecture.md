@@ -90,6 +90,10 @@ changes them: it rewrites the whole table. The header also names the filter colu
 one. `artery.graph.build_grouped` then adds links between rows with equal values in it, and a search
 whose filter keeps one value of it follows those (`fixed_fields`, `Graph.in_one_group`).
 
+A query unlike anything stored, such as a caption searched against pictures, misleads the vector codes
+and is about equally far from every row. `artery.graph` sees both in what a search found, and only then
+searches again: with exact distances (`rescore`), or keeping 256 candidates (`is_crowded`).
+
 What earlier versions stored differently is found when a table opens and handled in `upgrade.blood`, which
 the next `optimize` makes unnecessary by rewriting those segments.
 
@@ -149,3 +153,13 @@ WebAssembly the engine uses the types in `pkg/engine/single.blood`, which stand 
 Blood writes out common steps, such as appending to a string, wherever they are taken, so `tools/wasm-cc`
 turns the largest of them into calls. It finds them by the text Blood 0.0.22 writes: after changing the
 compiler version, compare the size.
+
+Some code is smaller there than in the native library, and gives the same results:
+
+- `tools/wasm-small.c` replaces standard functions that are long because they are fast, such as XXH64 and
+  UTF-8 validation. `tools/wasm-small.test.mjs` tests it.
+- Text search does without rough scores: see `best_docs` in `pkg/text/search.blood`.
+- `artery.storage.reason` and `Table.plan` say less about what went wrong, with the same error kinds.
+
+`bindings/wasm/scripts/order.mjs` puts functions that look alike next to each other, which gzip then
+finds.

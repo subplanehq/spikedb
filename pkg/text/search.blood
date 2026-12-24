@@ -236,15 +236,10 @@ priv fn Cursor.score(mut c: Cursor, norms: [u8], scale: Scale) fails { artery.co
     let lengths: [f32; 128] = [0.0; 128]
     let n = std.num.min(c.df - c.block * BLOCK, BLOCK)
     for i in 0..n { lengths[i] = scale.norm[norms[NORMS_HEADER + c.docs[i].to_u64()].to_u64()] }
-    let weight = std.simd.f32x8.splat(c.weight)
     let one = std.simd.f32x8.splat(1.0)
-    let round = std.simd.f32x8.splat(scale.round)
-    let faint = std.simd.f32x8.splat(scale.unit * FAINT)
     for i in 0..16u64 {
         let tf = std.simd.f32x8.add(std.simd.u32x8.to_f32(std.simd.u32x8.load_slice(c.tfs, i * 8)), one)
-        let below = std.simd.f32x8.add(one, std.simd.f32x8.div(std.simd.f32x8.load_slice(lengths, i * 8), tf))
-        let s = std.simd.f32x8.sub(std.simd.f32x8.add(std.simd.f32x8.div(weight, below), round), round)
-        std.simd.f32x8.store_slice(std.simd.f32x8.max(s, faint), mut c.scores, i * 8)
+        std.simd.f32x8.store_slice(scores_of(c.weight, tf, std.simd.f32x8.load_slice(lengths, i * 8), scale), mut c.scores, i * 8)
     }
     c.scored = true
 }
@@ -391,6 +386,14 @@ priv fn Cursor.resume(mut c: Cursor, from: u32) -> u64 { first_from(c.docs, c.ne
 
 /// Up to `k` documents in `docs` matching any of `terms`, best first.
 pub fn Index.search<D: artery.core.DocSet>(index: Index, terms: [str], stats: Stats, bm25: Bm25, docs: D, k: u32) -> Vec<artery.core.Match> fails { artery.core.Error } {
+    best_docs(index, terms, stats, bm25, docs, k, std.os.target() is .Wasm)?
+}
+
+/// `search`. If `plain`, it does without rough scores: half the code, for the WebAssembly module, and
+/// as fast unless every word of the query is in many rows.
+priv fn best_docs<D: artery.core.DocSet>(
+    index: Index, terms: [str], stats: Stats, bm25: Bm25, docs: D, k: u32, plain: bool,
+) -> Vec<artery.core.Match> fails { artery.core.Error } {
     if stats.found.len() != terms.len() {
         fail .Invalid { what: "statistics for ${stats.found.len()} terms, expected ${terms.len()}" }
     }
@@ -443,7 +446,7 @@ pub fn Index.search<D: artery.core.DocSet>(index: Index, terms: [str], stats: St
     }
     if cursors.is_empty() { return [] }
     let search = Search { norms: index.norms, docs: index.docs.to_u64(), scale, cursors, order: [], left: [], pending: [], rest: [], k: k.to_u64(), top: artery.core.TopK.new<u64>(k.to_u64()) }
-    search.run(average, docs)?
+    if plain { search.run_plain(docs)? } else { search.run(average, docs)? }
     let Search { top, .. } = move search
     [artery.core.Match { doc: (key & 0xffff_ffff).to_u32(), score: std.f32.from_bits(~(key >> 32).to_u32()) } for key in top.finish()]
 }
@@ -522,7 +525,7 @@ priv fn Search.run<D: artery.core.DocSet>(mut s: Search, average: f64, docs: D) 
 
         if allowed * n * LOOKUP_COST <= work {
             // So few that looking each up is less work than reading the lists.
-            s.defer_first(n)
+            s.defer_first(n, true)
             for i in 0..WINDOW / 64 {
                 let word = docs.word(from / 64 + i.to_u32())
                 while word != 0 {
@@ -538,7 +541,7 @@ priv fn Search.run<D: artery.core.DocSet>(mut s: Search, average: f64, docs: D) 
         while aside + 1 < n && s.left[aside + 1] <= s.floor { aside += 1 }
         let last = s.order[n - 1]
         if aside + 1 == n && !s.cursors[last].dense {
-            s.defer_first(aside)
+            s.defer_first(aside, true)
             s.alone(last, from, to, docs)?
             continue
         }
@@ -580,7 +583,7 @@ priv fn Search.run<D: artery.core.DocSet>(mut s: Search, average: f64, docs: D) 
                 page.recheck(least, s.step)
             }
         }
-        s.defer_first(aside)
+        s.defer_first(aside, true)
         if s.floor < 0.0 && page.count > 2 * s.want() {
             // With no floor yet everything counts, so set one from the roughly best documents first.
             let cut = s.cut(page)
@@ -601,6 +604,79 @@ priv fn Search.run<D: artery.core.DocSet>(mut s: Search, average: f64, docs: D) 
 /// What a document's score has to be over with the help of the first `aside` of `order`.
 priv fn Search.least(s: Search, aside: u64) -> f32 { std.num.max(s.floor - s.left[aside], 0.0) }
 
+/// `run` with only exact scores: the lists that are not set aside are added up, and the others looked up.
+priv fn Search.run_plain<D: artery.core.DocSet>(mut s: Search, docs: D) fails { artery.core.Error } {
+    let n = s.cursors.len()
+    let page = Page { low: 0 }
+    let allowed = docs.count().to_u64() * WINDOW / s.docs + 1
+    for w in 0..(s.docs + WINDOW - 1) / WINDOW {
+        let from = (w * WINDOW).to_u32()
+        let to = std.num.min(w * WINDOW + WINDOW - 1, s.docs - 1).to_u32()
+        let work: u64 = 0
+        for c in mut s.cursors {
+            c.look(from, to, s.scale)
+            work += if c.dense { WINDOW } else { c.cost() }
+        }
+        s.arrange()
+        if s.left[n] <= std.num.max(s.floor, 0.0) { continue }
+        let aside: u64 = 0
+        if allowed * n * LOOKUP_COST <= work {
+            aside = n
+            page.start(from, to, docs)
+        } else {
+            while aside + 1 < n && s.left[aside + 1] <= s.floor { aside += 1 }
+            for i in aside..n {
+                let which = s.order[i]
+                if s.cursors[which].dense {
+                    s.cursors[which].add_counts(s.norms, s.scale, from, to, mut page)?
+                } else {
+                    s.add_blocks(which, from, to, NEVER, mut page)?
+                }
+            }
+            page.sift(s.least(aside))
+            page.filter(from, docs)
+        }
+        s.defer_first(aside, false)
+        s.settle_open(from, 0, 256, page)?
+        page.clear()
+    }
+}
+
+/// Adds a dense list's exact scores to the window's sums, eight documents at a time.
+@overflow(wrap)
+priv fn Cursor.add_counts(c: Cursor, norms: [u8], scale: Scale, from: u32, to: u32, mut page: Page) fails { artery.core.Error } {
+    if c.spans == 0 { return }
+    let n = (to - from).to_u64() + 1
+    for i in 0..(n + 7) / 8 {
+        let doc = from.to_u64() + i * 8
+        let (byte, shift) = code_place(doc)
+        let codes = (std.bytes.load_u64_le(c.list, c.data + doc / CODED * CODES + byte) >> shift.to_u64()) & 0x0f0f_0f0f_0f0f_0f0f
+        if codes == 0 { continue }
+        let tfs: [u32; 8] = [0; 8]
+        let lengths: [f32; 8] = [0.0; 8]
+        for j in 0..std.num.min(n - i * 8, 8) {
+            let tf = ((codes >> (j * 8)) & 15).to_u32()
+            tfs[j] = if tf == MANY { c.count_in((doc + j).to_u32())? } else { tf }
+            lengths[j] = scale.norm[norms[NORMS_HEADER + doc + j].to_u64()]
+        }
+        let tf = std.simd.u32x8.load_slice(tfs, 0)
+        let score = scores_of(c.weight, std.simd.u32x8.to_f32(tf), std.simd.f32x8.load_slice(lengths, 0), scale)
+        let none = std.simd.f32x8.splat(0.0)
+        let some = std.simd.f32x8.select(tf > std.simd.u32x8.splat(0), score, none)
+        std.simd.f32x8.store_slice(std.simd.f32x8.add(std.simd.f32x8.load_slice(page.sums, i * 8), some), mut page.sums, i * 8)
+        page.touched |= 1u64 << (i / 8)
+    }
+}
+
+/// `score_of` for eight documents, and never nothing.
+@inline
+priv fn scores_of(weight: f32, tf: simd<f32, 8>, norm: simd<f32, 8>, scale: Scale) -> simd<f32, 8> {
+    let below = std.simd.f32x8.add(std.simd.f32x8.splat(1.0), std.simd.f32x8.div(norm, tf))
+    let round = std.simd.f32x8.splat(scale.round)
+    let score = std.simd.f32x8.sub(std.simd.f32x8.add(std.simd.f32x8.div(std.simd.f32x8.splat(weight), below), round), round)
+    std.simd.f32x8.max(score, std.simd.f32x8.splat(scale.unit * FAINT))
+}
+
 /// What adding this term up over the window costs.
 @inline
 priv fn Cursor.cost(c: Cursor) -> u64 {
@@ -610,15 +686,16 @@ priv fn Cursor.cost(c: Cursor) -> u64 {
 /// How many documents the results still have room for.
 priv fn Search.want(s: Search) -> u64 { s.k - s.top.len() }
 
-/// Sets `pending` for a window where the first `aside` of `order` are not added up.
-priv fn Search.defer_first(mut s: Search, aside: u64) {
+/// Sets `pending` for a window where the first `aside` of `order` are not added up, nor, if they are
+/// `rough`, the dense lists.
+priv fn Search.defer_first(mut s: Search, aside: u64, rough: bool) {
     s.pending.clear()
     s.rest.clear()
     let most = 0.0f32
     s.rest.push(most)
     for i in 0..s.order.len() {
         let which = s.order[i]
-        if s.cursors[which].spans > 0 && (i < aside || s.cursors[which].dense) {
+        if s.cursors[which].spans > 0 && (i < aside || (rough && s.cursors[which].dense)) {
             s.pending.push(which)
             most += s.cursors[which].most
             s.rest.push(most)

@@ -34,6 +34,8 @@ pub struct Graph {
     priv alike: u32
     /// Whether the filter keeps documents of one group only.
     priv one_group: bool
+    /// Whether distances are in proportion.
+    priv proportional: bool
 }
 
 /// Checks everything `search` relies on that O(1) work can check; every neighbor id read later
@@ -66,7 +68,7 @@ pub fn Graph.open(section: [u8], docs: u32) -> Graph fails { artery.core.Error }
     }
     if section.len() != want { fail .Corrupt { what: "graph section is ${section.len()} bytes, expected $want", at: 0 } }
     if docs > 0 && entry >= top { fail .Corrupt { what: "graph entry $entry", at: 12 } }
-    Graph { bytes: section, docs, m, entry, upper, bits, alike, one_group: false }
+    Graph { bytes: section, docs, m, entry, upper, bits, alike, one_group: false, proportional: false }
 }
 
 /// The same graph, for searches whose filter keeps documents of one group only. Those follow the
@@ -75,6 +77,15 @@ pub fn Graph.open(section: [u8], docs: u32) -> Graph fails { artery.core.Error }
 pub fn Graph.in_one_group(g: Graph) -> Graph {
     let out = g
     out.one_group = true
+    out
+}
+
+/// The same graph, for searches whose exact scorer gives distances in proportion, with 0 for a perfect
+/// match: those by L2 and cosine, but not by dot product. From how they grow, a search then sees when it
+/// has met a crowd of documents that are all about equally far, and keeps more candidates.
+pub fn Graph.with_proportional(g: Graph) -> Graph {
+    let out = g
+    out.proportional = true
     out
 }
 

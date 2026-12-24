@@ -17,7 +17,7 @@ pub struct Database { priv dir: str }
 pub fn connect(path: str) -> Database needs { std.sys.Fs } fails { artery.core.Error } {
     if path.is_empty() { fail .Invalid { what: "the database path is empty" } }
     try { std.sys.Fs.make_dir_all(path)? } catch {
-        std.sys.IoError { kind, .. } => fail .Io { path: path.clone(), what: "$kind" }
+        std.sys.IoError { kind, .. } => fail .Io { path: path.clone(), what: artery.storage.reason(kind) }
     }
     Database { dir: path.clone() }
 }
@@ -284,7 +284,7 @@ priv fn check_vectors(b: artery.core.Batch, schema: artery.core.Schema) fails { 
             let row = (j / dim.to_u64()).to_u32()
             let null = match b.columns[i].valid { .Some(v) => !artery.core.DocBits.contains(v, row), .None => false }
             if null { continue }
-            let found = if values[j].is_nan() { "NaN" } else if values[j].abs() > std.f32.MAX { "an infinite value" } else { "${values[j]}, too large for f16," }
+            let found = if values[j].is_nan() { "NaN" } else if values[j].abs() > std.f32.MAX { "an infinite value" } else { "a value too large for f16" }
             fail .Invalid { what: "'${field.name}' has $found in row $row" }
         }
     }

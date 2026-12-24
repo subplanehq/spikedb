@@ -18,7 +18,7 @@ def pictures():
 
 
 def fill(engine, db, vectors, name="images"):
-    column = pa.FixedSizeListArray.from_arrays(pa.array(vectors.ravel()), DIM)
+    column = pa.FixedSizeListArray.from_arrays(pa.array(vectors.ravel()), vectors.shape[1])
     table = db.create_table(name, data=pa.table({"id": np.arange(len(vectors)), "vector": column}))
     if engine == "arterydb":
         table.create_index(metric="cosine")
@@ -66,6 +66,18 @@ def caption_recall(vectors, search):
 )
 def test_a_caption_finds_pictures(table, pictures):
     assert caption_recall(pictures, table.search) >= 0.9
+
+
+def test_a_caption_finds_pictures_in_a_space_with_a_gap(engine, db):
+    """In CLIP's space pictures point one way and captions another, so every picture is about as far from a caption."""
+    rng = np.random.default_rng(8)
+    subjects, looks, words = rng.normal(size=(200, 24)), rng.normal(size=(24, 512)), rng.normal(size=(2, 512))
+    pictures = (subjects[rng.integers(0, 200, 10_000)] + rng.normal(size=(10_000, 24))) @ looks + 5 * words[0]
+    captions = 0.2 * (pictures[:30] - 5 * words[0]) + rng.normal(size=(30, 512)) + 5 * words[1]
+    pictures, captions = pictures.astype("float32"), captions.astype("float32")
+    table = fill(engine, db, pictures)
+    found = [[row["id"] for row in table.search(c).metric("cosine").limit(10).to_list()] for c in captions]
+    assert recall(found, [nearest(pictures, c, 10) for c in captions]) >= 0.9
 
 
 def test_a_caption_finds_pictures_among_placeholders(engine, db, pictures):
