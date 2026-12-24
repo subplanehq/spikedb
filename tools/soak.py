@@ -24,6 +24,7 @@ import json
 import os
 import random
 import shutil
+import signal
 import subprocess
 import sys
 import threading
@@ -55,6 +56,7 @@ class Workload:
     searches: int = 4  # per step
     grow: bool = False  # only add, then drop the table and start over
     threads: bool = False  # every call from a new thread, searches beside writes
+    processes: int = 0  # others that write, optimize and search the same table
     mistakes: bool = False  # calls that must fail, all the time
     side_tables: bool = False  # create, abandon and drop small tables
     pool: int = 1  # threads the library may use; more, and the workloads mostly slow each other
@@ -68,6 +70,7 @@ WORKLOADS = {
     "grow": Workload("adds only, up to a size, then the table is dropped", 60_000, batch=500, dim=32, grow=True),
     "reopen": Workload("opened anew at every step, beside short-lived tables", 2_000, optimize_every=7, reopen_every=1, side_tables=True),
     "threads": Workload("each call from its own thread", 10_000, dim=32, threads=True, pool=3),
+    "processes": Workload("one table written, optimized and searched by four processes", 10_000, dim=32, optimize_every=25, processes=3),
     "mistakes": Workload("calls that fail between those that work", 5_000, dim=32, mistakes=True),
 }
 
@@ -173,6 +176,83 @@ class Model:
         return set(self.ids_of(at[np.argsort(dist)[:k]]).tolist())
 
 
+def help_out(root: str, inbox) -> None:
+    """Another process with the table open. Does what it is told, and searches in between."""
+    import ctypes
+
+    import arterydb
+    import pyarrow as pa
+
+    ctypes.CDLL(None).prctl(1, signal.SIGKILL)  # die with the parent, whatever happens to it
+    table = arterydb.connect(root).open_table("t")
+    vector = table.schema.field("vector").type
+    query = [0.1] * vector.list_size
+    while True:
+        try:
+            if not inbox.poll():
+                for row in table.search(query).where("score > 3").limit(20).to_list():
+                    if row["tag"] == "t0" or not row["text"].startswith("w"):
+                        raise Wrong(f"a search from another process found {row}")
+                time.sleep(0.02)
+                continue
+            kind, value = inbox.recv()
+            if kind == "add":
+                table.add(pa.ipc.open_stream(value).read_all())
+            elif kind == "delete":
+                inbox.send(table.delete(value))
+                continue
+            elif kind == "optimize":
+                table.optimize()
+            elif kind == "reopen":
+                table.close()
+                table = arterydb.connect(root).open_table("t")
+            inbox.send(None)
+        except (EOFError, BrokenPipeError):
+            return
+        except Exception as error:
+            inbox.send(error)
+
+
+class Helpers:
+    def __init__(self, count: int, root: Path):
+        import multiprocessing
+
+        spawn = multiprocessing.get_context("spawn")
+        self.processes, self.pipes = [], []
+        for _ in range(count):
+            ours, theirs = spawn.Pipe()
+            process = spawn.Process(target=help_out, args=(str(root), theirs), daemon=True)
+            process.start()
+            theirs.close()
+            self.processes.append(process)
+            self.pipes.append(ours)
+        self.optimizing: float | None = None  # since when the first one has been
+
+    def ask(self, which: int, kind: str, value=None):
+        self.pipes[which].send((kind, value))
+        return self.answer(which)
+
+    def answer(self, which: int):
+        got = self.pipes[which].recv()
+        if isinstance(got, Exception):
+            raise got
+        return got
+
+    def optimize(self) -> None:
+        """Starts it, beside whatever else is going on."""
+        if self.optimizing is None:
+            self.pipes[0].send(("optimize", None))
+            self.optimizing = time.perf_counter()
+
+    def optimized(self) -> float | None:
+        """How long the last one took, once it is over."""
+        if self.optimizing is None or not self.pipes[0].poll():
+            return None
+        self.answer(0)
+        took, self.optimizing = time.perf_counter() - self.optimizing, None
+        return took
+
+
 class Soak:
     def __init__(self, name: str, root: Path):
         self.name, self.w = name, WORKLOADS[name]
@@ -215,6 +295,7 @@ class Soak:
         if ops and self.table_ids() != self.model.ids().tolist():
             self.model.apply(ops[-1])
         self.audit()
+        self.helpers = Helpers(self.w.processes, self.data) if self.w.processes else None
         self.journal = open(self.journal_path, "a")
         self.save()
 
@@ -271,11 +352,16 @@ class Soak:
         try:
             n = self.random.randint(1, 2 * w.batch - 1) if w.batch > 1 else 1
             rows = m.batch(m.next, n)
-            self.write(["add", n], lambda: self.timed("add", lambda: self.table.add(rows)))
+            self.write(["add", n], lambda: self.timed("add", lambda: self.add(rows)))
             if not w.grow:
                 self.delete()
             if w.optimize_every and self.steps % w.optimize_every == 0:
-                self.timed("optimize", self.table.optimize)
+                if self.helpers:
+                    self.helpers.optimize()
+                else:
+                    self.timed("optimize", self.table.optimize)
+            if self.helpers and (took := self.helpers.optimized()):
+                self.times.setdefault("optimize", []).append(took)
             if w.index_every and self.steps % w.index_every == 0:
                 self.timed("create_index", lambda: self.table.create_index(filter_column="tag"))
         finally:
@@ -297,6 +383,26 @@ class Soak:
             self.write(["drop", 0], lambda: self.db.drop_table("t"))
             self.table = self.db.create_table("t", schema=m.schema())
 
+    def writer(self) -> int | None:
+        """Which helper writes now. `None` for this process."""
+        busy = self.helpers and self.helpers.optimizing is not None
+        return self.random.choice([None, *range(1 if busy else 0, self.w.processes)])
+
+    def add(self, rows) -> None:
+        import pyarrow as pa
+
+        if (which := self.writer()) is None:
+            return self.table.add(rows)
+        out = pa.BufferOutputStream()
+        with pa.ipc.new_stream(out, rows.schema) as stream:
+            stream.write_table(rows)
+        self.helpers.ask(which, "add", out.getvalue().to_pybytes())
+
+    def delete_where(self, where: str) -> int:
+        which = self.writer()
+        done = self.table.delete(where) if which is None else self.helpers.ask(which, "delete", where)
+        return done.num_deleted_rows
+
     def delete(self) -> None:
         m = self.model
         ids = m.ids()
@@ -313,7 +419,7 @@ class Soak:
 
     def delete_rows(self, op: list, want: int, where: str) -> None:
         def act():
-            got = self.timed("delete", lambda: self.table.delete(where)).num_deleted_rows
+            got = self.timed("delete", lambda: self.delete_where(where))
             if got != want:
                 raise Wrong(f"deleted {got} rows, not {want}")
 
@@ -413,6 +519,8 @@ class Soak:
         self.table.close()
         self.db = arterydb.connect(self.data)
         self.table = self.timed("open", lambda: self.db.open_table("t"))
+        if self.helpers:
+            self.helpers.ask(self.random.randrange(1, self.w.processes), "reopen")
 
     # Checks and measurements
 
@@ -484,8 +592,10 @@ class Soak:
             "steps": self.steps,
             "rows": int(self.model.live.sum()),
             "added": self.model.next,
-            "anon_mb": round(int(status["RssAnon"].split()[0]) / 1024, 2),
+            "anon_mb": anon_mb(os.getpid()),
             "file_mb": round(int(status["RssFile"].split()[0]) / 1024, 2),
+            "helpers_mb": round(sum(anon_mb(p.pid) for p in self.helpers.processes), 2) if self.helpers else 0,
+            "helpers_fds": sum(len(os.listdir(f"/proc/{p.pid}/fd")) for p in self.helpers.processes) if self.helpers else 0,
             "arrow_mb": round(pa.total_allocated_bytes() / 2**20, 2),
             "threads": int(status["Threads"]),
             "fds": len(os.listdir("/proc/self/fd")),
@@ -517,6 +627,12 @@ class Soak:
             self.seconds += now - last
             last = now
             self.sample()
+
+
+def anon_mb(pid: int) -> float:
+    """Memory that is the process's own, not of files."""
+    lines = Path(f"/proc/{pid}/status").read_text().splitlines()
+    return round(next(int(x.split()[1]) for x in lines if x.startswith("RssAnon")) / 1024, 2)
 
 
 def child(name: str, root: Path, minutes: float) -> int:
@@ -570,7 +686,7 @@ def report(root: Path) -> int:
             if any(means):
                 print(f"  {label:<22}" + "".join(f"{'-' if v is None else f'{v:.3f}':>10}" for v in means))
 
-        for key in ("rows", "anon_mb", "file_mb", "arrow_mb", "threads", "fds", "maps", "deleted_maps", "files", "segments", "disk_mb", "log_mb"):
+        for key in ("rows", "anon_mb", "file_mb", "helpers_mb", "helpers_fds", "arrow_mb", "threads", "fds", "maps", "deleted_maps", "files", "segments", "disk_mb", "log_mb"):
             show(key, lambda x: x[key])
         for kind in ("vector", "filtered"):
             show(f"recall {kind}", lambda x: x["recall"].get(kind))
