@@ -58,7 +58,7 @@ pub fn Explorer.documents(mut e: Explorer, g: Graph) -> [u32] from { e } fails {
     e.docs.clear()
     for slot in e.fresh {
         let doc = l.doc(slot)
-        if doc >= g.docs { fail .Corrupt { what: "graph document $doc of ${g.docs}", at: 0 } }
+        if doc >= g.docs { fail beyond(doc, g.docs) }
         e.docs.push(doc)
     }
     e.docs.view_of()
@@ -66,7 +66,7 @@ pub fn Explorer.documents(mut e: Explorer, g: Graph) -> [u32] from { e } fails {
 
 /// Scores the documents last named, and decides what to follow.
 pub fn Explorer.score<S: artery.core.Scorer>(mut e: Explorer, g: Graph, scorer: S) fails { artery.core.Error } {
-    if scorer.len() != g.docs { fail .Invalid { what: "graph has ${g.docs} documents but the scorer has ${scorer.len()}" } }
+    same_documents(g, scorer.len())?
     let dists: Vec<f32> = Vec.filled(e.docs.len(), 0.0)
     scorer.dist_many(e.docs, mut dists)
     // Above the bottom layer all that is wanted is somewhere near to go down from.
@@ -120,7 +120,7 @@ pub fn Explorer.follow(mut e: Explorer, g: Graph) fails { artery.core.Error } {
     let row: Vec<u32> = Vec.filled(l.width, 0)
     for i in 0..l.read(slot, mut row) {
         let to = row[i]
-        if to >= l.count { fail .Corrupt { what: "graph neighbor $to of ${l.count}", at: 0 } }
+        if to >= l.count { fail beyond(to, l.count) }
         let (word, bit) = ((to / 64).to_u64(), 1u64 << (to % 64))
         if e.visited[word] & bit == 0 {
             e.visited[word] |= bit

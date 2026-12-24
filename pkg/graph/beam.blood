@@ -164,7 +164,7 @@ priv fn walk_all<S: artery.core.Scorer, L: Links>(scorer: S, links: L, docs: u32
     t.docs.clear()
     for i in from..t.n {
         let doc = links.doc(t.queued[i])
-        if doc >= scorer.len() { fail .Corrupt { what: "graph document $doc of ${scorer.len()}", at: 0 } }
+        if doc >= scorer.len() { fail beyond(doc, scorer.len()) }
         t.docs.push(doc)
     }
     scorer.dist_many(t.docs, mut t.dists)
@@ -214,7 +214,7 @@ priv fn rescore<S: artery.core.Scorer>(exact: S, mut t: Scratch) -> bool {
     exact.dist_many(t.docs, mut t.dists)
     t.found.clear()
     for i in 0..n { t.found.push(pack(t.dists[i], t.docs[i])) }
-    t.found.sort_unstable()
+    artery.core.sort(mut t.found)
     if n < MISLED_FEW { return true }
     let near = key_dist(t.found[n / MISLED_FEW - 1])
     let (claims, surprises): (u64, u64) = (0, 0)
@@ -236,7 +236,7 @@ priv const MISLED_MOST: u64 = 3
     let n = links.read(slot, mut t.row)
     let top: u32 = 0
     for next in t.row.view_of()[0..n] { top = if next > top { next } else { top } }
-    if top >= links.count() { fail .Corrupt { what: "graph neighbor $top of ${links.count()}", at: 0 } }
+    if top >= links.count() { fail beyond(top, links.count()) }
     n
 }
 
@@ -266,7 +266,7 @@ priv fn Scratch.expand_past<L: Links, D: artery.core.DocSet>(mut t: Scratch, lin
         let pass: u64 = 0
         for i in 0..alike {
             let next = t.row[i]
-            if next >= links.count() { fail .Corrupt { what: "graph neighbor $next of ${links.count()}", at: 0 } }
+            if next >= links.count() { fail beyond(next, links.count()) }
             if docs.contains(links.doc(next)) {
                 pass += 1
                 t.queued[t.n] = next
