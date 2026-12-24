@@ -113,6 +113,7 @@ priv enum Call {
     Add { table: u64, arrow: [u8] }
     Delete { table: u64, filter: [u8] }
     Optimize { table: u64 }
+    Verify { table: u64 }
     CreateIndex { table: u64, options: [u8] }
 }
 
@@ -161,6 +162,7 @@ priv fn perform(call: Call) -> u64 needs { std.sys.Fs, std.tasks.Tasks } fails {
         .Add { table, arrow } => change(table, .Add(read_arrow(arrow)?))?
         .Delete { table, filter } => change(table, .Delete(text(filter, "filter")?))?
         .Optimize { table } => change(table, .Optimize)?
+        .Verify { table } => change(table, .Verify)?
         .CreateIndex { table, options } => change(table, .Index(read_index_options(options)?))?
     }
 }
@@ -224,6 +226,7 @@ priv enum Action {
     Add(artery.core.Batch)
     Delete(str)
     Optimize
+    Verify
     Index(IndexOptions)
 }
 
@@ -248,6 +251,10 @@ priv fn apply(mut t: artery.engine.Table, move action: Action) -> u64 needs { st
         .Delete(filter) => t.delete(filter)?
         .Optimize => {
             t.optimize()?
+            0
+        }
+        .Verify => {
+            t.verify()?
             0
         }
         .Index(IndexOptions { column, metric, encoding }) => {
@@ -319,6 +326,14 @@ pub fn table_count(table: u64, filter: [u8], mut rows: u64) -> i32 {
 pub fn table_optimize(table: u64) -> i32 {
     let none: u64 = 0
     let call: Call = .Optimize { table }
+    if std.os.target() is .Wasm { return provide { WebFiles, Shim } { run(call, mut none) } }
+    provide { NativeFiles, Shim } { run(call, mut none) }
+}
+
+@export("artery_table_verify")
+pub fn table_verify(table: u64) -> i32 {
+    let none: u64 = 0
+    let call: Call = .Verify { table }
     if std.os.target() is .Wasm { return provide { WebFiles, Shim } { run(call, mut none) } }
     provide { NativeFiles, Shim } { run(call, mut none) }
 }

@@ -245,6 +245,13 @@ export function suite({ Index, rerankers, Vector }: Package, connect: (name: str
     assert.equal(await table.countRows(), 3);
   });
 
+  test("verifies a sound table, indexed or not", async () => {
+    const { table } = await withDocs();
+    await table.verify();
+    await table.optimize();
+    await table.verify();
+  });
+
   test("reports what the engine refuses", async () => {
     const { table } = await withDocs();
     await assert.rejects(table.query().where("tag = = 1").toArray(), { kind: "Parse" });
