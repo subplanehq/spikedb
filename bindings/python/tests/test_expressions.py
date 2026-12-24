@@ -294,6 +294,3 @@ def test_a_deleted_row_cannot_fail_a_query(tmp_path):
         assert table.count_rows("100 / a > 9") == 2
 
 
-def test_regular_expressions_give_lists_that_are_not_supported_yet(tables):
-    with pytest.raises(ValueError, match="use regexp_like"):
-        tables[1].search().select({"v": "regexp_match(s, 'l+')"}).to_arrow()

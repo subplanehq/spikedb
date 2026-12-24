@@ -5,6 +5,7 @@ ARTERYDB_FUZZ_SEED to start elsewhere.
 """
 
 import ctypes
+import datetime
 import json
 import math
 import os
@@ -205,6 +206,7 @@ def test_damaged_arrow_streams(db):
 TEXTS = ["", "a", "A", "ab", "b%", "a_b", "é", "日本", "😀x", "it's", '"q"', "\\", "a\\b", "x" * 300, "a\0b", "\ufeffa"]
 INTS = [0, 1, -1, 2, 5, 2**53, 2**53 + 1, 2**63 - 1, -(2**63)]
 FLOATS = [0.0, -0.0, 1.5, -1.5, math.nan, math.inf, -math.inf, 5e-324, 1.7e308, 0.1]
+TIMES = [datetime.datetime(*when) for when in [(1970, 1, 1), (1969, 12, 31, 23, 59, 59, 1), (2024, 2, 29), (2024, 2, 29, 12), (1700, 1, 1), (2261, 12, 31)]]
 OPERATORS = ["=", "!=", "<>", "<", "<=", ">", ">="]
 
 
@@ -250,7 +252,7 @@ def random_filter(rng: random.Random, depth: int) -> str:
         if shape < 0.3:
             return f"({inner})"
         return f"{inner} {rng.choice(['AND', 'OR', 'and'])} {random_filter(rng, depth - 1)}"
-    column = rng.choice("ifsb")
+    column = rng.choice("ifsbtd")
     maybe_not = rng.choice(["", " NOT"])
     if column == "b":
         return rng.choice(["b", "b = true", "b != true", f"b IS{maybe_not} TRUE", f"b IS{maybe_not} NULL", "true", "false"])
@@ -258,6 +260,9 @@ def random_filter(rng: random.Random, depth: int) -> str:
     def literal() -> str:
         if column == "s":
             return "'" + rng.choice(TEXTS[:-2]).replace("'", "''") + "'"
+        if column in "td":
+            when = rng.choice(TIMES)
+            return rng.choice([f"timestamp '{when.isoformat()}'", f"timestamp '{when.isoformat(' ')}Z'", f"date '{when.date().isoformat()}'"])
         return str(rng.choice([*INTS, 1.5, -0.5, ".5", "1e3", "1e19", "-1e400", "9223372036854775808", "9007199254740993"]))
 
     kind = rng.randrange(9)
@@ -304,6 +309,8 @@ def test_random_filters(tmp_path, db):
         "f": pa.array(pick(FLOATS), pa.float64()),
         "s": pa.array(pick(TEXTS), pa.string()),
         "b": pa.array(pick([True, False]), pa.bool_()),
+        "t": pa.array(pick(TIMES), pa.timestamp("us")),
+        "d": pa.array([time and time.date() for time in pick(TIMES)], pa.date32()),
     })
     logged, stored = db.create_table("logged", rows), db.create_table("stored", rows)
     stored.optimize()

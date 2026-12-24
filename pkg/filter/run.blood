@@ -12,6 +12,9 @@ struct Block {
     /// Text `i` is `bytes[ends[i - 1]..ends[i]]`.
     ends: Vec<u32> = []
     bytes: Vec<u8> = []
+    /// List `i` is `ends[i - 1]..ends[i]` of the only block in here, which holds `item`.
+    items: Vec<Block> = []
+    item: Kind = .Null
 }
 
 /// The most bytes of text one step may give, as in LanceDB.
@@ -47,6 +50,7 @@ fn Block.push_nothing(mut b: Block, kind: Kind) {
     match kind {
         .F32 | .F64 => b.floats.push(0.0)
         .Str => b.ends.push(b.bytes.len().to_u32())
+        .List => b.end_list()
         _ => b.ints.push(0)
     }
 }
@@ -58,6 +62,16 @@ fn Block.push_from(mut b: Block, kind: Kind, from: Block, i: u64) fails { artery
         .Str => {
             append(mut b.bytes, from.text(i))
             b.end_text()?
+        }
+        .List => {
+            let (first, last) = from.span(i)
+            for j in first..last {
+                if from.items[0].has(j) {
+                    b.items[0].push_from(b.item, from.items[0], j)?
+                    b.items[0].keep()
+                } else { b.items[0].push_null(b.item) }
+            }
+            b.end_list()
         }
         _ => b.ints.push(from.int(i))
     }
@@ -86,7 +100,8 @@ priv fn block_of(value: Option<Literal>) -> Block {
 
 /// The single value of `b`, written out for `n` rows.
 priv fn repeated(b: Block, kind: Kind, n: u64) -> Block fails { artery.core.Error } {
-    let out = Block {}
+    let out = Block { item: b.item }
+    if kind is .List { out.items = [Block {}] }
     for _ in 0..n { if b.has(0) { out.push_from(kind, b, 0)? } else { out.push_nothing(kind) } }
     if !b.has(0) { out.valid = Vec.filled(n, false) }
     out
@@ -95,9 +110,12 @@ priv fn repeated(b: Block, kind: Kind, n: u64) -> Block fails { artery.core.Erro
 /// The values of `v` for `docs`, of which there is at least one.
 priv fn run<C: artery.core.Columns>(v: Value, columns: C, docs: [u32], mut patterns: Patterns) -> Block fails { artery.core.Error } {
     match v.node {
-        .Column(field) => load(columns, v.holds, field, docs)
+        .Column(field) => if v.holds is .List { load_list(columns, v, field, docs)? } else { load(columns, v.holds, field, docs) }
         .Const(value) => block_of(value)
         .Call { f, args } => {
+            if f is .ArrayHas && args[0].node is .Column(field) && args[1].node is .Const(.Some(value)) {
+                if scan_has(columns, args[0], field, value, docs)? is .Some(found) { return found }
+            }
             let blocks: Vec<Block> = []
             for arg in args { blocks.push(run(arg, columns, docs, mut patterns)?) }
             let of = if args.is_empty() { v.holds } else { args[0].holds }
@@ -125,7 +143,7 @@ priv fn load<C: artery.core.Columns>(columns: C, kind: Kind, field: u32, docs: [
     let first = docs[0]
     let whole = (docs[n - 1] - std.num.min(first, docs[n - 1])).to_u64() + 1 == n && ascending(docs)
     match kind {
-        .I64 => if whole {
+        .I64 | .Time => if whole {
             b.ints = Vec.filled(n, 0)
             let out = b.ints.view_of_mut()
             columns.read_ints(field, first, mut out)
@@ -141,7 +159,7 @@ priv fn load<C: artery.core.Columns>(columns: C, kind: Kind, field: u32, docs: [
             b.ends.push(b.bytes.len().to_u32())
         }
         // Only its nulls are asked for.
-        .Other | .Null => {}
+        .List | .Vector | .Other | .Null => {}
     }
     b
 }
@@ -156,7 +174,22 @@ priv fn apply(f: Func, of: Kind, holds: Kind, args: [Block], docs: u64, mut patt
     let out = Block { one: true }
     for arg in args { out.one = out.one && arg.one }
     let n = if out.one { 1 } else { docs }
+    if holds is .List {
+        out.items = [Block {}]
+        out.item = if f is .RegexpGroups { .Str } else if f is .ItemsToFloat(kind) { kind } else { of }
+    }
     match f {
+        .ItemsToFloat(kind) => {
+            out.ends = args[0].ends.clone()
+            out.valid = args[0].valid.clone()
+            let inside = args[0].items[0]
+            let n = inside.values(args[0].item)
+            let turned = if n == 0 { Block {} } else { apply(.ToFloat, args[0].item, kind, args[0].items, n, mut patterns)? }
+            // The bytes that said which are null still do.
+            turned.valid = inside.valid.clone()
+            out.items = [move turned]
+            return out
+        }
         .IsNull => {
             for i in 0..n { out.ints.push(if args[0].has(i) { 0 } else { 1 }) }
             return out
@@ -183,7 +216,7 @@ priv fn apply(f: Func, of: Kind, holds: Kind, args: [Block], docs: u64, mut patt
             out.ints = Vec.filled(n, 0)
             compare_ints(op, args[0], args[1], mut out.ints)
         }
-        .Add | .Sub | .Mul | .ShiftLeft | .ShiftRight if holds is .I64 => {
+        .Add | .Sub | .Mul | .ShiftLeft | .ShiftRight if holds is .I64 | .Time => {
             out.ints = Vec.filled(n, 0)
             whole_numbers(f, args[0], args[1], mut out.ints)
         }
@@ -203,7 +236,7 @@ priv fn apply(f: Func, of: Kind, holds: Kind, args: [Block], docs: u64, mut patt
                 if out.valid.is_empty() { out.valid = Vec.filled(n, true) }
                 out.valid[i] = false
                 out.push_nothing(holds)
-            } else if holds is .Str { out.end_text()? }
+            } else if holds is .Str { out.end_text()? } else if holds is .List { out.end_list() }
         }
     }
     if holds is .F32 { for x in mut out.floats { x = as_held(x, .F32) } }
@@ -405,6 +438,8 @@ priv fn one_row(f: Func, of: Kind, holds: Kind, args: [Block], i: u64, mut out: 
             }
         }
         _ => {
+            if time_row(f, args, i, mut out)? is .Some(known) { return known }
+            if list_row(f, args, i, mut out)? is .Some(known) { return known }
             if number_row(f, of, args, i, mut out)? { return true }
             return text_row(f, args, i, mut out, mut patterns)?
         }
@@ -468,6 +503,8 @@ priv fn cast_row(of: Kind, to: Target, from: Block, i: u64, mut out: Block) fail
             }
             out.floats.push(x)
         }
+        // These go through `to_time`.
+        .Date | .Stamp => {}
     }
 }
 
