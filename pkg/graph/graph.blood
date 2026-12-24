@@ -67,14 +67,21 @@ priv fn is_crowded(found: [u64], keep: u64) -> bool {
     near > 0.0 && far < near * (1.0 + CROWDED * 1.4)
 }
 
+/// What a stored graph that names slot or document `found` of only `count` fails with.
+@cold priv fn beyond(found: u32, count: u32) -> artery.core.Error {
+    .Corrupt { what: "the graph names $found of $count", at: 0 }
+}
+
+priv fn same_documents(g: Graph, scored: u32) fails { artery.core.Error } {
+    if scored != g.docs { fail .Invalid { what: "graph has ${g.docs} documents but the scorer has $scored" } }
+}
+
 /// `search` with two scorers of the same documents: `coarse`, cheap and only roughly right, finds
 /// candidates, and `exact` picks the best `k` of them and gives their distances. It keeps half as
 /// many candidates again as `ef` says, which makes up for the recall that `coarse` loses. When the
 /// candidates show that `coarse` misjudges this query, it searches again with `exact` alone.
 pub fn search_coarse<C: artery.core.Scorer, S: artery.core.Scorer, D: artery.core.DocSet>(g: Graph, coarse: C, exact: S, docs: D, k: u32, ef: u32, mut scratch: Scratch) -> Vec<artery.core.Near> fails { artery.core.Error } {
-    if exact.len() != g.docs {
-        fail .Invalid { what: "graph has ${g.docs} documents but the scorer has ${exact.len()}" }
-    }
+    same_documents(g, exact.len())?
     let passing = std.num.min(docs.count(), g.docs)
     let want = std.num.min(k, passing).to_u64()
     if want == 0 { return [] }
@@ -88,9 +95,7 @@ pub fn search_coarse<C: artery.core.Scorer, S: artery.core.Scorer, D: artery.cor
 /// Leaves in `t.best` at least the nearest `want` documents of `docs` that a search keeping `keep`
 /// candidates finds. `want` is not zero, nor more than `docs` holds. False if it scored all of `docs`.
 priv fn collect<S: artery.core.Scorer, D: artery.core.DocSet>(g: Graph, scorer: S, docs: D, want: u64, keep: u64, spread: WalkCost, grouped: WalkCost, mut t: Scratch) -> bool fails { artery.core.Error } {
-    if scorer.len() != g.docs {
-        fail .Invalid { what: "graph has ${g.docs} documents but the scorer has ${scorer.len()}" }
-    }
+    same_documents(g, scorer.len())?
     let passing = std.num.min(docs.count(), g.docs)
     let bottom = stored_layer(g, 0)
     // Few pass a filter that drops much of the group as well, so the links within it are no help.
@@ -102,7 +107,7 @@ priv fn collect<S: artery.core.Scorer, D: artery.core.DocSet>(g: Graph, scorer: 
     }
     let slot = g.entry
     let root = stored_layer(g, g.upper).doc(slot)
-    if root >= g.docs { fail .Corrupt { what: "graph document $root of ${g.docs}", at: 0 } }
+    if root >= g.docs { fail beyond(root, g.docs) }
     let at = g.upper
     while at > 0 {
         let layer = stored_layer(g, at)

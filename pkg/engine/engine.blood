@@ -543,10 +543,10 @@ pub fn Table.create_text_index(mut t: Table, column: str, rules: artery.core.Tex
 /// The column a `filter_column` setting means. `.None` when it is empty.
 priv fn filter_field(schema: artery.core.Schema, name: str) -> Option<u32> fails { artery.core.Error } {
     if name.is_empty() { return .None }
-    let .Some(f) = schema.index_of(name) else { fail .Invalid { what: "the table has no column '$name'" } }
-    if schema.fields[f.to_u64()].kind is .Vector { .. } { fail .Invalid { what: "'$name' is a vector column, which filters cannot use" } }
-    if schema.fields[f.to_u64()].kind is .Bytes { fail .Invalid { what: "'$name' holds bytes or lists, which nothing can be equal to in a filter" } }
-    .Some(f)
+    let f = field_named(schema, name)?
+    if schema.fields[f].kind is .Vector { .. } { fail .Invalid { what: "'$name' is a vector column, which filters cannot use" } }
+    if schema.fields[f].kind is .Bytes { fail .Invalid { what: "'$name' holds bytes or lists, which nothing can be equal to in a filter" } }
+    .Some(f.to_u32())
 }
 
 /// Why segments are rewritten.
