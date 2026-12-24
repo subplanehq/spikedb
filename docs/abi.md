@@ -39,6 +39,7 @@ int32_t artery_table_add(uint64_t table, const uint8_t *arrow, size_t arrow_len)
 int32_t artery_table_delete(uint64_t table, const uint8_t *where, size_t where_len, uint64_t *deleted);
 int32_t artery_table_count(uint64_t table, const uint8_t *where, size_t where_len, uint64_t *rows);
 int32_t artery_table_optimize(uint64_t table);
+int32_t artery_table_verify(uint64_t table);
 int32_t artery_table_create_index(uint64_t table, const uint8_t *options, size_t options_len);
 int32_t artery_table_search(uint64_t table, const uint8_t *query, size_t query_len,
                             uint64_t *result);                        /* Arrow */
@@ -62,7 +63,7 @@ int32_t artery_result_free(uint64_t result);
 
 NaN and infinities are refused in vectors, as are values over 65,504 in an `f16` column. One text may
 have up to 1 GB, one call 4 GB, and a string column 4 GB between two calls of `optimize`.
-`create_index` puts the whole table in one segment, so it fails if a string column has over 4 GB.
+A table can hold more than that: `create_index` and `optimize` divide it over several segments.
 
 Anything else fails `Unsupported`, and so do compressed and dictionary-encoded streams. A vector
 field's metadata sets how it is stored, and `artery_table_schema` returns the same keys:
@@ -85,6 +86,14 @@ the build. It is off by default, stays on through later calls, and `""` turns it
 
 `{}` rebuilds every index from the stored rows, also in a table without a vector column. It does not
 read the old indexes, so it repairs a damaged one.
+
+## Damage
+
+Opening a table checks its log, its manifest and the header of every segment, but not the rows and
+indexes inside segments: **a search can return damaged rows, or miss some, without an error**.
+`artery_table_verify` reads the whole table and fails `6` if any of it is damaged. `artery_table_optimize`
+and `artery_table_create_index` fail `6` rather than copy damaged rows. Index options of `{}` repair
+damaged indexes; damaged rows have to come from a copy.
 
 ## Query JSON
 

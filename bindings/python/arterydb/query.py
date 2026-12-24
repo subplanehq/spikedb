@@ -3,6 +3,7 @@
 import json
 import re
 from array import array
+from bisect import bisect_left
 from typing import TYPE_CHECKING, Any
 
 import pyarrow as pa
@@ -61,10 +62,13 @@ class QueryBuilder:
         self._type = query_type
         self._options: dict[str, Any] = {}
         self._vector: array | None = None
+        self._vectors: list[array] = []
+        self._range: tuple[float | None, float | None] = (None, None)
         self._limit: int | None = _DEFAULT_LIMIT
         self._offset = 0
         self._filters: list[str] = []
         self._select: list[str] | None = None
+        self._renames: dict[str, str] = {}
         self._row_id = False
         if vector_column is not None:
             self._options["vector_column"] = vector_column
@@ -79,6 +83,11 @@ class QueryBuilder:
             self._options["text"] = query
         elif query_type == "fts":
             raise TypeError(f"'fts' query must be a string: {type(query)}")
+        elif _arrow.several_vectors(query):
+            if query_type == "hybrid":
+                raise NotImplementedError("a hybrid search takes one vector")
+            self._vectors = [_arrow.query_vector(vector) for vector in query]
+            self._vector = self._vectors[0]
         else:
             self._vector = _arrow.query_vector(query)
 
@@ -118,10 +127,20 @@ class QueryBuilder:
         self._offset = max(offset or 0, 0)
         return self
 
-    def select(self, columns: list[str]) -> "QueryBuilder":
-        """The columns to return. Scores always come along."""
-        if not isinstance(columns, list):
-            raise ValueError("columns must be a list of column names")
+    def select(self, columns: list[str] | dict[str, str]) -> "QueryBuilder":
+        """The columns to return, or new names for them: `{"new": "old"}`. Scores always come along."""
+        if isinstance(columns, dict):
+            known = self._table.schema.names
+            for source in columns.values():
+                if source not in known:
+                    raise NotImplementedError(f"select takes column names, not expressions like {source!r}")
+            if taken := columns.keys() & set(_COMPUTED):
+                raise ValueError(f"select cannot name a column {min(taken)}")
+            self._renames, columns = dict(columns), list(dict.fromkeys(columns.values()))
+        elif isinstance(columns, list):
+            self._renames = {}
+        else:
+            raise ValueError("columns must be a list or a dictionary of column names")
         self._row_id = self._row_id or _ROW_ID in columns
         self._select = [name for name in columns if name not in _COMPUTED]
         return self
@@ -137,6 +156,13 @@ class QueryBuilder:
         return self
 
     distance_type = metric
+
+    def distance_range(self, lower_bound: float | None = None, upper_bound: float | None = None) -> "QueryBuilder":
+        """Keeps rows with `lower_bound <= _distance < upper_bound`."""
+        if self._vector is None or self._type == "hybrid":
+            raise ValueError("distance_range needs a vector search")
+        self._range = (lower_bound, upper_bound)
+        return self
 
     def ef(self, ef: int) -> "QueryBuilder":
         """How many candidates graph search keeps. Higher finds more true neighbors, more slowly."""
@@ -181,13 +207,45 @@ class QueryBuilder:
         return query
 
     def to_arrow(self) -> pa.Table:
-        rows = self._table._search(json.dumps(self._query()).encode(), self._vector)
+        query = self._query()
+        if self._vectors:
+            tables = [self._run(query, vector) for vector in self._vectors]
+            numbers = [pa.array([i] * len(rows), pa.int32()) for i, rows in enumerate(tables)]
+            return pa.concat_tables(rows.add_column(0, "query_index", n) for rows, n in zip(tables, numbers))
+        return self._run(query, self._vector)
+
+    def _run(self, query: dict[str, Any], vector: array | None) -> pa.Table:
+        if self._range == (None, None):
+            rows = self._table._search(json.dumps(query).encode(), vector)
+        else:
+            rows = self._in_range(query, vector)
         # LanceDB's order: the table's columns, the score, and the row id if it was asked for.
         names = [name for name in rows.column_names if name != _ROW_ID]
-        if self._row_id:
-            names.append(_ROW_ID)
-        rows = rows.select(names)
+        if self._renames:
+            columns = self._renames | {name: name for name in names if name in _COMPUTED}
+            if self._row_id:
+                columns[_ROW_ID] = _ROW_ID
+            rows = pa.table({new: rows.column(old) for new, old in columns.items()})
+        else:
+            rows = rows.select([*names, _ROW_ID] if self._row_id else names)
         return rows.slice(self._offset, self._limit) if self._offset else rows
+
+    def _in_range(self, query: dict[str, Any], vector: array | None) -> pa.Table:
+        lower, upper = self._range
+        wanted = query["limit"]
+        while True:
+            found = self._table._search(json.dumps(query).encode(), vector)
+            distances = found.column("_distance").to_pylist()  # nearest first
+            start = 0 if lower is None else bisect_left(distances, lower)
+            stop = len(distances) if upper is None else bisect_left(distances, upper)
+            rows = found.slice(start, max(stop - start, 0)).slice(0, wanted)
+            if len(rows) == wanted or stop < len(distances) or len(distances) < query["limit"]:
+                return rows
+            query = {**query, "limit": min(query["limit"] * 4, _MAX_LIMIT)}
+
+    def to_batches(self, batch_size: int | None = None) -> pa.RecordBatchReader:
+        """The result in batches. The search itself runs at once, not batch by batch."""
+        return self.to_arrow().to_reader(batch_size)
 
     def to_list(self) -> list[dict[str, Any]]:
         return self.to_arrow().to_pylist()

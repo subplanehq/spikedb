@@ -7,7 +7,7 @@ import pyarrow as pa
 import pytest
 
 import arterydb
-from arterydb.exceptions import DimensionError, FilterError, InvalidInputError, NotFoundError
+from arterydb.exceptions import CorruptError, DimensionError, FilterError, InvalidInputError, NotFoundError
 from arterydb.rerankers import LinearCombinationReranker, RRFReranker
 
 ROWS = [{"id": i, "text": f"word{i} shared", "vector": [float(i), 1.0]} for i in range(20)]
@@ -101,8 +101,20 @@ def test_hybrid_needs_both_halves(table):
 def test_refuses_what_it_would_get_wrong(table):
     with pytest.raises(NotImplementedError):
         table.search([1.0, 1.0]).where("id = 1", prefilter=False)
-    with pytest.raises(NotImplementedError, match="one at a time"):
-        table.search([[1.0, 1.0], [2.0, 1.0]])
+    with pytest.raises(NotImplementedError, match="one vector"):
+        table.search([[1.0, 1.0], [2.0, 1.0]], query_type="hybrid")
+    with pytest.raises(ValueError, match="one dimension"):
+        table.search(pytest.importorskip("numpy").zeros((1, 1, 2)))
+    with pytest.raises(NotImplementedError, match="expressions"):
+        table.search().select({"double": "id * 2"})
+    with pytest.raises(ValueError, match="_distance"):
+        table.search([1.0, 1.0]).select({"_distance": "id"})
+    with pytest.raises(ValueError, match="neither a column nor a metric"):
+        table.create_index("nope")
+    with pytest.raises(NotImplementedError, match="relevance score"):
+        RRFReranker(return_score="all")
+    with pytest.warns(UserWarning, match="one tokenizer"):
+        table.create_fts_index("text", stem=True)
     with pytest.raises(InvalidInputError, match="'at' has type"):
         table._db.create_table("u", data=pa.table({"at": pa.array([0], pa.timestamp("us"))}))
 
@@ -176,3 +188,16 @@ def test_returns_every_row_without_a_limit(table):
     assert table.search("more").limit(None).to_arrow().num_rows == 5000
     table.optimize()
     assert table.search().where("text = 'more'").to_arrow().num_rows == 5000
+
+
+def test_verify_finds_damage(db, tmp_path):
+    table = db.create_table("t", data=[{"id": 1, "text": "unmistakable", "vector": [1.0, 2.0]}])
+    table.optimize()
+    table.verify()
+    table.close()
+    [segment] = tmp_path.rglob("seg-*.art")
+    data = segment.read_bytes()
+    segment.write_bytes(data.replace(b"unmistakable", b"unmistakabbe"))
+    assert segment.read_bytes() != data
+    with pytest.raises(CorruptError):
+        db.open_table("t").verify()

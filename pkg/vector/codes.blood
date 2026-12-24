@@ -55,10 +55,17 @@ priv fn code_step(bits: u32) -> f32 {
 }
 
 /// Scales a vector to length one for cosine, which makes it a dot product. A zero vector, or one
-/// whose length `f32` cannot hold, stays as it is.
+/// that is not finite, stays as it is.
 priv fn unit(metric: artery.core.Metric, mut xs: [f32]) {
     if !(metric is .Cosine) { return }
-    let size = artery.kernel.norm2(xs).sqrt()
+    let norm2 = artery.kernel.norm2(xs)
+    if !(norm2 >= LEAST_NORM2 && norm2 <= std.f32.MAX) {
+        // The square is out of range, but not once the largest element is 1.
+        let top = artery.kernel.largest(xs)
+        if top > 0.0 && top.is_finite() { for x in mut xs { x /= top } }
+        norm2 = artery.kernel.norm2(xs)
+    }
+    let size = norm2.sqrt()
     if size > 0.0 && size.is_finite() { for x in mut xs { x /= size } }
 }
 
@@ -114,8 +121,8 @@ priv fn mean_of(v: Vectors) -> Vec<f32> {
     for doc in 0..v.docs {
         row.clear()
         v.decode(doc, mut row)
-        if !artery.kernel.norm2(row).is_finite() { continue }
         unit(v.header.metric, mut row)
+        if !artery.kernel.norm2(row).is_finite() { continue }
         for i in 0..n { sums[i] += row[i].to_f64() }
         used += 1
     }

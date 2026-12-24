@@ -8,10 +8,13 @@ priv extern service Shim {
     fn set_error(text: [u8]) = "artery_shim_set_error"
     fn get_error(mut out: [u8]) -> std.ffi.CSize = "artery_shim_get_error"
     fn address(bytes: [u8]) -> std.ffi.Ptr<u8> = "artery_shim_address"
+    fn can_run() -> i32 = "artery_shim_can_run"
 }
 
 /// The status for a handle that is zero, closed, of another kind, or in use on another thread.
 priv const BAD_HANDLE: i32 = 100
+/// `artery.core.Error.Unsupported`'s code, for when the processor may be unable to make one.
+priv const UNSUPPORTED: i32 = 11
 @derive(Copy)
 priv struct BadHandle {}
 
@@ -113,6 +116,7 @@ priv enum Call {
     Add { table: u64, arrow: [u8] }
     Delete { table: u64, filter: [u8] }
     Optimize { table: u64 }
+    Verify { table: u64 }
     CreateIndex { table: u64, options: [u8] }
 }
 
@@ -161,12 +165,15 @@ priv fn perform(call: Call) -> u64 needs { std.sys.Fs, std.tasks.Tasks } fails {
         .Add { table, arrow } => change(table, .Add(read_arrow(arrow)?))?
         .Delete { table, filter } => change(table, .Delete(text(filter, "filter")?))?
         .Optimize { table } => change(table, .Optimize)?
+        .Verify { table } => change(table, .Verify)?
         .CreateIndex { table, options } => change(table, .Index(read_index_options(options)?))?
     }
 }
 
 @export("artery_connect")
 pub fn connect(path: [u8], mut db: u64) -> i32 {
+    // Every other handle comes from this call, so an unfit processor gets an error and not a crash.
+    if provide { Shim } { Shim.can_run() } == 0 { return UNSUPPORTED }
     let call: Call = .Connect { path }
     if std.os.target() is .Wasm { return provide { WebFiles, Shim } { run(call, mut db) } }
     provide { NativeFiles, Shim } { run(call, mut db) }
@@ -224,6 +231,7 @@ priv enum Action {
     Add(artery.core.Batch)
     Delete(str)
     Optimize
+    Verify
     Index(IndexOptions)
 }
 
@@ -248,6 +256,10 @@ priv fn apply(mut t: artery.engine.Table, move action: Action) -> u64 needs { st
         .Delete(filter) => t.delete(filter)?
         .Optimize => {
             t.optimize()?
+            0
+        }
+        .Verify => {
+            t.verify()?
             0
         }
         .Index(IndexOptions { column, metric, encoding, filter_column }) => {
@@ -319,6 +331,14 @@ pub fn table_count(table: u64, filter: [u8], mut rows: u64) -> i32 {
 pub fn table_optimize(table: u64) -> i32 {
     let none: u64 = 0
     let call: Call = .Optimize { table }
+    if std.os.target() is .Wasm { return provide { WebFiles, Shim } { run(call, mut none) } }
+    provide { NativeFiles, Shim } { run(call, mut none) }
+}
+
+@export("artery_table_verify")
+pub fn table_verify(table: u64) -> i32 {
+    let none: u64 = 0
+    let call: Call = .Verify { table }
     if std.os.target() is .Wasm { return provide { WebFiles, Shim } { run(call, mut none) } }
     provide { NativeFiles, Shim } { run(call, mut none) }
 }

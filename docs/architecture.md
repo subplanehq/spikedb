@@ -114,7 +114,7 @@ the files a power loss might leave.
 
 The log, manifest and segment headers are checked on opening. The sections of a segment are not, because
 that means reading all of it: `optimize` and `create_index` check those that hold rows before they copy
-them, and `Table.verify` checks everything.
+them, and `Table.verify` checks everything. Until one of them runs, a search can return damaged rows.
 
 ## The C library
 
@@ -124,6 +124,18 @@ pool of threads, which `BLOOD_THREADS` limits; WebAssembly runs the same code on
 `artery.capi` keeps open databases, tables and results in `std.hot`, whose handles are checked, so a
 stale or mistyped one is an error rather than a crash. Every call that uses files goes through `run`,
 and its export chooses the file system. `shim.c` holds the last error of each thread.
+
+## Platforms
+
+The builds need AVX2 on x86-64, ARMv8.2 with dot product on Linux arm64 (Graviton 2 or a Raspberry Pi 5,
+not a Pi 4), and macOS 15 on Apple silicon. On an older processor `artery_connect` fails `Unsupported`:
+`shim.c` looks before any other code can use a missing instruction. `BLOOD_CPU=generic` builds for all of
+them, slower. A Linux build needs a glibc as new as the one it was linked with. Windows is experimental,
+as Blood is there.
+
+`python3 tools/platform_check.py` tests everything on the computer it runs on, and prints what to report.
+A table is the same bytes everywhere, so a database can be copied between platforms and browsers. That is
+why `create_table` refuses names such as `aux`, which Windows keeps for devices.
 
 ## The WebAssembly module
 

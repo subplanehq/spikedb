@@ -17,6 +17,7 @@ interface Addon {
 const Op = {
   connect: 0, disconnect: 1, tableNames: 2, createTable: 3, openTable: 4, dropTable: 5, closeTable: 6,
   schema: 7, add: 8, delete: 9, count: 10, optimize: 11, createIndex: 12, search: 13, searchVector: 14,
+  verify: 15,
 } as const;
 
 const here = (path: string): string => fileURLToPath(new URL(path, import.meta.url));
@@ -24,7 +25,8 @@ const here = (path: string): string => fileURLToPath(new URL(path, import.meta.u
 function findLibrary(): string {
   const override = process.env.ARTERYDB_LIBRARY;
   if (override) return resolve(override);
-  const name = process.platform === "darwin" ? "libarterydb.dylib" : "libarterydb.so";
+  const names: Partial<Record<NodeJS.Platform, string>> = { darwin: "libarterydb.dylib", win32: "arterydb.dll" };
+  const name = names[process.platform] ?? "libarterydb.so";
   const found = [here(`../lib/${name}`), here(`../../../target/${name}`)].find(existsSync);
   if (!found) throw new Error(`${name} not found; run tools/build.sh or set ARTERYDB_LIBRARY`);
   return found;
@@ -108,6 +110,9 @@ export class NativeDriver implements Driver {
   }
   async count(table: bigint, where: string): Promise<number> {
     return Number(await this.number(Op.count, table, utf8(where)));
+  }
+  async verify(table: bigint): Promise<void> {
+    await this.run(Op.verify, table);
   }
   async optimize(table: bigint): Promise<void> {
     await this.run(Op.optimize, table);
