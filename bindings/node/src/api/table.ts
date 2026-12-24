@@ -55,6 +55,11 @@ const dropped = new FinalizationRegistry<Shared>((shared) => {
   shared.release().catch(() => {});
 });
 
+function sameFields(a: ColumnField[], b: ColumnField[]): boolean {
+  const text = (fields: ColumnField[]): string => JSON.stringify(fields.map((f) => [f.name, f.kind, f.nullable, ...f.metadata]));
+  return text(a) === text(b);
+}
+
 export class Table implements AsyncDisposable {
   private isClosed = false;
 
@@ -112,7 +117,7 @@ export class Table implements AsyncDisposable {
     } catch (error) {
       // Another process may have replaced the table by one with other columns.
       const now = await this.reload().catch(() => null);
-      if (!now || JSON.stringify(now.fields) === JSON.stringify(fields)) throw error;
+      if (!now || sameFields(now.fields, fields)) throw error;
       return send(now.fields);
     }
   }
