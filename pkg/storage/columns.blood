@@ -95,4 +95,38 @@ impl artery.core.Columns for SegmentColumns {
         if start > end || end > text.len() { return text[0..0] }
         text[start..end]
     }
+    fn null_word(s: Self, field: u32, i: u32) -> u64 {
+        let valid = s.columns[field.to_u64()].valid
+        let at = i.to_u64() * 8
+        if at >= valid.len() { return 0 }
+        artery.core.AllDocs { n: s.docs }.word(i) & ~std.bytes.load_u64_le(valid, at)
+    }
+    fn true_word(s: Self, field: u32, i: u32) -> u64 {
+        let c = s.columns[field.to_u64()]
+        assert c.kind is .Bool
+        let at = i.to_u64() * 64
+        let out: u64 = 0
+        if at + 64 <= c.data.len() {
+            // Any byte but 0 is true.
+            let low = std.simd.u8x32.in_range(std.simd.u8x32.load(c.data, at), 1, 255).bitmask()
+            let high = std.simd.u8x32.in_range(std.simd.u8x32.load(c.data, at + 32), 1, 255).bitmask()
+            return low.to_u64() | (high.to_u64() << 32)
+        }
+        for doc in at..c.data.len() { if c.data[doc] != 0 { out |= 1u64 << (doc - at) } }
+        out
+    }
+    fn read_ints(s: Self, field: u32, from: u32, mut out: [i64]) {
+        let c = s.columns[field.to_u64()]
+        assert c.kind is .I64
+        let at = from.to_u64() * 8
+        let part = c.data[at..at + out.len() * 8]
+        for i in 0..out.len() { out[i] = std.bytes.load_i64_le(part, i * 8) }
+    }
+    fn read_floats(s: Self, field: u32, from: u32, mut out: [f64]) {
+        let c = s.columns[field.to_u64()]
+        assert c.kind is .F64
+        let at = from.to_u64() * 8
+        let part = c.data[at..at + out.len() * 8]
+        for i in 0..out.len() { out[i] = std.f64.from_bits(std.bytes.load_u64_le(part, i * 8)) }
+    }
 }

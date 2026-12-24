@@ -141,7 +141,7 @@ No score is stored, so `k1`, `b` and the table-wide statistics can change withou
 
 ## Column value index (*built*)
 
-Which rows hold which values, so that a filter need not read the column. Version `u32` (1), key type
+Which rows hold which values, so that a filter need not read the column. Version `u32` (2), key type
 `u32` (0 `Bool`, 1 `I64`, 2 `F64`, 3 `Str`), documents `u32`, bins `u32`, then a table of 40-byte
 entries:
 
@@ -154,9 +154,12 @@ entries:
 | 32..36, 36..40 | for `Str`, their lengths in bytes; otherwise 0 |
 
 The first entry is the null rows. Then comes a bin for each distinct value, in order, or for each run
-of neighboring values once there are more than 1,024. When there are more than 64 bins, an entry for
-every 64 of them follows, the last perhaps fewer, holding all their rows. The first and those last
-entries have no values.
+of neighboring values once there are more than 1,024. Then come the cuts: one before bin 64, one
+before bin 128 and so on, each holding all the rows in the bins before it. The first entry and the cuts
+have no values. No row is in two bins, so the rows of a range of bins are the difference of two cuts,
+give or take the bins between them and the ends of the range.
+
+Version 1 had a bitmap for every 64 bins in place of the cuts. It is still read, without them.
 
 Bitmaps are in the portable [Roaring format](https://github.com/RoaringBitmap/RoaringFormatSpec). A
 `Str` value is the offset of its text in the section. A number is an `i64` key that sorts as the value
