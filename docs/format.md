@@ -151,10 +151,13 @@ Terms are lowercased words; `pkg/text/tokenize.blood` defines them, and changing
   documents and the place of its postings. Layout in `pkg/text/terms.blood`.
 - **Postings** (6): for each term, ascending documents with counts, bit-packed in blocks of 128. Lists
   of 128 or more start with an entry for each block: its last document, where it is, its bit widths,
-  and three pairs of count and length norm that bound every score in it. Layout in
-  `pkg/text/build.blood`.
-- **Norms** (7): the exact number of tokens in the segment as a `u64`, a zero `u64`, then a byte for each
-  document that gives its length to within about 3%. Mapping in `pkg/text/norms.blood`.
+  and three pairs of count and length norm that bound every score in it. A term in a sixth of the
+  documents or more has four bits for every document instead, with the count, and the same bounds for
+  every 4,096 documents. Layout in `pkg/text/build.blood`.
+- **Norms** (7): the exact number of tokens in the segment as a `u64`, the layout of the postings as a
+  `u32` (1), a zero `u32`, then a byte for each document that gives its length to within about 3%.
+  Mapping in `pkg/text/norms.blood`. Postings of layout 0, which had blocks for every term, are still
+  read.
 
 No score is stored, so `k1`, `b` and the table-wide statistics can change without rebuilding.
 
