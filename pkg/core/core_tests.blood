@@ -239,3 +239,19 @@ test "columns read back a block at a time" {
         }
     }
 }
+
+test "either set answers as the one it stands for" {
+    let bits = artery.core.DocBits.none(130)
+    for doc in [0u32, 63, 64, 100, 129] { bits.insert(doc) }
+    let all = artery.core.AnyDocs.All { n: 130 }
+    let some = artery.core.AnyDocs.Some { bits }
+    assert all.count() == 130 && some.count() == 5
+    for doc in 0..140u32 {
+        assert all.contains(doc) == artery.core.AllDocs { n: 130 }.contains(doc)
+        assert some.contains(doc) == bits.contains(doc)
+    }
+    for i in 0..4u32 {
+        assert all.word(i) == artery.core.AllDocs { n: 130 }.word(i)
+        assert some.word(i) == bits.word(i)
+    }
+}
