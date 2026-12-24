@@ -135,6 +135,10 @@ outside: it runs sessions through the Python and Node packages with `disk.c` pre
 process or fails the call at any change to a file, and writes the changes down so that `disk.py` can make
 the files a power loss might leave.
 
+A call that finds the disk full changes nothing. Deletes are logged, except those of 1,024 rows or more
+that leave a segment empty or free more of the log than is left: `Table.tidy` publishes these, which
+frees the space at once and takes less of it than logging every row id.
+
 The log, manifest and segment headers are checked on opening. The sections of a segment are not, because
 that means reading all of it: `optimize` and `create_index` check those that hold rows before they copy
 them, and `Table.verify` checks everything. Until one of them runs, a search can return damaged rows.
