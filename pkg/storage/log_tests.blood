@@ -14,7 +14,7 @@ priv fn log_file() -> str { "$DIR/wal-1.log" }
 priv fn logged() -> Vec<i64> needs { std.sys.Fs } fails { artery.core.Error } {
     let t = artery.storage.Table.open(DIR, .{})?
     defer t.close()?
-    log_of(t)?
+    log_of(mut t)?
 }
 
 test "a log cut short anywhere keeps the operations before the cut" {
@@ -74,7 +74,7 @@ test "what an unfinished write left does not mix with later writes" {
         {
             let t = artery.storage.Table.open(DIR, .{})?
             defer t.close()?
-            assert log_of(t)? == [1]
+            assert log_of(mut t)? == [1]
             // As long as the lost one, so the old third operation would follow it in place.
             let _ = t.append(.Insert(rows(4, 12)))?
         }
