@@ -58,6 +58,8 @@ def main(root: str, steps: list) -> None:
             db = db or arterydb.connect(root)
             if what == "create":
                 table = db.create_table("t", rows(*arguments))
+            elif what == "overwrite":
+                table = db.create_table("t", rows(*arguments), mode="overwrite")
             elif what == "drop":
                 table = None
                 db.drop_table("t")

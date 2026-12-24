@@ -114,3 +114,33 @@ test "a dropped table is not found, and a new one of its name is used" {
         assert all_ids(mut a)? == span(0, 5) && a.schema().fields.len() == 2
     }
 }
+
+test "a replaced table is whole at once, for whoever has it open too" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("artery")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let db = connect(dir.join("db"))?
+        let a = db.create_table("docs", sample(0, 60))?
+        defer a.close()?
+        a.optimize()?
+        a.add(sample(60, 80))?
+        let reserved = points(0, 1, .F32)
+        reserved.schema.fields[0].name = "_score"
+        assert (try { db.replace_table("docs", move reserved)?.close()? }) is .Err(.Invalid { .. })
+        assert all_ids(mut a)? == span(0, 80)
+        let b = db.replace_table("docs", points(0, 5, .F32))?
+        defer b.close()?
+        // Rows for the old columns are refused, and rows for the new ones taken, before `a` has looked.
+        assert (try a.add(sample(0, 1))) is .Err(.Invalid { .. })
+        a.add(points(5, 9, .F32))?
+        assert all_ids(mut a)? == span(0, 9) && all_ids(mut b)? == span(0, 9)
+        a.optimize()?
+        assert b.delete("id = 2")? == 1 && all_ids(mut a)?.len() == 8
+        let c = db.replace_table("docs", sample(0, 0))?
+        defer c.close()?
+        assert all_ids(mut a)? == [] && a.schema().fields.len() == sample(0, 0).schema.fields.len()
+        let d = db.replace_table("other", sample(0, 3))?
+        defer d.close()?
+        assert db.table_names()? == ["docs", "other"]
+    }
+}

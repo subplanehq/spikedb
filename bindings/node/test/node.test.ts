@@ -23,6 +23,20 @@ suite(arterydb, (name) => arterydb.connect(join(root, name)));
 
 const ONE_AT_A_TIME = process.platform === "win32" && "one connection at a time has a table open there";
 
+test("a table that another process replaces goes on with its new columns", { skip: ONE_AT_A_TIME }, async () => {
+  const at = join(root, "replaced");
+  const table = await (await arterydb.connect(at)).createTable("docs", [{ id: 1, vector: [1, 0] }]);
+  const script = `
+    import { connect } from ${JSON.stringify(new URL("../dist/index.js", import.meta.url).href)};
+    await (await connect(process.argv[1])).createTable("docs", [{ name: "a" }], { mode: "overwrite" });`;
+  execFileSync(process.execPath, ["--input-type=module", "-e", script, at], { stdio: "pipe" });
+  await assert.rejects(table.add([{ id: 2, vector: [0, 1] }]), { kind: "Invalid" });
+  await table.add([{ name: "b" }]);
+  assert.deepEqual((await table.schema()).fields.map((f) => f.name), ["name"]);
+  assert.deepEqual((await table.query().toArray()).map((row) => row.name), ["a", "b"]);
+  await table.close();
+});
+
 test("another process finds what this one wrote", { skip: ONE_AT_A_TIME }, async () => {
   const db = await arterydb.connect({ uri: pathToFileURL(join(root, "handover")).href });
   const table = await db.createTable("docs", [{ id: 1, vector: [1, 0] }]);

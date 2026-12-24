@@ -17,6 +17,8 @@ priv enum Step {
     Publish { keep: u64, add: u32, drop: bool, delete: bool }
     /// Replaces the log with one insert.
     Rewrite { start: i64, rows: u32 }
+    /// Replaces the whole table with one insert, or with nothing if `rows` is 0.
+    Replace { start: i64, rows: u32 }
     Flush
     Reopen
 }
@@ -51,6 +53,11 @@ priv fn Model.after(m: Model, step: Step) -> Model {
         .Rewrite { start, .. } => if !next.log.is_empty() {
             next.published += next.log.len()
             next.log = [start]
+        }
+        .Replace { start, rows } => {
+            next.segments = []
+            next.published += next.log.len()
+            next.log = if rows > 0 { [start] } else { [] }
         }
         .Flush | .Reopen => ()
     }
@@ -89,6 +96,10 @@ priv fn perform(mut t: artery.storage.Table, before: Model, step: Step) needs { 
             t.publish(files, dropped, deleted, after.published)?
         }
         .Rewrite { start, rows: n } => if !before.log.is_empty() { t.replace_log([.Insert(rows(start, n))], [])? }
+        .Replace { start, rows: n } => {
+            let ops: Vec<artery.storage.Op> = if n > 0 { [.Insert(rows(start, n))] } else { [] }
+            t.replace_all(schema(), ops)?
+        }
         .Flush => t.flush()?
         .Reopen => ()
     }
@@ -179,7 +190,7 @@ priv fn World.crash(mut w: World, seed: u64) needs { std.sys.Fs, std.sim.Disk } 
 }
 
 /// Every kind of step, with batches small enough to share a sector and large enough to span several.
-priv const SCRIPT: [Step; 16] = [
+priv const SCRIPT: [Step; 21] = [
     .Insert { start: 1, rows: 1 }
     .Insert { start: 2, rows: 40 }
     .Publish { keep: 1, add: 3, drop: false, delete: false }
@@ -196,6 +207,11 @@ priv const SCRIPT: [Step; 16] = [
     .Delete { rows: 1 }
     .Rewrite { start: 7, rows: 30 }
     .Insert { start: 8, rows: 2 }
+    .Replace { start: 9, rows: 35 }
+    .Publish { keep: 0, add: 2, drop: false, delete: false }
+    .Insert { start: 10, rows: 2 }
+    .Replace { start: 0, rows: 0 }
+    .Insert { start: 11, rows: 2 }
 ]
 
 /// Power losses tried at each cut.
@@ -287,12 +303,13 @@ test "a disk error at any write is reported and loses nothing" (seed: u64) {
 
 /// A step chosen at random. Values never repeat within a run, so no two states look alike.
 priv fn random_step(mut rng: std.Tape, at: u64) -> Step {
-    match rng.pick(9) {
+    match rng.pick(10) {
         0 | 1 | 2 => .Insert { start: at.to_i64() + 1, rows: rng.pick(60).to_u32() + 1 }
         3 => .Delete { rows: rng.pick(200).to_u32() + 1 }
         4 | 5 => .Publish { keep: rng.pick(4), add: rng.pick(3).to_u32() * 20, drop: rng.pick(3) == 0, delete: rng.pick(3) == 0 }
         6 => .Flush
         7 => .Rewrite { start: at.to_i64() + 1, rows: rng.pick(60).to_u32() + 1 }
+        8 => .Replace { start: at.to_i64() + 1, rows: rng.pick(3).to_u32() * 25 }
         _ => .Reopen
     }
 }

@@ -310,8 +310,11 @@ export function suite({ Index, rerankers, Vector }: Package, connect: (name: str
     assert.equal(await kept.countRows(), 3);
     const replaced = await db.createTable({ name: "docs", data: DOCS.slice(1), mode: "overwrite" });
     assert.equal(await replaced.countRows(), 2);
-    assert.equal(table.isOpen(), false);
-    await assert.rejects(table.countRows(), { kind: "Closed", message: "Table docs is closed" });
+    // Where a table can be open only once, replacing it closes the old one.
+    if (table.isOpen()) assert.equal(await table.countRows(), 2);
+    else await assert.rejects(table.countRows(), { kind: "Closed", message: "Table docs is closed" });
+    await db.createTable("new", DOCS, { mode: "overwrite" });
+    await db.dropTable("new");
 
     await db.createTable("a", DOCS);
     assert.deepEqual(await db.tableNames(), ["a", "docs"]);
@@ -358,6 +361,19 @@ export function suite({ Index, rerankers, Vector }: Package, connect: (name: str
     await assert.rejects(db.createTable("docs", [{ _rowid: 1 }], { mode: "overwrite" }), { kind: "Invalid" });
     await assert.rejects(db.createTable("docs", DOCS.slice(1), { mode: "append" as never }), /mode must be/);
     assert.equal(await (await db.openTable("docs")).countRows(), 3);
+  });
+
+  test("a table can be replaced by one with other columns, more than once at a time", async () => {
+    const { db } = await withDocs();
+    const made = await Promise.all([1, 2, 3].map((n) => db.createTable("docs", [{ n }], { mode: "overwrite" })));
+    const table = await db.openTable("docs");
+    const [row] = await table.query().toArray();
+    assert.deepEqual(Object.keys(row), ["n"]);
+    await table.add([{ n: 9 }]);
+    assert.equal(await table.countRows(), 2);
+    for (const one of made) await one.close();
+    await table.close();
+    await db.dropTable("docs");
   });
 
   test("text and names come back exactly", async () => {
