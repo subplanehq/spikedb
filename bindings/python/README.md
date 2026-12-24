@@ -39,6 +39,7 @@ This writes a `<name>.artery` beside each `<name>.lance`, keeps the metric of ea
 - **Searches:** `search` with one vector, several vectors or text, then `where`, `limit`, `offset`, `select`, `metric`, `distance_range`, `ef`, `with_row_id`, `rerank`, and `to_list`, `to_arrow`, `to_batches`, `to_pandas`, `to_polars` or `to_pydantic`.
 - **Models:** `arterydb.pydantic` has `LanceModel` and `Vector`.
 - **Async:** `connect_async`, and tables with `query()`, `vector_search()` and `search()`. Each call runs in a worker thread.
+- **Threads and processes:** several can use one table at the same time, and searches go on during `optimize`. On Windows, one process has a table open at a time and its calls take turns.
 
 `tests/test_lancedb_parity.py` runs the same tests against both packages.
 

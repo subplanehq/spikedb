@@ -1,5 +1,5 @@
 export { Connection, type CreateTableOptions, type TableNamesOptions } from "./connection.js";
-export { type Data, type SchemaLike, Vector } from "./data.js";
+export { type Data, List, type SchemaLike, Vector } from "./data.js";
 export { ArteryError, type ErrorKind } from "./errors.js";
 export { type Encoding, Index, type IndexOptions, type VectorIndexOptions } from "./indices.js";
 export { MergeInsertBuilder, type MergeResult } from "./merge.js";
