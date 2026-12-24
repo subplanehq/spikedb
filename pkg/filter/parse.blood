@@ -46,7 +46,9 @@ pub fn parse(text: str, schema: artery.core.Schema) -> Expr fails { artery.core.
     let v = parse_all(text, schema, .Name)?
     let v = as_matches(move v)?
     if !(v.holds is .Bool | .Null) { fail bad("expected a condition, and this is ${describe(v)}; names that are not plain words go in backticks or double quotes", v.at) }
-    to_expr(v)
+    let expr = to_expr(v)
+    if has_test(expr) { artery.core.need_extras()? }
+    expr
 }
 
 /// Parses an expression that gives a value, as `select`, `update` and `add_columns` take. It is as in
@@ -272,34 +274,47 @@ priv fn Parser.expression(mut p: Parser, floor: u32) -> Value fails { artery.cor
         }
         match p.next() {
             .Op(op) => { left = compare(op, move left, p.expression(COMPARE)?, p.names)? }
-            .Regexp { fold, not } => {
-                let args: Vec<Value> = [move left, p.expression(COMPARE)?]
-                if fold { args.push(constant(.Some(.Str("i")), at)) }
-                left = call_named("regexp_like", move args, at)?
-                if not { left = negate(move left)? }
-            }
-            .Sign(.Cast) => { left = cast_to(move left, p.target()?, false)? }
-            .Sign(.OpenList) => {
-                left = item_at(move left, p.expression(0)?, at)?
-                if !p.eat_sign(.CloseList) { fail p.unexpected("']'") }
-            }
-            .Sign(.Join) => { left = join(move left, p.expression(PRODUCT)?, at)? }
-            .Sign(s) => {
-                let f: Func = match s {
-                    .Minus => .Sub
-                    .Star => .Mul
-                    .Slash => .Div
-                    .Percent => .Rem
-                    .ShiftLeft => .ShiftLeft
-                    .ShiftRight => .ShiftRight
-                    _ => .Add
-                }
-                left = arithmetic(f, move left, p.expression(bind)?, at)?
-            }
-            _ => {
+            .Word(_) => {
                 p.pos -= 1
                 left = p.predicate(move left)?
             }
+            _ => {
+                artery.core.need_extras()?
+                p.pos -= 1
+                left = p.worked_out(move left, bind)?
+            }
+        }
+    }
+}
+
+/// `left` and the operator that comes next, for those that no index or scan answers.
+@inline(never) priv fn Parser.worked_out(mut p: Parser, move left: Value, bind: u32) -> Value fails { artery.core.Error } {
+    let at = p.at()
+    match p.next() {
+        .Regexp { fold, not } => {
+            let args: Vec<Value> = [move left, p.expression(COMPARE)?]
+            if fold { args.push(constant(.Some(.Str("i")), at)) }
+            let found = call_named("regexp_like", move args, at)?
+            if not { negate(move found)? } else { found }
+        }
+        .Sign(.Cast) => cast_to(move left, p.target()?, false)?
+        .Sign(.OpenList) => {
+            let item = item_at(move left, p.expression(0)?, at)?
+            if !p.eat_sign(.CloseList) { fail p.unexpected("']'") }
+            item
+        }
+        .Sign(.Join) => join(move left, p.expression(PRODUCT)?, at)?
+        token => {
+            let f: Func = match token {
+                .Sign(.Minus) => .Sub
+                .Sign(.Star) => .Mul
+                .Sign(.Slash) => .Div
+                .Sign(.Percent) => .Rem
+                .Sign(.ShiftLeft) => .ShiftLeft
+                .Sign(.ShiftRight) => .ShiftRight
+                _ => .Add
+            }
+            arithmetic(f, move left, p.expression(bind)?, at)?
         }
     }
 }
@@ -338,22 +353,29 @@ priv fn Parser.predicate(mut p: Parser, move left: Value) -> Value fails { arter
 /// After `IS`. `x IS NOT TRUE` keeps nulls, unlike `x != TRUE`.
 priv fn Parser.is(mut p: Parser, move left: Value) -> Value fails { artery.core.Error } {
     let not = p.eat_word("NOT")
+    if !p.eat_word("NULL") {
+        artery.core.need_extras()?
+        return p.is_same(move left, not)?
+    }
+    let same = is_null(move left)?
+    if not { negate(move same)? } else { same }
+}
+
+/// After `IS` or `IS NOT`, whatever is not `NULL`.
+@inline(never) priv fn Parser.is_same(mut p: Parser, move left: Value, not: bool) -> Value fails { artery.core.Error } {
     let at = p.at()
-    let same = if p.eat_word("NULL") {
-        is_null(move left)?
-    } else if p.eat_word("DISTINCT") {
+    if p.eat_word("DISTINCT") {
         if !p.eat_word("FROM") { fail p.unexpected("FROM") }
         // LanceDB lets an AND after this belong to the right side, which nobody can mean.
-        not = !not
-        negate(distinct(move left, p.expression(COMPARE)?, p.names)?)?
-    } else {
-        let want = p.eat_word("TRUE")
-        if !want && !p.eat_word("FALSE") { fail p.unexpected("NULL, TRUE, FALSE or DISTINCT FROM") }
-        plain(left)?
-        if !(left.holds is .Bool | .Null) { fail bad("IS TRUE and IS FALSE need a condition, and this is ${describe(left)}", left.at) }
-        negate(distinct(widen(move left, .Bool)?, constant(.Some(.Bool(want)), at), p.names)?)?
+        let differ = distinct(move left, p.expression(COMPARE)?, p.names)?
+        return if not { negate(move differ)? } else { differ }
     }
-    if not { negate(move same)? } else { same }
+    let want = p.eat_word("TRUE")
+    if !want && !p.eat_word("FALSE") { fail p.unexpected("NULL, TRUE, FALSE or DISTINCT FROM") }
+    plain(left)?
+    if !(left.holds is .Bool | .Null) { fail bad("IS TRUE and IS FALSE need a condition, and this is ${describe(left)}", left.at) }
+    let differ = distinct(widen(move left, .Bool)?, constant(.Some(.Bool(want)), at), p.names)?
+    if not { differ } else { negate(move differ)? }
 }
 
 /// What follows an open parenthesis or bracket, up to and with the one that closes it.
@@ -391,27 +413,16 @@ priv fn Parser.operand(mut p: Parser) -> Value fails { artery.core.Error } {
             p.depth -= 1
             v
         }
-        .Sign(.OpenList) => {
-            p.enter(at)?
-            let v = make_list(p.list(.CloseList)?, at)?
-            p.depth -= 1
-            v
-        }
-        .Sign(sign) if sign is .Minus | .Plus => {
+        .Sign(sign) if sign is .OpenList | .Minus | .Plus => {
             if sign is .Minus && p.peek() is .Number(digits) {
                 // Read as one, because the least whole number has no positive counterpart.
                 let value = number(digits, true, at)?
                 p.advance()
                 return constant(.Some(value), at)
             }
-            p.enter(at)?
-            let v = p.expression(PRODUCT)?
-            p.depth -= 1
-            plain(v)?
-            number_only(v)?
-            if v.holds is .Null { v.holds = .I64 }
-            let holds = v.holds
-            if sign is .Plus { v } else { call(.Negate, [move v], holds, at)? }
+            artery.core.need_extras()?
+            p.pos = start
+            p.made()?
         }
         .Word(w) => {
             if same_word(w, "NOT") {
@@ -423,6 +434,33 @@ priv fn Parser.operand(mut p: Parser) -> Value fails { artery.core.Error } {
             if same_word(w, "TRUE") { return constant(.Some(.Bool(true)), at) }
             if same_word(w, "FALSE") { return constant(.Some(.Bool(false)), at) }
             if same_word(w, "NULL") { return constant(.None, at) }
+            if same_word(w, "CASE") { fail bad("CASE is not supported", at) }
+            if !is_reserved(w) && p.peek() is .Sign(.Open) | .Text(_) | .Quoted(_) {
+                artery.core.need_extras()?
+                p.pos = start
+                return p.made()?
+            }
+            p.column(start)?
+        }
+        _ => {
+            p.pos = start
+            fail p.unexpected("a value")
+        }
+    }
+}
+
+/// A value that is written with more than a name or a constant: a call, a date, a list or a sign.
+@inline(never) priv fn Parser.made(mut p: Parser) -> Value fails { artery.core.Error } {
+    let at = p.at()
+    let start = p.pos
+    match p.next() {
+        .Sign(.OpenList) => {
+            p.enter(at)?
+            let v = make_list(p.list(.CloseList)?, at)?
+            p.depth -= 1
+            v
+        }
+        .Word(w) => {
             let moment = same_word(w, "TIMESTAMP") || same_word(w, "DATETIME")
             if moment || same_word(w, "DATE") {
                 let text: Option<str> = match p.peek() {
@@ -435,26 +473,29 @@ priv fn Parser.operand(mut p: Parser) -> Value fails { artery.core.Error } {
                     return time_literal(s, moment, at)?
                 }
             }
-            if same_word(w, "CASE") { fail bad("CASE is not supported", at) }
-            if !is_reserved(w) && p.eat_sign(.Open) {
-                p.enter(at)?
-                let v = if same_word(w, "CAST") || same_word(w, "TRY_CAST") {
-                    let inner = p.expression(0)?
-                    if !p.eat_word("AS") { fail p.unexpected("AS") }
-                    let to = p.target()?
-                    if !p.eat_sign(.Close) { fail p.unexpected("')'") }
-                    cast_to(move inner, to, same_word(w, "TRY_CAST"))?
-                } else {
-                    call_named(w, p.list(.Close)?, at)?
-                }
-                p.depth -= 1
-                return v
+            if !p.eat_sign(.Open) { return p.column(start)? }
+            p.enter(at)?
+            let v = if same_word(w, "CAST") || same_word(w, "TRY_CAST") {
+                let inner = p.expression(0)?
+                if !p.eat_word("AS") { fail p.unexpected("AS") }
+                let to = p.target()?
+                if !p.eat_sign(.Close) { fail p.unexpected("')'") }
+                cast_to(move inner, to, same_word(w, "TRY_CAST"))?
+            } else {
+                call_named(w, p.list(.Close)?, at)?
             }
-            p.column(start)?
+            p.depth -= 1
+            v
         }
-        _ => {
-            p.pos = start
-            fail p.unexpected("a value")
+        sign => {
+            p.enter(at)?
+            let v = p.expression(PRODUCT)?
+            p.depth -= 1
+            plain(v)?
+            number_only(v)?
+            if v.holds is .Null { v.holds = .I64 }
+            let holds = v.holds
+            if sign is .Sign(.Plus) { v } else { call(.Negate, [move v], holds, at)? }
         }
     }
 }

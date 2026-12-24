@@ -27,6 +27,19 @@ static View view_of(const Text *text) {
     return (View){text->bytes, text->len};
 }
 
+/* Whether the browser package's second file is there, which JavaScript says and is told. */
+static volatile int32_t ready, wanted;
+SHARED int32_t wasm_has_extras(void) {
+    if (!ready) wanted = 1;
+    return ready;
+}
+__attribute__((export_name("artery_extras"))) int32_t artery_extras(int32_t there) {
+    int32_t asked = wanted;
+    wanted = 0;
+    ready |= there;
+    return asked;
+}
+
 /* Where the bytes of `text` are, and in the high half how many. */
 SHARED uint64_t wasm_view(const Text *text) {
     View view = view_of(text);

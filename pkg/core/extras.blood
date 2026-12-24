@@ -1,0 +1,20 @@
+/// The browser package comes in two files: a core with what most pages need, and extras fetched the first
+/// time a call asks for them. `bindings/wasm/scripts/split.mjs` lists the functions that begin the extras.
+/// Whatever calls one of them has to call [[need_extras]] first, before the call has changed anything:
+/// once the extras are there, JavaScript makes the same call again.
+namespace artery.core
+
+/// Fails if this is the browser package's core by itself.
+pub fn need_extras() fails { Error } {
+    if std.os.target() is .Wasm && !has_extras() { fail .Unsupported { what: "this needs arterydb-extras.wasm" } }
+}
+
+/// `tools/wasm-cc` gives this another body, which asks `tools/wasm-small.c`.
+@inline(never) priv fn has_extras() -> bool { true }
+
+/// The same for a table with lists, which only the extras can read or write.
+pub fn need_extras_for(schema: Schema) fails { Error } {
+    for field in schema.fields {
+        if field.meaning is .Some(.List { .. }) { need_extras()? }
+    }
+}
