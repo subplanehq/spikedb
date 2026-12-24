@@ -46,7 +46,7 @@ This writes a `<name>.artery` beside each `<name>.lance`, keeps the metric of ea
 ## What is different
 
 - Columns keep their Arrow types, with four exceptions: vectors are `float32`, or `uint8` for vectors of bytes, unsigned 64-bit integers become signed, the large and view layouts of strings, bytes and lists become the plain ones, and dictionaries become their values. Maps and unions are refused by name.
-- Filters compare numbers, strings and booleans, also inside a struct (`metadata.page = 3`). On dates, bytes and lists they can only ask `IS NULL` so far.
+- Filters and `select` take the functions listed under "Expressions" in `docs/abi.md`. A timestamp column in a named time zone other than UTC only compares with a `timestamp` that gives its offset, such as `timestamp '2024-01-31T10:00:00+01:00'`. On bytes, decimals and vectors filters can only ask `IS NULL`.
 - Vectors of bytes (`uint8`) are compared by `hamming` distance only, as in LanceDB, which also makes one of a list of whole numbers from 0 to 255 in a column named like a vector. A query of such a column must hold whole numbers from 0 to 255; LanceDB drops fractions.
 - `update(values_sql={"n": "1 / 0"})` is an error even if no row matches; LanceDB only fails when it computes a row.
 - There are no embedding functions: pass vectors, not strings, to a vector or hybrid search.

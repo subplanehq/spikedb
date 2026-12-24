@@ -83,7 +83,6 @@ def test_old_tickets_are_deleted_and_space_is_reused(table, tickets):
     assert {r["id"] for r in table.to_arrow().to_pylist()} == {t["id"] for t in tickets if t["open"] or t["id"] >= 1500}
 
 
-@pytest.mark.gap("a timestamp cannot be stored")
 def test_tickets_opened_this_week(db):
     start = datetime.datetime(2026, 3, 1, tzinfo=datetime.timezone.utc)
     rows = [{"id": i, "opened": start + datetime.timedelta(days=i), "vector": [0.0, 1.0]} for i in range(30)]

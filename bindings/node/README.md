@@ -47,7 +47,7 @@ Change the import. What is here behaves as in `@lancedb/lancedb`, except:
 
 Not here: versions and tags, changing columns, embedding functions, reranking
 with your own code, `distanceRange`, `orderBy`, remote databases, and columns of unsigned 64-bit
-integers, maps and unions. Filters can only ask `IS NULL` of dates, bytes and lists. `nprobes` and `refineFactor` are accepted
+integers, maps and unions. Filters can only ask `IS NULL` of bytes, decimals and vectors. `nprobes` and `refineFactor` are accepted
 and do nothing; use `ef` to trade speed for recall.
 
 ## Working on it
