@@ -154,7 +154,9 @@ priv fn shuffled(n: u32, seed: u64) -> Vec<u32> {
 /// its documents already linked, and the rest are then inserted.
 priv fn Builder.run<P: artery.core.Points + std.Shareable>(mut b: Builder, points: P) needs { std.tasks.Tasks } {
     if points.len() == 0 { return }
-    let workers: Vec<Worker> = [Worker { scratch: Scratch.new(), found: [], chosen: [], links: [] } for _ in 0..std.num.max(std.tasks.Tasks.width(), 1)]
+    // Asking WebAssembly, whose answer is one, would bring in the code that starts threads.
+    let width = if std.os.target() is .Wasm { 1 } else { std.num.max(std.tasks.Tasks.width(), 1) }
+    let workers: Vec<Worker> = [Worker { scratch: Scratch.new(), found: [], chosen: [], links: [] } for _ in 0..width]
     let at = b.layers.len()
     while at > 0 {
         at -= 1
@@ -236,7 +238,7 @@ priv fn Builder.insert_all<P: artery.core.Points + std.Shareable>(mut b: Builder
             links.append_copy(w.links)
             w.links.clear()
         }
-        links.sort_unstable()
+        artery.core.sort(mut links)
         if b.options.layout is .Vamana {
             let room = b.layers[at].room
             for slot in batch { fill_row(mut b.layers[at].cells[slot.to_u64() * room..(slot.to_u64() + 1) * room], []) }
@@ -269,7 +271,7 @@ priv fn Builder.find_links<P: artery.core.Points>(b: Builder, points: P, at: u64
         w.found.append_copy(w.scratch.trail)
         for key in layer.row(slot) { w.found.push(key) }
         w.found.retain { key => key_slot(key) != slot }
-        w.found.sort_unstable()
+        artery.core.sort(mut w.found)
         w.found.dedup()
     }
     choose(points, layer.docs, w.found, keep, alpha, mut w.chosen)
@@ -358,7 +360,7 @@ priv fn Layer.add_links<P: artery.core.Points + std.Shareable>(mut l: Layer, poi
 }
 
 priv fn prune<P: artery.core.Points>(points: P, docs: [u32], mut found: Vec<u64>, width: u64, alpha: f32, mut kept: Vec<u64>) {
-    found.sort_unstable()
+    artery.core.sort(mut found)
     choose(points, docs, found, width, alpha, mut kept)
 }
 
