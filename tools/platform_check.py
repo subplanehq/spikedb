@@ -241,7 +241,7 @@ def make_python(report):
     python = home / ("Scripts/python.exe" if WINDOWS else "bin/python")
     if not python.exists() and not report.step("make a Python environment", [sys.executable, "-m", "venv", str(home)]):
         return None
-    wanted = ["pyarrow", "numpy", "pandas", "pytest"]
+    wanted = ["pyarrow", "numpy", "pandas", "pydantic", "pytest"]
     ok = report.step("install Python packages", [str(python), "-m", "pip", "install", "-q", "--disable-pip-version-check", *wanted])
     return python if ok else None
 
