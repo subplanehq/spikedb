@@ -44,6 +44,12 @@ HIDDEN int32_t artery_shim_call(uint32_t op, uint64_t handle, const uint8_t *a, 
 #else
 #define STOPPED 101 /* as in capi.blood */
 
+/* Every library has these. Test programs do not and never get here, so they need not link: weak, which
+ * only Linux allows for a symbol that is nowhere. */
+#ifdef __linux__
+#pragma weak blood_last_trap_code
+#pragma weak blood_last_trap_msg
+#endif
 extern int32_t blood_last_trap_code(void);
 extern const char *blood_last_trap_msg(void);
 
