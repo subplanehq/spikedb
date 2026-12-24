@@ -3,11 +3,70 @@ namespace artery.fusion
 /// Merges two best-first lists into the best `limit` rows. A row missing from one list gets
 /// nothing from it. `vector` holds distances (lower is better) and `text` BM25 scores (higher is
 /// better); the result's scores are higher-is-better.
+///
+/// `Linear` scales each list so its best row gets 1 and its worst 0. A list whose rows all tie gives
+/// every one of them 1. NaN, and the infinity on the worse side, get 0. If a row is listed twice, its
+/// first place counts.
 pub fn fuse(
-    _vector: [(artery.core.RowId, f32)],
-    _text: [(artery.core.RowId, f32)],
-    _how: artery.core.Fusion,
-    _limit: u32,
+    vector: [(artery.core.RowId, f32)],
+    text: [(artery.core.RowId, f32)],
+    how: artery.core.Fusion,
+    limit: u32,
 ) -> Vec<artery.core.Scored> fails { artery.core.Error } {
-    fail .Unsupported { what: "fusion" }
+    match how {
+        .Rrf { k } => if !(k >= 0.0 && k < 1.0e30) { fail .Invalid { what: "the RRF constant must be 0 or more" } }
+        .Linear { weight } => if !(weight >= 0.0 && weight <= 1.0) { fail .Invalid { what: "the fusion weight must be between 0 and 1" } }
+    }
+    // Rows are only added, so a row's place in the map is its place in `totals`.
+    let places: Map<artery.core.RowId, ()> = Map.with_capacity(vector.len() + text.len())
+    let totals: Vec<Total> = Vec.with_capacity(vector.len() + text.len())
+    let near = parts(vector, how, true)
+    for i in 0..vector.len() {
+        let at = places.ensure(vector[i].0, ())
+        if at == totals.len() { totals.push(Total { row: vector[i].0, sum: near[i] }) }
+    }
+    let found = parts(text, how, false)
+    for i in 0..text.len() {
+        let at = places.ensure(text[i].0, ())
+        if at == totals.len() { totals.push(Total { row: text[i].0 }) }
+        if !totals[at].in_text {
+            totals[at].sum += found[i]
+            totals[at].in_text = true
+        }
+    }
+    let top = artery.core.TopK.new<artery.core.Scored>(limit.to_u64())
+    for t in totals { let _ = top.push(artery.core.Scored { row: t.row, score: t.sum.to_f32() }) }
+    top.finish()
+}
+
+/// What a row has so far, and whether the text list has added to it.
+@derive(Copy)
+priv struct Total { row: artery.core.RowId, sum: f64 = 0.0, in_text: bool = false }
+
+/// What each place in `list` is worth. `near` marks distances, which take `Linear`'s `weight`;
+/// scores take the rest of it.
+priv fn parts(list: [(artery.core.RowId, f32)], how: artery.core.Fusion, near: bool) -> Vec<f64> {
+    match how {
+        .Rrf { k } => [1.0 / (k.to_f64() + (i + 1).to_f64()) for i in 0..list.len()]
+        .Linear { weight } => {
+            let share = if near { weight.to_f64() } else { 1.0 - weight.to_f64() }
+            // Higher is better from here on.
+            let values = [if near { -hit.1.to_f64() } else { hit.1.to_f64() } for hit in list]
+            let inf = 1.0f64 / 0.0
+            let low = inf
+            let high = -inf
+            for v in values {
+                if v > -inf && v < inf {
+                    low = std.num.min(low, v)
+                    high = std.num.max(high, v)
+                }
+            }
+            [share * scaled(v, low, high) for v in values]
+        }
+    }
+}
+
+/// `v` on a scale where `low` is 0 and `high` is 1.
+priv fn scaled(v: f64, low: f64, high: f64) -> f64 {
+    if v >= high { 1.0 } else if v > low { (v - low) / (high - low) } else { 0.0 }
 }

@@ -1,0 +1,242 @@
+/// Builds the three sections. A term's postings are its documents, ascending, each with the number
+/// of times it occurs there, in blocks of 128.
+///
+/// Every number is bit-packed at the width its block needs: a document as its distance from the one
+/// before, less one (the first as if after document -1), and a count less one. A list of fewer than
+/// 128 documents is the two widths, a byte each, then the documents and the counts as two bit
+/// streams. A longer list starts with an 8-byte `Bounds` for the whole list, two bytes of it zero.
+/// Then comes an entry for each block, then the blocks. The last block may be short, and is then
+/// two bit streams as well.
+///
+/// | Entry bytes | Field |
+/// |---|---|
+/// | 0..4 | last document in the block |
+/// | 4..8 | where the block starts after the entries, in 16-byte units |
+/// | 8..14 | `Bounds` |
+/// | 14, 15 | widths of documents and counts |
+///
+/// The section ends with 8 zero bytes, so a bit stream can be read a word at a time.
+namespace artery.text
+
+priv const LIST_HEADER: u64 = 8
+priv const BLOCK_ENTRY: u64 = 16
+priv const POSTINGS_PAD: u64 = 8
+
+/// Pairs of count and length norm that no document in a block beats: each has at most the count and
+/// at least the length of some pair. BM25 rises with the count and falls with the length, so the
+/// best score among the pairs is a bound for any `k1`, `b` and average length, all of which are
+/// unknown when the index is built. A count of 255 means 255 or more.
+@derive(Copy)
+priv struct Bounds { tf: [u8; 3], norm: [u8; 3] }
+
+/// Bounds for documents whose highest counts, by norm, are `best`.
+priv fn Bounds.of(best: [u32; 256]) -> Bounds {
+    // The pairs that no other pair beats, by rising norm and so by rising count.
+    let tfs: [u32; 256] = [0; 256]
+    let norms: [u32; 256] = [0; 256]
+    let n: u64 = 0
+    let top: u32 = 0
+    for norm in 0..256u64 {
+        if best[norm] > top {
+            top = best[norm]
+            tfs[n] = std.num.min(top, 255)
+            norms[n] = norm.to_u32()
+            n += 1
+        }
+    }
+    // Merge neighbors until three are left, each time the two whose join loosens the bound least.
+    while n > 3 {
+        let pick: u64 = 0
+        let least = 2.0f32
+        for i in 0..n - 1 {
+            let cost = typical(tfs[i + 1], norms[i]) - std.num.max(typical(tfs[i], norms[i]), typical(tfs[i + 1], norms[i + 1]))
+            if cost < least {
+                least = cost
+                pick = i
+            }
+        }
+        tfs[pick] = tfs[pick + 1]
+        for i in pick + 1..n - 1 {
+            tfs[i] = tfs[i + 1]
+            norms[i] = norms[i + 1]
+        }
+        n -= 1
+    }
+    let out = Bounds { tf: [0; 3], norm: [0; 3] }
+    for i in 0..3u64 {
+        let from = std.num.min(i, n - 1)
+        out.tf[i] = tfs[from].to_u8()
+        out.norm[i] = norms[from].to_u8()
+    }
+    out
+}
+
+/// A score with the usual settings and an average length of 100: only used to choose what to merge.
+priv fn typical(tf: u32, norm: u32) -> f32 {
+    let t = tf.to_f32()
+    t / (t + 0.3 + 0.009 * norm_len(norm.to_u8()))
+}
+
+priv fn Bounds.push(b: Bounds, mut out: std.bytes.Bytes) {
+    for i in 0..3u64 {
+        out.push_byte(b.tf[i])
+        out.push_byte(b.norm[i])
+    }
+}
+
+/// Indexes a column. `text.bytes_at(field, doc)` must be UTF-8; nulls index as empty.
+pub fn build<C: artery.core.Columns>(text: C, field: u32) -> Encoded fails { artery.core.Error } {
+    let docs = text.len()
+    let ids: Map<Vec<u8>, u32> = Map.new()
+    // For each term, how many documents have it, and the last one seen with where its count is.
+    let found: Vec<u32> = []
+    let last_doc: Vec<u32> = []
+    let last_at: Vec<u64> = []
+    // Every (document, term) pair in document order.
+    let pair_term: Vec<u32> = []
+    let pair_tf: Vec<u32> = []
+    let ends: Vec<u64> = Vec.with_capacity(docs.to_u64())
+    let norms = std.bytes.Bytes.with_capacity(NORMS_HEADER + docs.to_u64())
+    norms.resize(NORMS_HEADER, 0)
+    let tokens: u64 = 0
+    let word = std.bytes.Bytes.new()
+    for doc in 0..docs {
+        let len: u64 = 0
+        if !text.is_null(field, doc) {
+            let bytes = text.bytes_at(field, doc)
+            if !std.bytes.is_valid_utf8(bytes) { fail .Invalid { what: "row $doc is not UTF-8" } }
+            let words = Words { text: bytes, at: 0 }
+            while words.take_word(mut word) {
+                len += 1
+                let id = match ids.index_of_slice_opt(word) {
+                    .Some(at) => ids.values_view()[at]
+                    .None => {
+                        let id = found.len().to_u32()
+                        ids.insert(word.view_of().to_vec(), id)
+                        found.push(0)
+                        last_doc.push(0)
+                        last_at.push(0)
+                        id
+                    }
+                }.to_u64()
+                if found[id] > 0 && last_doc[id] == doc {
+                    pair_tf[last_at[id]] += 1
+                } else {
+                    found[id] += 1
+                    last_doc[id] = doc
+                    last_at[id] = pair_term.len()
+                    pair_term.push(id.to_u32())
+                    pair_tf.push(1)
+                }
+            }
+        }
+        tokens += len
+        ends.push(pair_term.len())
+        norms.push_byte(norm_of(std.num.min(len, 0xffff_ffff).to_u32()))
+    }
+    norms.put_u64_le(0, tokens)
+
+    // Regroup the pairs by term. Going through them in order keeps each term's documents ascending.
+    let next: Vec<u64> = Vec.with_capacity(found.len())
+    let total: u64 = 0
+    for n in found {
+        next.push(total)
+        total += n.to_u64()
+    }
+    let list_docs: Vec<u32> = Vec.filled(total, 0)
+    let list_tfs: Vec<u32> = Vec.filled(total, 0)
+    let pair: u64 = 0
+    for doc in 0..docs {
+        while pair < ends[doc.to_u64()] {
+            let term = pair_term[pair].to_u64()
+            list_docs[next[term]] = doc
+            list_tfs[next[term]] = pair_tf[pair]
+            next[term] += 1
+            pair += 1
+        }
+    }
+
+    let entries = ids.into_entries()
+    entries.sort_by({ (a: (Vec<u8>, u32), b: (Vec<u8>, u32)) -> Ordering => std.bytes.cmp(a.0, b.0) })
+    let terms = TermsWriter.new()
+    let postings = std.bytes.Bytes.new()
+    for entry in entries {
+        // `next` is now where each term's documents end.
+        let id = entry.1.to_u64()
+        let to = next[id]
+        let from = to - found[id].to_u64()
+        let at = postings.len()
+        push_list(list_docs.view_of()[from..to], list_tfs.view_of()[from..to], norms.view_of(), mut postings)?
+        terms.add(entry.0, Found { docs: found[id], at, len: postings.len() - at })?
+    }
+    postings.push_u64_le(0)
+    Encoded { terms: terms.finish()?, postings, norms }
+}
+
+/// Appends one term's postings.
+priv fn push_list(docs: [u32], tfs: [u32], norms: [u8], mut out: std.bytes.Bytes) fails { artery.core.Error } {
+    let n = docs.len()
+    let gaps: [u32; 128] = [0; 128]
+    let counts: [u32; 128] = [0; 128]
+    if n < BLOCK {
+        let widths = gaps_of(docs, tfs, 0, 0, mut gaps, mut counts)
+        out.push_byte(widths.0.to_u8())
+        out.push_byte(widths.1.to_u8())
+        pack_stream(gaps[0..n], widths.0, mut out)
+        pack_stream(counts[0..n], widths.1, mut out)
+        return
+    }
+    let blocks = (n + BLOCK - 1) / BLOCK
+    let head = out.len()
+    let data = head + LIST_HEADER + blocks * BLOCK_ENTRY
+    let entries = std.bytes.Bytes.with_capacity(blocks * BLOCK_ENTRY)
+    out.resize(data, 0)
+    let all: [u32; 256] = [0; 256]
+    let after: u32 = 0
+    for block in 0..blocks {
+        let from = block * BLOCK
+        let to = std.num.min(from + BLOCK, n)
+        let best: [u32; 256] = [0; 256]
+        for i in from..to {
+            let norm = norms[NORMS_HEADER + docs[i].to_u64()].to_u64()
+            best[norm] = std.num.max(best[norm], tfs[i])
+            all[norm] = std.num.max(all[norm], tfs[i])
+        }
+        let widths = gaps_of(docs[from..to], tfs[from..to], after, block, mut gaps, mut counts)
+        after = docs[to - 1]
+        entries.push_u32_le(after)
+        let unit = (out.len() - data) / 16
+        if unit > 0xffff_ffff { fail .Invalid { what: "too many postings for one segment" } }
+        entries.push_u32_le(unit.to_u32())
+        Bounds.of(best).push(mut entries)
+        entries.push_byte(widths.0.to_u8())
+        entries.push_byte(widths.1.to_u8())
+        if to - from == BLOCK {
+            pack_block(gaps, widths.0, mut out)
+            pack_block(counts, widths.1, mut out)
+        } else {
+            pack_stream(gaps[0..to - from], widths.0, mut out)
+            pack_stream(counts[0..to - from], widths.1, mut out)
+        }
+    }
+    let bounds = std.bytes.Bytes.new()
+    Bounds.of(all).push(mut bounds)
+    out.copy_from_slice(head, bounds, 0, bounds.len())
+    out.copy_from_slice(head + LIST_HEADER, entries, 0, entries.len())
+}
+
+/// Fills `gaps` and `counts` for one block and returns their widths. `after` is the last document
+/// of the block before, if `block` is not the first.
+priv fn gaps_of(docs: [u32], tfs: [u32], after: u32, block: u64, mut gaps: [u32; 128], mut counts: [u32; 128]) -> (u32, u32) {
+    let next = if block == 0 { 0 } else { after + 1 }
+    let any_gap: u32 = 0
+    let any_count: u32 = 0
+    for i in 0..docs.len() {
+        gaps[i] = docs[i] - next
+        counts[i] = tfs[i] - 1
+        any_gap |= gaps[i]
+        any_count |= counts[i]
+        if i + 1 < docs.len() { next = docs[i] + 1 }
+    }
+    (bits_for(any_gap), bits_for(any_count))
+}
