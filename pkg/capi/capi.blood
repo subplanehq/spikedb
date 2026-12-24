@@ -207,7 +207,7 @@ priv fn perform(call: Call) -> u64 needs { std.sys.Fs, std.sys.Clock, std.tasks.
         }
         .Add => with_table(h, .Write, .Add(read_arrow(call.a)?))?
         .Delete => with_table(h, .Write, .Delete(text(call.a, "filter")?))?
-        .Update => with_table(h, .Write, .Update { filter: read_update_options(call.a)?, values: read_arrow(call.b)? })?
+        .Update => with_table(h, .Write, read_update(call.a, call.b)?)?
         .Merge => with_table(h, .Write, .Merge { how: read_merge_options(call.a)?, rows: read_arrow(call.b)? })?
         .Optimize => with_table(h, .Build, .Optimize)?
         .Verify => with_table(h, .Build, .Verify)?
@@ -262,7 +262,7 @@ pub fn drop_table(db: u64, name: [u8]) -> i32 {
 priv enum TableCall {
     Add(artery.core.Batch)
     Delete(str)
-    Update { filter: Option<str>, values: artery.core.Batch }
+    Update { filter: Option<str>, values: artery.core.Batch, sets: Vec<artery.core.Expression> }
     Merge { how: artery.engine.Merge, rows: artery.core.Batch }
     Count(Option<str>)
     Schema
@@ -270,6 +270,12 @@ priv enum TableCall {
     Optimize
     Verify
     Index(IndexOptions)
+}
+
+priv fn read_update(options: [u8], arrow: [u8]) -> TableCall fails { artery.core.Error } {
+    let (filter, sets) = read_update_options(options)?
+    let values = if arrow.len() == 0 { artery.core.Batch { schema: artery.core.Schema { fields: [] }, rows: 0, columns: [] } } else { read_arrow(arrow)? }
+    .Update { filter, values, sets }
 }
 
 /// Answers a number of rows, or the handle of a result. Whatever reads catches up with other writers
@@ -282,8 +288,8 @@ priv fn run_on(mut t: artery.engine.Table, move call: TableCall) -> u64 needs { 
             0
         }
         .Delete(filter) => t.delete(filter)?
-        .Update { filter, values } => {
-            let updated = t.update(filter, move values)?
+        .Update { filter, values, sets } => {
+            let updated = t.update(filter, move values, sets)?
             new_result(bytes_of("{\"updated\":$updated}"))?
         }
         .Merge { how, rows } => {
@@ -338,7 +344,7 @@ pub fn table_delete(table: u64, filter: [u8], mut deleted: u64) -> i32 {
     provide { std.tasks.PoolTasks, Shim } { guarded(.Delete, table, filter, [], [], mut deleted) }
 }
 
-/// `arrow` is one row with a value for each column to set.
+/// `arrow` is one row with a value for each column to set, or empty if the options have expressions.
 @export("artery_table_update")
 pub fn table_update(table: u64, options: [u8], arrow: [u8], mut result: u64) -> i32 {
     provide { std.tasks.PoolTasks, Shim } { guarded(.Update, table, options, arrow, [], mut result) }

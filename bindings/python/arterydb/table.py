@@ -80,19 +80,18 @@ class Table:
     ) -> UpdateResult:
         """Sets columns of the rows matching `where`, or of every row, in one step.
 
-        `values` are plain values, converted to the type of their column. The rows move to the end of the
+        `values` are plain values, converted to the type of their column. `values_sql` are SQL expressions
+        instead, which see each row as it was: `values_sql={"price": "price * 0.9"}`. The rows move to the end of the
         table, and searches scan them until the next `optimize`.
         """
         if values is not None and values_sql is not None:
             raise ValueError("give values or values_sql, not both")
         if values is None and values_sql is None:
             raise ValueError("update needs values or values_sql")
-        if values_sql is not None:
-            raise NotImplementedError("values_sql is not supported yet; use values")
-        if not values:
+        if not values and not values_sql:
             raise InvalidInputError("update needs at least one column to set")
-        options = json.dumps({"where": where or ""}).encode()
-        buffer, arguments = _native.rows(_arrow.assignment(values, self.schema))
+        options = json.dumps({"where": where or "", "set": values_sql or {}}).encode()
+        buffer, arguments = _native.rows(_arrow.assignment(values, self.schema)) if values else (None, (None, 0))
         with self._shared.use() as table:
             result = _native.call_out("artery_table_update", table, options, len(options), *arguments)
         del buffer

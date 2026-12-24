@@ -149,9 +149,10 @@ test "options for changing rows are read, and wrong ones refused" {
     for w in ["", "{\"update\": 1}", "{\"update\": \"true\"}", "{\"update\": truth}", "{\"update\": t", "{\"on\": \"a\"}", "{\"upsert\": true}"] {
         assert (try read_merge_options(std.bytes.of_str(w))) is .Err(.Invalid { .. })
     }
-    assert (try read_merge_options(std.bytes.of_str("{\"update_where\": \"a = 1\"}"))) is .Err(.Unsupported { .. })
-    assert read_update_options([])? is .None && read_update_options(std.bytes.of_str("{\"where\": \"\"}"))? is .None
-    assert read_update_options(std.bytes.of_str("{\"where\": \"a = 1\"}"))? == .Some("a = 1")
+    assert read_merge_options(std.bytes.of_str("{\"update_where\": \"a = 1\"}"))?.update_where == .Some("a = 1")
+    assert read_update_options([])?.0 is .None && read_update_options(std.bytes.of_str("{\"where\": \"\"}"))?.0 is .None
+    let (filter, sets) = read_update_options(std.bytes.of_str(r#"{"where": "a = 1", "set": {"b": "a + 1"}}"#))?
+    assert filter == .Some("a = 1") && sets == [artery.core.Expression { name: "b", sql: "a + 1" }]
     assert (try read_update_options(std.bytes.of_str("{\"filter\": \"a = 1\"}"))) is .Err(.Invalid { .. })
 }
 

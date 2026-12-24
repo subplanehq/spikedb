@@ -51,11 +51,14 @@ export class Shared {
   }
 }
 
-/** What `Table.update` sets, and where. Without `where` it changes every row. */
-export interface UpdateOptions {
-  values: Map<string, unknown> | Record<string, unknown>;
-  where?: string;
-}
+/**
+ * What `Table.update` sets, and where: plain values, or SQL expressions, which see each row as it was. Without
+ * `where` it changes every row.
+ */
+export type UpdateOptions = { where?: string } & (
+  | { values: Map<string, unknown> | Record<string, unknown>; valuesSql?: undefined }
+  | { valuesSql: Map<string, string> | Record<string, string>; values?: undefined }
+);
 
 export interface UpdateResult {
   rowsUpdated: number;
@@ -161,15 +164,21 @@ export class Table implements AsyncDisposable {
    * Sets columns of the rows matching `where`, all in one step. The rows move to the end of the table, and
    * searches scan them until the next `optimize`.
    */
-  async update(options: UpdateOptions): Promise<UpdateResult> {
+  update(options: UpdateOptions): Promise<UpdateResult>;
+  /** The same as `update({ valuesSql, where })`. */
+  update(valuesSql: Map<string, string> | Record<string, string>, options?: { where?: string }): Promise<UpdateResult>;
+  async update(first: UpdateOptions | Map<string, string> | Record<string, string>, second?: { where?: string }): Promise<UpdateResult> {
     const { handle } = this.live();
-    if (typeof options?.values !== "object" || options.values === null) {
-      throw new ArteryError("Unsupported", "update takes { values, where }; expressions are not supported yet");
-    }
-    const values = options.values instanceof Map ? Object.fromEntries(options.values) : options.values;
-    if (Object.keys(values).length === 0) throw new ArteryError("Invalid", "update needs at least one column to set");
-    const where = JSON.stringify({ where: options.where });
-    const { updated } = await this.withFields((fields) => this.driver.update(handle, where, encode(someRows([values], fields))));
+    if (typeof first !== "object" || first === null) throw new ArteryError("Invalid", "update takes { values, where } or { valuesSql, where }");
+    const named = !(first instanceof Map) && [first.values, first.valuesSql].some((v) => typeof v === "object");
+    const { values, valuesSql, where } = (named ? first : { valuesSql: first, ...second }) as { [key: string]: unknown };
+    if (values && valuesSql) throw new ArteryError("Invalid", "update takes values or valuesSql, not both");
+    const given = values ?? valuesSql;
+    const sets = given instanceof Map ? Object.fromEntries(given) : { ...(given as object) };
+    if (Object.keys(sets).length === 0) throw new ArteryError("Invalid", "update needs at least one column to set");
+    const { updated } = values
+      ? await this.withFields((fields) => this.driver.update(handle, JSON.stringify({ where }), encode(someRows([sets], fields))))
+      : await this.driver.update(handle, JSON.stringify({ where, set: sets }), new Uint8Array(0));
     return { rowsUpdated: updated };
   }
 
