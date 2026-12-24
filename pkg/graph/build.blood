@@ -25,12 +25,32 @@ pub struct BuildOptions {
 /// threads as `Tasks` offers. The same points and options always give the same bytes, however many
 /// that is. Every document can be reached from where a search starts.
 pub fn build<P: artery.core.Points + std.Shareable>(points: P, options: BuildOptions) -> std.bytes.Bytes needs { std.tasks.Tasks } fails { artery.core.Error } {
+    let lent: view P = points
+    build_coarse(points, Exact { points: lent }, options)?
+}
+
+/// Gives a query for each stored document, which `build_coarse` finds that document's neighbors
+/// with. The distances may be rough: they only choose what is then measured exactly.
+pub trait Probes<S> {
+    fn probe(s: Self, doc: u32) -> S from { s };
+}
+
+@derive(Copy)
+priv struct Exact<P> { points: view P }
+
+impl<P: artery.core.Points> Probes<FromDoc<P>> for Exact<P> {
+    fn probe(s: Self, doc: u32) -> FromDoc<P> { FromDoc { points: s.points, doc } }
+}
+
+/// `build`, but searching with `probes`, which is several times faster when those are much cheaper
+/// than the distances of `points`.
+pub fn build_coarse<P: artery.core.Points + std.Shareable, S: artery.core.Scorer, Q: Probes<S> + std.Shareable>(points: P, probes: Q, options: BuildOptions) -> std.bytes.Bytes needs { std.tasks.Tasks } fails { artery.core.Error } {
     if options.m < 2 || options.m > MAX_M { fail .Invalid { what: "graph m must be 2 to $MAX_M" } }
     if options.ef == 0 { fail .Invalid { what: "graph ef must be at least 1" } }
     if !(options.alpha >= 1.0 && options.alpha < 1.0e6) { fail .Invalid { what: "graph alpha must be at least 1" } }
     if points.len() == NONE { fail .Invalid { what: "too many documents for one graph" } }
     let b = Builder.new(points, options)
-    b.run(points)
+    b.run<P, S, Q>(points, probes)
     b.encode()
 }
 
@@ -57,6 +77,8 @@ impl Links for Layer {
     @inline fn width(s: Self) -> u64 { s.room }
     @inline fn neighbor(s: Self, slot: u32, i: u64) -> u32 { key_slot(s.cells[slot.to_u64() * s.room + i]) }
     @inline fn doc(s: Self, slot: u32) -> u32 { if s.docs.is_empty() { slot } else { s.docs[slot.to_u64()] } }
+    @inline fn is_bottom(s: Self) -> bool { s.docs.is_empty() }
+    @inline fn warm(s: Self, slot: u32) { let _ = s.cells[slot.to_u64() * s.room].black_box() }
 }
 
 /// A stored document standing in for a query.
@@ -79,6 +101,8 @@ priv struct Worker {
     /// Neighbor candidates, as keys, best first.
     found: Vec<u64>
     chosen: Vec<u64>
+    docs: Vec<u32>
+    dists: Vec<f32>
     links: Vec<Link>
 }
 
@@ -152,11 +176,11 @@ priv fn shuffled(n: u32, seed: u64) -> Vec<u32> {
 
 /// Builds the layers from the top down. Each starts as a copy of the one above, which holds some of
 /// its documents already linked, and the rest are then inserted.
-priv fn Builder.run<P: artery.core.Points + std.Shareable>(mut b: Builder, points: P) needs { std.tasks.Tasks } {
+priv fn Builder.run<P: artery.core.Points + std.Shareable, S: artery.core.Scorer, Q: Probes<S> + std.Shareable>(mut b: Builder, points: P, probes: Q) needs { std.tasks.Tasks } {
     if points.len() == 0 { return }
     // Asking WebAssembly, whose answer is one, would bring in the code that starts threads.
     let width = if std.os.target() is .Wasm { 1 } else { std.num.max(std.tasks.Tasks.width(), 1) }
-    let workers: Vec<Worker> = [Worker { scratch: Scratch.new(), found: [], chosen: [], links: [] } for _ in 0..width]
+    let workers: Vec<Worker> = [Worker { scratch: Scratch.new(), found: [], chosen: [], docs: [], dists: [], links: [] } for _ in 0..width]
     let at = b.layers.len()
     while at > 0 {
         at -= 1
@@ -174,9 +198,9 @@ priv fn Builder.run<P: artery.core.Points + std.Shareable>(mut b: Builder, point
         }
         if b.options.layout is .Vamana {
             // The first pass prunes hard to get a graph worth searching; the second adds long edges.
-            b.insert_all(points, at, order, linked, 1.0, mut workers)
-            b.insert_all(points, at, order, order.len(), b.options.alpha, mut workers)
-        } else { b.insert_all(points, at, order, linked, b.options.alpha, mut workers) }
+            b.insert_all<P, S, Q>(points, probes, at, order, linked, 1.0, mut workers)
+            b.insert_all<P, S, Q>(points, probes, at, order, order.len(), b.options.alpha, mut workers)
+        } else { b.insert_all<P, S, Q>(points, probes, at, order, linked, b.options.alpha, mut workers) }
         let width = b.layers[at].width
         b.layers[at].add_links(points, [], width, b.options.alpha)
     }
@@ -216,7 +240,7 @@ priv const GRAIN: u64 = 16
 /// Links `order` into layer `at`, where `linked` documents already are. Each batch is searched for
 /// in the graph as it stood before the batch, and then all its links are added, so the threads
 /// never wait for each other and their number does not change the result.
-priv fn Builder.insert_all<P: artery.core.Points + std.Shareable>(mut b: Builder, points: P, at: u64, order: [u32], linked: u64, alpha: f32, mut workers: Vec<Worker>) needs { std.tasks.Tasks } {
+priv fn Builder.insert_all<P: artery.core.Points + std.Shareable, S: artery.core.Scorer, Q: Probes<S> + std.Shareable>(mut b: Builder, points: P, probes: Q, at: u64, order: [u32], linked: u64, alpha: f32, mut workers: Vec<Worker>) needs { std.tasks.Tasks } {
     let (from, held): (u64, u64) = (0, linked)
     let links: Vec<Link> = []
     while from < order.len() {
@@ -229,7 +253,7 @@ priv fn Builder.insert_all<P: artery.core.Points + std.Shareable>(mut b: Builder
                 let start = next.fetch_add(GRAIN, .Relaxed)
                 if start >= batch.len() { break }
                 for slot in batch[start..std.num.min(start + GRAIN, batch.len())] {
-                    built.find_links(points, at, slot, alpha, mut one[0])
+                    built.find_links(points, probes.probe(built.layers[at].doc(slot)), at, slot, alpha, mut one[0])
                 }
             }
         }
@@ -250,12 +274,10 @@ priv fn Builder.insert_all<P: artery.core.Points + std.Shareable>(mut b: Builder
     }
 }
 
-/// Finds the nearest slots to `slot` of layer `at` and chooses its neighbors from them, leaving the
+/// Finds the nearest slots to `slot` of layer `at`, whose query is `from`, and chooses its neighbors from them, leaving the
 /// links both ways in `w.links`.
-priv fn Builder.find_links<P: artery.core.Points>(b: Builder, points: P, at: u64, slot: u32, alpha: f32, mut w: Worker) {
+priv fn Builder.find_links<P: artery.core.Points, S: artery.core.Scorer>(b: Builder, points: P, from: S, at: u64, slot: u32, alpha: f32, mut w: Worker) {
     let layer = b.layers[at]
-    let lent: view P = points
-    let from = FromDoc { points: lent, doc: layer.doc(slot) }
     let start = b.entry
     let above = b.layers.len() - 1
     while above > at {
@@ -269,6 +291,9 @@ priv fn Builder.find_links<P: artery.core.Points>(b: Builder, points: P, at: u64
     if b.options.layout is .Vamana {
         keep = layer.width
         w.found.append_copy(w.scratch.trail)
+    }
+    w.measure(points, layer, slot)
+    if b.options.layout is .Vamana {
         for key in layer.row(slot) { w.found.push(key) }
         w.found.retain { key => key_slot(key) != slot }
         artery.core.sort(mut w.found)
@@ -279,6 +304,16 @@ priv fn Builder.find_links<P: artery.core.Points>(b: Builder, points: P, at: u64
         w.links.push(Link { row: slot, key })
         w.links.push(Link { row: key_slot(key), key: pack(key_dist(key), slot) })
     }
+}
+
+/// Replaces the distances of `w.found` with exact ones.
+priv fn Worker.measure<P: artery.core.Points>(mut w: Worker, points: P, layer: Layer, slot: u32) {
+    w.docs.clear()
+    for key in w.found { w.docs.push(layer.doc(key_slot(key))) }
+    if w.dists.len() < w.docs.len() { w.dists = Vec.filled(w.docs.len(), 0.0) }
+    points.dist_from(layer.doc(slot), w.docs, mut w.dists)
+    for i in 0..w.found.len() { w.found[i] = pack(w.dists[i], key_slot(w.found[i])) }
+    artery.core.sort(mut w.found)
 }
 
 /// `beam` over a layer being built, whose links are always in range.

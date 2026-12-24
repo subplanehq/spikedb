@@ -52,7 +52,7 @@ priv fn Model.after(m: Model, step: Step) -> Model {
 }
 
 /// The table's state, with every checksum and stored value checked on the way.
-priv fn read_model(t: artery.storage.Table) -> Model needs { std.sys.Fs } fails { artery.core.Error } {
+priv fn read_model(mut t: artery.storage.Table) -> Model needs { std.sys.Fs } fails { artery.core.Error } {
     t.verify()?
     let segments: Vec<(u32, i64, u32, u32)> = []
     for s in t.segments() {
@@ -61,7 +61,7 @@ priv fn read_model(t: artery.storage.Table) -> Model needs { std.sys.Fs } fails 
         let deleted = match s.deleted { .Some(bits) => bits.count(), .None => 0 }
         segments.push((s.id, first, s.head.docs, deleted))
     }
-    Model { segments, log: log_of(t)?, published: t.published_seq(), next: t.next_segment_id() }
+    Model { segments, log: log_of(mut t)?, published: t.published_seq(), next: t.next_segment_id() }
 }
 
 priv fn perform(mut t: artery.storage.Table, before: Model, step: Step) needs { std.sys.Fs } fails { artery.core.Error } {
@@ -103,7 +103,7 @@ priv fn World.step(mut w: World, mut t: artery.storage.Table, step: Step) -> boo
         }
         .Err(_) => w.errors += 1
     }
-    match (try read_model(t)) {
+    match (try read_model(mut t)) {
         .Ok(m) => { if m != w.now { w.bad.push("after $step: $m, expected ${w.now}") } }
         .Err(e) => w.bad.push("after $step: $e")
     }
@@ -122,7 +122,7 @@ priv fn World.run(mut w: World, script: [Step], stop: bool) needs { std.sys.Fs }
                 if !(e is .Io { .. }) { w.bad.push("opening: $e") }
             }
             .Ok(t) => {
-                match (try read_model(t)) {
+                match (try read_model(mut t)) {
                     .Ok(m) => w.settle(.Some(m), "opening")
                     .Err(e) => w.bad.push("opening: $e")
                 }
