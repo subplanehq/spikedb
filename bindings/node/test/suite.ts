@@ -32,6 +32,53 @@ export function suite({ Index, rerankers, Vector }: Package, connect: (name: str
     assert.deepEqual([...rows[0].vector.toArray()], [1, 0]);
   });
 
+  test("filters of every shape keep the same rows before and after optimize", async () => {
+    const db = await fresh();
+    type Row = { id: number; tag: string | null; score: number | null; ok: boolean; vector: number[] };
+    const rows: Row[] = Array.from({ length: 300 }, (_, id) => ({
+      id, tag: id % 7 === 0 ? null : `t${id % 5}`, score: id % 11 === 0 ? null : id / 4, ok: id % 3 === 0, vector: [id % 17, id % 13],
+    }));
+    type Keep = (row: Row) => boolean | null;
+    const parts: [string, Keep][] = [
+      ["id = 5", (r) => r.id === 5],
+      ["id < 40", (r) => r.id < 40],
+      ["id >= 290", (r) => r.id >= 290],
+      ["id IN (1, 2, 250, 999)", (r) => [1, 2, 250, 999].includes(r.id)],
+      ["id BETWEEN 100 AND 180", (r) => r.id >= 100 && r.id <= 180],
+      ["tag = 't3'", (r) => r.tag === null ? null : r.tag === "t3"],
+      ["tag IN ('t1', 't4')", (r) => r.tag === null ? null : ["t1", "t4"].includes(r.tag)],
+      ["tag LIKE '%2'", (r) => r.tag === null ? null : r.tag.endsWith("2")],
+      ["tag IS NULL", (r) => r.tag === null],
+      ["score > 60.5", (r) => r.score === null ? null : r.score > 60.5],
+      ["ok = true", (r) => r.ok],
+    ];
+    // As SQL has it, a comparison with NULL is neither true nor false.
+    const not = (a: boolean | null) => (a === null ? null : !a);
+    const and = (a: boolean | null, b: boolean | null) => (a === false || b === false ? false : a === null || b === null ? null : true);
+    const or = (a: boolean | null, b: boolean | null) => not(and(not(a), not(b)));
+    const filters = parts.flatMap(([a, keepA]): [string, Keep][] => [
+      [a, keepA],
+      [`NOT ${a}`, (row) => not(keepA(row))],
+      ...parts.flatMap(([b, keepB]): [string, Keep][] => [
+        [`${a} OR ${b}`, (row) => or(keepA(row), keepB(row))],
+        [`${a} AND NOT (${b})`, (row) => and(keepA(row), not(keepB(row)))],
+      ]),
+    ]);
+
+    const table = await db.createTable("filters", rows);
+    for (const state of ["logged", "optimized"]) {
+      if (state === "optimized") await table.optimize();
+      for (const [filter, keep] of filters) {
+        const want = rows.filter((row) => keep(row) === true).map((row) => row.id);
+        assert.equal(await table.countRows(filter), want.length, `${state}: ${filter}`);
+        const found = await table.search([3, 4]).where(filter).select(["id"]).limit(300).toArray();
+        assert.deepEqual(found.map((row) => row.id).sort((a, b) => a - b), want, `${state}: ${filter}`);
+      }
+    }
+    await table.delete("id = 5 OR id = 6");
+    assert.equal(await table.countRows("id IN (5, 6, 7)"), 1);
+  });
+
   test("searches by vector, nearest first", async () => {
     const { table } = await withDocs();
     const found = await table.search([1, 0]).limit(2).toArray();
@@ -246,6 +293,13 @@ export function suite({ Index, rerankers, Vector }: Package, connect: (name: str
     for (const k of [NaN, -1, Infinity]) await assert.rejects(rerankers.RRFReranker.create(k), { kind: "Invalid" });
     for (const weight of [NaN, -0.1, 1.1]) await assert.rejects(rerankers.LinearCombinationReranker.create(weight), { kind: "Invalid" });
     assert.equal(await table.countRows(), 3);
+  });
+
+  test("verifies a sound table, indexed or not", async () => {
+    const { table } = await withDocs();
+    await table.verify();
+    await table.optimize();
+    await table.verify();
   });
 
   test("reports what the engine refuses", async () => {

@@ -512,6 +512,7 @@ test "rows that were damaged on disk are not copied into a new segment" {
             damage(tmp.join("db/docs.artery"), kind, field)?
             let t = db.open_table("docs")?
             defer t.close()?
+            assert (try t.verify()) is .Err(.Corrupt { .. })
             t.add(sample(100, 200))?
             let merged = try t.optimize()
             if rows {
@@ -520,6 +521,7 @@ test "rows that were damaged on disk are not copied into a new segment" {
             } else {
                 // Indexes are made anew, so the damage is gone.
                 assert merged is .Ok(_)
+                t.verify()?
                 check_answers(mut t, 200)?
             }
         }
