@@ -37,3 +37,29 @@ pub fn bench_score_32_f32(mut b: std.perf.Bencher) -> u64 { score_list(mut b, .F
 pub fn bench_score_32_f16(mut b: std.perf.Bencher) -> u64 { score_list(mut b, .F16) }
 pub fn bench_score_32_i8(mut b: std.perf.Bencher) -> u64 { score_list(mut b, .I8) }
 pub fn bench_score_32_bit(mut b: std.perf.Bencher) -> u64 { score_list(mut b, .Bit) }
+
+/// The same list, scored from codes.
+pub fn bench_score_32_codes(mut b: std.perf.Bencher) -> u64 {
+    let e = try { artery.vector.encode(floats(DIM * ROWS), DIM.to_u32(), .F32, .Cosine)? } catch { _ => { assert false; return 0 } }
+    let v = try { artery.vector.Vectors.open(e.rows, e.side, ROWS.to_u32())? } catch { _ => { assert false; return 0 } }
+    let bytes = artery.vector.encode_codes(v)
+    let codes = try { artery.vector.Codes.open(bytes, DIM.to_u32(), ROWS.to_u32())? } catch { _ => { assert false; return 0 } }
+    let s = try { codes.query(floats(DIM))? } catch { _ => { assert false; return 0 } }
+    let docs: Vec<u32> = [(i * 37 % ROWS).to_u32() for i in 0..32u64]
+    let out: Vec<f32> = Vec.filled(32, 0.0)
+    while b.step() {
+        s.dist_many(docs, mut out)
+        let _ = out[31].black_box()
+    }
+    32
+}
+
+/// Preparing a query for codes.
+pub fn bench_query_codes(mut b: std.perf.Bencher) -> u64 {
+    let e = try { artery.vector.encode(floats(DIM * ROWS), DIM.to_u32(), .F32, .Cosine)? } catch { _ => { assert false; return 0 } }
+    let v = try { artery.vector.Vectors.open(e.rows, e.side, ROWS.to_u32())? } catch { _ => { assert false; return 0 } }
+    let bytes = artery.vector.encode_codes(v)
+    let codes = try { artery.vector.Codes.open(bytes, DIM.to_u32(), ROWS.to_u32())? } catch { _ => { assert false; return 0 } }
+    while b.step() { let _ = codes.query_row(v, 3).len().black_box() }
+    DIM
+}
