@@ -98,15 +98,92 @@ priv fn check_schema(schema: artery.core.Schema) fails { artery.core.Error } {
 /// The bytes of a `ColumnData` section, or of a vector column in the log.
 priv fn push_data(mut out: std.bytes.Bytes, data: artery.core.ColumnData) {
     match data {
-        .Bool(v) => { for x in v { out.push_byte(if x { 1 } else { 0 }) } }
-        .I64(v) => { for x in v { out.push_u64_le(x.to_u64()) } }
-        .F64(v) => { for x in v { out.push_u64_le(x.to_bits()) } }
+        .Bool(v) => {
+            out.reserve(v.len())
+            for x in v { out.push_byte(if x { 1 } else { 0 }) }
+        }
+        .I64(v) => push_ints(mut out, v)
+        .F64(v) => push_doubles(mut out, v)
         .Str { ends, bytes } => {
+            out.reserve(ends.len() * 4 + bytes.len())
             for end in ends { out.push_u32_le(end) }
             out.push_bytes(bytes)
         }
-        .Vector { values, .. } => { for x in values { out.push_u32_le(x.to_bits()) } }
+        .Vector { values, .. } => push_floats(mut out, values)
     }
+}
+
+// Blood has no view of numbers as bytes. These go through a buffer that stays in the fastest cache,
+// 32 bytes at a time, and so touch the large side only once.
+priv const CHUNK: u64 = 2048
+
+priv fn push_floats(mut out: std.bytes.Bytes, from: [f32]) {
+    out.reserve(from.len() * 4)
+    let chunk: [u8; 2048] = [0; 2048]
+    let at: u64 = 0
+    while at + CHUNK / 4 <= from.len() {
+        for i in 0..CHUNK / 32 { std.simd.f32x8.load_slice(from, at + i * 8).store(mut chunk, i * 32) }
+        out.push_bytes(chunk)
+        at += CHUNK / 4
+    }
+    for x in from[at..from.len()] { out.push_u32_le(x.to_bits()) }
+}
+
+priv fn push_doubles(mut out: std.bytes.Bytes, from: [f64]) {
+    out.reserve(from.len() * 8)
+    let chunk: [u8; 2048] = [0; 2048]
+    let at: u64 = 0
+    while at + CHUNK / 8 <= from.len() {
+        for i in 0..CHUNK / 32 { std.simd.f64x4.load_slice(from, at + i * 4).store(mut chunk, i * 32) }
+        out.push_bytes(chunk)
+        at += CHUNK / 8
+    }
+    for x in from[at..from.len()] { out.push_u64_le(x.to_bits()) }
+}
+
+priv fn push_ints(mut out: std.bytes.Bytes, from: [i64]) {
+    out.reserve(from.len() * 8)
+    let chunk: [u8; 2048] = [0; 2048]
+    let at: u64 = 0
+    while at + CHUNK / 8 <= from.len() {
+        for i in 0..CHUNK / 32 {
+            // The same bits by another name: there is no vector of `i64`.
+            let j = at + i * 4
+            let four: [f64; 4] = [as_double(from[j]), as_double(from[j + 1]), as_double(from[j + 2]), as_double(from[j + 3])]
+            std.simd.f64x4.from_array(four).store(mut chunk, i * 32)
+        }
+        out.push_bytes(chunk)
+        at += CHUNK / 8
+    }
+    for x in from[at..from.len()] { out.push_u64_le(x.to_u64()) }
+}
+
+@inline priv fn as_double(x: i64) -> f64 { std.f64.from_bits(x.to_u64()) }
+
+priv fn read_floats(from: [u8]) -> Vec<f32> {
+    let n = from.len() / 4
+    let out: Vec<f32> = Vec.with_capacity(n)
+    let chunk: Vec<f32> = Vec.filled(CHUNK / 4, 0.0)
+    while out.len() + CHUNK / 4 <= n {
+        let (at, to) = (out.len() * 4, chunk.view_of_mut())
+        for i in 0..CHUNK / 32 { std.simd.f32x8.load(from, at + i * 32).store_slice(mut to, i * 8) }
+        out.append_copy(chunk)
+    }
+    for i in out.len()..n { out.push(std.f32.from_bits(std.bytes.load_u32_le(from, i * 4))) }
+    out
+}
+
+priv fn read_doubles(from: [u8]) -> Vec<f64> {
+    let n = from.len() / 8
+    let out: Vec<f64> = Vec.with_capacity(n)
+    let chunk: Vec<f64> = Vec.filled(CHUNK / 8, 0.0)
+    while out.len() + CHUNK / 8 <= n {
+        let (at, to) = (out.len() * 8, chunk.view_of_mut())
+        for i in 0..CHUNK / 32 { std.simd.f64x4.load(from, at + i * 32).store_slice(mut to, i * 4) }
+        out.append_copy(chunk)
+    }
+    for i in out.len()..n { out.push(std.f64.from_bits(std.bytes.load_u64_le(from, i * 8))) }
+    out
 }
 
 /// How long [[push_data]] makes a column of `rows` rows, or `.None` if that depends on the text in it.
@@ -128,15 +205,12 @@ priv fn read_data(raw: [u8], kind: artery.core.ColumnType, rows: u32) -> artery.
     match kind {
         .Bool => .Bool([raw[i] != 0 for i in 0..n])
         .I64 => .I64([std.bytes.load_i64_le(raw, i * 8) for i in 0..n])
-        .F64 => .F64([std.f64.from_bits(std.bytes.load_u64_le(raw, i * 8)) for i in 0..n])
+        .F64 => .F64(read_doubles(raw))
         .Str => {
             if raw.len() < n * 4 { fail corrupt("text column is cut short") }
             .Str { ends: [std.bytes.load_u32_le(raw, i * 4) for i in 0..n], bytes: raw[n * 4..].to_vec() }
         }
-        .Vector { dim, .. } => {
-            let values: Vec<f32> = [std.f32.from_bits(std.bytes.load_u32_le(raw, i * 4)) for i in 0..n * dim.to_u64()]
-            .Vector { dim, values }
-        }
+        .Vector { dim, .. } => .Vector { dim, values: read_floats(raw) }
     }
 }
 
