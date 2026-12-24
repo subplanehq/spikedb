@@ -384,6 +384,10 @@ priv fn rewrite(mut t: Table, merge: [u64], move schema: artery.core.Schema, mov
     t.filter_fields = move filter_fields
 }
 
+/// Reads the whole table and checks every checksum, which opening and searching do not. Fails `Corrupt`
+/// if any of it is damaged. `create_index` repairs damaged indexes; damaged rows have to come from a copy.
+pub fn Table.verify(t: Table) needs { std.sys.Fs } fails { artery.core.Error } { t.store.verify()? }
+
 pub fn Table.close(move t: Table) needs { std.sys.Fs } fails { artery.core.Error } {
     let Table { store, .. } = move t
     artery.storage.Table.close(move store)?

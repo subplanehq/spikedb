@@ -164,6 +164,15 @@ export class Table implements AsyncDisposable {
     await this.driver.optimize(this.live().handle);
   }
 
+  /**
+   * Reads the whole table and checks it for damage by the disk, which searches do not: until this or
+   * `optimize` runs, they can return damaged rows. Rejects with kind `Corrupt` if there is any.
+   * `createIndex` on a vector column repairs damaged indexes; damaged rows have to come from a copy.
+   */
+  async verify(): Promise<void> {
+    await this.driver.verify(this.live().handle);
+  }
+
   /** The whole table. Needs the `apache-arrow` package. */
   async toArrow(): Promise<ArrowTable> {
     return this.query().toArrow();
