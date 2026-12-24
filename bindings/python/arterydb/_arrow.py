@@ -69,6 +69,8 @@ def to_table(data: Any, schema: pa.Schema | None = None) -> pa.Table:
     With `schema`, the result has exactly its columns; missing nullable ones become null.
     """
     table = _read(data, schema)
+    if len(set(table.column_names)) != table.num_columns:
+        raise InvalidInputError(f"two columns have the same name: {', '.join(table.column_names)}")
     if schema is None:
         return _infer(table)
     target = stored_schema(schema)
@@ -193,6 +195,8 @@ def query_vector(value: Any) -> array:
         vector = array("f")
         vector.frombytes(value.astype("float32").tobytes())
         return vector
+    if isinstance(value, (bytes, bytearray, memoryview)):  # array() would take these as raw floats
+        raise TypeError(f"Unsupported query type: {type(value)}")
     try:
         return array("f", value)
     except TypeError as error:

@@ -235,10 +235,11 @@ test "a power loss at any write of a lazy table leaves a prefix" (seed: u64) {
     }
 }
 
-/// Fails the `at`th write, sync or truncate and carries on, for every `at` until none is reached.
+/// Fails the `at`th write, sync or truncate and carries on, for every `at` until none is reached. Some
+/// may fail without an error, such as notes, so only a few such in a row mean the end.
 priv fn fail_everywhere(durability: artery.storage.Durability, short: bool, part: u64, parts: u64) -> (u64, Vec<str>) needs { std.sys.Fs, std.sim.Disk } fails { std.sys.IoError } {
     let bad: Vec<str> = []
-    let tried: u64 = 0
+    let (tried, silent) = (0u64, 0u64)
     let at = if part == 0 { parts } else { part }
     loop {
         let errors: u64 = 0
@@ -256,7 +257,8 @@ priv fn fail_everywhere(durability: artery.storage.Durability, short: bool, part
             errors += w.errors
             for b in w.bad { bad.push("fault $at short=$short seed=$seed: $b") }
         }
-        if errors == 0 || bad.len() > 3 { break }
+        silent = if errors == 0 { silent + 1 } else { 0 }
+        if silent == 4 || bad.len() > 3 { break }
         at += parts
     }
     (tried, bad)
@@ -267,7 +269,7 @@ test "a disk error at any write is reported and loses nothing" (seed: u64) {
         for durability in [artery.storage.Durability.Commit, .Lazy] {
             for short in [false, true] {
                 let (tried, bad) = fail_everywhere(durability, short, seed % 8, 8)?
-                assert tried > CRASHES && bad == []
+                assert tried > 6 * CRASHES && bad == []
             }
         }
     }
