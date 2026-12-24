@@ -1,0 +1,108 @@
+/// Turning floats into stored rows, and the measurements encoding one needs. `out` is the row, with
+/// room for every element; each function traps if it is too short.
+namespace artery.kernel
+
+/// The 8 elements of `xs` from `i` on, with `pad` for those past the end. Traps if `i > xs.len()`.
+@inline(always)
+pub fn eight_of(xs: [f32], i: u64, pad: f32) -> simd<f32, 8> {
+    if i + 8 <= xs.len() { return std.simd.f32x8.load_slice(xs, i) }
+    let last: [f32; 8] = [pad; 8]
+    for j in i..xs.len() { last[j - i] = xs[j] }
+    std.simd.f32x8.from_array(last)
+}
+
+/// Each lane cut to a whole number. Only for lanes from 0 up to 4,194,304; NaN gives some number.
+/// `std.simd.f32x8.to_i32` takes any float, and goes lane by lane to do it.
+@inline(always)
+pub fn cut(v: simd<f32, 8>) -> simd<i32, 8> {
+    // Floats from 2^23 up are whole numbers, held in the low bits. Adding it rounds to the nearest.
+    let shift = std.simd.f32x8.splat(8_388_608.0)
+    let moved = v + shift
+    let one = std.simd.i32x8.select(moved - shift > v, std.simd.i32x8.splat(1), std.simd.i32x8.splat(0))
+    (as_i32(moved) & std.simd.i32x8.splat(0x7f_ffff)).wrapping_sub(one)
+}
+
+/// The largest magnitude in `xs`, infinite if any element is NaN or infinite.
+pub fn largest(xs: [f32]) -> f32 {
+    let top = std.simd.f32x8.splat(0.0)
+    let finite = true
+    let limit = std.simd.f32x8.splat(std.f32.MAX)
+    let i: u64 = 0
+    while i < xs.len() {
+        let size = std.simd.f32x8.abs(eight_of(xs, i, 0.0))
+        finite = finite && std.simd.boolx8.all(size <= limit)
+        top = std.simd.f32x8.max(top, size)
+        i += 8
+    }
+    if finite { top.reduce_max() } else { std.f32.INFINITY }
+}
+
+/// Little-endian `f32`s.
+pub fn store_f32(xs: [f32], mut out: [u8]) {
+    let i: u64 = 0
+    while i + 8 <= xs.len() {
+        std.simd.f32x8.load_slice(xs, i).store(mut out, i * 4)
+        i += 8
+    }
+    while i < xs.len() {
+        store_u32(mut out, i * 4, xs[i].to_bits())
+        i += 1
+    }
+}
+
+@inline(always)
+priv fn store_u32(mut out: [u8], at: u64, bits: u32) {
+    for b in 0..4u64 { out[at + b] = (bits >> (b * 8).to_u32()).to_u8() }
+}
+
+/// `narrow_f16` of each element, little-endian.
+pub fn store_f16(xs: [f32], mut out: [u8]) {
+    let i: u64 = 0
+    if std.os.target_os() != 3u8 {
+        while i + 8 <= xs.len() {
+            std.simd.f32x8.load_slice(xs, i).to_f16().store(mut out, i * 2)
+            i += 8
+        }
+    }
+    while i < xs.len() {
+        let bits = narrow_f16(xs[i])
+        out[i * 2] = bits.to_u8()
+        out[i * 2 + 1] = (bits >> 8).to_u8()
+        i += 1
+    }
+}
+
+/// `x / scale` rounded to the nearest whole number, halves away from zero, kept within 127 of zero.
+pub fn store_i8(xs: [f32], scale: f32, mut out: [u8]) {
+    let i: u64 = 0
+    while i + 8 <= xs.len() {
+        let eight = whole_steps(std.simd.f32x8.load_slice(xs, i), scale)
+        for j in 0..8u64 { out[i + j] = eight[j].to_u8() }
+        i += 8
+    }
+    if i < xs.len() {
+        let last = whole_steps(eight_of(xs, i, 0.0), scale)
+        for j in i..xs.len() { out[j] = last[j - i].to_u8() }
+    }
+}
+
+@inline(always)
+priv fn whole_steps(xs: simd<f32, 8>, scale: f32) -> [i32; 8] {
+    let zero = std.simd.i32x8.splat(0)
+    let size = std.simd.f32x8.min(std.simd.f32x8.abs(xs) / std.simd.f32x8.splat(scale), std.simd.f32x8.splat(127.0))
+    let whole = cut(size)
+    // Adding a half before cutting would round up the number just below a half.
+    let up = size - whole.to_f32() >= std.simd.f32x8.splat(0.5)
+    let steps = whole.wrapping_add(std.simd.i32x8.select(up, std.simd.i32x8.splat(1), zero))
+    std.simd.i32x8.select(xs < std.simd.f32x8.splat(0.0), zero.wrapping_sub(steps), steps).to_array()
+}
+
+/// Bit `i % 8` of byte `i / 8` set when `xs[i] >= 0`, and no bit past the end.
+pub fn store_signs(xs: [f32], mut out: [u8]) {
+    let i: u64 = 0
+    while i < xs.len() {
+        // -1 pads with clear bits.
+        out[i / 8] = std.simd.boolx8.bitmask(eight_of(xs, i, -1.0) >= std.simd.f32x8.splat(0.0)).to_u8()
+        i += 8
+    }
+}
