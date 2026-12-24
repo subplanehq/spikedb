@@ -145,7 +145,6 @@ def test_a_question_typed_without_accents_matches(db, embed):
     assert [row["id"] for row in table.search("cafe ferme", query_type="fts").to_list()] == [0]
 
 
-@pytest.mark.gap("a list of strings cannot be stored")
 def test_only_passages_a_reader_may_see(db, embed):
     rows = [
         {"id": 0, "groups": ["staff", "hr"], "vector": embed("salaries")},
@@ -155,7 +154,6 @@ def test_only_passages_a_reader_may_see(db, embed):
     assert [r["id"] for r in table.search(embed("pay")).where("array_has(groups, 'hr')").to_list()] == [0]
 
 
-@pytest.mark.gap("a timestamp cannot be stored")
 def test_only_documents_changed_since_a_date(db, embed):
     rows = [{"id": day, "changed": datetime.datetime(2026, 1, day), "vector": embed(str(day))} for day in range(1, 9)]
     table = db.create_table("docs", data=rows)

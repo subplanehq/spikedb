@@ -47,7 +47,9 @@ export interface FtsOptions {
   preserveOriginal?: boolean;
   /** For `code`: whether operators like `->` are words. */
   indexOperators?: boolean;
-  /** Accepted and unused: there are no phrase queries. */
+  /** Leaves out these in place of the language's. They are compared with words after stemming, as in LanceDB. */
+  customStopWords?: string[];
+  /** Stores where each word is, which phrases need. The index takes about 40% more room. */
   withPosition?: boolean;
 }
 
@@ -109,6 +111,8 @@ export class Index {
       split_digits: splitOnNumerics,
       keep_whole: preserveOriginal,
       operators: indexOperators,
+      positions: options.withPosition,
+      stop_words: options.customStopWords,
     });
   }
   /** Filters need no index. This is accepted, so that code written for LanceDB runs. */

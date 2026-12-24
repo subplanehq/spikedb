@@ -1,0 +1,145 @@
+/// Phrases, words that nearly match, own stop words, and all of those put together.
+namespace artery.engine
+
+/// Which rows have what: `red` 0, 2, 4.., `fox` 0, 3, 6.., "quick brown" in every fifth and "brown quick" in
+/// the others.
+priv fn stories(from: u32, to: u32) -> artery.core.Batch {
+    let (notes, titles): (Vec<str>, Vec<str>) = ([], [])
+    for i in from..to {
+        let pair = if i % 5 == 0 { "quick brown" } else { "brown quick" }
+        notes.push("The ${if i % 2 == 0 { "red" } else { "blue" }} $pair and the ${if i % 3 == 0 { "fox" } else { "ox" }} number$i")
+        titles.push("foxes ${if i % 4 == 0 { "jumped over" } else { "slept" }} story$i")
+    }
+    artery.core.Batch {
+        schema: artery.core.Schema { fields: [
+            artery.core.Field { name: "id", kind: .I64 }
+            artery.core.Field { name: "note", kind: .Str }
+            artery.core.Field { name: "title", kind: .Str }
+        ] }
+        rows: to - from
+        columns: [artery.core.Column { data: .I64([i.to_i64() for i in from..to]) }, strings(notes), strings(titles)]
+    }
+}
+
+/// Three segments and a log, with deleted rows in each kind.
+priv fn write_stories(db: Database) needs { std.sys.Fs, std.tasks.Tasks } fails { artery.core.Error } {
+    let t = db.create_table("phrases", stories(0, 60))?
+    defer t.close()?
+    t.create_text_index("note", artery.core.TextRules { positions: true })?
+    t.create_text_index("title", artery.core.TextRules { positions: true }.with_stop_words(["story1", "jump", "over"]))?
+    let _ = t.delete("id = 10")?
+    t.add(stories(60, 70))?
+    t.optimize()?
+    t.add(stories(70, 80))?
+    let _ = t.delete("id = 15 OR id = 60 OR id = 72")?
+}
+
+priv fn phrase(text: str, slop: u32) -> artery.core.Words { .Phrase { text: text.clone(), column: .Some("note"), slop } }
+
+priv fn word(text: str, all: bool, edits: u32) -> artery.core.Words {
+    .Match { text: text.clone(), column: .Some("note"), boost: 1.0, all, fuzzy: artery.core.Fuzzy { edits } }
+}
+
+/// The rows found, in order of their number.
+priv fn told(mut t: Table, move text: artery.core.Words, move filter: Option<str>) -> Vec<i64> needs { std.sys.Fs, std.tasks.Tasks } fails { artery.core.Error } {
+    let rows = t.search(artery.core.Query { text: .Some(text), filter, select: .Some(["id"]), limit: 1000 })?
+    let ids = [artery.core.Columns.int_at(rows, 0, i) for i in 0..rows.rows]
+    ids.sort()
+    ids
+}
+
+priv fn title(text: str) -> artery.core.Words {
+    .Match { text: text.clone(), column: .Some("title"), boost: 1.0, all: false, fuzzy: artery.core.Fuzzy {} }
+}
+
+priv fn check_stories(mut t: Table) needs { std.sys.Fs, std.tasks.Tasks } fails { artery.core.Error } {
+    let rows = [i for i in span(0, 80) if i != 10 && i != 15 && i != 60 && i != 72]
+    assert told(mut t, phrase("quick brown", 0), .None)? == every(rows, 5, 0)
+    assert told(mut t, phrase("Quick, BROWN", 0), .Some("id >= 40"))? == [i for i in every(rows, 5, 0) if i >= 40]
+    assert told(mut t, phrase("red quick", 0), .None)? == [i for i in rows if i % 10 == 0]
+    assert told(mut t, phrase("red quick", 1), .None)? == every(rows, 2, 0)
+    // A stop word is left out, but its place is kept.
+    assert told(mut t, phrase("brown and the fox", 0), .None)? == [i for i in rows if i % 15 == 0]
+    assert told(mut t, phrase("brown fox", 0), .None)?.is_empty()
+    assert told(mut t, word("red fox", true, 0), .None)? == every(rows, 6, 0)
+    assert told(mut t, word("red fox", false, 0), .None)? == [i for i in rows if i % 2 == 0 || i % 3 == 0]
+    assert told(mut t, word("rad", false, 1), .None)? == every(rows, 2, 0) && told(mut t, word("rad", false, 0), .None)?.is_empty()
+    assert told(mut t, word("bluw fix", true, 1), .None)? == [i for i in rows if i % 6 == 3]
+    assert told(mut t, .Boolean { must: [word("red", false, 0)], should: [word("fox", false, 0)], never: [phrase("quick brown", 0)] }, .None)? == [i for i in rows if i % 2 == 0 && i % 5 != 0]
+    assert told(mut t, .Boolean { must: [], should: [word("red", false, 0), word("fox", false, 0)], never: [] }, .None)? == [i for i in rows if i % 2 == 0 || i % 3 == 0]
+    assert told(mut t, .Best([word("red", false, 0), title("slept")]), .None)? == rows.clone().filter({ i => i % 2 == 0 || i % 4 != 0 })
+    // What takes points off finds nothing itself, and puts those rows last.
+    let less = t.search(artery.core.Query { text: .Some(.Less { yes: word("red", false, 0), less: word("fox", false, 0), by: 0.5 }), select: .Some(["id"]), limit: 1000 })?
+    let plain = every(rows, 2, 0)
+    assert less.rows.to_u64() == plain.len()
+    let foxes = every(plain, 3, 0).len()
+    for i in 0..less.rows { assert (artery.core.Columns.int_at(less, 0, i) % 3 == 0) == (i.to_u64() >= plain.len() - foxes) }
+    // Own stop words are in place of the language's, and compared with stems.
+    assert told(mut t, title("jumping over"), .None)?.is_empty() && told(mut t, title("story1"), .None)?.is_empty()
+    assert told(mut t, title("fox"), .None)? == rows && told(mut t, title("story2"), .None)? == [2]
+    assert told(mut t, .Phrase { text: "fox over jumps story20", column: .Some("title"), slop: 0 }, .None)? == [20]
+}
+
+/// Set `ARTERY_PHRASES_SAMPLE` to a new directory to have this leave a sample there.
+test "a table with phrases passes the check that saved ones have to" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("artery")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let db = connect(std.sys.Env.var_non_empty("ARTERY_PHRASES_SAMPLE") ?? dir.join("db")?)?
+        write_stories(db)?
+        let t = db.open_table("phrases")?
+        defer t.close()?
+        check_stories(mut t)?
+    }
+}
+
+/// With its indexes built again, and with changed columns and own stop words in one manifest.
+priv fn check_rebuilt(move t: Table) needs { std.sys.Fs, std.tasks.Tasks } fails { artery.core.Error } {
+    defer t.close()?
+    check_stories(mut t)?
+    t.create_index(.None, .None, .None, .None)?
+    check_stories(mut t)?
+    t.add_columns([artery.core.Expression { name: "twice", sql: "id * 2" }])?
+}
+
+test "saved tables with phrases still pass" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let seen: u32 = 0
+        for writer in std.sys.Fs.list(SAMPLES)? {
+            if !writer.name.starts_with("phrases-") { continue }
+            seen += 1
+            let dir = std.r#test.TempDir.with_prefix("artery")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            copy_table("$SAMPLES/${writer.name}/phrases.artery", dir.join("phrases.artery")?)?
+            let db = connect(dir.path())?
+            let t = db.open_table("phrases")?
+            check_rebuilt(move t)?
+            let again = db.open_table("phrases")?
+            defer again.close()?
+            check_stories(mut again)?
+            again.optimize()?
+            check_stories(mut again)?
+        }
+        assert seen >= 1
+    }
+}
+
+test "text searches that make no sense" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("artery")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let t = connect(dir.join("db")?)?.create_table("phrases", stories(0, 9))?
+        defer t.close()?
+        let wrong: [artery.core.Words] = [
+            phrase("quick brown", 0), .Best([]), .Boolean { must: [], should: [], never: [word("fox", false, 0)] }
+            .Less { yes: word("fox", false, 0), less: word("red", false, 0), by: -1.0 }
+            .Match { text: "fox", column: .None, boost: std.f32.NAN, all: false, fuzzy: artery.core.Fuzzy {} }
+            .Match { text: "fox", column: .Some("nope"), boost: 1.0, all: false, fuzzy: artery.core.Fuzzy {} }
+        ]
+        for i in 0..wrong.len() { assert (try told(mut t, wrong[i].clone(), .None)) is .Err(.Invalid { .. }) }
+        assert (try t.create_text_index("note", artery.core.TextRules { words: .Grams { min: 2, max: 3, prefix: false }, positions: true })) is .Err(.Invalid { .. })
+        t.create_text_index("note", artery.core.TextRules { positions: true })?
+        assert told(mut t, phrase("quick brown", 0), .None)? == [0, 5]
+        for none in ["", "the and", "  "] { assert told(mut t, phrase(none, 0), .None)?.is_empty() }
+    }
+}

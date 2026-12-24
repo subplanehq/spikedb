@@ -20,7 +20,7 @@ interface Addon {
 const Op = {
   connect: 0, disconnect: 1, tableNames: 2, createTable: 3, openTable: 4, dropTable: 5, closeTable: 6,
   schema: 7, add: 8, delete: 9, count: 10, optimize: 11, createIndex: 12, search: 13, searchVector: 14,
-  verify: 15, replaceTable: 16, update: 17, merge: 18,
+  verify: 15, replaceTable: 16, update: 17, merge: 18, changeColumns: 19,
 } as const;
 
 const here = (path: string): string => fileURLToPath(new URL(path, import.meta.url));
@@ -140,6 +140,9 @@ export class NativeDriver implements Driver {
   }
   async merge(table: bigint, options: string, arrow: Uint8Array): Promise<Changes> {
     return JSON.parse(new TextDecoder().decode(await this.bytes(Op.merge, table, utf8(options), arrow)));
+  }
+  async changeColumns(table: bigint, options: string, arrow: Uint8Array): Promise<void> {
+    await this.run(Op.changeColumns, table, utf8(options), arrow);
   }
   async count(table: bigint, where: string): Promise<number> {
     return Number(await this.number(Op.count, table, utf8(where)));

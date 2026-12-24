@@ -1,0 +1,202 @@
+/// Changes to a table's columns, against plain rows that are changed the same way.
+namespace artery.engine
+
+@derive(Eq, Show)
+priv enum Cell { Null, Int(i64), Text(str), Angle(i64) }
+
+@derive(Copy, Eq, Show)
+priv enum Holds { Ints, Texts, Vectors }
+
+/// Column `name`, with a cell for each row. An `Angle` stands for a vector on a circle.
+priv struct Shadow { name: str, holds: Holds, cells: Vec<Cell> }
+
+priv fn shadow_field(name: str, holds: Holds) -> artery.core.Field {
+    field(name, match holds { .Ints => .I64, .Texts => .Str, .Vectors => .Vector { dim: 4, encoding: .F32, metric: .L2 } })
+}
+
+priv fn shadow_column(holds: Holds, cells: [Cell]) -> artery.core.Column {
+    let bits = artery.core.DocBits.all(cells.len().to_u32())
+    for i in 0..cells.len() { if cells[i] is .Null { bits.remove(i.to_u32()) } }
+    let data: artery.core.ColumnData = match holds {
+        .Ints => .I64([match c { .Int(x) => x, _ => 0 } for c in cells])
+        .Texts => {
+            let column = strings([match c { .Text(x) => x.clone(), _ => "" } for c in cells])
+            column.data.clone()
+        }
+        .Vectors => {
+            let values: Vec<f32> = []
+            for c in cells { for x in circle(match c { .Angle(x) => x.to_f32(), _ => 0.0 }) { values.push(x) } }
+            .Vector { dim: 4, values }
+        }
+    }
+    artery.core.Column { data, valid: .Some(move bits) }
+}
+
+priv fn shadow_batch(columns: [Shadow], from: u64) -> artery.core.Batch {
+    let end = columns[0].cells.len()
+    artery.core.Batch {
+        schema: artery.core.Schema { fields: [shadow_field(c.name, c.holds) for c in columns] }
+        rows: (end - from).to_u32()
+        columns: [shadow_column(c.holds, c.cells.view_of()[from..end]) for c in columns]
+    }
+}
+
+/// Every cell of the table and what the shadow has there, row by row, which must be in the same order.
+priv fn check_shadow(mut t: Table, want: [Shadow]) needs { std.sys.Fs, std.tasks.Tasks } fails { artery.core.Error } {
+    t.refresh()?
+    let found = t.search(artery.core.Query { limit: 100_000 })?
+    let n = want[0].cells.len()
+    assert found.rows.to_u64() == n && found.schema.fields.len() == want.len() + 1
+    // By id, since `optimize` may put segments in another order.
+    let place: Vec<u64> = Vec.filled(n, n)
+    for row in 0..found.rows {
+        let id = artery.core.Columns.int_at(found, 0, row)
+        for i in 0..n { if want[0].cells[i] == .Int(id) { place[row.to_u64()] = i } }
+        assert place[row.to_u64()] < n
+    }
+    for c in 0..want.len() {
+        assert found.schema.fields[c].name == want[c].name
+        for row in 0..found.rows {
+            let cell = want[c].cells[place[row.to_u64()]].clone()
+            assert artery.core.Columns.is_null(found, c.to_u32(), row) == (cell is .Null)
+            match cell {
+                .Null => ()
+                .Int(x) => assert artery.core.Columns.int_at(found, c.to_u32(), row) == x
+                .Text(x) => assert artery.core.Columns.bytes_at(found, c.to_u32(), row) == std.bytes.of_str(x)
+                .Angle(x) => if found.columns[c].data is .Vector { values, .. } {
+                    let at = row.to_u64() * 4
+                    assert near_enough(values.view_of()[at..at + 4], circle(x.to_f32()))
+                }
+            }
+        }
+        // The same through its index.
+        let some = want[c].cells[n / 2].clone()
+        let name = want[c].name.clone()
+        let same = 0u64
+        for cell in want[c].cells { if cell == some { same += 1 } }
+        match some {
+            .Null => assert t.count_rows(.Some("$name IS NULL"))? == same
+            .Int(x) => assert t.count_rows(.Some("$name = $x"))? == same
+            .Text(x) => {
+                assert t.count_rows(.Some("$name = '$x'"))? == same
+                let hits = t.search(artery.core.Query { text: .Some(artery.core.Words.any(x)), text_column: .Some(name.clone()), limit: 100_000 })?
+                assert hits.rows.to_u64() == same
+            }
+            .Angle(x) => {
+                let hits = t.search(artery.core.Query { vector: .Some(circle(x.to_f32())), vector_column: .Some(name.clone()), metric: .Some(.L2), limit: same.to_u32(), ef: 256 })?
+                assert hits.rows.to_u64() == same
+                for row in 0..hits.rows {
+                    let id = artery.core.Columns.int_at(hits, 0, row)
+                    let at = want[0].cells.find_index({ c => c == .Int(id) }) ?? n
+                    assert want[c].cells[at] == .Angle(x)
+                }
+            }
+        }
+    }
+}
+
+/// `f16` is the least precise that the test stores vectors as.
+priv fn near_enough(a: [f32], b: [f32]) -> bool {
+    for i in 0..4u64 { if (a[i] - b[i]).abs() > 0.001 { return false } }
+    true
+}
+
+priv fn random_cell(mut rng: std.Tape, holds: Holds) -> Cell {
+    if rng.pick(5) == 0 { return .Null }
+    let x = rng.pick(12).to_i64()
+    match holds { .Ints => .Int(x), .Texts => .Text("word$x"), .Vectors => .Angle(x) }
+}
+
+/// Adds rows to the shadow and returns where they start.
+priv fn grow(mut rng: std.Tape, mut want: Vec<Shadow>, mut next: i64, n: u64) -> u64 {
+    let from = want[0].cells.len()
+    for _ in 0..n {
+        want[0].cells.push(.Int(next))
+        next += 1
+        for c in 1..want.len() { want[c].cells.push(random_cell(mut rng, want[c].holds)) }
+    }
+    from
+}
+
+test "columns added, dropped and altered leave the rows as they should be" (seed: u64) {
+    let rng = std.tape.fresh(seed)
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("artery")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let db = connect(dir.join("db"))?
+        let want: Vec<Shadow> = [
+            Shadow { name: "id", holds: .Ints, cells: [] }
+            Shadow { name: "num", holds: .Ints, cells: [] }
+            Shadow { name: "text", holds: .Texts, cells: [] }
+            Shadow { name: "vec", holds: .Vectors, cells: [] }
+        ]
+        let next: i64 = 0
+        // Some have a graph.
+        let _ = grow(mut rng, mut want, mut next, if rng.pick(4) == 0 { 1100 } else { 40 })
+        let a = db.create_table("docs", shadow_batch(want, 0))?
+        defer a.close()?
+        let b = db.open_table("docs")?
+        defer b.close()?
+        for round in 0..14u32 {
+            let last = want.len() - 1
+            let one = 1 + rng.pick(std.num.max(last, 1))
+            match rng.pick(11) {
+                0 | 1 => {
+                    let from = grow(mut rng, mut want, mut next, rng.pick(30) + 1)
+                    a.add(shadow_batch(want, from))?
+                }
+                2 => a.optimize()?
+                3 => {
+                    let m = rng.pick(4).to_i64() + 2
+                    let _ = a.delete("id % $m = 1")?
+                    let keep = [i for i in 0..want[0].cells.len() if !(want[0].cells[i] is .Int(id) && id % m == 1)]
+                    for c in 0..want.len() { want[c].cells = [want[c].cells[i].clone() for i in keep] }
+                }
+                4 => {
+                    a.add_columns([artery.core.Expression { name: "n$round", sql: "id * 2 + 1" }, artery.core.Expression { name: "s$round", sql: "'word' || (id % 7)" }])?
+                    want.push(Shadow { name: "n$round", holds: .Ints, cells: [match c { .Int(id) => .Int(id * 2 + 1), _ => .Null } for c in want[0].cells] })
+                    want.push(Shadow { name: "s$round", holds: .Texts, cells: [match c { .Int(id) => .Text("word${id % 7}"), _ => .Null } for c in want[0].cells] })
+                }
+                5 => {
+                    let kinds = [Holds.Ints, .Texts, .Vectors]
+                    a.add_null_columns([shadow_field("e$round$i", kinds[i]) for i in 0..3u64])?
+                    for i in 0..3u64 { want.push(Shadow { name: "e$round$i", holds: kinds[i], cells: [.Null for _ in want[0].cells] }) }
+                }
+                6 => if one <= last {
+                    a.add_columns([artery.core.Expression { name: "c$round", sql: want[one].name.clone() }])?
+                    want.push(Shadow { name: "c$round", holds: want[one].holds, cells: want[one].cells.clone() })
+                }
+                7 => if one <= last {
+                    a.drop_columns([want[one].name.clone()])?
+                    want = [Shadow { name: want[i].name.clone(), holds: want[i].holds, cells: want[i].cells.clone() } for i in 0..want.len() if i != one]
+                }
+                8 => if one <= last {
+                    a.alter_columns([ColumnChange { path: want[one].name.clone(), rename: .Some("r$round") }])?
+                    want[one].name = "r$round"
+                }
+                9 => if one <= last {
+                    let to: artery.core.Field = match want[one].holds {
+                        .Ints => artery.core.Field { name: "", kind: .I64, meaning: .Some(.Int { bits: 16, signed: true }) }
+                        .Texts => artery.core.Field { name: "", kind: .Str }
+                        .Vectors => artery.core.Field { name: "", kind: .Vector { dim: 4, encoding: .F16, metric: .L2 } }
+                    }
+                    a.alter_columns([ColumnChange { path: want[one].name.clone(), to: .Some(to) }])?
+                }
+                _ => if one <= last && !want[0].cells.is_empty() {
+                    let m = rng.pick(3).to_i64() + 1
+                    let cell = random_cell(mut rng, want[one].holds)
+                    let row = artery.core.Batch { schema: artery.core.Schema { fields: [shadow_field(want[one].name, want[one].holds)] }, rows: 1, columns: [shadow_column(want[one].holds, [cell.clone()])] }
+                    let _ = a.update(.Some("id % $m = 0"), move row, [])?
+                    for i in 0..want[0].cells.len() { if want[0].cells[i] is .Int(id) && id % m == 0 { want[one].cells[i] = cell.clone() } }
+                }
+            }
+            if want[0].cells.is_empty() { break }
+            check_shadow(mut a, want)?
+            check_shadow(mut b, want)?
+            let c = db.open_table("docs")?
+            defer c.close()?
+            c.verify()?
+            check_shadow(mut c, want)?
+        }
+    }
+}

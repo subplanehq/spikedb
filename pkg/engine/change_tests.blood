@@ -63,6 +63,8 @@ priv fn read_plain(mut t: Table) -> Vec<Plain> needs { std.sys.Fs, std.tasks.Tas
     out
 }
 
+const NEWER: str = "target.kept % 2 = 0 AND source.mark IS NOT NULL"
+
 /// What a merge by `id` should leave, and how many rows it should say it touched.
 priv fn merge_plain(rows: [Plain], new: [Plain], how: Merge) -> (Vec<Plain>, Merged) {
     let out: Vec<Plain> = []
@@ -71,8 +73,10 @@ priv fn merge_plain(rows: [Plain], new: [Plain], how: Merge) -> (Vec<Plain>, Mer
         let hit: Option<Plain> = .None
         for n in new { if r.id is .Some(_) && n.id == r.id { hit = .Some(n) } }
         if hit is .Some(n) {
-            if how.update { done.updated += 1 }
-            out.push(if how.update { Plain { id: r.id, mark: n.mark, kept: r.kept } } else { r })
+            // The one condition that the tests use: `NEWER`.
+            let update = how.update && (how.update_where is .None || (r.kept != 0 && r.kept % 2 == 0 && n.mark is .Some(_)))
+            if update { done.updated += 1 }
+            out.push(if update { Plain { id: r.id, mark: n.mark, kept: r.kept } } else { r })
         } else if how.delete && (how.delete_where is .None || (r.id ?? 99) < 20) { done.deleted += 1
         } else { out.push(r) }
     }
@@ -107,9 +111,18 @@ test "updates and merges leave what they should, from the log, segments and both
             if rng.pick(3) == 0 {
                 let m = rng.pick(5).to_i64() + 1
                 let hit = [r for r in want if r.id is .Some(id) && id % m == 0]
-                let n = a.update(.Some(either([r.id ?? 0 for r in hit])), plain_batch([Plain { id: .None, mark: .Some(mark), kept: 0 }], ["vector", "mark"]))?
+                let n = a.update(.Some(either([r.id ?? 0 for r in hit])), plain_batch([Plain { id: .None, mark: .Some(mark), kept: 0 }], ["vector", "mark"]), [])?
                 assert n == hit.len()
                 for i in 0..want.len() { if want[i].id is .Some(id) && id % m == 0 { want[i].mark = .Some(mark) } }
+                order(mut want)
+            } else if rng.pick(4) == 0 {
+                // Each value is made of the row as it was. A `kept` of 0 stands for null, and stays that.
+                let n = a.update(.Some("id < 20"), plain_batch([], []), [artery.core.Expression { name: "kept", sql: "kept * 2 + id" }, artery.core.Expression { name: "text", sql: "text" }])?
+                let hit: u64 = 0
+                for i in 0..want.len() {
+                    if want[i].id is .Some(id) && id < 20 { hit += 1; if want[i].kept != 0 { want[i].kept = want[i].kept * 2 + id } }
+                }
+                assert n == hit
                 order(mut want)
             } else {
                 // Ids are distinct, but for those that are null.
@@ -118,6 +131,7 @@ test "updates and merges leave what they should, from the log, segments and both
                 let new = [Plain { id: if i % 9 == 7 { .None } else { .Some(from + i * step) }, mark: if i % 5 == 1 { .None } else { .Some(mark + i) }, kept: 0 } for i in 0i64..rng.pick(25).to_i64()]
                 let how = Merge { on: ["id"], update: rng.pick(2) == 0, insert: rng.pick(2) == 0, delete: rng.pick(6) == 0 }
                 if how.delete && rng.pick(2) == 0 { how.delete_where = .Some("id < 20") }
+                if how.update && rng.pick(2) == 0 { how.update_where = .Some(NEWER) }
                 if !how.update && !how.delete { how.insert = true }
                 let (after, done) = merge_plain(want, new, how)
                 let got = a.merge(how, plain_batch(new, ["mark", "text", "vector", "id"]))?
@@ -140,8 +154,10 @@ test "a change too large for one operation is made whole" {
         let n = CHANGE_BATCH.to_i64() + 5
         let t = db.create_table("docs", plain_batch([Plain { id: .Some(i), mark: .Some(1), kept: 1 } for i in 0..n], ["id", "mark"]))?
         defer t.close()?
-        assert t.update(.None, plain_batch([Plain { id: .None, mark: .Some(2), kept: 0 }], ["mark"]))? == n.to_u64()
+        assert t.update(.None, plain_batch([Plain { id: .None, mark: .Some(2), kept: 0 }], ["mark"]), [])? == n.to_u64()
         assert t.count_rows(.Some("mark = 2"))? == n.to_u64()
+        assert t.update(.None, plain_batch([], []), [artery.core.Expression { name: "mark", sql: "id * 2" }])? == n.to_u64()
+        assert t.count_rows(.Some("mark = id * 2"))? == n.to_u64()
         t.optimize()?
         // Looked up by the index of `id`.
         let done = t.merge(Merge { on: ["id"], update: true, insert: true }, plain_batch([Plain { id: .Some(i), mark: .Some(3), kept: 0 } for i in [7i64, n, 70]], ["id", "mark"]))?
@@ -170,10 +186,10 @@ test "a change that cannot be made whole is refused and leaves the table as it w
         assert (try t.merge(Merge { on: ["id"] }, plain_batch([one(1)], ["id"]))) is .Err(.Invalid { .. })
         assert (try t.merge(Merge { on: ["mark"], update: true }, plain_batch([one(1)], ["id"]))) is .Err(.Invalid { .. })
         assert (try t.merge(Merge { on: ["vector"], update: true }, plain_batch([one(1)], ["vector"]))) is .Err(.Invalid { .. })
-        assert (try t.update(.Some("nope = 1"), plain_batch([one(1)], ["mark"]))) is .Err(_)
-        assert (try t.update(.None, plain_batch([one(1), one(2)], ["mark"]))) is .Err(.Invalid { .. })
-        assert (try t.update(.None, plain_batch([one(1)], []))) is .Err(.Invalid { .. })
-        assert t.update(.Some("id > 100"), plain_batch([one(1)], ["mark"]))? == 0
+        assert (try t.update(.Some("nope = 1"), plain_batch([one(1)], ["mark"]), [])) is .Err(_)
+        assert (try t.update(.None, plain_batch([one(1), one(2)], ["mark"]), [])) is .Err(.Invalid { .. })
+        assert (try t.update(.None, plain_batch([one(1)], []), [])) is .Err(.Invalid { .. })
+        assert t.update(.Some("id > 100"), plain_batch([one(1)], ["mark"]), [])? == 0
         assert read_plain(mut t)? == want
     }
 }

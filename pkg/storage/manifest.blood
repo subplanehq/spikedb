@@ -4,13 +4,38 @@ namespace artery.storage
 
 priv const MANIFEST_MAGIC: [u8; 8] = b"ARTERYM\0"
 /// Version 1 knows five column types and nothing more of a column, version 2 the rest but text rules. See
-/// [[version_for]].
-priv const MANIFEST_VERSION: u32 = 5
+/// [[version_for]]. From version 5 on, a segment may be more than one file: see [[Entry]].
+priv const MANIFEST_VERSION: u32 = 6
+priv const PIECES_VERSION: u32 = 5
 priv const MANIFEST_HEADER: u64 = 72
 
 /// One live segment. `head` is the checksum in the segment's own header, so a manifest cannot be
 /// paired with another file of the same name.
-priv struct Entry { id: u32, docs: u32, file_len: u64, head: u64, deleted: Option<artery.core.DocBits> }
+///
+/// Changing the table's columns leaves the file as it is. Columns made since are in `extras`, further
+/// segment files with the same documents, and `places` says where each of the table's columns is. It
+/// is empty while they are simply those of the file.
+priv struct Entry {
+    id: u32
+    docs: u32
+    file_len: u64
+    head: u64
+    deleted: Option<artery.core.DocBits>
+    places: Vec<FieldPlace> = []
+    extras: Vec<Extra> = []
+}
+
+/// Column `field` of file `file` of a segment: 0 is the segment's own, and from 1 on they are its extras.
+@derive(Copy, Eq)
+priv struct FieldPlace { file: u32, field: u32 }
+
+@derive(Copy, Eq)
+priv struct Extra { id: u32, file_len: u64, head: u64 }
+
+/// The place of the table's column `field`.
+priv fn place_in(places: [FieldPlace], field: u32) -> FieldPlace {
+    if places.is_empty() { FieldPlace { file: 0, field } } else { places[field.to_u64()] }
+}
 
 priv struct Manifest {
     number: u64
@@ -25,7 +50,9 @@ priv struct Manifest {
 priv fn encode_manifest(m: Manifest) -> std.bytes.Bytes {
     let out = std.bytes.Bytes.new()
     out.push_bytes(MANIFEST_MAGIC)
-    out.push_u32_le(version_for(m.schema))
+    let pieces = m.segments.any({ s => !s.places.is_empty() })
+    let version = std.num.max(version_for(m.schema), if pieces { PIECES_VERSION } else { 1 })
+    out.push_u32_le(version)
     out.push_u32_le(0)
     out.push_u64_le(0)
     out.push_u64_le(0)
@@ -48,6 +75,16 @@ priv fn encode_manifest(m: Manifest) -> std.bytes.Bytes {
                 push_bits(mut out, bits)
             }
             .None => out.push_u32_le(0)
+        }
+        if version >= PIECES_VERSION {
+            out.push_u32_le(s.extras.len().to_u32())
+            for x in s.extras {
+                out.push_u32_le(x.id)
+                out.push_u64_le(x.file_len)
+                out.push_u64_le(x.head)
+            }
+            out.push_u32_le(s.places.len().to_u32())
+            for p in s.places { push_numbers(mut out, [p.file, p.field]) }
         }
     }
     let len = out.len()
@@ -88,7 +125,21 @@ priv fn decode_manifest(bytes: [u8]) -> Manifest fails { artery.core.Error } {
             .Some(read_bits(need_bytes(mut r, bits_len(docs), "manifest")?, docs)?)
         }
         if id >= next_segment { fail corrupt("manifest names segment $id before it was given out") }
-        segments.push(Entry { id, docs, file_len, head, deleted })
+        let (extras, places): (Vec<Extra>, Vec<FieldPlace>) = ([], [])
+        if version >= PIECES_VERSION {
+            for _ in 0..need_u32(mut r, "manifest")? {
+                let extra = Extra { id: need_u32(mut r, "manifest")?, file_len: need_u64(mut r, "manifest")?, head: need_u64(mut r, "manifest")? }
+                if extra.id >= next_segment { fail corrupt("manifest names segment ${extra.id} before it was given out") }
+                extras.push(extra)
+            }
+            for _ in 0..need_u32(mut r, "manifest")? {
+                let place = FieldPlace { file: need_u32(mut r, "manifest")?, field: need_u32(mut r, "manifest")? }
+                if place.file.to_u64() > extras.len() { fail corrupt("manifest places a column in a file that segment $id does not have") }
+                places.push(place)
+            }
+            if !places.is_empty() && places.len() != schema.fields.len() { fail corrupt("manifest does not place every column of segment $id") }
+        }
+        segments.push(Entry { id, docs, file_len, head, deleted, places, extras })
     }
     if !r.is_empty() { fail corrupt("manifest has bytes after its end") }
     Manifest { number, log, published, next_segment, schema, segments }
@@ -127,7 +178,10 @@ priv fn named_manifest(dir: str, current: std.bytes.Bytes) -> Manifest needs { s
 /// The names of the files a manifest needs, itself included.
 priv fn live_files(m: Manifest) -> Vec<str> {
     let names: Vec<str> = ["MANIFEST-${m.number}", "wal-${m.log}.log", "wal-${m.log}.end"]
-    for s in m.segments { names.push("seg-${s.id}.art") }
+    for s in m.segments {
+        names.push("seg-${s.id}.art")
+        for x in s.extras { names.push("seg-${x.id}.art") }
+    }
     names
 }
 

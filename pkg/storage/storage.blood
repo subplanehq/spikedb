@@ -50,11 +50,60 @@ pub linear struct Mapped {
     priv map: std.ReadMap
     /// The mapped file, to read ahead in.
     priv file: std.os.Fd
-    /// Where each column is. `.None` if that could not be made out: [[Mapped.columns]] says why.
-    priv layout: Option<Vec<ColumnPlace>>
+    /// See [[Entry]].
+    priv places: Vec<FieldPlace>
+    priv extras: Vec<MappedExtra>
+    /// Where each column is, or what is wrong with it.
+    priv layout: Result<Vec<ColumnPlace>, artery.core.Error>
 }
 
+priv linear struct MappedExtra { id: u32, head: artery.format.Segment, map: std.ReadMap, file: std.os.Fd }
+
+/// The segment's own file. Of a segment that [[Mapped.is_pieced]] this is not all, and may be more than
+/// the table still has: use [[Mapped.part]].
 pub fn Mapped.bytes(m: Mapped) -> [u8] { m.map.view_of() }
+
+/// Whether the table's columns were changed since the segment was written, so that they are not simply
+/// the ones in its file.
+pub fn Mapped.is_pieced(m: Mapped) -> bool { !m.places.is_empty() }
+
+/// The section of this kind for the table's column `field`, and the file it is in.
+priv fn Mapped.find(m: Mapped, kind: artery.format.SectionKind, field: u32) -> Option<(artery.format.Section, u32)> {
+    let place = place_in(m.places, field)
+    let found = if place.file == 0 { m.head.find(kind, place.field) } else { m.extras.view_linear()[place.file.to_u64() - 1].head.find(kind, place.field) }
+    match found { .Some(s) => .Some((s, place.file)), .None => .None }
+}
+
+priv fn Mapped.file_bytes(m: Mapped, which: u32) -> [u8] from { m } {
+    if which == 0 { m.map.view_of() } else { m.extras.view_linear()[which.to_u64() - 1].map.view_of() }
+}
+
+pub fn Mapped.has(m: Mapped, kind: artery.format.SectionKind, field: u32) -> bool { m.find(kind, field) is .Some(_) }
+
+/// What is stored of this kind for the table's column `field`.
+pub fn Mapped.part(m: Mapped, kind: artery.format.SectionKind, field: u32) -> [u8] from { m } fails { artery.core.Error } {
+    let .Some((s, which)) = m.find(kind, field) else { fail .NotFound { what: "$kind section for field $field" } }
+    m.file_bytes(which)[s.offset..s.offset + s.len]
+}
+
+/// The table's column that is next to column `field` in the same file, as its column `stored`. `.None` if
+/// the table no longer has that.
+pub fn Mapped.beside(m: Mapped, field: u32, stored: u32) -> Option<u32> {
+    if m.places.is_empty() { return .Some(stored) }
+    let file = place_in(m.places, field).file
+    match m.places.find_index({ p => p.file == file && p.field == stored }) { .Some(i) => .Some(i.to_u32()), .None => .None }
+}
+
+/// How many bytes its files have, and how many of them belong to columns that the table no longer has.
+pub fn Mapped.dropped_bytes(m: Mapped) -> (u64, u64) {
+    let (all, dropped) = (m.head.file_len, 0u64)
+    if m.places.is_empty() { return (all, dropped) }
+    for s in m.head.sections {
+        if !(s.kind is .Schema) && !(m.places.any { p => p.file == 0 && p.field == s.field }) { dropped += s.len }
+    }
+    for x in m.extras.view_linear() { all += x.head.file_len }
+    (all, dropped)
+}
 
 /// Linux reads no more than this for one request, unless the disk is set up for more.
 priv const READ_AHEAD: u64 = 131_072
@@ -63,43 +112,49 @@ priv const READ_AHEAD: u64 = 131_072
 /// mapped page that is not in memory stops the reader until the disk has answered, so asking for
 /// many at once turns that many waits into about one. Only a hint: it cannot fail, and does nothing
 /// for bytes in memory, which takes a fraction of a microsecond.
-pub fn Mapped.read_ahead(m: Mapped, at: u64, len: u64) needs { std.sys.Fs } {
-    let size = m.map.len()
+///
+/// This is for the section of this kind for the table's column `field`, if there is one.
+pub fn Mapped.read_part_ahead(m: Mapped, kind: artery.format.SectionKind, field: u32, at: u64, len: u64) needs { std.sys.Fs } {
+    if m.find(kind, field) is .Some((s, which)) && at < s.len { m.read_ahead(which, s.offset + at, std.num.min(len, s.len - at)) }
+}
+
+priv fn Mapped.read_ahead(m: Mapped, which: u32, at: u64, len: u64) needs { std.sys.Fs } {
+    let size = m.file_bytes(which).len()
     if at >= size || len == 0 { return }
     let end = at + std.num.min(len, size - at)
     let from = at
     while from < end {
         let some = std.num.min(end - from, READ_AHEAD)
         // A file system that takes no hints is no worse off.
-        let _ = try std.sys.advise_file(m.file.borrow(), from, some, .WillNeed)
+        let _ = try std.sys.advise_file(if which == 0 { m.file.borrow() } else { m.extras.view_linear()[which.to_u64() - 1].file.borrow() }, from, some, .WillNeed)
         from += some
     }
 }
 
-/// [[Mapped.read_ahead]] for the values of `docs` in column `field`. Text takes two rounds, since its
+/// [[Mapped.read_part_ahead]] for the values of `docs` in column `field`. Text takes two rounds, since its
 /// offsets say where it is. Vector columns are not storage's to find.
 pub fn Mapped.read_values_ahead(m: Mapped, field: u32, docs: [u32]) needs { std.sys.Fs } {
-    let .Some(places) = m.layout else { return }
+    let .Ok(places) = m.layout else { return }
     if field.to_u64() >= places.len() { return }
     let p = places[field.to_u64()]
-    if p.valid.1 > p.valid.0 { for doc in docs { m.read_ahead(p.valid.0 + (doc / 64).to_u64() * 8, 8) } }
+    if p.valid.1 > p.valid.0 { for doc in docs { m.read_ahead(p.file, p.valid.0 + (doc / 64).to_u64() * 8, 8) } }
     match p.kind {
         .Vector { .. } => ()
-        .Bool => for doc in docs { m.read_ahead(p.data.0 + doc.to_u64(), 1) }
-        .I64 | .F64 => for doc in docs { m.read_ahead(p.data.0 + doc.to_u64() * 8, 8) }
+        .Bool => for doc in docs { m.read_ahead(p.file, p.data.0 + doc.to_u64(), 1) }
+        .I64 | .F64 => for doc in docs { m.read_ahead(p.file, p.data.0 + doc.to_u64() * 8, 8) }
         .Str | .Bytes => {
             for doc in docs {
                 let before = std.num.min(doc, 1)
-                m.read_ahead(p.data.0 + (doc - before).to_u64() * 4, 4 + before.to_u64() * 4)
+                m.read_ahead(p.file, p.data.0 + (doc - before).to_u64() * 4, 4 + before.to_u64() * 4)
             }
-            let data = m.bytes()[p.data.0..p.data.1]
+            let data = m.file_bytes(p.file)[p.data.0..p.data.1]
             let ends = m.head.docs.to_u64() * 4
             if data.len() < ends { return }
             for doc in docs {
                 if doc >= m.head.docs { continue }
                 let from = if doc == 0 { 0 } else { std.bytes.load_u32_le(data, doc.to_u64() * 4 - 4) }
                 let to = std.bytes.load_u32_le(data, doc.to_u64() * 4)
-                if from < to { m.read_ahead(p.data.0 + ends + from.to_u64(), (to - from).to_u64()) }
+                if from < to { m.read_ahead(p.file, p.data.0 + ends + from.to_u64(), (to - from).to_u64()) }
             }
         }
     }
@@ -107,8 +162,14 @@ pub fn Mapped.read_values_ahead(m: Mapped, field: u32, docs: [u32]) needs { std.
 
 /// The segment's scalar columns, read in place. Cheap enough to call for every search.
 pub fn Mapped.columns(m: Mapped) -> SegmentColumns fails { artery.core.Error } {
-    if m.layout is .Some(places) { return place_columns(m.head.docs, places, m.map.view_of())? }
-    SegmentColumns.open(m.head, m.map.view_of())?
+    match m.layout {
+        .Ok(places) => {
+            let columns: Vec<StoredColumn> = Vec.with_capacity(places.len())
+            for i in 0..places.len() { columns.push(open_column(m.head.docs, places[i], i, m.file_bytes(places[i].file))?) }
+            SegmentColumns { docs: m.head.docs, columns }
+        }
+        .Err(e) => fail e.clone()
+    }
 }
 
 /// An open table directory. Linear, so forgetting to `close` it does not compile. One writer at a
@@ -425,34 +486,70 @@ priv fn note_durable(fd: std.os.Fd, end: u64, durable: u64, path: str) needs { s
 priv fn map_segments(dir: str, m: Manifest) -> Vec<Mapped> needs { std.sys.Fs } fails { artery.core.Error } {
     let out: Vec<Mapped> = Vec.new_linear()
     errdefer { let _ = unmap_all(move out) }
-    for entry in m.segments { out.push_linear(map_segment(dir, entry)?) }
+    for entry in m.segments { out.push_linear(map_segment(dir, entry, m.schema)?) }
     out
 }
 
-priv fn map_segment(dir: str, entry: Entry) -> Mapped needs { std.sys.Fs } fails { artery.core.Error } {
+priv fn map_segment(dir: str, entry: Entry, schema: artery.core.Schema) -> Mapped needs { std.sys.Fs } fails { artery.core.Error } {
+    let own = map_piece(dir, Extra { id: entry.id, file_len: entry.file_len, head: entry.head }, entry.docs)?
+    errdefer { let _ = unmap_piece(move own) }
+    let extras: Vec<MappedExtra> = Vec.new_linear()
+    errdefer { let _ = unmap_pieces(move extras) }
+    for x in entry.extras { extras.push_linear(map_piece(dir, x, entry.docs)?) }
+    let MappedExtra { id, head, map, file } = move own
+    let m = Mapped { id, head, deleted: entry.deleted.clone(), map, file, places: entry.places.clone(), extras, layout: .Ok([]) }
+    let layout = try find_layout(m, schema)
+    m.layout = match layout { .Ok(places) => .Ok(places.clone()), .Err(e) => .Err(e.clone()) }
+    m
+}
+
+priv fn map_piece(dir: str, entry: Extra, docs: u32) -> MappedExtra needs { std.sys.Fs } fails { artery.core.Error } {
     let path = segment_path(dir, entry.id)
     let file = open_file(path, .Read)?
     errdefer std.sys.Fs.close_quiet(move file)
     let map = map_file(path)?
     errdefer { let _ = unmap(move map) }
-    let head = check_segment(map.view_of(), entry)?
-    let layout: Option<Vec<ColumnPlace>> = match (try find_columns(head, map.view_of())) { .Ok(places) => .Some(places.clone()), .Err(_) => .None }
-    Mapped { id: entry.id, head, deleted: entry.deleted.clone(), map, file, layout }
+    let head = check_segment(map.view_of(), entry, docs)?
+    MappedExtra { id: entry.id, head, map, file }
 }
 
-priv fn check_segment(file: [u8], entry: Entry) -> artery.format.Segment fails { artery.core.Error } {
+priv fn unmap_piece(move x: MappedExtra) -> bool needs { std.sys.Fs } {
+    let MappedExtra { map, file, .. } = move x
+    std.sys.Fs.close_quiet(move file)
+    unmap(move map)
+}
+
+priv fn unmap_pieces(move extras: Vec<MappedExtra>) -> bool needs { std.sys.Fs } {
+    let ok = true
+    extras.drain_with { move x => if !unmap_piece(move x) { ok = false } }
+    ok
+}
+
+priv fn check_segment(file: [u8], entry: Extra, docs: u32) -> artery.format.Segment fails { artery.core.Error } {
     let head = artery.format.Segment.open(file)?
-    if segment_checksum(file) != entry.head || head.docs != entry.docs || head.file_len != entry.file_len {
+    if segment_checksum(file) != entry.head || head.docs != docs || head.file_len != entry.file_len {
         fail corrupt("segment ${entry.id} is not the file that was published")
     }
     head
 }
 
 /// Checks the checksums of everything the rows are made of. Indexes are left out: they can be made
-/// again from the rows. Reads all it checks.
+/// again from the rows, and so are columns the table no longer has. Reads all it checks.
 pub fn Mapped.verify_rows(m: Mapped) fails { artery.core.Error } {
     for s in m.head.sections {
-        if s.kind is .ColumnData | .ColumnValid | .Vectors | .VectorSide { s.verify(m.bytes())? }
+        if has_rows(s) && (m.places.is_empty() || m.places.any({ p => p.file == 0 && p.field == s.field })) { s.verify(m.bytes())? }
+    }
+    for x in m.extras.view_linear() {
+        for s in x.head.sections { if has_rows(s) { s.verify(x.map.view_of())? } }
+    }
+}
+
+priv fn has_rows(s: artery.format.Section) -> bool { s.kind is .ColumnData | .ColumnValid | .Vectors | .VectorSide }
+
+/// The same for the table's column `field` alone.
+pub fn Mapped.verify_column(m: Mapped, field: u32) fails { artery.core.Error } {
+    for kind in [artery.format.SectionKind.ColumnData, .ColumnValid, .Vectors, .VectorSide] {
+        if m.find(kind, field) is .Some((s, which)) { s.verify(m.file_bytes(which))? }
     }
 }
 
@@ -462,11 +559,16 @@ priv fn segment_checksum(file: [u8]) -> u64 { std.bytes.load_u64_le(file, 32) }
 priv fn unmap_all(move segments: Vec<Mapped>) -> bool needs { std.sys.Fs } {
     let ok = true
     segments.drain_with { move m =>
-        let Mapped { map, file, .. } = move m
-        std.sys.Fs.close_quiet(move file)
-        if !unmap(move map) { ok = false }
+        if !unmap_segment(move m) { ok = false }
     }
     ok
+}
+
+priv fn unmap_segment(move m: Mapped) -> bool needs { std.sys.Fs } {
+    let Mapped { map, file, extras, .. } = move m
+    let ok = unmap_pieces(move extras)
+    std.sys.Fs.close_quiet(move file)
+    unmap(move map) && ok
 }
 
 pub fn Table.schema(t: Table) -> view artery.core.Schema { t.schema }
@@ -785,7 +887,78 @@ pub fn Table.replace_all(mut t: Table, schema: artery.core.Schema, ops: [Op]) ne
     t.commit(m, [], ops, [])?
 }
 
-/// Publishes `m`, whose last segments are the files `add`, and adds `ops` to what the new log keeps of the
+/// What [[Table.change_columns]] makes of a table's columns.
+pub struct NewColumns {
+    pub schema: artery.core.Schema
+    /// For each of its columns, which of the table's it was, stored the same way, or `.None` if it is
+    /// a new one. Two may be the same one.
+    pub from: Vec<Option<u32>>
+    /// If any are new, a segment file for each segment that stays, in order, with the same documents
+    /// and only the new columns.
+    pub add: Vec<std.bytes.Bytes>
+}
+
+/// Atomically changes which columns the table has, without writing its segments again. `ops` replace
+/// everything logged and `drop` and `deleted` are as in [[Table.replace_log]]. Fails as `publish` does.
+pub fn Table.change_columns(mut t: Table, to: NewColumns, ops: [Op], drop: [u32], deleted: [(u32, artery.core.DocBits)]) needs { std.sys.Fs } fails { artery.core.Error } {
+    let schema = to.schema
+    schema.validate()?
+    let old = t.schema.fields.len()
+    if to.from.len() != schema.fields.len() { fail .Invalid { what: "${to.from.len()} sources for ${schema.fields.len()} columns" } }
+    let fresh: Vec<artery.core.Field> = []
+    for i in 0..to.from.len() {
+        match to.from[i] {
+            .Some(f) => if f.to_u64() >= old || !same_layout(t.schema.fields[f.to_u64()].kind, schema.fields[i].kind) { fail .Invalid { what: "'${schema.fields[i].name}' is not stored as column $f is" } }
+            .None => fresh.push(schema.fields[i].clone())
+        }
+    }
+    for op in ops { check_op(schema, op)? }
+    let m = t.plan([], drop, deleted, t.last_seq(), t.schema, true)?
+    m.schema = schema.clone()
+    if to.add.len() != (if fresh.is_empty() { 0 } else { m.segments.len() }) { fail .Invalid { what: "${to.add.len()} files for ${m.segments.len()} segments" } }
+    if to.add.len() > (LOG_SEGMENT - m.next_segment).to_u64() { fail .Invalid { what: "out of segment ids" } }
+    let same = to.from.len() == old
+    for i in 0..to.from.len() { if to.from[i] != .Some(i.to_u32()) { same = false } }
+    if !same {
+        for i in 0..m.segments.len() {
+            let s = m.segments[i].clone()
+            if !fresh.is_empty() {
+                let head = try { artery.format.Segment.open(to.add[i])? } catch { _ => fail .Invalid { what: "not a segment" } }
+                let own = try { decode_schema(head.bytes(to.add[i], .Schema, 0)?)? } catch { _ => fail .Invalid { what: "the segment's schema does not read back" } }
+                if own.fields != fresh || head.docs != s.docs { fail .Invalid { what: "the file does not have the new columns of segment ${s.id}" } }
+                s.extras.push(Extra { id: m.next_segment, file_len: head.file_len, head: segment_checksum(to.add[i]) })
+                m.next_segment += 1
+            }
+            let (places, made): (Vec<FieldPlace>, u32) = ([], 0)
+            for from in to.from {
+                match from {
+                    .Some(f) => places.push(place_in(s.places, f))
+                    .None => {
+                        places.push(FieldPlace { file: s.extras.len().to_u32(), field: made })
+                        made += 1
+                    }
+                }
+            }
+            m.segments[i] = without_unused(Entry { places, ..s })
+        }
+    }
+    t.commit(m, to.add, ops, [])?
+}
+
+/// `s` without the extra files that have none of the table's columns.
+priv fn without_unused(s: Entry) -> Entry {
+    let extras: Vec<Extra> = []
+    let places = s.places.clone()
+    for i in 0..s.extras.len() {
+        let which = i.to_u32() + 1
+        if !(s.places.any { p => p.file == which }) { continue }
+        extras.push(s.extras[i])
+        for j in 0..places.len() { if s.places[j].file == which { places[j].file = extras.len().to_u32() } }
+    }
+    Entry { places, extras, ..s.clone() }
+}
+
+/// Publishes `m`, whose newest files are `add`, and adds `ops` to what the new log keeps of the
 /// old one.
 priv fn Table.commit(
     mut t: Table,
@@ -864,6 +1037,8 @@ priv fn Table.plan(
                 file_len: s.head.file_len
                 head: segment_checksum(s.bytes())
                 deleted: s.deleted.clone()
+                places: s.places.clone()
+                extras: [Extra { id: x.id, file_len: x.head.file_len, head: segment_checksum(x.map.view_of()) } for x in s.extras.view_linear()]
             })
         }
     }
@@ -904,11 +1079,10 @@ priv fn release(move s: Staged) needs { std.sys.Fs } {
 priv fn Table.stage(t: Table, m: Manifest, add: [std.bytes.Bytes], ops: [Op], moved: [(u64, Vec<artery.core.RowId>)]) -> Staged needs { std.sys.Fs } fails { artery.core.Error } {
     let segments: Vec<Mapped> = Vec.new_linear()
     errdefer { let _ = unmap_all(move segments) }
-    let first = m.segments.len() - add.len()
-    for i in 0..add.len() {
-        let entry = m.segments[first + i]
-        write_new(segment_path(t.dir, entry.id), add[i])?
-        segments.push_linear(map_segment(t.dir, entry)?)
+    for i in 0..add.len() { write_new(segment_path(t.dir, t.next_segment + i.to_u32()), add[i])? }
+    for entry in m.segments {
+        if t.segments().any({ s => is_mapped_as(s, entry) }) { continue }
+        segments.push_linear(map_segment(t.dir, entry, m.schema)?)
     }
     write_new(manifest_path(t.dir, m.number), encode_manifest(m))?
     let path = log_path(t.dir, m.log)
@@ -967,9 +1141,7 @@ priv fn with_ids(move op: Op, move ids: Vec<artery.core.RowId>) -> Op {
 }
 
 priv fn Table.discard_staged(t: Table, m: Manifest) needs { std.sys.Fs } {
-    for s in m.segments {
-        if s.id >= t.next_segment { discard_file(segment_path(t.dir, s.id)) }
-    }
+    for id in t.next_segment..m.next_segment { discard_file(segment_path(t.dir, id)) }
     if m.log != t.log_number { discard_file(log_path(t.dir, m.log)) }
     discard_file(manifest_path(t.dir, m.number))
 }
@@ -1003,21 +1175,34 @@ priv fn Table.adopt(mut t: Table, m: Manifest, move staged: Staged) needs { std.
 }
 
 priv fn Table.keep_segment(mut t: Table, m: Manifest, move s: Mapped) needs { std.sys.Fs } {
-    if (m.segments.find_index { e => e.id == s.id }) is .Some(i) {
+    if (m.segments.find_index { e => is_mapped_as(s, e) }) is .Some(i) {
         s.deleted = m.segments[i].deleted.clone()
         t.segments.push_linear(move s)
         return
     }
-    let Mapped { id, map, file, .. } = move s
-    std.sys.Fs.close_quiet(move file)
-    let _ = unmap(move map)
-    discard_file(segment_path(t.dir, id))
+    let ids: Vec<u32> = [s.id]
+    for x in s.extras.view_linear() { ids.push(x.id) }
+    let _ = unmap_segment(move s)
+    for id in ids { if !uses_file(m, id) { discard_file(segment_path(t.dir, id)) } }
 }
+
+/// Whether `s` is made up of the files that `e` names, in the same way.
+priv fn is_mapped_as(s: Mapped, e: Entry) -> bool {
+    if s.id != e.id || s.places != e.places || s.extras.view_linear().len() != e.extras.len() { return false }
+    for i in 0..e.extras.len() { if s.extras.view_linear()[i].id != e.extras[i].id { return false } }
+    true
+}
+
+/// Whether a segment of `m` has the file `seg-<id>.art`.
+priv fn uses_file(m: Manifest, id: u32) -> bool { m.segments.any({ s => s.id == id || s.extras.any({ x => x.id == id }) }) }
 
 /// Reads everything and checks every checksum. Opening skips the segments' contents, which this
 /// does not; it takes as long as reading the whole table.
 pub fn Table.verify(t: Table) needs { std.sys.Fs } fails { artery.core.Error } {
-    for s in t.segments() { s.head.verify(s.bytes())? }
+    for s in t.segments() {
+        s.head.verify(s.bytes())?
+        for x in s.extras.view_linear() { x.head.verify(x.map.view_of())? }
+    }
     if t.poisoned { fail .Poisoned }
     let r = t.log_on_disk()?
     while r.next()? is .Some(_) { }

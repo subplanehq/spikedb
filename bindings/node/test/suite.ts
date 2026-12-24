@@ -19,7 +19,9 @@ const DOCS = [
 const close = (a: number, b: number): boolean => Math.abs(a - b) < 1e-5;
 
 /** `connect` opens the database `name`, the same one each time within a run. */
-export function suite({ Index, rerankers, Vector }: Package, connect: (name: string) => Promise<arterydb.Connection>): void {
+export function suite({
+  BooleanQuery, BoostQuery, Index, MatchQuery, MultiMatchQuery, Occur, Operator, PhraseQuery, rerankers, Vector,
+}: Package, connect: (name: string) => Promise<arterydb.Connection>): void {
   let count = 0;
   const fresh = () => connect(`db${count++}`);
   const withDocs = async () => {
@@ -163,7 +165,12 @@ export function suite({ Index, rerankers, Vector }: Package, connect: (name: str
     assert.deepEqual((await table.query().toArray()).map((r) => [r.text, ...r.vector]), Array(3).fill([null, 9, 9]));
     await assert.rejects(table.update({ values: {} }), { kind: "Invalid" });
     await assert.rejects(table.update({ values: { nope: 1 } }), /nope/);
-    await assert.rejects(table.update({ valuesSql: { id: "id + 1" } } as never), { kind: "Unsupported" });
+    assert.deepEqual(await table.update({ valuesSql: { id: "id * 10", tag: "upper(tag)" }, where: "tag = 'new'" }), { rowsUpdated: 1 });
+    assert.equal((await table.query().where("id = 20").toArray())[0].tag, "NEW");
+    assert.deepEqual(await table.update({ id: "id + 1" }, { where: "id = 20" }), { rowsUpdated: 1 });
+    assert.equal(await table.countRows("id = 21"), 1);
+    await assert.rejects(table.update({ valuesSql: { id: "id +" } }), { kind: "Parse" });
+    await assert.rejects(table.update({ values: { id: 1 }, valuesSql: { id: "1" } } as never), { kind: "Invalid" });
   });
 
   test("merges rows by key", async () => {
@@ -180,10 +187,38 @@ export function suite({ Index, rerankers, Vector }: Package, connect: (name: str
     const sync = table.mergeInsert(["id"]).whenNotMatchedBySourceDelete({ where: "id < 7" });
     assert.deepEqual(await sync.execute([{ id: 2 }]), { numUpdatedRows: 0, numInsertedRows: 0, numDeletedRows: 2 });
     assert.deepEqual((await table.query().toArray()).map((r) => r.id).sort(), [2, 7]);
+    const newer = table.mergeInsert("id").whenMatchedUpdateAll({ where: "target.tag = 'new' and source.tag <> 'old'" });
+    assert.equal((await newer.execute([{ id: 2, tag: "old" }])).numUpdatedRows, 0);
+    assert.equal((await newer.execute([{ id: 2, tag: "newest" }])).numUpdatedRows, 1);
     await assert.rejects(upsert.execute([{ id: 2 }, { id: 2 }]), /ambiguous/i);
     await assert.rejects(table.mergeInsert("id").execute([{ id: 2 }]), { kind: "Invalid" });
     await assert.rejects(table.mergeInsert([]).whenMatchedUpdateAll().execute([{ id: 2 }]), { kind: "Invalid" });
     assert.equal(await table.countRows(), 2);
+  });
+
+  test("adds, alters and drops columns", async () => {
+    const { table } = await withDocs();
+    const before = await table.query().toArray();
+    await table.addColumns([{ name: "twice", valueSql: "id * 2" }, { name: "kind", valueSql: "'doc'" }]);
+    await table.addColumns(new Field("later", new Int32(), true));
+    await table.addColumns(new Schema([new Field("more", new Utf8(), true)]));
+    const rows = await table.query().toArray();
+    assert.deepEqual(rows.map((r) => r.twice), before.map((r) => r.id * 2));
+    assert.deepEqual(rows.map((r) => [r.kind, r.later, r.more]), before.map(() => ["doc", null, null]));
+    await table.alterColumns([{ path: "twice", rename: "double", dataType: new Float32() }, { path: "later", rename: "soon" }]);
+    await table.alterColumns([{ path: "vector", dataType: new FixedSizeList(2, new Field("item", new Float16(), true)) }]);
+    await table.dropColumns(["kind", "more"]);
+    const names = (await table.schema()).fields.map((f) => f.name);
+    assert.deepEqual(names.slice(-2), ["double", "soon"]);
+    assert.equal((await table.schema()).fields.find((f) => f.name === "double")!.type.toString(), "Float32");
+    const vectors = async () => (await table.query().toArray()).map((r) => r.vector && [...r.vector]);
+    assert.deepEqual(await vectors(), before.map((r) => r.vector && [...r.vector]));
+    await table.add([{ id: 9, double: 1 }]);
+    assert.equal(await table.countRows("double = 1"), 1);
+    await assert.rejects(table.addColumns([{ name: "id", valueSql: "1" }]), { kind: "Invalid" });
+    await assert.rejects(table.alterColumns([{ path: "id" }]), { kind: "Invalid" });
+    await assert.rejects(table.alterColumns([{ path: "id", dataType: new Utf8() }]), { kind: "Invalid" });
+    await assert.rejects(table.dropColumns(["nope"]), /nope/);
   });
 
   test("keeps answers the same once indexed", async () => {
@@ -241,6 +276,36 @@ export function suite({ Index, rerankers, Vector }: Package, connect: (name: str
     await assert.rejects(table.createIndex("text", { config: Index.fts({ splitIdentifiers: true }) }), /code/);
     await assert.rejects(table.createIndex("text", { config: Index.fts({ language: "Klingon" }) }), /klingon/);
     assert.throws(() => Index.fts({ baseTokenizer: "jieba" as "raw" }), /jieba/);
+  });
+
+  test("searches for phrases, near misses and combinations as LanceDB does", async () => {
+    const table = await (await fresh()).createTable("t", [
+      { id: 0, text: "the quick brown fox", body: "red" },
+      { id: 1, text: "brown quick ox", body: "fox" },
+      { id: 2, text: "foxes run", body: "quick quick" },
+    ]);
+    await assert.rejects(table.search('"quick brown"').toArray(), /positions/);
+    await table.createIndex("text", { config: Index.fts({ withPosition: true, customStopWords: ["the"] }) });
+    await table.createIndex("body", { config: Index.fts() });
+    const find = async (query: arterydb.FullTextQuery | string, columns?: string[]) =>
+      (await table.query().fullTextSearch(query, { columns }).toArray()).map((row) => [row.id, Math.round(row._score * 1000) / 1000]);
+    const match = (words: string, options?: arterydb.MatchOptions) => new MatchQuery(words, "text", options);
+    // Numbers from running this on @lancedb/lancedb 0.42.1.
+    assert.deepEqual(await find(match("quick fox")), [[0, 0.894], [2, 0.524], [1, 0.447]]);
+    assert.deepEqual(await find(match("quick fox", { operator: Operator.And })), [[0, 0.894]]);
+    assert.deepEqual(await find(match("quack", { fuzziness: 1 })), [[0, 0.447], [1, 0.447]]);
+    assert.deepEqual(await find(match("quack", { fuzziness: 1, prefixLength: 3 })), []);
+    assert.deepEqual(await find(new PhraseQuery("quick brown", "text")), [[0, 0.894]]);
+    assert.deepEqual(await find('"quick brown"', ["text"]), [[0, 0.894]]);
+    assert.deepEqual(await find(new PhraseQuery("quick fox", "text")), []);
+    assert.deepEqual(await find(new PhraseQuery("quick fox", "text", { slop: 1 })), [[0, 0.894]]);
+    assert.deepEqual(await find(new BoostQuery(match("quick"), match("fox"))), [[1, 0.447], [0, 0.224]]);
+    assert.deepEqual(await find(new MultiMatchQuery("quick fox", ["text", "body"], { boosts: [1, 3] })), [[2, 3.547], [1, 3.278], [0, 0.894]]);
+    assert.deepEqual(await find("quick fox", ["text", "body"]), [[2, 1.182], [1, 1.093], [0, 0.894]]);
+    assert.deepEqual(await find(new BooleanQuery([[Occur.Must, match("quick")], [Occur.MustNot, match("ox")]])), [[0, 0.447]]);
+    assert.deepEqual((await table.search(match("run")).toArray()).map((row) => row.id), [2]);
+    assert.throws(() => new MultiMatchQuery("a", ["text"], { boosts: [1, 2] }), /boosts/);
+    await assert.rejects(find(new BooleanQuery([])), /nothing/);
   });
 
   test("infers types as LanceDB does, and says why it cannot", async () => {
@@ -315,6 +380,9 @@ export function suite({ Index, rerankers, Vector }: Package, connect: (name: str
       await table.optimize();
     }
     assert.deepEqual((await table.query().where("meta.page = 3").select(["meta.where", "id"]).toArray()), [{ "meta.where": { file: "x" }, id: 1 }]);
+    const since = "at > timestamp '2026-01-01' AND at < date '2026-01-02' AND array_has(tags, 'b') AND NOT array_has(tags, 'c')";
+    const said = await table.query().where(since).select({ day: "cast(at as date) = date '2026-01-01'", two: "array_has(sizes, 2)", n: "array_length(sizes)" }).toArray();
+    assert.deepEqual(said, [{ day: true, two: true, n: 2n }]);
     const [found] = await table.query().limit(1).toArray();
     assert.ok(found.raw instanceof Uint8Array && found.tags.get(1) === null && found.tags.toArray().length === 3);
     await assert.rejects(table.add([{ meta: { nope: 1 } }]), /Found field not in schema: meta\.nope at row 0/);

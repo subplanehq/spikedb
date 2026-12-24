@@ -68,7 +68,7 @@ priv fn build_all(batch: artery.core.Batch) -> Vec<(u32, std.bytes.Bytes)> fails
     let out: Vec<(u32, std.bytes.Bytes)> = []
     for i in 0..batch.schema.fields.len() {
         let kind = batch.schema.fields[i].kind
-        if !(kind is .Vector { .. }) { out.push((i.to_u32(), artery.filter.build_index(batch, i.to_u32(), kind)?)) }
+        if !(kind is .Vector { .. } | .Bytes) { out.push((i.to_u32(), artery.filter.build_index(batch, i.to_u32(), kind)?)) }
     }
     out
 }
@@ -249,6 +249,74 @@ test "a value knows its type, and gives columns for any rows" {
     assert artery.filter.parse_value("target.price", nested)?.column() == .Some(0)
 }
 
+/// [[sample]] with a time, a day and two lists. Each is null in row 7.
+priv fn with_times_and_lists() -> artery.core.Batch fails { artery.core.Error } {
+    let b = sample()
+    let known = artery.core.DocBits.all(8)
+    known.remove(7)
+    let numbers: Vec<i64> = [1709214310123456, 0, -1, -86400000001, 1, std.i64.MAX, std.i64.MIN, 0]
+    let time = field("at", .I64)
+    time.meaning = .Some(.Timestamp { unit: .Micro, zone: "" })
+    let day = field("day", .I64)
+    day.meaning = .Some(.Date { bits: 32 })
+    let every: Vec<u32> = [d for d in 0u32..8]
+    b.schema.fields.push(move time)
+    b.schema.fields.push(move day)
+    b.columns.push(artery.core.Column { data: .I64(move numbers), valid: .Some(known.clone()) })
+    b.columns.push(artery.core.Column { data: .I64([19782i64, 0, -1, 1, 2, 3, 4, 0].to_vec()), valid: .Some(known.clone()) })
+    let words = artery.filter.parse_value("[tag, 'x', null]", b.schema)?
+    let bits = artery.filter.parse_value("make_array(id, 7)", b.schema)?
+    for (name, v) in [("words", words), ("bits", bits)] {
+        let c = v.eval(b, every)?
+        c.valid = .Some(known.clone())
+        b.columns.push(move c)
+        let list = v.field(name)
+        list.nullable = true
+        b.schema.fields.push(move list)
+    }
+    b
+}
+
+test "times and lists come out as LanceDB gives them" {
+    let b = with_times_and_lists()?
+    let cases: Vec<(str, str)> = [
+        ("at", "2024-02-29T13:45:10.123456"), ("day", "2024-02-29"), ("at::date = day", "true"), ("day + 1", "2024-03-01")
+        ("day - date '2023-02-28'", "366"), ("cast(at - timestamp '2024-02-29 13:45:10' as bigint)", "123456")
+        ("timestamp '2024-01-01 01:00:00+01:00'", "2024-01-01T00:00:00Z"), ("date '-0001-03-01'", "-0001-03-01")
+        ("date_part('week', date '2021-01-03')", "53"), ("date_part('isoyear', date '2021-01-03')", "2020"), ("date_part('dow', day)", "4")
+        ("date_trunc('week', at)", "2024-02-26T00:00:00"), ("date_trunc('quarter', timestamp '1969-12-31 10:00:00')", "1969-10-01T00:00:00")
+        ("to_unixtime(day)", "1709164800"), ("greatest(day, timestamp '2024-02-29 01:00:00')", "2024-02-29T01:00:00")
+        ("array_has(words, tag)", "true"), ("array_length(words)", "3"), ("words[-2]", "x"), ("words[3]", "NULL"), ("bits[1] + bits[2]", "8")
+        ("array_to_string(words, '+')", "systems+x"), ("array_has_all(bits, [7, 1.0])", "true"), ("array_has_any(bits, [])", "false")
+        ("array_position(words, 'x')", "2"), ("regexp_match('ab12', '([a-z]+)(x)?([0-9]+)')[2]", "12"), ("[day, null][1]", "2024-02-29")
+    ]
+    for c in cases {
+        match (try shown(b, c.0)) {
+            .Ok(got) => if got != c.1 { std.test.fail_msg("${c.0}: got $got, want ${c.1}") }
+            .Err(e) => std.test.fail_msg("${c.0}: $e")
+        }
+    }
+    assert rows(b, "at >= timestamp '1970-01-01'")? == [0u32, 1, 4, 5].to_vec()
+    assert rows(b, "day in (date '1970-01-01', timestamp '1969-12-31 00:00:00', timestamp '1970-01-02 00:00:01')")? == [1u32, 2].to_vec()
+    assert rows(b, "array_has(words, 'é') or bits[1] = 2")? == [1u32, 4].to_vec()
+}
+
+test "a list that is damaged is an error" {
+    let b = with_times_and_lists()?
+    let v = artery.filter.parse_value("array_has(words, 'x')", b.schema)?
+    let at = (b.schema.index_of("words") ?? 0).to_u64()
+    let .Str { ends, bytes } = b.columns[at].data else { return }
+    let (ends, bytes) = (ends.clone(), bytes.clone())
+    for i in 0..ends[0].to_u64() {
+        for wrong in [0u8, 1, 7, 255] {
+            let changed = bytes.clone()
+            changed[i] = wrong
+            b.columns[at].data = .Str { ends: ends.clone(), bytes: move changed }
+            assert (try v.eval(b, [0])) is .Ok(_) | .Err(.Corrupt { .. })
+        }
+    }
+}
+
 /// The digits of a number without its exponent and the zeros at either end.
 priv fn digits(s: str) -> str {
     let out = ""
@@ -336,19 +404,22 @@ test "deep nesting is refused and long chains are not" {
 
 test "no text makes the parser trap" (seed: u64) {
     let rng = std.tape.fresh(seed)
-    let s = schema()
+    let b = with_times_and_lists()?
+    let s = b.schema
     let words = ["id", "tag", "live", "score", "vector", "=", "<", ">=", "!", "(", ")", ",", "and", "or", "not", "in", "is", "null"
         "like", "between", "true", "+", "*", "/", "%", "||", "::", "<<", "~", "cast(", "as", "bigint", "text", "distinct", "from"
-        "substr(", "coalesce(", "lpad(", "round(", "power(", "regexp_replace(", "split_part(", "chr(", "9223372036854775807", "'a%'", "\"", "'", "`", "1", "-", "2.5", "1e999", "é", ".", "\\", "\0", " "]
+        "substr(", "coalesce(", "lpad(", "round(", "power(", "regexp_replace(", "split_part(", "chr(", "9223372036854775807", "'a%'", "\"", "'", "`", "1", "-", "[", "]", "date '2024-02-29'"
+        "timestamp '1969-12-31 23:59:59.5Z'", "'2024-01-01'", "at", "day", "words", "bits", "days", "date", "array_has(", "array_has_any("
+        "array_position(", "date_part('week',", "date_trunc('month',", "regexp_match(", "2.5", "1e999", "é", ".", "\\", "\0", " "]
     for _ in 0..3_000u64 {
         let text = ""
         for _ in 0..rng.pick(12) {
             text.push(words[rng.pick(words.len())])
             if rng.pick(4) != 0 { text.push(" ") }
         }
-        if (try artery.filter.parse_value(text, s)) is .Ok(v) { let _ = try v.eval(sample(), [7u32, 0, 0, 3]) }
+        if (try artery.filter.parse_value(text, s)) is .Ok(v) { let _ = try v.eval(b, [7u32, 0, 0, 3]) }
         let place = match (try artery.filter.parse(text, s)) {
-            .Ok(e) => { let _ = try artery.filter.eval(e, sample()); 0 }
+            .Ok(e) => { let _ = try artery.filter.eval(e, b); 0 }
             .Err(.Parse { at, .. }) => at
             .Err(_) => ~0u64
         }

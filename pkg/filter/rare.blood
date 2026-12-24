@@ -18,7 +18,7 @@ priv const RARE: [Rule; 46] = [
     Rule { name: "find_in_set", f: .FindInSet, takes: "tt", gives: 'i' }
     Rule { name: "substr_index", f: .SubstrIndex, takes: "tti", gives: 't' }
     Rule { name: "substring_index", f: .SubstrIndex, takes: "tti", gives: 't' }
-    Rule { name: "regexp_match", f: .Matches, takes: "tt|t", gives: 'b' }
+    Rule { name: "regexp_match", f: .RegexpGroups, takes: "tt|t", gives: 't' }
     Rule { name: "regexp_like", f: .RegexpLike, takes: "tt|t", gives: 'b' }
     Rule { name: "regexp_replace", f: .RegexpReplace, takes: "ttt|t", gives: 't' }
     Rule { name: "regexp_count", f: .RegexpCount, takes: "tt|it", gives: 'i' }
@@ -126,6 +126,7 @@ priv fn rare_text(f: Func, args: [Block], i: u64, mut out: Block, mut patterns: 
         out.ints.push(if known && patterns.matches(args[0].text(i), args[1].text(i), flags(args, 2, i))? { 1 } else { 0 })
         return true
     }
+    if f is .RegexpGroups { return patterns.groups(args[0].text(i), args[1].text(i), flags(args, 2, i), mut out)? }
     if f is .Chr | .ToHex {
         let n = args[0].int(i)
         if f is .Chr {

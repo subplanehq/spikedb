@@ -50,11 +50,14 @@ int32_t artery_table_close(uint64_t table);
 int32_t artery_table_schema(uint64_t table, uint64_t *result);        /* Arrow, no batches */
 int32_t artery_table_add(uint64_t table, const uint8_t *arrow, size_t arrow_len);
 int32_t artery_table_delete(uint64_t table, const uint8_t *where, size_t where_len, uint64_t *deleted);
-/* `arrow` is one row with a value for each column to set. Results are JSON, as below. */
+/* `arrow` is one row with a value for each column to set, or empty. Results are JSON, as below. */
 int32_t artery_table_update(uint64_t table, const uint8_t *options, size_t options_len,
                             const uint8_t *arrow, size_t arrow_len, uint64_t *result);
 int32_t artery_table_merge(uint64_t table, const uint8_t *options, size_t options_len,
                            const uint8_t *arrow, size_t arrow_len, uint64_t *result);
+/* `arrow` has no rows, only fields, or is empty. */
+int32_t artery_table_change_columns(uint64_t table, const uint8_t *options, size_t options_len,
+                                    const uint8_t *arrow, size_t arrow_len);
 int32_t artery_table_count(uint64_t table, const uint8_t *where, size_t where_len, uint64_t *rows);
 int32_t artery_table_optimize(uint64_t table);
 int32_t artery_table_verify(uint64_t table);
@@ -87,8 +90,8 @@ int32_t artery_result_free(uint64_t result);
 
 `artery_table_add` also takes integers and floats of another width than the column's, if the values fit,
 and `Null` for any nullable column. A struct may leave out nullable fields. Filters and `select` name a
-field of a struct by its path, `address.city`. Filters can compare numbers, text and booleans; on other
-columns they can only ask `IS NULL`. Either kind of vector inside a list is a list, not a vector.
+field of a struct by its path, `address.city`. Filters can compare numbers, text, booleans,
+dates and times, and look into lists; on other columns they can only ask `IS NULL`. Either kind of vector inside a list is a list, not a vector.
 
 NaN and infinities are refused in vectors, as are values over 65,504 in an `f16` column. One text may
 have up to 1 GB, one call 4 GB, and a string column 4 GB between two calls of `optimize`.
@@ -107,7 +110,8 @@ A search result's `_rowid` is `UInt64` and its score column `Float32`. A `_rowid
 ## Changing rows
 
 `artery_table_update` takes `{"where": "id = 3"}`, and changes every row without one. It answers
-`{"updated": 1}`.
+`{"updated": 1}`. In place of the Arrow row, which is then empty, `"set": {"price": "price * 0.9"}` gives SQL
+expressions for the columns to set. They see each row as it was.
 
 `artery_table_merge` compares the rows it is given with those of the table, on the columns `on`:
 
@@ -122,12 +126,31 @@ A search result's `_rowid` is `UInt64` and its score column `Float32`. A `_rowid
 ```
 
 `update` replaces the rows of the table that match a new one, except in columns the new rows lack.
-Several new rows that match one row fail `1` then. `insert` adds the new rows that match nothing, with
+`update_where` says which of them, as in `"target.version < source.version"`: `target` is the row in the
+table and `source` the new one. Several new rows left for one row of the table fail `1`. `insert` adds the new rows that match nothing, with
 nulls in columns they lack. `delete` deletes the rows of the table that match no new one, or those of
 them that `delete_where` keeps. All three are off when left out, and one has to be on. Nulls match nothing.
 It answers `{"updated": 2, "inserted": 1, "deleted": 0}`.
 
 Each call happens completely or not at all, also in a crash. A changed row gets another `_rowid`.
+
+## Changing columns
+
+`artery_table_change_columns` takes one of these, and leaves the rows, their order and their `_rowid` as they are:
+
+- `{"add": {"total": "price * amount"}}` adds columns worked out by SQL expressions, which see the columns
+  from before the call. An existing name fails `1`.
+- Empty options and an Arrow schema add its fields, null in every row, so they must be nullable.
+- `{"drop": ["tag", "address.city"]}` drops columns, or parts of a struct.
+- `{"alter": [{"path": "id", "rename": "key", "nullable": false, "type": "0"}]}` changes columns. All but `path` may
+  be left out, though not all three. `type` is the name of the field in the Arrow schema that has the new type.
+
+A type can change to another width of integer or of float, a vector to another `artery.encoding`, and a time to
+another unit, or between date and timestamp. Floats are rounded. Anything else that does not fit, such as a
+number too large or a timestamp with a time of day that is to become a date, fails `1` and changes nothing.
+
+Stored rows are not written again: only a new column is, in a file of its own. The space of dropped columns
+comes back when they are a fifth of a segment and `optimize` runs.
 
 ## Index options
 
@@ -223,7 +246,16 @@ column to give it another one, and may use what the search adds. With only `comp
   `[NOT] BETWEEN`, `[NOT] LIKE`, `[NOT] ILIKE`, `IS [NOT] NULL`, `IS [NOT] TRUE`, `IS [NOT] DISTINCT FROM`, and
   `~`, `~*`, `!~`, `!~*` for regular expressions. Whole numbers wrap around, and dividing them by zero fails.
 - `CAST(x AS type)`, `TRY_CAST` and `x::type`, to `boolean`, `tinyint`, `smallint`, `int`, `bigint`, `float`,
-  `double` or `string`.
+  `double`, `string`, `date` or `timestamp`.
+- `date '2024-01-31'` and `timestamp '2024-01-31 10:20:30'`, which may end in `Z` or an offset like `+01:00`. Without
+  one it is the time in the column's own zone; if that has a name other than UTC, such as `Europe/Paris`, write the
+  offset, because the rules of time zones are not built in. A text without the word in front does not compare with
+  a date. Dates less dates give days, and timestamps less timestamps a duration.
+- `to_date`, `to_timestamp`, `to_timestamp_seconds`, `_millis`, `_micros` and `_nanos`, `from_unixtime`, `to_unixtime`,
+  `date_part` and `date_trunc`.
+- On lists: `array_has`, `array_has_any`, `array_has_all`, `array_length`, `empty`, `array_position`, `array_to_string`,
+  `l[1]` for an item, counted from 1 or, if negative, from the end, and `['a', 'b']` or `make_array` for a new list.
+  Of a list of lists, structs or bytes only the length can be asked.
 - `lower`, `upper`, `length`, `octet_length`, `btrim`, `trim`, `ltrim`, `rtrim`, `substr`, `left`, `right`,
   `replace`, `starts_with`, `ends_with`, `contains`, `strpos`, `concat`, `concat_ws`, `split_part`, `coalesce`,
   `nvl`, `nullif`, `nvl2`, `greatest`, `least`, `abs`, `ceil`, `floor`, `round`, `trunc`, `sqrt`, `signum`,
@@ -231,10 +263,12 @@ column to give it another one, and may use what the search adds. With only `comp
 - Not in the WebAssembly module, which would grow by a fifth: regular expressions (`regexp_like`,
   `regexp_match`, `regexp_replace`, `regexp_count`, `regexp_instr` and the operators), powers, logarithms and
   trigonometry, and `initcap`, `lpad`, `rpad`, `repeat`, `reverse`, `translate`, `ascii`, `chr`, `to_hex`,
-  `levenshtein`, `find_in_set`, `substr_index`, `bit_length`, `factorial`, `gcd`, `lcm`.
+  `levenshtein`, `find_in_set`, `substr_index`, `bit_length`, `factorial`, `gcd`, `lcm`, the functions on times
+  except `to_date`, sums with dates and times, casts of them to text, and on lists
+  all but `array_has` of a column and a constant, `array_length` and `empty`.
 
 Text takes single quotes and names that are not plain words take backticks. Double quotes hold a column name in
-`filter` and text in `compute`, as in LanceDB. `CASE` is not supported, nor is the list that `regexp_match` gives, except as a condition.
+`filter` and text in `compute`, as in LanceDB. `CASE` is not supported.
 
 An expression that fails for a row, as a division by zero does, fails the search with `1`, but only for rows
 that are not deleted and that the other conditions joined by `AND` keep.

@@ -1,7 +1,8 @@
-import type { Schema, Table as ArrowTable } from "apache-arrow";
-import { type Data, moreRows, someRows, toArrow } from "./data.js";
+import type { DataType, Field, Schema, Table as ArrowTable } from "apache-arrow";
+import { type Data, moreRows, noRows, someRows, toArrow } from "./data.js";
 import type { Driver } from "./driver.js";
 import { ArteryError } from "./errors.js";
+import { FullTextQuery } from "./fulltext.js";
 import type { IndexOptions } from "./indices.js";
 import { type ColumnField, decode, encode } from "./ipc.js";
 import { MergeInsertBuilder } from "./merge.js";
@@ -51,14 +52,32 @@ export class Shared {
   }
 }
 
-/** What `Table.update` sets, and where. Without `where` it changes every row. */
-export interface UpdateOptions {
-  values: Map<string, unknown> | Record<string, unknown>;
-  where?: string;
-}
+/**
+ * What `Table.update` sets, and where: plain values, or SQL expressions, which see each row as it was. Without
+ * `where` it changes every row.
+ */
+export type UpdateOptions = { where?: string } & (
+  | { values: Map<string, unknown> | Record<string, unknown>; valuesSql?: undefined }
+  | { valuesSql: Map<string, string> | Record<string, string>; values?: undefined }
+);
 
 export interface UpdateResult {
   rowsUpdated: number;
+}
+
+/** A column for `addColumns`, worked out from the others by a SQL expression. */
+export interface AddColumnsSql {
+  name: string;
+  valueSql: string;
+}
+
+/** A change to one column for `alterColumns`. `path` names it, with dots for a field of a struct. */
+export interface ColumnAlteration {
+  path: string;
+  rename?: string;
+  nullable?: boolean;
+  /** Another type of the same kind, such as `Int32` for an `Int64`, or `Float16` items for a vector. */
+  dataType?: DataType;
 }
 
 /** Closes a table whose last `Table` was dropped without `close`. */
@@ -161,15 +180,21 @@ export class Table implements AsyncDisposable {
    * Sets columns of the rows matching `where`, all in one step. The rows move to the end of the table, and
    * searches scan them until the next `optimize`.
    */
-  async update(options: UpdateOptions): Promise<UpdateResult> {
+  update(options: UpdateOptions): Promise<UpdateResult>;
+  /** The same as `update({ valuesSql, where })`. */
+  update(valuesSql: Map<string, string> | Record<string, string>, options?: { where?: string }): Promise<UpdateResult>;
+  async update(first: UpdateOptions | Map<string, string> | Record<string, string>, second?: { where?: string }): Promise<UpdateResult> {
     const { handle } = this.live();
-    if (typeof options?.values !== "object" || options.values === null) {
-      throw new ArteryError("Unsupported", "update takes { values, where }; expressions are not supported yet");
-    }
-    const values = options.values instanceof Map ? Object.fromEntries(options.values) : options.values;
-    if (Object.keys(values).length === 0) throw new ArteryError("Invalid", "update needs at least one column to set");
-    const where = JSON.stringify({ where: options.where });
-    const { updated } = await this.withFields((fields) => this.driver.update(handle, where, encode(someRows([values], fields))));
+    if (typeof first !== "object" || first === null) throw new ArteryError("Invalid", "update takes { values, where } or { valuesSql, where }");
+    const named = !(first instanceof Map) && [first.values, first.valuesSql].some((v) => typeof v === "object");
+    const { values, valuesSql, where } = (named ? first : { valuesSql: first, ...second }) as { [key: string]: unknown };
+    if (values && valuesSql) throw new ArteryError("Invalid", "update takes values or valuesSql, not both");
+    const given = values ?? valuesSql;
+    const sets = given instanceof Map ? Object.fromEntries(given) : { ...(given as object) };
+    if (Object.keys(sets).length === 0) throw new ArteryError("Invalid", "update needs at least one column to set");
+    const { updated } = values
+      ? await this.withFields((fields) => this.driver.update(handle, JSON.stringify({ where }), encode(someRows([sets], fields))))
+      : await this.driver.update(handle, JSON.stringify({ where, set: sets }), new Uint8Array(0));
     return { rowsUpdated: updated };
   }
 
@@ -185,16 +210,56 @@ export class Table implements AsyncDisposable {
     });
   }
 
+  /**
+   * Adds columns: made by expressions from the ones there are, or as Arrow fields, which start out null in
+   * every row. Stored rows are not written again.
+   */
+  async addColumns(columns: AddColumnsSql[] | Field | Field[] | Schema): Promise<void> {
+    const given = Array.isArray(columns) ? columns : "fields" in columns ? columns.fields : [columns];
+    const sql = given.filter((c): c is AddColumnsSql => "valueSql" in c);
+    if (sql.length === 0) return this.changeColumns("", { fields: given } as Schema);
+    if (sql.length < given.length) throw new ArteryError("Invalid", "addColumns takes expressions or fields, not both");
+    const add = Object.fromEntries(sql.map((c) => [c.name, c.valueSql]));
+    if (Object.keys(add).length < sql.length) throw new ArteryError("Invalid", "Two of the new columns have the same name");
+    return this.changeColumns({ add });
+  }
+
+  /** Renames columns, changes their type to another of the same kind, or whether they may hold nulls. */
+  async alterColumns(alterations: ColumnAlteration[]): Promise<void> {
+    const types: { name: string; type: DataType; nullable: boolean; metadata: Map<string, string> }[] = [];
+    const alter = alterations.map(({ path, rename, nullable, dataType }, i) => {
+      if (!dataType) return { path, rename, nullable };
+      if (typeof dataType !== "object") throw new ArteryError("Unsupported", "dataType has to be an Arrow type, not its name");
+      const [items] = (dataType.children ?? []) as { type: { typeId: number; precision?: number } }[];
+      const half = items?.type.typeId === 3 && items.type.precision === 0;
+      types.push({ name: String(i), type: dataType, nullable: true, metadata: new Map(half ? [["artery.encoding", "f16"]] : []) });
+      return { path, rename, nullable, type: String(i) };
+    });
+    return this.changeColumns({ alter }, types.length > 0 ? ({ fields: types } as unknown as Schema) : undefined);
+  }
+
+  /** Drops columns. `struct.field` drops a part of a struct. `optimize` frees their space once it is worth it. */
+  async dropColumns(columnNames: string[]): Promise<void> {
+    return this.changeColumns({ drop: columnNames });
+  }
+
+  private async changeColumns(options: object | "", schema?: Schema): Promise<void> {
+    const { handle } = this.live();
+    const arrow = schema ? encode(noRows(schema)) : new Uint8Array(0);
+    await this.driver.changeColumns(handle, options && JSON.stringify(options), arrow);
+    await this.reload();
+  }
+
   /** Every row, until you narrow it. */
   query(): Query {
     return new Query({ search: async (query, vector) => this.driver.search(this.live().handle, query, vector) });
   }
 
-  /** Searches by vector, or by text if `query` is a string. For both: `query().nearestTo(v).fullTextSearch(s)`. */
-  search(query: string, queryType?: "auto" | "fts", ftsColumns?: string | string[]): Query;
+  /** Searches by vector, or by text if `query` is a string or a full-text query. For both: `query().nearestTo(v).fullTextSearch(s)`. */
+  search(query: string | FullTextQuery, queryType?: "auto" | "fts", ftsColumns?: string | string[]): Query;
   search(query: IntoVector, queryType?: "auto" | "vector"): VectorQuery;
-  search(query: string | IntoVector, queryType = "auto", ftsColumns?: string | string[]): Query | VectorQuery {
-    if (typeof query !== "string") {
+  search(query: string | FullTextQuery | IntoVector, queryType = "auto", ftsColumns?: string | string[]): Query | VectorQuery {
+    if (typeof query !== "string" && !(query instanceof FullTextQuery)) {
       if (queryType === "fts") throw new ArteryError("Invalid", "Cannot perform full text search on a vector query");
       return this.vectorSearch(query);
     }

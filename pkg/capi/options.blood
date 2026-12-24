@@ -307,17 +307,56 @@ priv fn read_query(json: [u8], move vector: Option<Vec<f32>>) -> artery.core.Que
     q
 }
 
-/// `{"where": ".."}`. Without one, or with an empty one, every row is updated.
-priv fn read_update_options(json: [u8]) -> Option<str> fails { artery.core.Error } {
-    let out: Option<str> = .None
-    if json.len() == 0 { return out }
+/// `{"where": "..", "set": {"name": "expression"}}`. Without a `where`, or with an empty one, every row is
+/// updated.
+priv fn read_update_options(json: [u8]) -> (Option<str>, Vec<artery.core.Expression>) fails { artery.core.Error } {
+    let (filter, sets): (Option<str>, Vec<artery.core.Expression>) = (.None, [])
+    if json.len() == 0 { return (move filter, move sets) }
     let j = Json.new(json, "update options")
     let first = true
     while j.key(mut first)? is .Some(key) {
-        if key == "where" { j.text_to(mut out)? } else { fail unknown(j, key) }
+        if key == "where" { j.text_to(mut filter)? } else if key == "set" { sets = j.expressions()? } else { fail unknown(j, key) }
     }
     j.end()?
-    unless_empty(move out)
+    (unless_empty(move filter), move sets)
+}
+
+/// One of `{"add": {"name": "expression"}}`, `{"drop": ["name"]}` and `{"alter": [{"path": "..", "rename":
+/// "..", "nullable": true, "type": ".."}]}`, whose types are the names of fields in `types`.
+priv fn read_column_options(json: [u8], types: artery.core.Schema) -> ColumnsCall fails { artery.core.Error } {
+    let out: Option<ColumnsCall> = .None
+    let j = Json.new(json, "column options")
+    let first = true
+    while j.key(mut first)? is .Some(key) {
+        if out is .Some(_) { fail .Invalid { what: "columns can be added, dropped or altered in one call, not several of these" } }
+        if key == "add" { out = .Some(.Add(j.expressions()?))
+        } else if key == "drop" { out = .Some(.Drop(j.texts()?))
+        } else if key == "alter" {
+            let changes: Vec<artery.engine.ColumnChange> = []
+            let start = true
+            while j.more(mut start, '[', ']')? { changes.push(read_column_change(mut j, types)?) }
+            out = .Some(.Alter(move changes))
+        } else { fail unknown(j, key) }
+    }
+    j.end()?
+    out ?? fail .Invalid { what: "the column options say nothing to do" }
+}
+
+priv fn read_column_change(mut j: Json, types: artery.core.Schema) -> artery.engine.ColumnChange fails { artery.core.Error } {
+    let c = artery.engine.ColumnChange { path: "" }
+    let first = true
+    while j.key(mut first)? is .Some(key) {
+        if key == "path" { c.path = j.text()?
+        } else if key == "rename" { j.text_to(mut c.rename)?
+        } else if key == "nullable" { c.nullable = .Some(j.flag()?)
+        } else if key == "type" {
+            let name = j.text()?
+            let .Some(i) = types.index_of(name) else { fail .Invalid { what: "there is no field '$name' with the type for '${c.path}'" } }
+            c.to = .Some(types.fields[i.to_u64()].clone())
+        } else { fail unknown(j, key) }
+    }
+    if c.rename is .None && c.nullable is .None && c.to is .None { fail .Invalid { what: "nothing to change about '${c.path}'" } }
+    c
 }
 
 priv fn unless_empty(move text: Option<str>) -> Option<str> { if text is .Some(t) && t.is_empty() { .None } else { text } }
@@ -331,12 +370,12 @@ priv fn read_merge_options(json: [u8]) -> artery.engine.Merge fails { artery.cor
         } else if key == "update" { m.update = j.flag()?
         } else if key == "insert" { m.insert = j.flag()?
         } else if key == "delete" { m.delete = j.flag()?
-        } else if key == "update_where" {
-            if !j.text()?.is_empty() { fail .Unsupported { what: "a condition on the rows that a merge updates" } }
+        } else if key == "update_where" { j.text_to(mut m.update_where)?
         } else if key == "delete_where" { j.text_to(mut m.delete_where)?
         } else { fail unknown(j, key) }
     }
     j.end()?
+    m.update_where = unless_empty(std.mem.replace(mut m.update_where, .None))
     m.delete_where = unless_empty(std.mem.replace(mut m.delete_where, .None))
     m
 }
