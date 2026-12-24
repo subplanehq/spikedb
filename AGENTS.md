@@ -10,6 +10,7 @@ tools/install-blood.sh                 # the pinned Blood compiler, into ~/.bloo
 export PATH="$HOME/.blood/bin:$PATH"
 blood pkg fetch                        # dependencies, once per checkout
 blood test pkg/graph/                  # one package, while you work
+python3 -m pytest smoke/               # real use cases on LanceDB and ArteryDB, 30 seconds
 tools/check.sh                         # every check, before you push and merge: there is no CI
 ```
 
