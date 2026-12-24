@@ -29,6 +29,7 @@ _STATUS_FUNCTIONS = {
     "artery_disconnect": (_U64,),
     "artery_table_names": (_U64, _OUT),
     "artery_create_table": (_U64, *_TEXT, *_ROWS, _OUT),
+    "artery_replace_table": (_U64, *_TEXT, *_ROWS, _OUT),
     "artery_open_table": (_U64, *_TEXT, _OUT),
     "artery_drop_table": (_U64, *_TEXT),
     "artery_table_close": (_U64,),

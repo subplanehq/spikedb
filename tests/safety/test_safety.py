@@ -57,11 +57,10 @@ OVERWRITES = [
     ["overwrite", 0, 30], ["add", 30, 35], ["optimize"], ["delete", 2, 4], ["overwrite", 100, 150], ["add", 200, 203],
     ["overwrite", 300, 340], ["reopen"], ["overwrite", 400, 420], ["drop"], ["overwrite", 500, 507],
 ]
-# Python still drops the old table and then makes the new one.
 SESSIONS = pytest.mark.parametrize(
     "package, steps",
-    [(PYTHON, STEPS), (PYTHON, TABLES), (NODE, STEPS), (NODE, TABLES), (NODE, OVERWRITES)],
-    ids=["python-writes", "python-tables", "node-writes", "node-tables", "node-overwrites"],
+    [(PYTHON, STEPS), (PYTHON, TABLES), (PYTHON, OVERWRITES), (NODE, STEPS), (NODE, TABLES), (NODE, OVERWRITES)],
+    ids=["python-writes", "python-tables", "python-overwrites", "node-writes", "node-tables", "node-overwrites"],
 )
 
 

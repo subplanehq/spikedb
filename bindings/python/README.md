@@ -59,6 +59,6 @@ This writes a `<name>.artery` beside each `<name>.lance`, keeps the metric of ea
 - `nprobes`, `refine_factor`, and the settings of LanceDB's index types, such as `num_partitions`, are accepted and do nothing. ArteryDB does not have those index types; `ef` is the setting that trades speed for recall.
 - Filters always run before ranking.
 - Not here yet: `update(values_sql=...)`, the `where` of `when_matched_update_all`, versions and `checkout`, schema changes, and remote databases. No result has a version number, `add` returns nothing, and there are no `index_stats`.
-- `add(mode="overwrite")` and `create_table(mode="overwrite")` drop the old table and then write the new one. A crash in between loses the old rows.
+- `add(mode="overwrite")` and `create_table(mode="overwrite")` replace the table in one step: a crash leaves the old one or the new one. Until it is done the disk holds both.
 - Searches do not check the rows and indexes they read, so after damage on disk they can return wrong rows without an error. `table.verify()` reads the whole table and raises `CorruptError` if anything is damaged. A damaged index is repaired by `create_index()`; damaged rows have to come from a copy.
 - When the disk is completely full, `delete` and `optimize` fail too, because both write before they free anything.

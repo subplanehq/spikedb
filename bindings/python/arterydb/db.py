@@ -53,7 +53,8 @@ class DBConnection:
         """Creates a table from rows, a schema, or both.
 
         `data` is a list of dictionaries, a pandas or polars frame, or Arrow data. With
-        `mode="overwrite"` an existing table is dropped first; the new rows are checked before that.
+        `mode="overwrite"` they take the place of an existing table in one step, so a crash or a failure
+        leaves the old table or the new one, whole.
         `on_bad_vectors` is for vectors that are missing, have the wrong length, or hold a NaN: `error`,
         `drop` the row, `fill` the gaps with `fill_value`, or store `null`.
 
@@ -72,7 +73,8 @@ class DBConnection:
         else:
             rows = _arrow.to_table(data, schema, on_bad_vectors, fill_value)
         buffer, arguments = _native.rows(rows)
-        handle = _handles.create(self._db, name, arguments, mode == "overwrite")
+        make = _handles.replace if mode == "overwrite" else _handles.create
+        handle = make(self._db, name, arguments)
         del buffer
         return Table(self, _handles.SharedTable(self._db, name, handle))
 

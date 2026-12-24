@@ -115,8 +115,8 @@ priv fn perform(mut t: artery.storage.Table, before: Model, step: Step) needs { 
     match step {
         .Insert { start, rows: n } => { let _ = t.append(.Insert(rows_as(t.schema(), start, n)))? }
         .Delete { rows: n } => { let _ = t.append(.Delete([artery.core.RowId { segment: 0, doc: i } for i in 0..n]))? }
-        .Change { start, rows: n } => { let _ = t.append(change(start, n))? }
-        .Several { start, rows: n } => { let _ = t.append_all([.Insert(rows(start, 1)), change(start, n)])? }
+        .Change { start, rows: n } => { let _ = t.append(change(t.schema(), start, n))? }
+        .Several { start, rows: n } => { let _ = t.append_all([.Insert(rows_as(t.schema(), start, 1)), change(t.schema(), start, n)])? }
         .Publish { add, drop, .. } => {
             let after = before.after(step)
             let files: Vec<std.bytes.Bytes> = if add > 0 { [segment_as(t.schema(), before.next.to_i64() * 1000, add)?] } else { [] }
@@ -147,8 +147,8 @@ priv fn perform(mut t: artery.storage.Table, before: Model, step: Step) needs { 
 }
 
 /// Deletes `n` rows and adds as many.
-priv fn change(start: i64, n: u32) -> artery.storage.Op {
-    .Change { gone: [artery.core.RowId { segment: 0, doc: i } for i in 0..n], rows: rows(start, n) }
+priv fn change(schema: artery.core.Schema, start: i64, n: u32) -> artery.storage.Op {
+    .Change { gone: [artery.core.RowId { segment: 0, doc: i } for i in 0..n], rows: rows_as(schema, start, n) }
 }
 
 /// Runs one step and updates the model. Answers whether the table can still be used.
@@ -339,6 +339,17 @@ priv fn fail_everywhere(durability: artery.storage.Durability, short: bool, part
         at += parts
     }
     (tried, bad)
+}
+
+test "every step works on a disk without errors" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        for durability in [artery.storage.Durability.Commit, .Lazy] {
+            let _ = std.sim.Disk.run(.Reset)?
+            let w = World.new(durability)
+            w.run(SCRIPT, false)
+            assert w.errors == 0 && w.bad == []
+        }
+    }
 }
 
 test "a disk error at any write is reported and loses nothing" (seed: u64) {

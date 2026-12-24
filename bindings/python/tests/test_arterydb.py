@@ -192,6 +192,18 @@ def test_returns_every_row_without_a_limit(table):
     assert table.search().where("text = 'extra'").to_arrow().num_rows == 5000
 
 
+def test_an_overwrite_shows_in_open_tables_and_a_failed_one_changes_nothing(db):
+    table = db.create_table("t", data=[{"id": 1}])
+    db.create_table("t", data=[{"other": "a"}, {"other": "b"}], mode="overwrite")
+    assert table.schema.names == ["other"] and table.count_rows() == 2
+    table.add([{"other": "c"}])
+    assert db.open_table("t").count_rows("other = 'c'") == 1
+    f16 = pa.field("v", pa.list_(pa.float32(), 2), metadata={"artery.encoding": "f16"})
+    with pytest.raises(InvalidInputError):  # the library refuses it, not Python
+        db.create_table("t", data=[{"v": [1e30, 1.0]}], schema=pa.schema([f16]), mode="overwrite")
+    assert table.count_rows() == 3
+
+
 def test_verify_finds_damage(db, tmp_path):
     table = db.create_table("t", data=[{"id": 1, "text": "unmistakable", "vector": [1.0, 2.0]}])
     table.optimize()
