@@ -155,3 +155,18 @@ test "the table is made from the standard library's" {
     assert starts[..] == STARTS[..]
     assert offsets[..] == OFFSETS[..]
 }
+
+test "small and capital letters are the standard library's, but for Cherokee and a few more" {
+    let (off, seen) = (0u32, 0u32)
+    for code in 0x80u32..0x1e944 {
+        let .Some(c) = std.text.Char.check(code) else { continue }
+        let (small, capital) = (std.text.lower_char(c), std.text.upper_char(c))
+        if small == code && capital == code { continue }
+        if code >= 0x13a0 && code < 0x1400 || code >= 0xab70 && code < 0xabc0 { continue }
+        seen += 1
+        if upper(code) != capital || lower(code) != small { off += 1 }
+    }
+    assert seen > 2_500 && off <= 12
+    assert upper(0xaa) == 0xaa
+    assert upper('é') == 'É' && lower('É') == 'é' && upper('ς') == 'Σ' && lower('ς') == 'ς' && fold('ς') == 'σ' && upper('µ') == 'Μ'
+}

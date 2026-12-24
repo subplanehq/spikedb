@@ -86,3 +86,31 @@ const STARTS: [u32; 20] = [
 const OFFSETS: [u16; 20] = [
     0, 111, 213, 310, 382, 459, 544, 625, 727, 827, 937, 1026, 1147, 1237, 1332, 1416, 1493, 1579, 1680, 1766,
 ]
+
+/// `c` without its case. For [[artery.filter]] in the browser, so that a second table need not be downloaded, as
+/// are those below.
+pub fn fold(c: u32) -> u32 { match run_of(c).letter(c) { .Letter { folded } => folded, _ => c } }
+
+pub fn is_letter(c: u32) -> bool { run_of(c).letter(c) is .Letter { .. } }
+
+/// The capital for `c`, or `c` itself. It looks through the whole table.
+@overflow(wrap)
+pub fn upper(c: u32) -> u32 {
+    if c == 0x131 { return 'I' }
+    let small = fold(c)
+    let (start, at) = (0u32, 0u64)
+    while at < LETTERS.len() {
+        let head = take(mut at)
+        let run = Run { start, len: head / 5, kind: head % 5, shift: if head % 5 == SHIFTED { take(mut at) } else { 0 } }
+        start += run.len
+        if run.kind != PAIRS && run.kind != SHIFTED { continue }
+        // Where the capital would be, if this run has it. The micro sign and the iota below fold too, but
+        // are small.
+        let place = if run.kind == PAIRS { small - 1 } else { small - ((run.shift >> 1) ^ (0 - (run.shift & 1))) }
+        if place != small && place != 0xb5 && place != 0x345 && run.has(place) && run.letter(place) is .Letter { folded } && folded == small { return place }
+    }
+    small
+}
+
+/// The small letter for `c`, or `c` itself if it has a capital: `ς` folds to `σ`, but both are small.
+pub fn lower(c: u32) -> u32 { if upper(c) == c { fold(c) } else { c } }

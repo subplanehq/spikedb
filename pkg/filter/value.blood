@@ -137,7 +137,7 @@ priv enum Func {
     Replace, Reverse, Repeat, StartsWith, EndsWith, Contains, Find, Concat, ConcatWs, SplitPart, InitCap, Ascii, Chr
     Translate, ToHex, Levenshtein, FindInSet, SubstrIndex
     Matches, RegexpLike, RegexpReplace, RegexpCount, RegexpInstr
-    Abs, Ceil, Floor, Round, Trunc, Sqrt, Power, Exp, Ln, Log, Log2, Log10, Signum, IsNan, IsZero, Nanvl, Pi
+    Abs, Ceil, Floor, Round, Trunc, Sqrt, Power, Exp, Ln, Log, Log2, Log10, Signum, IsNan, IsZero, Nanvl
     Sin, Cos, Tan, Cot, Asin, Acos, Atan, Atan2, Sinh, Cosh, Tanh, Asinh, Acosh, Atanh, Degrees, Radians, Cbrt
     Factorial, Gcd, Lcm
 }
@@ -153,14 +153,13 @@ priv fn takes_nulls(f: Func) -> bool {
 /// any number of the last. `gives` is the letter of the result, `s` being the type of the last argument.
 priv struct Rule { name: str, f: Func, takes: str, gives: u8 }
 
-priv const RULES: [Rule; 87] = [
+priv const RULES: [Rule; 40] = [
     Rule { name: "lower", f: .Lower, takes: "t", gives: 't' }
     Rule { name: "upper", f: .Upper, takes: "t", gives: 't' }
     Rule { name: "length", f: .Length, takes: "x", gives: 'i' }
     Rule { name: "char_length", f: .Length, takes: "x", gives: 'i' }
     Rule { name: "character_length", f: .Length, takes: "x", gives: 'i' }
     Rule { name: "octet_length", f: .OctetLength, takes: "t", gives: 'i' }
-    Rule { name: "bit_length", f: .BitLength, takes: "t", gives: 'i' }
     Rule { name: "btrim", f: .Trim, takes: "t|t", gives: 't' }
     Rule { name: "trim", f: .Trim, takes: "t|t", gives: 't' }
     Rule { name: "ltrim", f: .TrimStart, takes: "t|t", gives: 't' }
@@ -169,11 +168,7 @@ priv const RULES: [Rule; 87] = [
     Rule { name: "substring", f: .Substr, takes: "ti|i", gives: 't' }
     Rule { name: "left", f: .Left, takes: "ti", gives: 't' }
     Rule { name: "right", f: .Right, takes: "ti", gives: 't' }
-    Rule { name: "lpad", f: .PadStart, takes: "ti|t", gives: 't' }
-    Rule { name: "rpad", f: .PadEnd, takes: "ti|t", gives: 't' }
     Rule { name: "replace", f: .Replace, takes: "ttt", gives: 't' }
-    Rule { name: "reverse", f: .Reverse, takes: "t", gives: 't' }
-    Rule { name: "repeat", f: .Repeat, takes: "ti", gives: 't' }
     Rule { name: "starts_with", f: .StartsWith, takes: "tt", gives: 'b' }
     Rule { name: "ends_with", f: .EndsWith, takes: "tt", gives: 'b' }
     Rule { name: "contains", f: .Contains, takes: "tt", gives: 'b' }
@@ -182,20 +177,6 @@ priv const RULES: [Rule; 87] = [
     Rule { name: "concat", f: .Concat, takes: "x*", gives: 't' }
     Rule { name: "concat_ws", f: .ConcatWs, takes: "tx*", gives: 't' }
     Rule { name: "split_part", f: .SplitPart, takes: "tti", gives: 't' }
-    Rule { name: "initcap", f: .InitCap, takes: "t", gives: 't' }
-    Rule { name: "ascii", f: .Ascii, takes: "t", gives: 'i' }
-    Rule { name: "chr", f: .Chr, takes: "i", gives: 't' }
-    Rule { name: "translate", f: .Translate, takes: "ttt", gives: 't' }
-    Rule { name: "to_hex", f: .ToHex, takes: "i", gives: 't' }
-    Rule { name: "levenshtein", f: .Levenshtein, takes: "tt", gives: 'i' }
-    Rule { name: "find_in_set", f: .FindInSet, takes: "tt", gives: 'i' }
-    Rule { name: "substr_index", f: .SubstrIndex, takes: "tti", gives: 't' }
-    Rule { name: "substring_index", f: .SubstrIndex, takes: "tti", gives: 't' }
-    Rule { name: "regexp_match", f: .Matches, takes: "tt|t", gives: 'b' }
-    Rule { name: "regexp_like", f: .RegexpLike, takes: "tt|t", gives: 'b' }
-    Rule { name: "regexp_replace", f: .RegexpReplace, takes: "ttt|t", gives: 't' }
-    Rule { name: "regexp_count", f: .RegexpCount, takes: "tt|it", gives: 'i' }
-    Rule { name: "regexp_instr", f: .RegexpInstr, takes: "tt|iit", gives: 'i' }
     Rule { name: "coalesce", f: .Coalesce, takes: "s*", gives: 's' }
     Rule { name: "nvl", f: .Coalesce, takes: "ss", gives: 's' }
     Rule { name: "ifnull", f: .Coalesce, takes: "ss", gives: 's' }
@@ -209,38 +190,10 @@ priv const RULES: [Rule; 87] = [
     Rule { name: "round", f: .Round, takes: "n|i", gives: 'n' }
     Rule { name: "trunc", f: .Trunc, takes: "f|i", gives: 'f' }
     Rule { name: "sqrt", f: .Sqrt, takes: "f", gives: 'f' }
-    Rule { name: "power", f: .Power, takes: "ff", gives: 'f' }
-    Rule { name: "pow", f: .Power, takes: "ff", gives: 'f' }
-    Rule { name: "exp", f: .Exp, takes: "f", gives: 'f' }
-    Rule { name: "ln", f: .Ln, takes: "f", gives: 'f' }
-    Rule { name: "log", f: .Log, takes: "f|f", gives: 'f' }
-    Rule { name: "log2", f: .Log2, takes: "f", gives: 'f' }
-    Rule { name: "log10", f: .Log10, takes: "f", gives: 'f' }
     Rule { name: "signum", f: .Signum, takes: "f", gives: 'f' }
     Rule { name: "isnan", f: .IsNan, takes: "f", gives: 'b' }
     Rule { name: "iszero", f: .IsZero, takes: "f", gives: 'b' }
     Rule { name: "nanvl", f: .Nanvl, takes: "ff", gives: 'f' }
-    Rule { name: "pi", f: .Pi, takes: "", gives: 'f' }
-    Rule { name: "sin", f: .Sin, takes: "f", gives: 'f' }
-    Rule { name: "cos", f: .Cos, takes: "f", gives: 'f' }
-    Rule { name: "tan", f: .Tan, takes: "f", gives: 'f' }
-    Rule { name: "cot", f: .Cot, takes: "f", gives: 'f' }
-    Rule { name: "asin", f: .Asin, takes: "f", gives: 'f' }
-    Rule { name: "acos", f: .Acos, takes: "f", gives: 'f' }
-    Rule { name: "atan", f: .Atan, takes: "f", gives: 'f' }
-    Rule { name: "atan2", f: .Atan2, takes: "ff", gives: 'f' }
-    Rule { name: "sinh", f: .Sinh, takes: "f", gives: 'f' }
-    Rule { name: "cosh", f: .Cosh, takes: "f", gives: 'f' }
-    Rule { name: "tanh", f: .Tanh, takes: "f", gives: 'f' }
-    Rule { name: "asinh", f: .Asinh, takes: "f", gives: 'f' }
-    Rule { name: "acosh", f: .Acosh, takes: "f", gives: 'f' }
-    Rule { name: "atanh", f: .Atanh, takes: "f", gives: 'f' }
-    Rule { name: "degrees", f: .Degrees, takes: "f", gives: 'f' }
-    Rule { name: "radians", f: .Radians, takes: "f", gives: 'f' }
-    Rule { name: "cbrt", f: .Cbrt, takes: "f", gives: 'f' }
-    Rule { name: "factorial", f: .Factorial, takes: "i", gives: 'i' }
-    Rule { name: "gcd", f: .Gcd, takes: "ii", gives: 'i' }
-    Rule { name: "lcm", f: .Lcm, takes: "ii", gives: 'i' }
 ]
 
 priv fn constant(value: Option<Literal>, at: u64) -> Value {
@@ -367,15 +320,18 @@ priv fn common_of(a: Value, b: Value) -> Option<Kind> {
     common(a.holds, b.holds)
 }
 
+priv fn find_rule(name: str, rules: [Rule]) -> Option<Rule> {
+    for r in rules { if same_word(name, r.name) { return .Some(Rule { name: r.name.clone(), f: r.f, takes: r.takes.clone(), gives: r.gives }) } }
+    .None
+}
+
 /// Applies the function called `name`.
 priv fn call_named(name: str, move args: Vec<Value>, at: u64) -> Value fails { artery.core.Error } {
-    let found: Option<u64> = .None
-    for i in 0..RULES.len() { if same_word(name, RULES[i].name) { found = .Some(i) } }
-    let .Some(which) = found else { fail bad("there is no function '$name'", at) }
-    let (f, takes, gives) = (RULES[which].f, RULES[which].takes.clone(), RULES[which].gives)
-    if std.os.target() is .Wasm && f is .Matches | .RegexpLike | .RegexpReplace | .RegexpCount | .RegexpInstr {
-        fail .Unsupported { what: "regular expressions, which would double the size of the browser package" }
-    }
+    if same_word(name, "pi") && args.is_empty() { return constant(.Some(.F64(std.f64.PI)), at) }
+    let found: Option<Rule> = find_rule(name, RULES)
+    if found is .None && !SMALL { found = find_rule(name, RARE) }
+    let .Some(rule) = found else { fail bad("there is no function '$name'${if SMALL { " in the browser" } else { "" }}", at) }
+    let Rule { f, takes, gives, .. } = move rule
     let kinds: Vec<u8> = []
     let least: Option<u64> = .None
     let any = false

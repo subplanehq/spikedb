@@ -136,7 +136,7 @@ test "narrow integers widen and sliced text starts at its first offset" {
 test "query options are read, and misspelt ones refused" {
     let q = read_query(std.bytes.of_str(r#"{"vector": [1, 2.5], "text": "a \"b\"", "limit": 3, "metric": "dot", "select": [], "compute": {"n": "id + 1"}, "ef": null, "fusion": {"linear": {"weight": 0.25}}}"#), .None)?
     assert q.vector == .Some([1.0, 2.5]) && q.text == .Some("a \"b\"") && q.limit == 3 && q.ef == 64
-    assert q.metric == .Some(.Dot) && q.select == .Some([]) && q.compute == [("n", "id + 1")] && q.fusion == .Linear { weight: 0.25 }
+    assert q.metric == .Some(.Dot) && q.select == .Some([]) && q.compute == [artery.core.Expression { name: "n", sql: "id + 1" }] && q.fusion == .Linear { weight: 0.25 }
     assert read_query([], .Some([1.0]))?.vector == .Some([1.0])
     let wrong = ["{\"limt\": 3}", "{\"limit\": -1}", "{\"limit\": 5000000000}", "[1]", "{\"metric\": \"l1\"}", "{\"fusion\": {}}"]
     for w in wrong { assert (try read_query(std.bytes.of_str(w), .None)) is .Err(.Invalid { .. }) }

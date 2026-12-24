@@ -31,7 +31,7 @@ fn Patterns.prepare(mut p: Patterns, pattern: [u8], flags: [u8]) -> u64 fails { 
     }
     append(mut text, pattern)
     for i in 0..p.texts.len() { if p.texts[i] == text { return i } }
-    if std.os.target() is .Wasm { fail .Unsupported { what: "regular expressions" } }
+    if SMALL { fail .Unsupported { what: "regular expressions" } }
     if p.texts.len() == MOST_KEPT {
         p.texts.clear()
         p.matchers.clear()
@@ -48,14 +48,14 @@ fn Patterns.prepare(mut p: Patterns, pattern: [u8], flags: [u8]) -> u64 fails { 
 fn Patterns.matches(mut p: Patterns, text: [u8], pattern: [u8], flags: [u8]) -> bool fails { artery.core.Error } {
     if std.bytes.find_byte_opt(flags, 'g') is .Some(_) { fail failed("only regexp_replace takes the flag 'g'") }
     let i = p.prepare(pattern, flags)?
-    if std.os.target() is .Wasm { return false }
+    if SMALL { return false }
     regex.is_match_bytes(p.matchers[i], text)
 }
 
 /// Where every match in `text` starts, none overlapping the one before.
 fn Patterns.find_all(mut p: Patterns, text: [u8], pattern: [u8], flags: [u8]) -> Vec<u64> fails { artery.core.Error } {
     let i = p.prepare(pattern, flags)?
-    if std.os.target() is .Wasm { return [] }
+    if SMALL { return [] }
     let out: Vec<u64> = []
     for found in p.matchers[i].captures_all(std.text.from_utf8_lossy(text)) { if found.get(0) is .Some(span) { out.push(span.lo) } }
     out
@@ -65,7 +65,7 @@ fn Patterns.find_all(mut p: Patterns, text: [u8], pattern: [u8], flags: [u8]) ->
 /// first group, `${name}` for the one of that name and `$$` for a dollar.
 fn Patterns.replace(mut p: Patterns, text: [u8], pattern: [u8], to: [u8], flags: [u8], mut out: Vec<u8>) fails { artery.core.Error } {
     let i = p.prepare(pattern, [b for b in flags if b != 'g'])?
-    if std.os.target() is .Wasm { return }
+    if SMALL { return }
     let whole = std.text.from_utf8_lossy(text)
     let hay: [u8] = whole
     let template = ""

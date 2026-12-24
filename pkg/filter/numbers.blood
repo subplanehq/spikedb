@@ -7,33 +7,8 @@ priv fn number_row(f: Func, of: Kind, args: [Block], i: u64, mut out: Block) -> 
         let n = args[0].int(i)
         match f {
             .Round => out.ints.push(round_whole(n, if args.len() > 1 { args[1].int(i) } else { 0 })?)
-            .Factorial => {
-                if n < 0 || n > 20 { fail failed("factorial takes a number from 0 to 20") }
-                let product: i64 = 1
-                for k in 2..=n { product *= k }
-                out.ints.push(product)
-            }
-            .Gcd | .Lcm => {
-                let (a, b) = (size(n), size(args[1].int(i)))
-                let (x, y) = (a, b)
-                while y != 0 {
-                    let rest = x % y
-                    x = y
-                    y = rest
-                }
-                if f is .Lcm {
-                    if x != 0 && a / x != 0 && b > std.i64.MAX.to_u64() / (a / x) { fail failed("a whole number out of range") }
-                    x = if x == 0 { 0 } else { a / x * b }
-                }
-                if x > std.i64.MAX.to_u64() { fail failed("a whole number out of range") }
-                out.ints.push(x.to_i64())
-            }
-            _ => return false
+            _ => return if SMALL { false } else { rare_whole(f, n, args, i, mut out)? }
         }
-        return true
-    }
-    if f is .Pi {
-        out.floats.push(std.f64.PI)
         return true
     }
     if !is_float(of) { return false }
@@ -48,7 +23,7 @@ priv fn number_row(f: Func, of: Kind, args: [Block], i: u64, mut out: Block) -> 
         .Trunc if x == 0.0 => 0.0
         .Round | .Trunc => {
             let places = if args.len() > 1 { std.num.clamp(args[1].int(i), -400, 400) } else { 0 }
-            let scale = if places == 0 { 1.0 } else { std.f64.pow(10.0, places.to_f64()) }
+            let scale = power_of_ten(places)
             let scaled = x * scale
             (if f is .Trunc { scaled.trunc() } else if scaled.abs() < 4503599627370496.0 { std.f64.copysign((scaled.abs() + 0.49999999999999994).floor(), x) } else { scaled }) / scale
         }
@@ -56,42 +31,19 @@ priv fn number_row(f: Func, of: Kind, args: [Block], i: u64, mut out: Block) -> 
             if x < 0.0 { fail failed("the square root of a negative number") }
             x.sqrt()
         }
-        .Power => {
-            let y = args[1].float(i)
-            if x == 0.0 && y < 0.0 { fail failed("zero to a negative power") }
-            std.f64.pow(x, y)
-        }
-        .Exp => x.exp()
-        .Ln => x.ln()
-        .Log => if args.len() == 1 { x.log10() } else { args[1].float(i).ln() / x.ln() }
-        .Log2 => x.log2()
-        .Log10 => x.log10()
         .Signum => if x == 0.0 { 0.0 } else { x.signum() }
         .Nanvl => if x.is_nan() { args[1].float(i) } else { x }
-        .Sin => x.sin()
-        .Cos => x.cos()
-        .Tan => x.tan()
-        .Cot => 1.0 / x.tan()
-        .Asin => x.asin()
-        .Acos => x.acos()
-        .Atan => x.atan()
-        .Atan2 => std.f64.atan2(x, args[1].float(i))
-        .Sinh => x.sinh()
-        .Cosh => x.cosh()
-        .Tanh => x.tanh()
-        .Asinh => {
-            let a = x.abs()
-            let r = 1.0 / a
-            if a == 0.0 { x } else { std.f64.copysign(std.f64.log1p(a + a / (std.f64.hypot(1.0, r) + r)), x) }
-        }
-        .Acosh => if x < 1.0 { std.f64.NAN } else { (x + (x - 1.0).sqrt() * (x + 1.0).sqrt()).ln() }
-        .Atanh => 0.5 * std.f64.log1p(2.0 * x / (1.0 - x))
-        .Degrees => x * (180.0 / std.f64.PI)
-        .Radians => x * (std.f64.PI / 180.0)
-        .Cbrt => x.cbrt()
-        _ => return false
+        _ => return if SMALL { false } else { rare_fraction(f, x, args, i, mut out)? }
     })
     true
+}
+
+/// `std.f64.pow` brings large tables into the WebAssembly module.
+priv fn power_of_ten(n: i64) -> f64 {
+    if !SMALL { return std.f64.pow(10.0, n.to_f64()) }
+    let out: f64 = 1.0
+    for _ in 0..size(n) { out *= 10.0 }
+    if n < 0 { 1.0 / out } else { out }
 }
 
 priv fn size(n: i64) -> u64 { if n < 0 { ~n.to_u64() + 1 } else { n.to_u64() } }

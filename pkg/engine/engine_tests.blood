@@ -57,6 +57,8 @@ priv fn ids(b: artery.core.Batch) -> Vec<i64> {
     [artery.core.Columns.int_at(b, i, row) for row in 0..b.rows]
 }
 
+priv fn made(name: str, sql: str) -> artery.core.Expression { artery.core.Expression { name: name.clone(), sql: sql.clone() } }
+
 /// Runs the same questions against a table whatever mix of segments and logged rows holds it.
 priv fn check_answers(mut t: Table, rows: u32) needs { std.sys.Fs, std.tasks.Tasks } fails { artery.core.Error } {
     assert t.count_rows(.None)? == rows.to_u64()
@@ -81,7 +83,7 @@ priv fn check_answers(mut t: Table, rows: u32) needs { std.sys.Fs, std.tasks.Tas
     assert ids(scan) == [60, 61] && scan.schema.fields.len() == 2
 
     let query = artery.core.Query { vector: .Some(circle(50.2)), limit: 2, select: .Some(["tag", "vector"]) }
-    query.compute = [("next", "id + 1"), ("same", "vector"), ("near", "_distance < 1e9"), ("label", "upper(tag) || '-' || id")]
+    query.compute = [made("next", "id + 1"), made("same", "vector"), made("near", "_distance < 1e9"), made("label", "upper(tag) || '-' || id")]
     let worked = t.search(query)?
     assert [f.name.clone() for f in worked.schema.fields] == ["tag", "vector", "next", "same", "near", "label", "_rowid", "_distance"]
     assert worked.columns[2].data is .I64(next) && next == [51i64, 52].to_vec()
@@ -90,15 +92,15 @@ priv fn check_answers(mut t: Table, rows: u32) needs { std.sys.Fs, std.tasks.Tas
     assert worked.columns[5].data is .Str { bytes, .. } && std.text.from_utf8_lossy(bytes).ends_with("-51")
     worked.validate()?
     for wrong in ["_score", "nope", "id +"] {
-        query.compute = [("x", wrong.clone())]
+        query.compute = [made("x", wrong)]
         assert (try t.search(query)) is .Err(.Parse { .. })
     }
     for name in ["tag", "", "_distance"] {
-        query.compute = [(name.clone(), "id")]
+        query.compute = [made(name, "id")]
         assert (try t.search(query)) is .Err(.Invalid { .. })
     }
     // Rows that the search does not return are not worked out.
-    let none = artery.core.Query { filter: .Some("id < 0"), compute: [("x", "1 / id")] }
+    let none = artery.core.Query { filter: .Some("id < 0"), compute: [made("x", "1 / id")] }
     assert t.search(none)?.rows == 0
 }
 

@@ -35,12 +35,12 @@ priv fn plan(schema: artery.core.Schema, query: artery.core.Query) -> Plan fails
     if score is .Some(name) { all.fields.push(artery.core.Field { name: name.clone(), kind: .F64 }) }
     let used: Vec<u32> = []
     for c in query.compute {
-        let name = c.0.clone()
+        let name = c.name.clone()
         let taken = name.is_empty() || is_reserved(name)
         for have in computed { taken = taken || have.name == name }
         for i in 0..shown { taken = taken || schema.fields[read[i]].name == name }
         if taken { fail .Invalid { what: "the result cannot have a computed column '$name': the name is empty, reserved or used twice" } }
-        let value = match (try expression(c.1, all)) {
+        let value = match (try expression(c.sql, all)) {
             .Ok(v) => v
             .Err(.Parse { what, at }) => fail .Parse { what: "in '$name': $what", at }
             .Err(e) => fail e
