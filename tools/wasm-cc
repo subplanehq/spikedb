@@ -1,0 +1,99 @@
+#!/usr/bin/env python3
+"""The compiler `tools/build.sh` gives Blood for the WebAssembly module, which has to be small to download.
+
+Blood hands each part of the program to a C compiler as LLVM IR. This changes that IR first, then has
+clang write bitcode, so that the linker optimizes the whole module at once:
+
+- Everything is built for the least size, and inlined only where that makes it smaller, except the
+  functions in HOT and what they call in their loops.
+- A failed check stops the module without recording where. JavaScript never sees that record. To find
+  a trap, build without this script.
+"""
+import hashlib
+import os
+import re
+import subprocess
+import sys
+import tempfile
+
+# Where searches and index builds spend their time.
+HOT = re.compile(
+    r"artery\.kernel\."
+    r"|artery\.graph\.(beam|search|checked_neighbor|key_|Scratch\.|Links_for)"
+    r"|artery\.vector\.(artery_core_|cosine|from_dot|i8_dot|bit_dot|Vectors\.(row|side_of|packed)|Codes\.row|plane_bytes)"
+    r"|artery\.text\.(add_up|first_from|scatter|score_of|unpack_|Cursor\.|Search\.)"
+    r"|artery\.core\.(flat_search|Ord_for|TopK)"
+)
+
+DEFINE = re.compile(r'define [^@]*@("[^"]+"|[\w$.]+)\(')
+CALL = re.compile(r'(  (?:%\S+ = )?(?:tail )?call [^@]*@("[^"]+"|[\w$.]+)\(.*\))(?: #\d+)?((?:, ![^,]*)*)$')
+TRAP = re.compile(r"  call void @__blood_(trap_\w+|rt_trap)\(")
+# Blood numbers its own attributes from 0.
+SPEED, STOP, INLINE = "#9000", "#9001", "#9002"
+
+
+def rewrite(ir: str) -> str:
+    lines = ir.split("\n")
+    # What Blood always inlines, and what each function calls.
+    always, calls, name = set(), {}, ""
+    for line in lines:
+        if line.startswith("define "):
+            name = DEFINE.match(line)[1]
+            calls[name] = set()
+            if " alwaysinline" in line:
+                always.add(name)
+        elif name and (call := CALL.match(line)):
+            calls[name].add(call[2])
+
+    todo = [name for name in calls if HOT.search(name)]
+    hot = set(todo)
+    while todo:
+        found = (calls[todo.pop()] & always) - hot
+        hot |= found
+        todo += found
+
+    out, fast = [], False
+    for line in lines:
+        if line.startswith("define "):
+            fast = DEFINE.match(line)[1] in hot
+            line = line.replace(" alwaysinline", "").replace(" noinline", "")
+            if fast:
+                line = line.replace(" #0", f" {SPEED}")
+        elif TRAP.match(line):
+            line = f"  call void @llvm.trap() {STOP}"
+        elif fast and (call := CALL.match(line)) and call[2] in always:
+            line = f"{call[1]} {INLINE}{call[3]}"
+        elif line.startswith("attributes #0 = {"):
+            out.append(line.replace("#0", SPEED))
+            out.append(f"attributes {STOP} = {{ cold noreturn nounwind }}")
+            out.append(f"attributes {INLINE} = {{ alwaysinline nounwind }}")
+            line = line.replace(" optsize", " minsize optsize")
+        out.append(line)
+    if "declare void @llvm.trap()" not in ir:
+        out.append("declare void @llvm.trap()")
+    return "\n".join(out) + "\n"
+
+
+def main() -> int:
+    args = sys.argv[1:]
+    clang = os.environ.get("WASM_CC", "clang")
+    if args == ["--version"]:
+        # Blood keeps what it compiled under this text, so a change to this file has to change it.
+        with open(__file__, "rb") as me:
+            print("wasm-cc", hashlib.sha256(me.read()).hexdigest(), flush=True)
+        return subprocess.call([clang, *args])
+    if "-c" not in args:
+        return subprocess.call([clang, *args])
+    with tempfile.TemporaryDirectory() as folder:
+        if args[-1].endswith(".ll"):
+            with open(args[-1], encoding="utf-8") as source:
+                ir = rewrite(source.read())
+            args[-1] = os.path.join(folder, "part.ll")
+            with open(args[-1], "w", encoding="utf-8") as target:
+                target.write(ir)
+        at = args.index("--") if "--" in args else len(args)
+        return subprocess.call([clang, *args[:at], "-Oz", "-flto=full", *args[at:]])
+
+
+if __name__ == "__main__":
+    sys.exit(main())

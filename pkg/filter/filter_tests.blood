@@ -389,6 +389,76 @@ test "bitmaps of every container shape read back" {
     }
 }
 
+test "ranges over many containers and cuts agree with scans" (seed: u64) {
+    let rng = std.tape.fresh(seed)
+    let b = random_batch(mut rng, 150_000 + rng.pick(100).to_u32(), 1_000_000)
+    let sections = build_all(b)?
+    let indexes = open_all(sections, b)?
+    // Version 1 had other bitmaps where the cuts are, so it is read without them.
+    let old = build_all(b)?
+    for s in mut old { s.1.put_u32_le(0, 1) }
+    let without = open_all(old, b)?
+    for i in 0..12u64 {
+        let field = [0u32, 1, 2][i % 3]
+        let bound: artery.filter.Expr = .Compare { op: .Ge, field, value: random_literal(mut rng, field, 1_000_000) }
+        let other: artery.filter.Expr = .Compare { op: .Lt, field, value: random_literal(mut rng, field, 1_000_000) }
+        let e: artery.filter.Expr = if i % 2 == 0 { .And([bound, other]) } else { .Not(Box.new(bound)) }
+        let scanned = artery.filter.eval(e, b)?
+        assert artery.filter.eval_indexed(e, b, indexes)?.words() == scanned.words()
+        assert artery.filter.eval_indexed(e, b, without)?.words() == scanned.words()
+    }
+}
+
+test "texts that share long beginnings or end in zero bytes are told apart" {
+    let ends = ["", "\0", "\0\0", "a", "a\0", "a\0b", "ab", "abcdefgh", "abcdefgh\0", "abcdefghi", "b", "é"]
+    let texts: Vec<str> = []
+    for i in 0..600u64 {
+        // Every beginning is one text, 8 bytes, and past a multiple of 8.
+        let start = ["", "a common beginning ", "12345678", "a common beginning of 32 bytes.."][i / ends.len() % 4]
+        texts.push("$start${ends[i * 7 % ends.len()]}")
+    }
+    let b = artery.core.Batch {
+        schema: artery.core.Schema { fields: [field("s", .Str)] }
+        rows: 600
+        columns: [artery.core.Column { data: str_column(texts) }]
+    }
+    let sections = build_all(b)?
+    let indexes = open_all(sections, b)?
+    for i in 0..48u64 {
+        for op in [artery.filter.Compare.Eq, .Lt, .Le, .Gt] {
+            agree_one(.Compare { op, field: 0, value: .Str(texts[i].clone()) }, b, indexes)?
+        }
+    }
+}
+
+priv fn agree_one(e: artery.filter.Expr, b: artery.core.Batch, indexes: [artery.filter.Index]) fails { artery.core.Error } {
+    let want = [d for d in 0..b.rows if truth(e, b, d) == .Some(true)]
+    assert docs(artery.filter.eval(e, b)?) == want
+    assert docs(artery.filter.eval_indexed(e, b, indexes)?) == want
+}
+
+test "special floats sort the same in a scan of whole blocks" {
+    let inf: f64 = 1.0 / 0.0
+    let nan = std.f64.from_bits(0x7ff8_0000_0000_0000)
+    // From lowest to highest; the last two are both NaN.
+    let kinds: Vec<f64> = [-inf, -1e300, -1.5, 0.0, 1.5, 1e300, inf, nan, std.f64.from_bits(0xfff8_0000_0000_0000)]
+    let b = artery.core.Batch {
+        schema: artery.core.Schema { fields: [field("f", .F64)] }
+        rows: 200
+        columns: [artery.core.Column { data: .F64([kinds[i % 9] for i in 0..200u64]) }]
+    }
+    let sections = build_all(b)?
+    let indexes = open_all(sections, b)?
+    for k in 0..7u64 {
+        for op in [artery.filter.Compare.Eq, .Ne, .Lt, .Le, .Gt, .Ge] {
+            let e: artery.filter.Expr = .Compare { op, field: 0, value: .F64(kinds[k]) }
+            let want = [d for d in 0..200u32 if passes(op, std.num.min(d.to_u64() % 9, 7).cmp(k))]
+            assert docs(artery.filter.eval(e, b)?) == want
+            assert docs(artery.filter.eval_indexed(e, b, indexes)?) == want
+        }
+    }
+}
+
 test "a damaged index is refused or misread, never a trap" (seed: u64) {
     let rng = std.tape.fresh(seed)
     let b = random_batch(mut rng, 200, 40)
@@ -414,8 +484,8 @@ test "a damaged index is refused or misread, never a trap" (seed: u64) {
 test "a newer index version says so" {
     let b = sample()
     let section = artery.filter.build_index(b, 0, .I64)?
-    section.put_u32_le(0, 2)
-    assert (try artery.filter.Index.open(section, 0, 8)) is .Err(.Version { found: 2, supported: 1 })
+    section.put_u32_le(0, 3)
+    assert (try artery.filter.Index.open(section, 0, 8)) is .Err(.Version { found: 3, supported: 2 })
     assert (try artery.filter.build_index(b, 5, .Vector { dim: 1, encoding: .F32 })) is .Err(.Invalid { .. })
 }
 

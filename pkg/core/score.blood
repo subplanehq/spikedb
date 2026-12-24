@@ -18,14 +18,30 @@ pub trait Points {
     fn len(s: Self) -> u32;
     /// Traps unless both are below `len()`.
     fn dist_between(s: Self, a: u32, b: u32) -> f32;
+    /// `out[i] = dist_between(a, docs[i])`. Traps unless `out` is at least as long as `docs`. Override
+    /// it to overlap the cache misses of several rows, as [[Scorer.dist_many]] does.
+    fn dist_from(s: Self, a: u32, docs: [u32], mut out: [f32]) {
+        for i in 0..docs.len() { out[i] = Self.dist_between(s, a, docs[i]) }
+    }
 }
 
 /// Exact search: scores every document in `docs`. The oracle recall is measured against, and the
 /// right plan for small segments and very selective filters.
 pub fn flat_search<S: Scorer, D: DocSet>(scorer: S, docs: D, k: u64) -> Vec<Near> {
     let top = TopK.new<Near>(k)
-    for doc in 0..scorer.len() {
-        if docs.contains(doc) { let _ = top.push(Near { doc, dist: scorer.dist(doc) }) }
+    let batch: Vec<u32> = Vec.with_capacity(SCAN_BATCH)
+    let dists: Vec<f32> = Vec.filled(SCAN_BATCH, 0.0)
+    let n = scorer.len()
+    for doc in 0..n {
+        if docs.contains(doc) { batch.push(doc) }
+        if batch.len() == SCAN_BATCH || (doc + 1 == n && !batch.is_empty()) {
+            scorer.dist_many(batch, mut dists)
+            for i in 0..batch.len() { let _ = top.push(Near { doc: batch[i], dist: dists[i] }) }
+            batch.clear()
+        }
     }
     top.finish()
 }
+
+/// How many documents a scan scores at a time.
+priv const SCAN_BATCH: u64 = 64

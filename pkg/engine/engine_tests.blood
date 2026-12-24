@@ -58,7 +58,7 @@ priv fn ids(b: artery.core.Batch) -> Vec<i64> {
 }
 
 /// Runs the same questions against a table whatever mix of segments and logged rows holds it.
-priv fn check_answers(mut t: Table, rows: u32) fails { artery.core.Error } {
+priv fn check_answers(mut t: Table, rows: u32) needs { std.tasks.Tasks } fails { artery.core.Error } {
     assert t.count_rows(.None)? == rows.to_u64()
     assert t.count_rows(.Some("id < 9 AND tag = 'red'"))? == 3
 
@@ -82,7 +82,7 @@ priv fn check_answers(mut t: Table, rows: u32) fails { artery.core.Error } {
 }
 
 test "a table answers the same from the log, from segments, and from both" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("artery")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let db = connect(dir.join("db"))?
@@ -119,11 +119,11 @@ priv fn points(from: u32, to: u32, encoding: artery.core.Encoding) -> artery.cor
     }
 }
 
-priv fn near_ids(mut t: Table, at: f32, limit: u32, move filter: Option<str>) -> Vec<i64> fails { artery.core.Error } {
+priv fn near_ids(mut t: Table, at: f32, limit: u32, move filter: Option<str>) -> Vec<i64> needs { std.tasks.Tasks } fails { artery.core.Error } {
     ids(t.search(artery.core.Query { vector: .Some(circle(at)), limit, filter })?)
 }
 
-priv fn write_points(db: Database) needs { std.sys.Fs } fails { artery.core.Error } {
+priv fn write_points(db: Database) needs { std.sys.Fs, std.tasks.Tasks } fails { artery.core.Error } {
     let t = db.create_table("points", points(0, 100, .F32))?
     defer t.close()?
     t.optimize()?
@@ -132,7 +132,7 @@ priv fn write_points(db: Database) needs { std.sys.Fs } fails { artery.core.Erro
     assert t.delete("id = 50")? == 0
 }
 
-priv fn reopen_points(db: Database) needs { std.sys.Fs } fails { artery.core.Error } {
+priv fn reopen_points(db: Database) needs { std.sys.Fs, std.tasks.Tasks } fails { artery.core.Error } {
     let t = db.open_table("points")?
     defer t.close()?
     assert t.count_rows(.None)? == 198
@@ -142,7 +142,7 @@ priv fn reopen_points(db: Database) needs { std.sys.Fs } fails { artery.core.Err
 }
 
 test "acknowledged rows, deletes and indexes are there after closing and opening again" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("artery")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let db = connect(dir.join("db"))?
@@ -161,7 +161,7 @@ test "acknowledged rows, deletes and indexes are there after closing and opening
 }
 
 test "a row whose vector is null is never a neighbor, but is still a row" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("artery")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let db = connect(dir.join("db"))?
@@ -178,7 +178,7 @@ test "a row whose vector is null is never a neighbor, but is still a row" {
 }
 
 test "a large table finds through its graph what a scan finds" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("artery")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let db = connect(dir.join("db"))?
@@ -199,7 +199,7 @@ test "a large table finds through its graph what a scan finds" {
     }
 }
 
-priv fn index_points(db: Database) needs { std.sys.Fs } fails { artery.core.Error } {
+priv fn index_points(db: Database) needs { std.sys.Fs, std.tasks.Tasks } fails { artery.core.Error } {
     let t = db.create_table("points", points(0, 50, .F32))?
     defer t.close()?
     t.create_index(.Some("vector"), .Some(.Cosine), .Some(.F16))?
@@ -208,7 +208,7 @@ priv fn index_points(db: Database) needs { std.sys.Fs } fails { artery.core.Erro
 }
 
 test "an index can be rebuilt smaller and for another metric" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("artery")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let db = connect(dir.join("db"))?
@@ -270,7 +270,7 @@ test "rows gathered from batches keep their values, offsets and nulls" {
     let docs: Vec<u32> = [74, 73, 2]
     for f in 0..4u64 { push_column(mut some, f, all, f.to_u32(), docs)? }
     some.len = 3
-    for doc in docs { for x in vector_at(all, 3, doc) { some.columns[3].values.push(x) } }
+    for doc in docs { for x in circle(doc.to_f32()) { some.columns[3].values.push(x) } }
     let got = into_batch(move some)
     got.validate()?
     assert ids(got) == [74, 73, 2]

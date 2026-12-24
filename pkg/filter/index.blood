@@ -2,11 +2,13 @@ namespace artery.filter
 
 /// A column index splits the column's values, in order, into at most about this many bins.
 priv const BINS: u64 = 1024
-/// When there are more bins than this, every run of this many (the last may be shorter) also has one
-/// bitmap for all of its rows, so a range that keeps half the table reads a few big bitmaps instead
-/// of hundreds of small ones.
-priv const GROUP: u64 = 64
-priv const INDEX_VERSION: u32 = 1
+/// Past this many bins, every run of this many is followed by a cut: one bitmap of all the rows in the
+/// bins before it. Bins do not overlap, so the rows of any range of bins are the difference of two
+/// cuts, corrected by the few bins between each end of the range and the cut nearest to it.
+priv const CUT: u32 = 64
+/// Version 1 had a bitmap for each run of 64 bins where the cuts are now. Its bins are read as they
+/// are, and those bitmaps are not used.
+priv const INDEX_VERSION: u32 = 2
 priv const INDEX_HEADER: u64 = 16
 priv const INDEX_ENTRY: u64 = 40
 
@@ -15,28 +17,21 @@ priv fn index_tag(kind: artery.core.ColumnType) -> Option<u32> {
     match kind { .Bool => .Some(0), .I64 => .Some(1), .F64 => .Some(2), .Str => .Some(3), .Vector { .. } => .None }
 }
 
-/// Orders two values of a column that are not null.
-priv fn order<C: artery.core.Columns>(columns: C, number: Option<NumberKind>, field: u32, a: u32, b: u32) -> std.Ordering {
-    if number is .Some(kind) { return key_at(columns, kind, field, a).cmp(key_at(columns, kind, field, b)) }
-    std.bytes.cmp(columns.bytes_at(field, a), columns.bytes_at(field, b))
-}
+/// How many cuts `bins` bins have. None stands before the first bin or after the last.
+priv fn cuts(bins: u32) -> u32 { if bins == 0 { 0 } else { (bins - 1) / CUT } }
 
-priv fn groups(bins: u64) -> u64 { if bins > GROUP { (bins + GROUP - 1) / GROUP } else { 0 } }
-
-/// Table entries for `bins` bins: the nulls, each bin, then each group.
-priv fn entries(bins: u64) -> u64 { 1 + bins + groups(bins) }
+/// Table entries for `bins` bins: the nulls, each bin, then each cut.
+priv fn entries(bins: u32) -> u64 { 1 + bins.to_u64() + cuts(bins).to_u64() }
 
 priv struct IndexWriter { entries: std.bytes.Bytes, body: std.bytes.Bytes, body_at: u64 }
 
-/// Adds the entry for `docs`, which it sorts. `min` and `max` are the entry's bounds as stored.
-priv fn IndexWriter.push(mut w: IndexWriter, mut docs: Vec<u32>, min: (u64, u32), max: (u64, u32)) {
-    docs.sort_unstable()
-    let set = bitmap.Roaring.from_sorted(docs)
+/// Adds an entry for `rows` rows. `min` and `max` are its bounds as stored.
+priv fn IndexWriter.push(mut w: IndexWriter, move set: bitmap.Roaring, rows: u64, min: (u64, u32), max: (u64, u32)) {
     let _ = set.run_optimize()
     let bytes = set.encode_portable()
     w.entries.push_u64_le(w.body_at + w.body.len())
     w.entries.push_u32_le(bytes.len().to_u32())
-    w.entries.push_u32_le(docs.len().to_u32())
+    w.entries.push_u32_le(rows.to_u32())
     w.entries.push_u64_le(min.0)
     w.entries.push_u64_le(max.0)
     w.entries.push_u32_le(min.1)
@@ -59,13 +54,17 @@ pub fn build_index<C: artery.core.Columns>(columns: C, field: u32, kind: artery.
     let number: Option<NumberKind> = match kind { .Bool => .Some(.Bool), .I64 => .Some(.I64), .F64 => .Some(.F64), _ => .None }
     let nulls: Vec<u32> = []
     let known: Vec<u32> = []
-    for doc in 0..columns.len() { if columns.is_null(field, doc) { nulls.push(doc) } else { known.push(doc) } }
-    known.sort_unstable_by { a, b => order(columns, number, field, a, b) }
-
-    // Where each distinct value starts, then the end.
-    let starts: Vec<u64> = []
-    for i in 0..known.len() {
-        if i == 0 || !(order(columns, number, field, known[i - 1], known[i]) is .Equal) { starts.push(i) }
+    known.reserve(columns.len().to_u64())
+    for w in 0..words_for(columns.len()).to_u32() {
+        let missing = columns.null_word(field, w)
+        for doc in w * 64..std.num.min(w.to_u64() * 64 + 64, columns.len().to_u64()).to_u32() {
+            if (missing >> (doc % 64)) & 1 == 1 { nulls.push(doc) } else { known.push(doc) }
+        }
+    }
+    // Rows by value, equal ones by document, and where each distinct value starts, then the end.
+    let starts = match number {
+        .Some(by) => sort_numbers(columns, by, field, mut known)
+        .None => sort_texts(columns, field, mut known)
     }
     let values = starts.len()
     starts.push(known.len())
@@ -74,38 +73,49 @@ pub fn build_index<C: artery.core.Columns>(columns: C, field: u32, kind: artery.
     // a common value still gets one to itself or nearly so.
     let share = if values <= BINS { 1 } else { known.len() / BINS + 1 }
     let bins: Vec<(u64, u64)> = []
-    let from: u64 = 0
+    let single: Vec<bool> = []
+    let (from, first) = (0u64, 0u64)
     for v in 0..values {
         let heavy_next = v + 1 < values && starts[v + 2] - starts[v + 1] >= share
         if v + 1 == values || starts[v + 1] - from >= share || heavy_next {
             bins.push((from, starts[v + 1]))
+            single.push(first == v)
             from = starts[v + 1]
+            first = v + 1
         }
     }
 
+    let count = bins.len().to_u32()
     let w = IndexWriter {
         entries: std.bytes.Bytes.new()
         body: std.bytes.Bytes.new()
-        body_at: INDEX_HEADER + entries(bins.len()) * INDEX_ENTRY
+        body_at: INDEX_HEADER + entries(count) * INDEX_ENTRY
     }
-    w.push(mut nulls, (0, 0), (0, 0))
-    for bin in bins {
-        let min = w.bound(columns, number, field, known[bin.0])
-        let last = known[bin.1 - 1]
-        let max = if order(columns, number, field, known[bin.0], last) is .Equal { min } else { w.bound(columns, number, field, last) }
-        let docs = known.slice(bin.0, bin.1)
-        w.push(mut docs, min, max)
+    w.push(bitmap.Roaring.from_sorted(nulls), nulls.len(), (0, 0), (0, 0))
+    for b in 0..bins.len() {
+        let (start, end) = bins[b]
+        let min = w.bound(columns, number, field, known[start])
+        let max = if single[b] { min } else { w.bound(columns, number, field, known[end - 1]) }
+        // The rows of one value are in document order already.
+        if !single[b] {
+            let part = known.slice_mut(start, end)
+            part.sort_unstable()
+        }
+        w.push(bitmap.Roaring.from_sorted(known.view_of()[start..end]), end - start, min, max)
     }
-    for g in 0..groups(bins.len()) {
-        let last = std.num.min(g * GROUP + GROUP, bins.len()) - 1
-        let docs = known.slice(bins[g * GROUP].0, bins[last].1)
-        w.push(mut docs, (0, 0), (0, 0))
+    let before: Vec<u64> = Vec.filled(words_for(columns.len()), 0)
+    let done: u64 = 0
+    for c in 0..cuts(count) {
+        let end = bins[((c + 1) * CUT).to_u64()].0
+        for doc in known.view_of()[done..end] { before[(doc / 64).to_u64()] |= 1u64 << (doc % 64) }
+        done = end
+        w.push(roaring_of(before), end, (0, 0), (0, 0))
     }
     let out = std.bytes.Bytes.with_capacity(w.body_at + w.body.len())
     out.push_u32_le(INDEX_VERSION)
     out.push_u32_le(tag)
     out.push_u32_le(columns.len())
-    out.push_u32_le(bins.len().to_u32())
+    out.push_u32_le(count)
     out.push_bytes(w.entries)
     out.push_bytes(w.body)
     out
@@ -113,23 +123,26 @@ pub fn build_index<C: artery.core.Columns>(columns: C, field: u32, kind: artery.
 
 /// A column index borrowed from its section. Opening copies nothing.
 @derive(Copy)
-pub struct Index { pub field: u32, priv docs: u32, priv tag: u32, priv bins: u32, priv bytes: [u8] }
+pub struct Index { pub field: u32, priv docs: u32, priv tag: u32, priv bins: u32, priv cuts: u32, priv bytes: [u8] }
 
 /// Checks the header and that the table fits. What the table points at is checked as it is read.
 pub fn Index.open(section: [u8], field: u32, docs: u32) -> Index fails { artery.core.Error } {
     if section.len() < INDEX_HEADER { fail .Corrupt { what: "column index shorter than its header", at: section.len() } }
     let version = std.bytes.load_u32_le(section, 0)
-    if version != INDEX_VERSION { fail .Version { found: version, supported: INDEX_VERSION } }
+    if version == 0 || version > INDEX_VERSION { fail .Version { found: version, supported: INDEX_VERSION } }
     let tag = std.bytes.load_u32_le(section, 4)
     if tag > 3 { fail .Corrupt { what: "column index of unknown type $tag", at: 4 } }
     let covers = std.bytes.load_u32_le(section, 8)
     if covers != docs { fail .Corrupt { what: "column index covers $covers rows, expected $docs", at: 8 } }
     let bins = std.bytes.load_u32_le(section, 12)
-    if INDEX_HEADER + entries(bins.to_u64()) * INDEX_ENTRY > section.len() {
+    if INDEX_HEADER + entries(bins) * INDEX_ENTRY > section.len() {
         fail .Corrupt { what: "column index table past the end", at: 12 }
     }
-    Index { field, docs, tag, bins, bytes: section }
+    Index { field, docs, tag, bins, cuts: if version == 1 { 0 } else { cuts(bins) }, bytes: section }
 }
+
+/// Where table entry `i` is. Entry 0 is the nulls, bin `b` is `b + 1`, and the cuts follow the last bin.
+@inline priv fn entry_at(i: u32) -> u64 { INDEX_HEADER + i.to_u64() * INDEX_ENTRY }
 
 /// `len` bytes at `at`, for the table entry at `entry`.
 priv fn Index.part(x: Index, entry: u64, at: u64, len: u32) -> [u8] fails { artery.core.Error } {
@@ -139,191 +152,409 @@ priv fn Index.part(x: Index, entry: u64, at: u64, len: u32) -> [u8] fails { arte
     x.bytes[at..at + len.to_u64()]
 }
 
-/// Sets the documents of table entry `i` in `words`. Entry 0 is the nulls, bin `b` is `b + 1`, and
-/// the groups follow the last bin.
-priv fn paint(x: Index, i: u32, mut words: Vec<u64>) fails { artery.core.Error } {
-    let entry = INDEX_HEADER + i.to_u64() * INDEX_ENTRY
-    let at = std.bytes.load_u64_le(x.bytes, entry)
-    let set = x.part(entry, at, std.bytes.load_u32_le(x.bytes, entry + 8))?
-    if !paint_roaring(set, x.docs, mut words) { fail .Corrupt { what: "column index bitmap", at } }
+/// The bitmap of table entry `i`.
+priv fn Index.set(x: Index, i: u32) -> [u8] fails { artery.core.Error } {
+    let entry = entry_at(i)
+    x.part(entry, std.bytes.load_u64_le(x.bytes, entry), std.bytes.load_u32_le(x.bytes, entry + 8))?
 }
 
-priv fn Index.rows(x: Index, i: u32) -> u64 {
-    std.bytes.load_u32_le(x.bytes, INDEX_HEADER + i.to_u64() * INDEX_ENTRY + 12).to_u64()
+priv fn Index.rows(x: Index, i: u32) -> u64 { std.bytes.load_u32_le(x.bytes, entry_at(i) + 12).to_u64() }
+
+/// Flips the documents of table entry `i` in `words`, which are whole containers.
+fn Index.flip(x: Index, i: u32, mut words: Vec<u64>) fails { artery.core.Error } {
+    if !flip_roaring(x.set(i)?, mut words) { fail .Corrupt { what: "column index bitmap", at: entry_at(i) } }
 }
 
-/// How the values of bin `b` fare against `leaf`, by the bin's bounds alone.
-priv fn Index.judge(x: Index, b: u32, leaf: Leaf) -> Verdict fails { artery.core.Error } {
-    let entry = INDEX_HEADER + (b.to_u64() + 1) * INDEX_ENTRY
-    let min = std.bytes.load_u64_le(x.bytes, entry + 16)
-    let max = std.bytes.load_u64_le(x.bytes, entry + 24)
-    let verdict = if x.tag == 3 {
-        judge_texts(
-            leaf.check
-            x.part(entry, min, std.bytes.load_u32_le(x.bytes, entry + 32))?
-            x.part(entry, max, std.bytes.load_u32_le(x.bytes, entry + 36))?
-        )
-    } else {
-        judge_keys(leaf.check, min.to_i64(), max.to_i64())
+/// The lowest or highest key of bin `b`.
+@inline priv fn Index.key(x: Index, b: u32, end: End) -> i64 {
+    std.bytes.load_i64_le(x.bytes, entry_at(b + 1) + (if end is .Min { 16 } else { 24 }))
+}
+
+/// The lowest or highest text of bin `b`.
+priv fn Index.text(x: Index, b: u32, end: End) -> [u8] fails { artery.core.Error } {
+    let entry = entry_at(b + 1)
+    let (at, len) = if end is .Min { (16u64, 32u64) } else { (24u64, 36u64) }
+    x.part(entry, std.bytes.load_u64_le(x.bytes, entry + at), std.bytes.load_u32_le(x.bytes, entry + len))?
+}
+
+/// Which bound of a bin to look at.
+@derive(Copy)
+priv enum End { Min, Max }
+
+/// How many bins have a bound below `key`, or up to and including it.
+priv fn Index.keys_below(x: Index, end: End, key: i64, inclusive: bool) -> u32 {
+    let (lo, hi) = (0u32, x.bins)
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let k = x.key(mid, end)
+        if k < key || (inclusive && k == key) { lo = mid + 1 } else { hi = mid }
     }
-    if leaf.want { verdict } else { opposite(verdict) }
+    lo
 }
 
-/// Sets the documents of every bin whose verdict is `which`.
-priv fn paint_bins(x: Index, verdicts: [Verdict], which: Verdict, mut words: Vec<u64>) fails { artery.core.Error } {
-    let b: u64 = 0
-    while b < verdicts.len() {
-        if b % GROUP == 0 && verdicts.len() > GROUP {
-            let end = std.num.min(b + GROUP, verdicts.len())
-            let whole = true
-            for v in verdicts[b..end] { if v != which { whole = false } }
-            if whole {
-                paint(x, 1 + x.bins + (b / GROUP).to_u32(), mut words)?
-                b = end
-                continue
+/// The same for text. With `prefix`, only as much of each bound counts as `text` is long.
+priv fn Index.texts_below(x: Index, end: End, text: [u8], inclusive: bool, prefix: bool) -> u32 fails { artery.core.Error } {
+    let (lo, hi) = (0u32, x.bins)
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let bound = x.text(mid, end)?
+        let order = std.bytes.cmp(if prefix { head_of(bound, text.len()) } else { bound }, text)
+        if order is .Less || (inclusive && order is .Equal) { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+priv fn head_of(text: [u8], len: u64) -> [u8] from { text } { text[0..std.num.min(len, text.len())] }
+
+/// Neighboring bins `from..to` that hold values passing a check: nothing else, or perhaps others too.
+@derive(Copy)
+priv struct Span { from: u32, to: u32, whole: bool }
+
+priv fn add_span(mut spans: Vec<Span>, from: u32, to: u32, whole: bool) {
+    if from >= to { return }
+    if spans.len() > 0 {
+        let last = spans.len() - 1
+        if spans[last].to == from && spans[last].whole == whole {
+            spans[last].to = to
+            return
+        }
+    }
+    spans.push(Span { from, to, whole })
+}
+
+/// Bins `from..to`, of which the first and the last may hold more than what passes.
+priv fn add_range(mut spans: Vec<Span>, from: u32, to: u32, first: bool, last: bool) {
+    if from >= to { return }
+    if to - from == 1 { return add_span(mut spans, from, to, first && last) }
+    add_span(mut spans, from, from + 1, first)
+    add_span(mut spans, from + 1, to - 1, true)
+    add_span(mut spans, to - 1, to, last)
+}
+
+/// The bins with values that pass `check`, in order. Bins are sorted, so this looks at few of them.
+priv fn Index.find(x: Index, check: Check) -> Vec<Span> fails { artery.core.Error } {
+    let out: Vec<Span> = []
+    match check {
+        .Never => ()
+        .Range(r) => if r.lo <= r.hi {
+            let from = x.keys_below(.Max, r.lo, false)
+            let to = x.keys_below(.Min, r.hi, true)
+            if from < to { add_range(mut out, from, to, r.lo <= x.key(from, .Min), x.key(to - 1, .Max) <= r.hi) }
+        }
+        .Keys { keys, .. } => for key in keys {
+            let b = x.keys_below(.Max, key, false)
+            if b == x.bins || x.key(b, .Min) > key { continue }
+            // Several keys may share a bin.
+            if out.len() > 0 && out[out.len() - 1].to > b { continue }
+            add_span(mut out, b, b + 1, x.key(b, .Min) == x.key(b, .Max))
+        }
+        .Text(r) => {
+            let from = x.texts_below(.Max, r.lo, r.above, false)?
+            let to = match r.hi { .Some(hi) => x.texts_below(.Min, hi, !r.below, false)?, .None => x.bins }
+            if from < to { add_range(mut out, from, to, over(r, x.text(from, .Min)?), under(r, x.text(to - 1, .Max)?)) }
+        }
+        .Texts(texts) => for text in texts {
+            let b = x.texts_below(.Max, text, false, false)?
+            if b == x.bins || std.bytes.cmp(x.text(b, .Min)?, text) is .Greater { continue }
+            if out.len() > 0 && out[out.len() - 1].to > b { continue }
+            add_span(mut out, b, b + 1, std.bytes.cmp(x.text(b, .Min)?, x.text(b, .Max)?) is .Equal)
+        }
+        .Like(p) => {
+            let prefix: Vec<u8> = []
+            for step in p.steps {
+                let .Byte(b) = step else { break }
+                prefix.push(b)
+            }
+            // Texts starting with `prefix` are neighbors.
+            let from = x.texts_below(.Max, prefix, false, true)?
+            let to = x.texts_below(.Min, prefix, true, true)?
+            if p.steps.len() == prefix.len() + 1 && p.steps[prefix.len()] == .Any {
+                if from < to {
+                    let first = std.bytes.starts_with(x.text(from, .Min)?, prefix)
+                    add_range(mut out, from, to, first, std.bytes.starts_with(x.text(to - 1, .Max)?, prefix))
+                }
+                return out
+            }
+            for b in from..to {
+                let min = x.text(b, .Min)?
+                if !(std.bytes.cmp(min, x.text(b, .Max)?) is .Equal) { add_span(mut out, b, b + 1, false) } else if like(min, p) {
+                    add_span(mut out, b, b + 1, true)
+                }
             }
         }
-        if verdicts[b] == which { paint(x, b.to_u32() + 1, mut words)? }
-        b += 1
     }
+    out
 }
 
-/// Keeps the documents of `rows` that pass `leaf`. Bins the leaf splits are checked row by row.
+/// About how long flipping entry `i` takes, in rows: past a point, its containers are bitsets.
+priv fn Index.cost(x: Index, i: u32) -> u64 { 16 + std.num.min(x.rows(i), x.docs.to_u64() / 128) }
+
+priv fn Index.cost_of(x: Index, from: u32, to: u32) -> u64 {
+    let sum: u64 = 0
+    for b in from..to { sum += x.cost(b + 1) }
+    sum
+}
+
+/// Flips every row in bins `from..to`.
+priv fn Index.flip_bins(x: Index, from: u32, to: u32, mut words: Vec<u64>) fails { artery.core.Error } {
+    let (a, b) = (x.route(from), x.route(to))
+    // With cuts, longer spans always have a cheaper way than bin by bin.
+    if (x.cuts == 0 || to - from <= CUT * 2) && x.cost_of(from, to) <= a.cost + b.cost {
+        for i in from..to { x.flip(i + 1, mut words)? }
+        return
+    }
+    x.flip_before(a, mut words)?
+    x.flip_before(b, mut words)?
+}
+
+/// The cheapest way to the rows of all bins before `bin`: from cut `cut`, where 0 stands before every
+/// bin and `cuts + 1` after them all.
+@derive(Copy)
+priv struct Route { bin: u32, cut: u32, cost: u64 }
+
+/// The bin that cut `c` stands before.
+priv fn Index.cut_bin(x: Index, c: u32) -> u32 { if c > x.cuts { x.bins } else { c * CUT } }
+
+priv fn Index.route(x: Index, bin: u32) -> Route {
+    // Going through a cut is a pass over all words.
+    let pass = x.docs.to_u64() / 128
+    let c = std.num.min(bin / CUT, x.cuts)
+    let below = x.cost_of(x.cut_bin(c), bin) + (if c == 0 { 0 } else { pass })
+    let above = x.cost_of(bin, x.cut_bin(c + 1)) + pass
+    if below <= above { Route { bin, cut: c, cost: below } } else { Route { bin, cut: c + 1, cost: above } }
+}
+
+/// Flips every row in the bins before `r.bin`.
+priv fn Index.flip_before(x: Index, r: Route, mut words: Vec<u64>) fails { artery.core.Error } {
+    if r.cut > x.cuts {
+        // Every row that is not null.
+        let all = words.view_of_mut()
+        flip_run(mut all, 0, x.docs.to_u64())
+        x.flip(0, mut words)?
+    } else if r.cut > 0 {
+        x.flip(x.bins + r.cut, mut words)?
+    }
+    let at = x.cut_bin(r.cut)
+    for i in std.num.min(at, r.bin)..std.num.max(at, r.bin) { x.flip(i + 1, mut words)? }
+}
+
+/// Keeps the documents of `rows` that pass `leaf`. Bins that hold other values too are checked row by
+/// row.
 priv fn narrow_by_index<C: artery.core.Columns>(x: Index, leaf: Leaf, columns: C, mut rows: Vec<u64>) fails { artery.core.Error } {
     let tag = match leaf.check {
         .Never => x.tag
         .Range(r) => number_tag(r.kind)
         .Keys { kind, .. } => number_tag(kind)
-        .Text { .. } | .Texts(_) | .Like(_) => 3
+        .Text(_) | .Texts(_) | .Like(_) => 3
     }
     if tag != x.tag { fail .Corrupt { what: "column index is for another type", at: 4 } }
-    let verdicts: Vec<Verdict> = Vec.with_capacity(x.bins.to_u64())
-    let (pass, drop) = (0u64, x.rows(0))
-    let split = false
-    for b in 0..x.bins {
-        let v = x.judge(b, leaf)?
-        match v {
-            .All => pass += x.rows(b + 1)
-            .None => drop += x.rows(b + 1)
-            .Some => split = true
+    // The rows whose value passes the check: `want` comes at the end.
+    let found: Vec<u64> = Vec.filled(whole_containers(rows.len()), 0)
+    let split: u64 = 0
+    let spans = x.find(leaf.check)?
+    for s in spans {
+        if s.whole { x.flip_bins(s.from, s.to, mut found)? } else { for b in s.from..s.to { split += x.rows(b + 1) } }
+    }
+    if split * 16 > x.docs.to_u64() {
+        // Many rows: better read the column from front to back.
+        let some: Vec<u64> = Vec.filled(found.len(), 0)
+        for s in spans { if !s.whole { x.flip_bins(s.from, s.to, mut some)? } }
+        some.truncate(rows.len())
+        clear_tail(mut some, x.docs)
+        keep_common(mut some, rows)
+        scan_check(leaf.check, true, leaf.field, columns, mut some)
+        for w in 0..some.len() { found[w] ^= some[w] }
+    } else if split > 0 {
+        let docs: Vec<u32> = []
+        for s in spans {
+            if s.whole { continue }
+            for b in s.from..s.to {
+                if !list_roaring(x.set(b + 1)?, x.docs, mut docs) { fail .Corrupt { what: "column index bitmap", at: entry_at(b + 1) } }
+            }
         }
-        verdicts.push(v)
+        for doc in docs {
+            let (w, bit) = ((doc / 64).to_u64(), 1u64 << (doc % 64))
+            if rows[w] & bit != 0 && passes(leaf.check, leaf.field, columns, doc) { found[w] ^= bit }
+        }
     }
-    // Split bins, first as every row in them, then as the ones that pass.
-    let some: Vec<u64> = Vec.filled(rows.len(), 0)
-    if split { paint_bins(x, verdicts, .Some, mut some)? }
-    // Paint whichever side has fewer rows.
-    let side: Vec<u64> = Vec.filled(rows.len(), 0)
-    let keep = pass <= drop
-    if !keep {
-        paint(x, 0, mut side)?
-        for w in 0..side.len() { side[w] |= some[w] }
+    if leaf.want {
+        keep_common(mut rows, found)
+    } else {
+        x.flip(0, mut found)?
+        drop_common(mut rows, found)
     }
-    let painted: Verdict = if keep { .All } else { .None }
-    paint_bins(x, verdicts, painted, mut side)?
-    if split {
-        for w in 0..rows.len() { some[w] &= rows[w] }
-        scan_leaf(leaf, columns, mut some)
-    }
-    for w in 0..rows.len() { rows[w] &= (if keep { side[w] } else { ~side[w] }) | some[w] }
 }
 
-/// Sets the documents of a portable-format roaring bitmap in `words`, straight from its bytes:
-/// decoding to a `bitmap.Roaring` first allocates for every container. False if the bytes are
-/// damaged or name a document past `docs`, in which case `words` holds some of them.
-priv fn paint_roaring(set: [u8], docs: u32, mut words: Vec<u64>) -> bool {
-    if set.len() < 4 { return false }
+/// `rows &= other`, which may be longer.
+priv fn keep_common(mut rows: Vec<u64>, other: [u64]) {
+    let same = other[0..rows.len()]
+    let i: u64 = 0
+    for r in mut rows {
+        r &= same[i]
+        i += 1
+    }
+}
+
+/// `rows &= ~other`, which may be longer.
+priv fn drop_common(mut rows: Vec<u64>, other: [u64]) {
+    let same = other[0..rows.len()]
+    let i: u64 = 0
+    for r in mut rows {
+        r &= ~same[i]
+        i += 1
+    }
+}
+
+/// Clears bits that stand for no document.
+priv fn clear_tail(mut words: Vec<u64>, docs: u32) {
+    if docs % 64 != 0 { words[words.len() - 1] &= (1u64 << (docs % 64)) - 1 }
+}
+
+priv fn words_for(docs: u32) -> u64 { (docs.to_u64() + 63) / 64 }
+
+/// `words` rounded up to whole roaring containers, so that flipping one never needs a check a bit.
+priv fn whole_containers(words: u64) -> u64 { (words + bitmap.BITSET_WORDS - 1) / bitmap.BITSET_WORDS * bitmap.BITSET_WORDS }
+
+/// What a container of a portable-format roaring bitmap holds, already known to lie in its bytes.
+@derive(Copy)
+priv enum Body {
+    /// Pairs of `u16`: a first value and how many follow it.
+    Runs([u8])
+    /// `u16` values.
+    Array([u8])
+    Bits([u8])
+}
+
+/// Walks a portable-format roaring bitmap in its bytes: decoding to a `bitmap.Roaring` first allocates
+/// for every container.
+@derive(Copy)
+priv struct Containers { set: [u8], count: u64, runs: bool, flags: u64, keys: u64, next: u64, at: u64 }
+
+/// `.None` if the header is damaged.
+priv fn Containers.open(set: [u8]) -> Option<Containers> {
+    if set.len() < 4 { return .None }
     let cookie = std.bytes.load_u32_le(set, 0)
     let runs = cookie & 0xffff == bitmap.SERIAL_COOKIE
     let (count, flags, keys) = if runs {
         let n = (cookie >> 16).to_u64() + 1
         (n, 4u64, 4 + (n + 7) / 8)
     } else {
-        if cookie != bitmap.SERIAL_COOKIE_NO_RUN || set.len() < 8 { return false }
+        if cookie != bitmap.SERIAL_COOKIE_NO_RUN || set.len() < 8 { return .None }
         (std.bytes.load_u32_le(set, 4).to_u64(), 0u64, 8u64)
     }
-    if count > bitmap.MAX_CONTAINERS { return false }
+    if count > bitmap.MAX_CONTAINERS { return .None }
     let at = keys + count * 4 + (if !runs || count >= bitmap.NO_OFFSET_THRESHOLD { count * 4 } else { 0 })
-    if at > set.len() { return false }
-    for c in 0..count {
-        let base = std.bytes.load_u16_le(set, keys + c * 4).to_u64() << 16
-        let len = std.bytes.load_u16_le(set, keys + c * 4 + 2).to_u64() + 1
-        if base >= docs.to_u64() { return false }
-        // Documents this container may name, and the word its first one is in.
-        let room = std.num.min(docs.to_u64() - base, 65_536)
-        let first = base / 64
-        if runs && (set[flags + c / 8] >> (c % 8).to_u8()) & 1 == 1 {
-            if at + 2 > set.len() { return false }
-            let n = std.bytes.load_u16_le(set, at).to_u64()
-            at += 2
-            if at + n * 4 > set.len() { return false }
-            for r in 0..n {
-                let start = std.bytes.load_u16_le(set, at + r * 4).to_u64()
-                let end = start + std.bytes.load_u16_le(set, at + r * 4 + 2).to_u64()
-                if end >= room { return false }
-                paint_run(mut words, base + start, base + end)
+    if at > set.len() { return .None }
+    .Some(Containers { set, count, runs, flags, keys, next: 0, at })
+}
+
+/// The next container and its key. `.None` if it runs past the end; check `next < count` first.
+priv fn Containers.step(mut c: Containers) -> Option<(u64, Body)> {
+    let i = c.next
+    let key = std.bytes.load_u16_le(c.set, c.keys + i * 4).to_u64()
+    let len = std.bytes.load_u16_le(c.set, c.keys + i * 4 + 2).to_u64() + 1
+    let is_runs = c.runs && (c.set[c.flags + i / 8] >> (i % 8).to_u8()) & 1 == 1
+    if is_runs {
+        if c.at + 2 > c.set.len() { return .None }
+        len = std.bytes.load_u16_le(c.set, c.at).to_u64() * 4
+        c.at += 2
+    }
+    let size = if is_runs { len } else if len <= bitmap.ARRAY_MAX_LEN { len * 2 } else { bitmap.BITSET_BYTES }
+    if c.at + size > c.set.len() { return .None }
+    let body = c.set[c.at..c.at + size]
+    c.at += size
+    c.next = i + 1
+    .Some((key, if is_runs { .Runs(body) } else if len <= bitmap.ARRAY_MAX_LEN { .Array(body) } else { .Bits(body) }))
+}
+
+/// Flips the documents of a bitmap in `words`, which are whole containers. False if the bytes are
+/// damaged or name a container past the end, in which case some of it was done.
+priv fn flip_roaring(set: [u8], mut words: Vec<u64>) -> bool {
+    let .Some(c) = Containers.open(set) else { return false }
+    while c.next < c.count {
+        let .Some((key, body)) = c.step() else { return false }
+        let first = key * bitmap.BITSET_WORDS
+        if first >= words.len() { return false }
+        let window = words.slice_mut(first, first + bitmap.BITSET_WORDS)
+        match body {
+            .Array(lows) => flip_array(lows, mut window)
+            .Bits(bits) => flip_bitset(bits, mut window)
+            .Runs(runs) => for r in 0..runs.len() / 4 {
+                let start = std.bytes.load_u16_le(runs, r * 4).to_u64()
+                let end = start + std.bytes.load_u16_le(runs, r * 4 + 2).to_u64() + 1
+                if end > 65_536 { return false }
+                flip_run(mut window, start, end)
             }
-            at += n * 4
-        } else if len <= bitmap.ARRAY_MAX_LEN {
-            if at + len * 2 > set.len() { return false }
-            let lows = set[at..at + len * 2]
-            if room == 65_536 {
-                let window = words.slice_mut(first, first + bitmap.BITSET_WORDS)
-                paint_array(lows, mut window)
-            } else {
-                for i in 0..len {
-                    let low = std.bytes.load_u16_le(lows, i * 2).to_u64()
-                    if low >= room { return false }
-                    words[first + low / 64] |= 1u64 << (low % 64)
-                }
-            }
-            at += len * 2
-        } else {
-            if at + bitmap.BITSET_BYTES > set.len() { return false }
-            let bits = set[at..at + bitmap.BITSET_BYTES]
-            if room == 65_536 {
-                let window = words.slice_mut(first, first + bitmap.BITSET_WORDS)
-                paint_bitset(bits, mut window)
-            } else {
-                for w in 0..bitmap.BITSET_WORDS {
-                    let word = std.bytes.load_u64_le(bits, w * 8)
-                    if word == 0 { continue }
-                    if w * 64 + 63 - word.leading_zeros() >= room { return false }
-                    words[first + w] |= word
-                }
-            }
-            at += bitmap.BITSET_BYTES
         }
     }
-    at == set.len()
+    c.at == set.len()
+}
+
+/// Appends the documents of a bitmap, all below `docs`. False if it is damaged.
+priv fn list_roaring(set: [u8], docs: u32, mut out: Vec<u32>) -> bool {
+    let .Some(c) = Containers.open(set) else { return false }
+    let from = out.len()
+    while c.next < c.count {
+        let .Some((key, body)) = c.step() else { return false }
+        let base = (key << 16).to_u32()
+        match body {
+            .Array(lows) => for i in 0..lows.len() / 2 { out.push(base + std.bytes.load_u16_le(lows, i * 2).to_u32()) }
+            .Bits(bits) => for w in 0..bitmap.BITSET_WORDS {
+                let left = std.bytes.load_u64_le(bits, w * 8)
+                while left != 0 {
+                    out.push(base + (w * 64 + left.trailing_zeros()).to_u32())
+                    left &= left - 1
+                }
+            }
+            .Runs(runs) => for r in 0..runs.len() / 4 {
+                let start = std.bytes.load_u16_le(runs, r * 4).to_u32()
+                let more = std.bytes.load_u16_le(runs, r * 4 + 2).to_u32()
+                if start + more > 65_535 { return false }
+                for low in start..=start + more { out.push(base + low) }
+            }
+        }
+    }
+    for doc in out.view_of()[from..] { if doc >= docs { return false } }
+    c.at == set.len()
 }
 
 /// The hot loop of a filter that keeps many scattered rows. Every `u16` names a bit of a whole
 /// container, so once `words` is known to be one, nothing is left to check.
-priv fn paint_array(lows: [u8], mut words: [u64]) {
+priv fn flip_array(lows: [u8], mut words: [u64]) {
     assert words.len() == bitmap.BITSET_WORDS
     for i in 0..lows.len() / 2 {
         let low = std.bytes.load_u16_le(lows, i * 2).to_u64()
-        words[low / 64] |= 1u64 << (low % 64)
+        words[low / 64] ^= 1u64 << (low % 64)
     }
 }
 
-/// Ors a whole container's bitset into its words.
-priv fn paint_bitset(bits: [u8], mut words: [u64]) {
+priv fn flip_bitset(bits: [u8], mut words: [u64]) {
     assert words.len() == bitmap.BITSET_WORDS && bits.len() == bitmap.BITSET_BYTES
-    for w in 0..bitmap.BITSET_WORDS { words[w] |= std.bytes.load_u64_le(bits, w * 8) }
+    for w in 0..bitmap.BITSET_WORDS { words[w] ^= std.bytes.load_u64_le(bits, w * 8) }
 }
 
-/// Sets bits `from..=to`.
-priv fn paint_run(mut words: Vec<u64>, from: u64, to: u64) {
-    let (a, b) = (from / 64, to / 64)
+/// Flips bits `from..to`.
+priv fn flip_run(mut words: [u64], from: u64, to: u64) {
+    if from >= to { return }
+    let (a, b) = (from / 64, (to - 1) / 64)
     let head = ~0u64 << (from % 64)
-    let tail = ~0u64 >> (63 - to % 64)
+    let tail = ~0u64 >> (63 - (to - 1) % 64)
     if a == b {
-        words[a] |= head & tail
+        words[a] ^= head & tail
         return
     }
-    words[a] |= head
-    for w in a + 1..b { words[w] = ~0u64 }
-    words[b] |= tail
+    words[a] ^= head
+    for w in a + 1..b { words[w] = ~words[w] }
+    words[b] ^= tail
+}
+
+/// The set of the bits in `words`.
+priv fn roaring_of(words: [u64]) -> bitmap.Roaring {
+    try { bitmap.Roaring.from_dense(bitmap.Dense.from_words(words)?)? } catch {
+        // Only for more bits than a `u32` can number.
+        _ => {
+            assert false
+            bitmap.Roaring.new()
+        }
+    }
 }

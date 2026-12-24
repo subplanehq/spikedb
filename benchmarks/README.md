@@ -1,0 +1,32 @@
+# Benchmarks
+
+ArteryDB beside [LanceDB](https://github.com/lancedb/lancedb), [USearch](https://github.com/unum-cloud/usearch) and [Qdrant Edge](https://qdrant.tech/edge/), all running inside one Python process on one machine.
+
+```sh
+tools/build.sh
+python3 -m pip install -r benchmarks/requirements.txt
+python3 benchmarks/run.py                    # 99,000 rows, downloads 0.3 GB
+python3 benchmarks/run.py --data wiki-1m     # 999,000 rows, the README's target size: downloads 3 GB, needs 20 GB, takes hours
+python3 benchmarks/run.py --engines arterydb,lancedb --out benchmarks/results/mine
+```
+
+`--out` writes a `.json` with every number and a `.md` with the tables. Published runs are in [results](results).
+
+## The data
+
+Passages of English Wikipedia with their 768-dimensional Cohere embeddings, from the archives of Qdrant's [vector-db-benchmark](https://github.com/qdrant/vector-db-benchmark), checked by hash. 1,000 passages are held out as queries: the vector is the passage's own, and the text is its article's title. Each row also gets one of ten random tags to filter on. `--data synthetic` generates rows of any size without a download.
+
+## What is measured
+
+- **Vector**: nearest 10 rows. **Filtered**: the same among the tenth of the rows with one tag. **Hybrid**: the same filter, with a BM25 query on the title, fused by reciprocal rank.
+- **Latency** is the time of one call from Python, one query at a time, including turning the result into a list of ids. 1,000 different queries, after 100 to warm up.
+- **Recall** is the share of the exact 10 nearest rows, found by brute force, that the engine returned. Each engine starts at its cheapest setting and moves up until it reaches 95%, and its latency is reported there, so no engine looks fast by being wrong. Hybrid rankings have no exact answer, so hybrid search runs at the setting filtered search needed.
+- **Open and first result** starts with the index files dropped from the page cache and Python's imports done, in a new process. Median of 5.
+- **Resident** is the growth of the process's memory from before opening the index to after the last query. It counts mapped file pages that were touched, which the system can take back.
+
+## What to keep in mind
+
+- One data set is one data set. Compare engines within a run, and try your own rows before choosing.
+- LanceDB is measured twice: with IVF-PQ, its default, and with IVF-HNSW-SQ, the closest to ArteryDB's index. USearch holds only vectors, so it has no filtered or hybrid numbers.
+- LanceDB and Qdrant Edge may use several threads for one query. Nothing pins them to one.
+- A shared or virtual machine makes p99 noisy. Run twice before believing a small difference.

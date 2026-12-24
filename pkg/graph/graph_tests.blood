@@ -83,7 +83,7 @@ test "both layouts find over 95% of the true neighbors, filtered or not" {
         if doc % 100 == 7 { few.insert(doc) }
     }
     for layout in LAYOUTS {
-        let section = artery.graph.build(cloud, artery.graph.BuildOptions { m: 8, ef: 64, layout })?
+        let section = provide { std.tasks.PoolTasks } { artery.graph.build(cloud, artery.graph.BuildOptions { m: 8, ef: 64, layout })? }
         for ef in [10u32, 32] {
             let floor = if ef == 10 { 0.8 } else { 0.95 }
             assert recall(cloud, section, every, ef)? > floor
@@ -117,7 +117,7 @@ priv fn reached(section: [u8], entry: u32) -> u64 {
     n
 }
 
-priv fn exact_and_connected(cloud: Cloud, options: artery.graph.BuildOptions) -> bool fails { artery.core.Error } {
+priv fn exact_and_connected(cloud: Cloud, options: artery.graph.BuildOptions) -> bool needs { std.tasks.Tasks } fails { artery.core.Error } {
     let n = cloud.count()
     let section = artery.graph.build(cloud, options)?
     let g = artery.graph.Graph.open(section, n)?
@@ -137,7 +137,7 @@ test "every document can be reached, and a search that keeps enough is exact" {
         let cloud = Cloud { rows, dim: 2 }
         let layout = LAYOUTS[t.pick(2)]
         let options = artery.graph.BuildOptions { m: (2 + t.pick(4)).to_u32(), ef: (1 + t.pick(20)).to_u32(), seed: t.pick(100), layout }
-        exact_and_connected(cloud, options) ?? false
+        provide { std.tasks.PoolTasks } { exact_and_connected(cloud, options) ?? false }
     }
 }
 
@@ -154,18 +154,22 @@ priv fn entry(section: [u8]) -> u32 {
 test "a thousand copies of one vector are all found" {
     let cloud = Cloud { rows: Vec.filled(2000, 1.0), dim: 2 }
     for layout in LAYOUTS {
-        let section = artery.graph.build(cloud, artery.graph.BuildOptions { m: 4, ef: 16, layout })?
+        let section = provide { std.tasks.PoolTasks } { artery.graph.build(cloud, artery.graph.BuildOptions { m: 4, ef: 16, layout })? }
         assert reached(section, entry(section)) == 1000
     }
 }
 
-test "the same points, options and seed give the same bytes" {
-    let cloud = clustered(3, 400, 4, 5)
+test "the same points, options and seed give the same bytes on any number of threads" {
+    let cloud = clustered(3, 3000, 4, 30)
     for layout in LAYOUTS {
         let options = artery.graph.BuildOptions { m: 6, ef: 20, layout }
-        let first = artery.graph.build(cloud, options)?
-        assert first.view_of() == artery.graph.build(cloud, options)?.view_of()
-        assert first.view_of() != artery.graph.build(cloud, artery.graph.BuildOptions { seed: 1, ..options })?.view_of()
+        let first = provide { std.tasks.PoolTasks } { artery.graph.build(cloud, options)? }
+        let again = provide { std.tasks.PoolTasks } { artery.graph.build(cloud, options)? }
+        // Runs everything on this thread.
+        let alone = provide { std.tasks.Tasks.Deterministic } { artery.graph.build(cloud, options)? }
+        let other = provide { std.tasks.PoolTasks } { artery.graph.build(cloud, artery.graph.BuildOptions { seed: 1, ..options })? }
+        assert first.view_of() == again.view_of() && first.view_of() == alone.view_of()
+        assert first.view_of() != other.view_of()
     }
 }
 
@@ -177,7 +181,7 @@ test "a damaged section never traps" {
     for doc in 0..19u32 { third.insert(doc * 3) }
     let scratch = artery.graph.Scratch.new()
     for layout in LAYOUTS {
-        let section = artery.graph.build(cloud, artery.graph.BuildOptions { m: 3, ef: 10, layout })?
+        let section = provide { std.tasks.PoolTasks } { artery.graph.build(cloud, artery.graph.BuildOptions { m: 3, ef: 10, layout })? }
         for len in 0..section.len() { assert (try artery.graph.Graph.open(section.view_range(0, len), 60)) is .Err(.Corrupt { .. }) }
         assert (try artery.graph.Graph.open(section, 61)) is .Err(.Corrupt { .. })
         let refused: u64 = 0
@@ -214,8 +218,8 @@ test "options and arguments a graph cannot use are refused" {
         artery.graph.BuildOptions { ef: 0 }
         artery.graph.BuildOptions { alpha: 0.9 }
         artery.graph.BuildOptions { alpha: std.f32.NAN }
-    ] { assert (try artery.graph.build(cloud, bad)) is .Err(.Invalid { .. }) }
-    let section = artery.graph.build(cloud, artery.graph.BuildOptions { m: 2 })?
+    ] { assert (try { provide { std.tasks.PoolTasks } { artery.graph.build(cloud, bad)? } }) is .Err(.Invalid { .. }) }
+    let section = provide { std.tasks.PoolTasks } { artery.graph.build(cloud, artery.graph.BuildOptions { m: 2 })? }
     let other = clustered(5, 11, 2, 1)
     let lent: view Cloud = other
     let scratch = artery.graph.Scratch.new()
@@ -228,7 +232,7 @@ test "empty and tiny graphs, and empty answers" {
     for layout in LAYOUTS {
         for n in 0..4u32 {
             let cloud = clustered(6, n, 2, 1)
-            let section = artery.graph.build(cloud, artery.graph.BuildOptions { layout })?
+            let section = provide { std.tasks.PoolTasks } { artery.graph.build(cloud, artery.graph.BuildOptions { layout })? }
             let g = artery.graph.Graph.open(section, n)?
             let lent: view Cloud = cloud
             let scorer = FromPoint { cloud: lent, query: [0.0f32, 0.0] }
@@ -245,7 +249,7 @@ test "a vector of NaN neither breaks the build nor wins a search" {
     let cloud = clustered(8, 200, 2, 4)
     cloud.rows[100] = std.f32.NAN
     for layout in LAYOUTS {
-        let section = artery.graph.build(cloud, artery.graph.BuildOptions { m: 4, ef: 20, layout })?
+        let section = provide { std.tasks.PoolTasks } { artery.graph.build(cloud, artery.graph.BuildOptions { m: 4, ef: 20, layout })? }
         let lent: view Cloud = cloud
         let scorer = FromPoint { cloud: lent, query: [0.0f32, 0.0] }
         let scratch = artery.graph.Scratch.new()
@@ -257,7 +261,7 @@ test "a vector of NaN neither breaks the build nor wins a search" {
 
 test "a warm search allocates only its answer" {
     let cloud = clustered(9, 600, 4, 4)
-    let section = artery.graph.build(cloud, artery.graph.BuildOptions { m: 6, ef: 30 })?
+    let section = provide { std.tasks.PoolTasks } { artery.graph.build(cloud, artery.graph.BuildOptions { m: 6, ef: 30 })? }
     let g = artery.graph.Graph.open(section, 600)?
     let lent: view Cloud = cloud
     let scorer = FromPoint { cloud: lent, query: [0.1f32, 0.2, 0.3, 0.4] }

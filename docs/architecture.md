@@ -44,6 +44,11 @@ against today:
 Score lists of documents through `Scorer.dist_many`: rows in a large segment are cache misses, and it
 overlaps them, which roughly halves the time per row.
 
+`artery.vector.encode_codes` makes a second, much smaller copy of a column: at 768 dimensions 128 bytes
+a row, two cache lines, where `I8` has 12 and `F32` 48. `Codes.query` gives a `Scorer` over it by the
+column's own metric, and `Codes.query_row` one for a stored row. Its distances are estimates: use them
+to find candidates, then score those with `Vectors.query`. `codes_help` says which columns gain.
+
 Indexes see `u32` document numbers inside one segment. Only the engine and fusion see `RowId`.
 
 ## Conventions
@@ -58,7 +63,12 @@ Indexes see `u32` document numbers inside one segment. Only the engine and fusio
 
 ## A write, and a search
 
-`Table.add` validates the batch, logs it, then keeps it in memory, where searches scan it.
+`Table.add` validates the batch, logs it, then keeps it in memory, where searches scan it. What the
+scans need is only ever extended, so a search after a small write pays for that write alone. Vectors
+get codes of one byte an element with a bound on their error, which rule out most rows without
+changing the answer (`scan.blood`). Text gets small BM25 indexes over runs of rows, merged as they
+grow (`logged.blood`).
+
 `Table.optimize` turns the logged rows into one immutable segment with its indexes and publishes it,
 which atomically replaces the manifest and trims the log. It folds in segments up to twice the size
 of what it has gathered so far, so sizes grow geometrically and there are only ever a few, and any
@@ -79,6 +89,16 @@ query takes the best `max(limit, ef)` of each side into fusion.
 
 ## The C library
 
+Large scans, index builds and `optimize` use every core through `std.tasks`. The exports provide the
+pool of threads, which `BLOOD_THREADS` limits; WebAssembly runs the same code on one.
+
 `artery.capi` keeps open databases, tables and results in `std.hot`, whose handles are checked, so a
 stale or mistyped one is an error rather than a crash. Every call that uses files goes through `run`,
 and its export chooses the file system. `shim.c` holds the last error of each thread.
+
+## The WebAssembly module
+
+It has to be small to download, so it is compiled another way than the native library.
+`tools/wasm-cc` stands between Blood and clang: everything is built for size and linked as one unit,
+apart from the functions its `HOT` pattern names, which are built for speed. Add a function there when
+a browser profile shows it. Then `bindings/wasm/scripts/build.mjs` runs Binaryen and prints the size.

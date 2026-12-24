@@ -70,6 +70,7 @@ header and table. Section checksums are checked on request, so readers bounds-ch
 | 8 | Column data | storage |
 | 9 | Column validity | storage |
 | 10 | Column value index | filter |
+| 11 | Vector codes, optional | vector |
 
 `field` is the column's position in the schema, 0 for the schema itself.
 
@@ -94,6 +95,30 @@ For `I8`, `dot(a, b)` is about `scale_a * scale_b * dot_i8(a, b)`, and L2 is
 For `Bit`, `dot(a, b)` is about `sqrt(norm2_a * norm2_b) * cos(pi * hamming(a, b) / dim)`, which is good
 for ranking candidates but not for reporting. NaN, infinities and, for `F16`, values that round past
 65,504 cannot be stored as `F16` or `I8`.
+
+## Vector codes (*built*)
+
+Codes estimate distances by the metric in the vector header, well enough to pick the rows to score
+exactly. They can be left out or rebuilt from the vectors at any time.
+
+A 64-byte header (bits per element, 1 to 4, then metric, dimension and stride as `u32`, then zeros),
+the mean of the rows as `f32` values, zeros to a multiple of 64, then one row per document. For
+cosine, rows are scaled to length 1 before anything here is computed.
+
+| Part of a row | Contents |
+|---|---|
+| bit planes, lowest bit first | bit `i % 8` of byte `i / 8` belongs to element `i`; each is padded to 8 bytes |
+| `gain`, `base`, `total` | three `f32` values |
+| padding | zeros up to the stride |
+
+With `r` the row less the mean and `s` the root mean square of `r`, element `i` has the code
+`c = floor(r[i] / (step * s)) + 2^bits / 2`, kept within `bits` bits. `step` is 1, 0.996, 0.586 or 0.335
+for 1 to 4 bits. `total` is the sum of the codes. With `u = c - (2^bits - 1) / 2` and
+`g = dot(r, r) / dot(r, u)`, a query less the mean, `q`, has `dot(r, q)` of about `g * dot(u, q)`. `gain` is `-2 * g` for L2
+and `-g` otherwise, and `base` is the part of the distance that depends only on the row: `dot(r, r)`
+for L2, otherwise `-dot(r, mean)`. A row whose length is not finite has a NaN `base`, so it sorts last.
+
+The stride rounds a row up to 64 bytes when that adds at most a quarter, and otherwise not at all.
 
 ## Graph (*built*)
 
@@ -141,7 +166,7 @@ No score is stored, so `k1`, `b` and the table-wide statistics can change withou
 
 ## Column value index (*built*)
 
-Which rows hold which values, so that a filter need not read the column. Version `u32` (1), key type
+Which rows hold which values, so that a filter need not read the column. Version `u32` (2), key type
 `u32` (0 `Bool`, 1 `I64`, 2 `F64`, 3 `Str`), documents `u32`, bins `u32`, then a table of 40-byte
 entries:
 
@@ -154,9 +179,12 @@ entries:
 | 32..36, 36..40 | for `Str`, their lengths in bytes; otherwise 0 |
 
 The first entry is the null rows. Then comes a bin for each distinct value, in order, or for each run
-of neighboring values once there are more than 1,024. When there are more than 64 bins, an entry for
-every 64 of them follows, the last perhaps fewer, holding all their rows. The first and those last
-entries have no values.
+of neighboring values once there are more than 1,024. Then come the cuts: one before bin 64, one
+before bin 128 and so on, each holding all the rows in the bins before it. The first entry and the cuts
+have no values. No row is in two bins, so the rows of a range of bins are the difference of two cuts,
+give or take the bins between them and the ends of the range.
+
+Version 1 had a bitmap for every 64 bins in place of the cuts. It is still read, without them.
 
 Bitmaps are in the portable [Roaring format](https://github.com/RoaringBitmap/RoaringFormatSpec). A
 `Str` value is the offset of its text in the section. A number is an `i64` key that sorts as the value

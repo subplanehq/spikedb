@@ -12,8 +12,10 @@ No Docker containers. No network hops. No lakehouse overhead. Just bare-metal SI
 
 Modern local AI—agents, desktop apps, CLI tools, and edge RAG pipelines—should not have to choose between **convenience** and **raw speed**.
 
-* **LanceDB** pioneered embedded vector search, but has evolved into a heavyweight multimodal data lakehouse. Its columnar disk-first architecture (IVF-PQ) optimizes for terabyte-scale ML training pipelines at the expense of query latency and recall. Waiting 40–60ms for a local query breaks real-time agent loops.
-* **Qdrant & Milvus** deliver great HNSW speed, but force you to operate a networked server, manage Docker/clusters, and pay serialization and TCP overhead on every lookup.
+* **LanceDB** pioneered embedded vector search, but has evolved into a heavyweight multimodal data lakehouse. Its columnar disk-first architecture optimizes for terabyte-scale ML training pipelines at the expense of query latency. In our measurements its vector search p99 was 11.4 ms with the default IVF-PQ index and 5.2 ms with HNSW, and its filtered hybrid search p99 was 21.6 ms and 12.6 ms.
+* **Qdrant & Milvus** deliver great HNSW speed. Run as servers, they add a service to operate and a network round trip to every lookup. Both also have embedded versions: Milvus Lite, which its authors aim at local development and small workloads, and **Qdrant Edge**, the fastest embedded engine we measured and the one to beat. Its p99 was 0.6 ms for vector search and 1.1 ms for filtered hybrid search, but it took 2.2 seconds to open the table.
+
+*(Measured on 100,000 synthetic rows of 768 dimensions, top 10, one query at a time, on a 4-core 2.1 GHz Xeon. Each engine ran at its cheapest setting that reached 95% recall@10 on vector search. LanceDB 0.42.1, Qdrant Edge 0.10.0; Milvus Lite was not measured.)*
 
 **ArteryDB eliminates the trade-off.** It strips away the lakehouse bloat and server tax to give you **SQLite-like embedded simplicity with hardware-limit HNSW/Vamana speed.**
 
@@ -52,12 +54,16 @@ table = db.create_table("documents", data=[
 
 # Hybrid search (Dense Vector + BM25 + Pre-filter) in a single in-process pass
 results = (
-    table.search("memory mapped vector engine", query_type="hybrid")
+    table.search(query_type="hybrid")
+    .vector([0.10, 0.80, ...])
+    .text("memory mapped vector engine")
     .where("tag = 'systems'")
     .limit(10)
     .to_list()
 )
 ```
+
+Bring your existing tables along first with `tools/migrate ./my_local_db`, which writes a `.artery` table beside each `.lance` one. [bindings/python](bindings/python/README.md) lists what matches LanceDB and what does not.
 
 ### TypeScript / Edge / Browser
 
@@ -98,7 +104,7 @@ Writing ArteryDB in **Blood** instead of Rust or C++ isn't a novelty—it unlock
 | **Memory Overhead** | `< 1.2x` raw quantized data | Compact Vamana/HNSW neighbor lists + binary quantization |
 | **Wasm Bundle Size (gzipped)** | `< 150 KB` | Zero-bloat Blood core, no heavy runtime dependencies |
 
-*(Note: ArteryDB is in active early development. Reproducible benchmark suites against LanceDB, Qdrant Edge, and USearch will be published in `/benchmarks` as each milestone lands.)*
+*(Note: ArteryDB is in active early development. [benchmarks](benchmarks/README.md) measures it against LanceDB, Qdrant Edge and USearch, reproducibly.)*
 
 ---
 
@@ -135,7 +141,7 @@ export PATH="$HOME/.blood/bin:$PATH"
 tools/check.sh                         # check, lint, test, and build the C library and Wasm module
 ```
 
-You also need Clang 16+, `wasm-ld`, Python 3.10+ with pytest, and Node 22.18+. The TypeScript packages are in [bindings/node](bindings/node/README.md) and [bindings/wasm](bindings/wasm/README.md). [docs/architecture.md](docs/architecture.md) maps the code, [docs/format.md](docs/format.md) defines the files on disk, and [docs/abi.md](docs/abi.md) the C ABI.
+You also need Clang 16+, `wasm-ld`, Python 3.10+ with pytest, numpy and pyarrow, and Node 22.18+. The TypeScript packages are in [bindings/node](bindings/node/README.md) and [bindings/wasm](bindings/wasm/README.md). [docs/architecture.md](docs/architecture.md) maps the code, [docs/format.md](docs/format.md) defines the files on disk, and [docs/abi.md](docs/abi.md) the C ABI.
 
 ---
 
