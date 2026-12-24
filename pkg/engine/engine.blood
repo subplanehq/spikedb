@@ -85,6 +85,8 @@ pub linear struct Table {
     priv scratch: artery.graph.Scratch
     /// [[SPLIT_MIN_ROWS]], unless a test wants the threads sooner.
     split_min_rows: u64
+    /// [[MOST_TEXT]], unless a test wants several segments sooner.
+    most_text: u64
     /// How many more searches expect their segments to be on disk.
     cold_searches: u32
     /// The logged rows are written anew once this many of them are deleted, if that is at least half.
@@ -125,6 +127,7 @@ priv fn Table.load(move store: artery.storage.Table, known: Option<artery.storag
         upgrades
         scratch: artery.graph.Scratch.new()
         split_min_rows: SPLIT_MIN_ROWS
+        most_text: MOST_TEXT
         cold_searches: if std.os.target() is .Wasm { 0 } else { COLD_SEARCHES }
         tidy_at: TIDY_MIN_ROWS
     }
@@ -348,23 +351,12 @@ priv fn deleted_rows(t: Table, skip: [u64]) -> Vec<(u32, artery.core.DocBits)> {
 /// version wrote in a way this one cannot use are rebuilt from their rows. Fails `Corrupt`, and changes
 /// nothing, if a segment to be merged has damaged rows.
 pub fn Table.optimize(mut t: Table) needs { std.sys.Fs, std.tasks.Tasks } fails { artery.core.Error } {
-    let sizes: Vec<SegmentSize> = []
-    for i in 0..t.live.len() {
-        let docs = t.store.segments()[i].head.docs
-        sizes.push(SegmentSize {
-            docs
-            live: match t.live[i] { .Some(bits) => artery.core.DocBits.count(bits), .None => docs }
-            outdated: is_outdated(t.upgrades[i])
-            text: stored_text(t.store.segments()[i], t.schema)
-        })
-    }
-    let text: u64 = 0
-    for c in t.logged.rows.columns { text = std.num.max(text, c.bytes.len()) }
-    let merge = choose_merge(t.logged.rows.len.to_u64() - t.logged.gone.len(), text, sizes)
+    let sizes = segment_sizes(t)
+    let merge = choose_merge(t.logged.rows.len.to_u64() - t.logged.gone.len(), logged_text(t.logged), sizes)
     if t.logged.rows.len == 0 && merge.is_empty() { return }
     let schema = t.schema.clone()
     let filter_fields = t.filter_fields.clone()
-    rewrite(mut t, merge, move schema, move filter_fields)?
+    rewrite(mut t, [move merge], move schema, move filter_fields)?
 }
 
 /// Rebuilds a vector column's index for `metric`, storing vectors as `encoding`. `.None` keeps what
@@ -401,8 +393,8 @@ pub fn Table.create_index(
     if t.count_rows(.None)? == 0 {
         fail .Invalid { what: "the table has no rows to index; set the column's metric and encoding when creating it" }
     }
-    let all = [i for i in 0..t.live.len()]
-    rewrite(mut t, all, move schema, move filter_fields)?
+    let groups = group_all(segment_sizes(t), logged_text(t.logged), t.most_text)
+    rewrite(mut t, move groups, move schema, move filter_fields)?
 }
 
 /// The column a `filter_column` setting means. `.None` when it is empty.
@@ -413,11 +405,16 @@ priv fn filter_field(schema: artery.core.Schema, name: str) -> Option<u32> fails
     .Some(f)
 }
 
-/// Replaces the segments at positions `merge`, and every logged row, with one segment built to
-/// `schema` and `filter_fields`, and publishes pending deletes for the rest.
-priv fn rewrite(mut t: Table, merge: [u64], move schema: artery.core.Schema, move filter_fields: Vec<Option<u32>>) needs { std.sys.Fs, std.tasks.Tasks } fails { artery.core.Error } {
+/// Replaces each group of segments, given by their positions, with one segment built to `schema` and
+/// `filter_fields`. The last group also takes every logged row. Publishes pending deletes for the
+/// segments in no group.
+priv fn rewrite(mut t: Table, move groups: Vec<Vec<u64>>, move schema: artery.core.Schema, move filter_fields: Vec<Option<u32>>) needs { std.sys.Fs, std.tasks.Tasks } fails { artery.core.Error } {
     let add: Vec<std.bytes.Bytes> = []
-    if build_segment(t, merge, schema, filter_fields)? is .Some(bytes) { add.push(move bytes) }
+    let merge: Vec<u64> = []
+    for g in 0..groups.len() {
+        if build_segment(t, groups[g], g + 1 == groups.len(), schema, filter_fields)? is .Some(bytes) { add.push(move bytes) }
+        merge.append_copy(groups[g])
+    }
     let drop = [t.store.segments()[i].id for i in merge]
     let through = t.store.last_seq()
     t.store.publish(add, drop, deleted_rows(t, merge), through)?

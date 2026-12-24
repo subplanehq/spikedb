@@ -75,6 +75,14 @@ class Table:
         with self._shared.use() as table:
             _native.call("artery_table_optimize", table)
 
+    def verify(self) -> None:
+        """Reads the whole table and raises `CorruptError` if any stored byte is damaged.
+
+        Searches do not check the rows and indexes they read, so they can return damaged ones.
+        """
+        with self._shared.use() as table:
+            _native.call("artery_table_verify", table)
+
     def compact_files(self) -> None:
         """The same as `optimize`."""
         self.optimize()

@@ -191,7 +191,7 @@ pub struct QueryScorer {
     priv metric: artery.core.Metric
     /// The query itself, for `F32` and `F16`.
     priv query: Vec<f32>
-    /// The query encoded like a row, for `Bit`.
+    /// The query encoded like a row, for `I8` and `Bit`.
     priv code: Vec<u8>
     /// The query encoded like a row and widened, for `I8`.
     priv wide: Vec<i16>
@@ -226,6 +226,56 @@ pub fn Vectors.query(v: Vectors, query: [f32], metric: artery.core.Metric) -> Qu
         }
     }
     QueryScorer { vectors: v, metric, query: floats, code, wide, side }
+}
+
+/// Squared lengths below this may have lost digits, and so may distances that use them.
+priv const LEAST_NORM2: f32 = 1.0e-30
+
+/// Whether `dist` can be used. If not, a square or a product left the range of `f32`, and
+/// [[Vectors.far]] has to work it out.
+@inline
+priv fn settled(metric: artery.core.Metric, dist: f32, a: Side, b: Side) -> bool {
+    match metric {
+        .Cosine => {
+            let (low, high) = (std.num.min(a.norm2, b.norm2), std.num.max(a.norm2, b.norm2))
+            (low >= LEAST_NORM2 && high <= std.f32.MAX) || low == 0.0
+        }
+        _ => !dist.is_nan()
+    }
+}
+
+/// Element `i` of an encoded row that is not `Bit`, before its scale is applied.
+priv fn element(encoding: artery.core.Encoding, row: [u8], i: u64) -> f64 {
+    match encoding {
+        .F32 => std.f32.from_bits(std.bytes.load_u32_le(row, i * 4)).to_f64()
+        .F16 => artery.kernel.f16_at(row, i).to_f64()
+        .I8 | .Bit => row[i].to_i8().to_f64()
+    }
+}
+
+/// The distance worked out in `f64`, which holds the square of any `f32`. `a` and `b` are rows, the
+/// first encoded as `encoding` and the second as the column is.
+@inline(never)
+priv fn Vectors.far(v: Vectors, metric: artery.core.Metric, encoding: artery.core.Encoding, a: [u8], p: Side, b: [u8], q: Side) -> f32 {
+    let (dot, a2, b2) = (0.0f64, 0.0f64, 0.0f64)
+    if v.header.encoding is .Bit {
+        a2 = std.num.min(p.norm2, std.f32.MAX).to_f64()
+        b2 = std.num.min(q.norm2, std.f32.MAX).to_f64()
+        dot = (std.f32.PI * artery.kernel.hamming(a, b).to_f32() / v.header.dim.to_f32()).cos().to_f64() * (a2 * b2).sqrt()
+    } else {
+        let (s, t) = (p.scale.to_f64(), q.scale.to_f64())
+        for i in 0..v.header.dim.to_u64() {
+            let (x, y) = (element(encoding, a, i) * s, element(v.header.encoding, b, i) * t)
+            dot += x * y
+            a2 += x * x
+            b2 += y * y
+        }
+    }
+    match metric {
+        .L2 => std.num.max(a2 + b2 - 2.0 * dot, 0.0).to_f32()
+        .Dot => (1.0 - dot).to_f32()
+        .Cosine => if a2 > 0.0 && b2 > 0.0 { 1.0 - (dot / (a2 * b2).sqrt()).to_f32() } else { 1.0 }
+    }
 }
 
 /// `1 - cos`, or 1 if either vector is zero. In `f64` the product of two `f32` norms neither
@@ -274,6 +324,21 @@ priv fn Vectors.warm(v: Vectors, docs: [u32]) {
 /// How many bytes of rows `dist_many` warms before scoring them: well inside a 32 KB L1 cache.
 priv const WARM_BYTES: u64 = 16_384
 
+/// [[Vectors.far]] from the query to a row.
+@inline(never)
+priv fn QueryScorer.far(s: QueryScorer, row: [u8], side: Side) -> f32 {
+    let v = s.vectors
+    let b = row[0..v.header.encoding.row_bytes(v.header.dim)]
+    match v.header.encoding {
+        .F32 | .F16 => {
+            let a: Vec<u8> = Vec.filled(s.query.len() * 4, 0)
+            artery.kernel.store_f32(s.query, mut a)
+            v.far(s.metric, .F32, a, s.side, b, side)
+        }
+        .I8 | .Bit => v.far(s.metric, v.header.encoding, s.code, s.side, b, side)
+    }
+}
+
 impl artery.core.Scorer for QueryScorer {
     fn len(s: Self) -> u32 { s.vectors.docs }
 
@@ -282,7 +347,7 @@ impl artery.core.Scorer for QueryScorer {
         let v = s.vectors
         let row = v.row(doc)
         let side = v.side_of(doc)
-        match v.header.encoding {
+        let dist = match v.header.encoding {
             .F32 => if s.metric is .L2 { artery.kernel.l2_f32(s.query, row) } else {
                 from_dot(s.metric, artery.kernel.dot_f32(s.query, row), s.side, side)
             }
@@ -298,6 +363,7 @@ impl artery.core.Scorer for QueryScorer {
                 from_dot(s.metric, dot, s.side, side)
             }
         }
+        if settled(s.metric, dist, s.side, side) { dist } else { s.far(row, side) }
     }
 
     /// Scattered rows are mostly cache misses, so this overlaps the misses of several rows.
@@ -321,7 +387,7 @@ impl artery.core.Points for Vectors {
         let h = s.header
         let (x, y) = (s.packed(a), s.packed(b))
         let (p, q) = (s.side_of(a), s.side_of(b))
-        match h.encoding {
+        let dist = match h.encoding {
             .F32 => if h.metric is .L2 { artery.kernel.l2_f32_rows(x, y) } else {
                 from_dot(h.metric, artery.kernel.dot_f32_rows(x, y), p, q)
             }
@@ -331,6 +397,7 @@ impl artery.core.Points for Vectors {
             .I8 => from_dot(h.metric, i8_dot(x, y, p.scale, q.scale), p, q)
             .Bit => from_dot(h.metric, bit_dot(artery.kernel.hamming(x, y), h.dim, p, q), p, q)
         }
+        if settled(h.metric, dist, p, q) { dist } else { s.far(h.metric, h.encoding, x, p, y, q) }
     }
 
     fn dist_from(s: Self, a: u32, docs: [u32], mut out: [f32]) {
@@ -346,7 +413,8 @@ impl artery.core.Points for Vectors {
                 out[i] = if s.header.encoding is .I8 {
                     let side = s.side_of(docs[i])
                     let dot = artery.kernel.dot_i8_wide(wide, s.row(docs[i])).to_f32() * (own.scale * side.scale)
-                    from_dot(s.header.metric, dot, own, side)
+                    let dist = from_dot(s.header.metric, dot, own, side)
+                    if settled(s.header.metric, dist, own, side) { dist } else { s.dist_between(a, docs[i]) }
                 } else {
                     s.dist_between(a, docs[i])
                 }

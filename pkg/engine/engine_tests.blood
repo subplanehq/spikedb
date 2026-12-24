@@ -295,6 +295,43 @@ test "merging stops where a column of text would pass 4 GB" {
     assert choose_merge(0, 0, sizes) == [2]
 }
 
+priv fn of(text: u64) -> SegmentSize { SegmentSize { docs: 10, live: 10, text } }
+
+test "indexing everything keeps each segment's text within what it can hold" {
+    assert group_all([], 5, 10) == [[]]
+    assert group_all([of(3), of(3), of(3)], 0, 10) == [[0, 1, 2]]
+    assert group_all([of(3), of(3), of(3)], 1, 10) == [[0, 1, 2], []]
+    assert group_all([of(3), of(12), of(4), of(5)], 0, 10) == [[0], [1], [2, 3]]
+}
+
+test "a table with too much text for one segment can be indexed" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("artery")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let db = connect(dir.join("db"))?
+        let t = db.create_table("t", sample(0, 40))?
+        let indexed = try {
+            t.optimize()?
+            t.add(sample(40, 80))?
+            // Room for forty rows, not for all of them.
+            t.most_text = 1500
+            t.create_index(.None, .Some(.Cosine), .Some(.F16), .Some("tag"))?
+            assert t.store.segments().len() == 2 && t.logged.rows.len == 0
+            check_answers(mut t, 80)?
+            t.most_text = MOST_TEXT
+            t.create_index(.None, .None, .None, .None)?
+            assert t.store.segments().len() == 1
+            check_answers(mut t, 80)?
+        }
+        t.close()?
+        indexed?
+        let again = db.open_table("t")?
+        defer again.close()?
+        let .Vector { metric, encoding, .. } = again.schema().fields[3].kind else { assert false; return }
+        assert metric is .Cosine && encoding is .F16 && again.filter_fields[3] == .Some(1)
+    }
+}
+
 test "a text is refused for its own length, not its column's" {
     let rows = sample(0, 3)
     check_texts(rows, 25)?
