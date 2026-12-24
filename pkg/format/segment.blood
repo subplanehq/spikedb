@@ -2,9 +2,12 @@ namespace artery.format
 
 /// The first eight bytes of every segment file.
 pub const SEGMENT_MAGIC: [u8; 8] = b"ARTERY1\0"
-/// The version written. Files from `SEGMENT_OLDEST` on are read; `docs/format.md` lists what changed.
-pub const SEGMENT_VERSION: u32 = 2
+/// The newest version. Files from `SEGMENT_OLDEST` on are read; `docs/format.md` lists what changed.
+pub const SEGMENT_VERSION: u32 = 3
 pub const SEGMENT_OLDEST: u32 = 1
+/// The version of a file without turned vectors, which older builds read too. Files from this one on are
+/// free of what version 1 may hold.
+pub const SEGMENT_SOUND: u32 = 2
 /// Sections start on this boundary. A mapped file is page-aligned, so mapped sections are too.
 pub const SECTION_ALIGN: u64 = 64
 
@@ -92,7 +95,8 @@ pub struct Segment { pub version: u32, pub docs: u32, pub file_len: u64, pub sec
 pub fn align_up(n: u64, to: u64) -> u64 { (n + to - 1) / to * to }
 
 /// Lays out a segment before its bytes exist, so large sections can be streamed: write each at its
-/// `offset`, set its `checksum`, and write `encode_head()` at 0 last.
+/// `offset`, set its `checksum`, and write `encode_head()` at 0 last. If a vector column is turned, set
+/// `version` to `SEGMENT_VERSION` too.
 pub fn Segment.plan(docs: u32, specs: [SectionSpec]) -> Segment {
     let at = HEADER + specs.len() * ENTRY
     let sections: Vec<Section> = Vec.with_capacity(specs.len())
@@ -101,7 +105,7 @@ pub fn Segment.plan(docs: u32, specs: [SectionSpec]) -> Segment {
         sections.push(Section { kind: spec.kind, field: spec.field, offset: at, len: spec.len, checksum: 0 })
         at += spec.len
     }
-    Segment { version: SEGMENT_VERSION, docs, file_len: at, sections }
+    Segment { version: SEGMENT_SOUND, docs, file_len: at, sections }
 }
 
 /// The header and section table: the first bytes of the file.
@@ -205,6 +209,7 @@ pub struct Part { pub kind: SectionKind, pub field: u32, pub bytes: std.bytes.By
 /// A whole segment file, for segments small enough to build in memory.
 pub fn encode_segment(docs: u32, parts: [Part]) -> std.bytes.Bytes {
     let s = Segment.plan(docs, [SectionSpec { kind: p.kind, field: p.field, len: p.bytes.len() } for p in parts])
+    if parts.any({ p => p.kind is .Vectors && has_turned(p.bytes) }) { s.version = SEGMENT_VERSION }
     for i in 0..parts.len() { s.sections[i].checksum = std.hash.xxh64(parts[i].bytes, 0) }
     let out = s.encode_head()
     out.reserve(s.file_len - out.len())

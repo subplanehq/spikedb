@@ -6,7 +6,13 @@ pub struct Encoded {
     pub rows: std.bytes.Bytes
     pub side: std.bytes.Bytes
     priv header: artery.format.VectorHeader
+    /// Room for the row being turned.
+    priv spare: Vec<f32>
 }
+
+/// `I8` vectors from this many elements on are turned. Shorter ones gain less, and whole numbers in them stay
+/// whole.
+priv const TURN_FROM: u32 = 64
 
 /// What the side data holds for one row, and what a prepared query holds for itself.
 @derive(Copy)
@@ -16,9 +22,10 @@ priv struct Side { scale: f32, norm2: f32 }
 pub fn Encoded.new(dim: u32, encoding: artery.core.Encoding, metric: artery.core.Metric) -> Encoded fails { artery.core.Error } {
     if dim == 0 || dim > artery.core.MAX_DIM { fail .Invalid { what: "vector dimension $dim" } }
     let header = artery.format.VectorHeader.new(encoding, metric, dim)
+    header.turned = encoding is .I8 && dim >= TURN_FROM
     let rows = std.bytes.Bytes.new()
     header.push(mut rows)
-    Encoded { rows, side: std.bytes.Bytes.new(), header }
+    Encoded { rows, side: std.bytes.Bytes.new(), header, spare: [] }
 }
 
 /// Notes in the header that the graph will link rows with equal values in column `field`.
@@ -37,14 +44,19 @@ pub fn Encoded.len(e: Encoded) -> u64 { e.side.len() / SIDE_BYTES }
 pub fn Encoded.push(mut e: Encoded, values: [f32]) fails { artery.core.Error } {
     let h = e.header
     if values.len() != h.dim.to_u64() { fail .Dimension { want: h.dim, got: values.len().to_u32() } }
-    let scale: f32 = 1.0
+    let (scale, lift): (f32, f32) = (1.0, 1.0)
     match h.encoding {
         .F32 | .Bit => {}
         // The first magnitude that rounds past the largest `f16`.
         .F16 => if artery.kernel.largest(values) >= 65_520.0 {
             fail .Invalid { what: "a value is not a number or does not fit a float16 vector" }
         }
-        .I8 => { scale = i8_scale(values)? }
+        .I8 => if h.turned {
+            lift = turn_into(values, mut e.spare)?
+            scale = i8_scale(e.spare)?
+            // Turned, a vector of nothing but the largest floats has an element that no `f32` holds.
+            if !(scale / lift).is_finite() { fail .Invalid { what: "values too large for an int8 vector" } }
+        } else { scale = i8_scale(values)? }
         .U8 => if artery.core.not_a_byte(values) is .Some(_) { fail not_bytes() }
     }
     let start = e.rows.len()
@@ -61,7 +73,8 @@ pub fn Encoded.push(mut e: Encoded, values: [f32]) fails { artery.core.Error } {
             artery.kernel.dot_f16_rows(row, row)
         }
         .I8 => {
-            artery.kernel.store_i8(values, scale, mut row)
+            artery.kernel.store_i8(if h.turned { e.spare.view_of() } else { values }, scale, mut row)
+            scale = scale / lift
             i8_dot(row, row, scale, scale)
         }
         .Bit => {
@@ -80,11 +93,18 @@ pub fn Encoded.push(mut e: Encoded, values: [f32]) fails { artery.core.Error } {
 priv fn not_bytes() -> artery.core.Error { .Invalid { what: "a value is not a whole number from 0 to 255 and does not fit a vector of bytes" } }
 
 /// Copies a stored row unchanged. Merging segments this way loses nothing, where decoding and
-/// encoding again could round an `I8` vector a second time. Fails `Invalid` if
+/// encoding again could round an `I8` vector a second time. That is what happens to one from before such
+/// rows were turned, which adds a tenth to the error it has. Fails `Invalid` if
 /// the columns differ in dimension or encoding, and traps unless `doc` is below `from.len()`.
 pub fn Encoded.push_row(mut e: Encoded, from: Vectors, doc: u32) fails { artery.core.Error } {
     if from.header.dim != e.header.dim || from.header.encoding != e.header.encoding {
         fail .Invalid { what: "vector columns of different types" }
+    }
+    if from.header.turned != e.header.turned {
+        let values: Vec<f32> = []
+        from.decode(doc, mut values)
+        e.push(values)?
+        return
     }
     e.rows.push_bytes(from.row(doc))
     let at = doc.to_u64() * SIDE_BYTES
@@ -105,11 +125,25 @@ priv const SIDE_BYTES: u64 = 8
 /// The scale that maps the largest magnitude to 127.
 priv fn i8_scale(values: [f32]) -> f32 fails { artery.core.Error } {
     let top = artery.kernel.largest(values)
-    if !top.is_finite() { fail .Invalid { what: "a value is not a number and does not fit an int8 vector" } }
+    if !top.is_finite() { fail not_a_number() }
     let scale = top / 127.0
     // Zero for a zero vector, and for one so small that the division underflows.
     if scale > 0.0 { scale } else { 1.0 }
 }
+
+/// Leaves `values` turned in `out`, times a power of two that keeps the sums in range, which it returns.
+priv fn turn_into(values: [f32], mut out: Vec<f32>) -> f32 fails { artery.core.Error } {
+    let top = artery.kernel.largest(values)
+    if !top.is_finite() { fail not_a_number() }
+    let lift: f32 = if top > 1.0e30 { 1.0 / 1_048_576.0 } else if top > 0.0 && top < 1.0e-30 { 1.208_925_8e24 } else { 1.0 }
+    out.clear()
+    out.reserve(values.len())
+    for x in values { out.push(x * lift) }
+    turn(mut out)
+    lift
+}
+
+priv fn not_a_number() -> artery.core.Error { .Invalid { what: "a value is not a number and does not fit an int8 vector" } }
 
 /// The dot product of two decoded `I8` vectors.
 @inline
@@ -188,7 +222,13 @@ pub fn Vectors.decode(v: Vectors, doc: u32, mut out: Vec<f32>) {
     match v.header.encoding {
         .F32 => { for i in 0..n { out.push(std.f32.from_bits(std.bytes.load_u32_le(row, i * 4))) } }
         .F16 => { for i in 0..n { out.push(artery.kernel.f16_at(row, i)) } }
-        .I8 => { for i in 0..n { out.push(row[i].to_i8().to_f32() * side.scale) } }
+        .I8 => {
+            let start = out.len()
+            // Scaled last, so that nothing overflows on the way.
+            for i in 0..n { out.push(row[i].to_i8().to_f32()) }
+            if v.header.turned { unturn(mut out[start..start + n]) }
+            for i in start..start + n { out[i] = out[i] * side.scale }
+        }
         .U8 => { for i in 0..n { out.push(row[i].to_f32()) } }
         .Bit => {
             let size = (side.norm2 / n.to_f32()).sqrt()
@@ -197,12 +237,27 @@ pub fn Vectors.decode(v: Vectors, doc: u32, mut out: Vec<f32>) {
     }
 }
 
+/// Appends document `doc` as [[turn]] leaves it: as `decode` does, but for a row that is stored turned
+/// without turning it back. Traps unless `doc < len()`.
+pub fn Vectors.decode_turned(v: Vectors, doc: u32, mut out: Vec<f32>) {
+    let start = out.len()
+    if v.header.turned {
+        let (row, scale) = (v.packed(doc), v.side_of(doc).scale)
+        for x in row { out.push(x.to_i8().to_f32() * scale) }
+        return
+    }
+    v.decode(doc, mut out)
+    turn(mut out[start..out.len()])
+}
+
 /// A query prepared against one column.
 pub struct QueryScorer {
     priv vectors: Vectors
     priv metric: artery.core.Metric
-    /// The query itself, for `F32`, `F16` and `I8`.
+    /// The query itself, for `F32`, `F16` and `I8`. Over turned rows it is turned too.
     priv query: Vec<f32>
+    /// What `query` was multiplied by.
+    priv lift: f32
     /// The query encoded like a row, for `Bit` and `U8`.
     priv code: Vec<u8>
     /// The query rounded to whole steps, up to `FINE` of them each way, for `I8`.
@@ -222,6 +277,7 @@ pub fn Vectors.query(v: Vectors, query: [f32], metric: artery.core.Metric) -> Qu
     }
     artery.core.check_metric(v.header.encoding, metric)?
     let floats: Vec<f32> = []
+    let lift: f32 = 1.0
     let code: Vec<u8> = []
     let wide: Vec<i16> = []
     let side = Side { scale: 1.0, norm2: artery.kernel.norm2(query) }
@@ -229,11 +285,12 @@ pub fn Vectors.query(v: Vectors, query: [f32], metric: artery.core.Metric) -> Qu
         .F32 | .F16 => { floats = query.to_vec() }
         .I8 => {
             let steps = fine_steps(v.header.dim)
-            let scale = i8_scale(query)? * (127.0 / steps)
+            if v.header.turned { lift = turn_into(query, mut floats)? } else { floats = query.to_vec() }
+            let scale = i8_scale(floats)? * (127.0 / steps)
             // A scale that vanished belongs to a query of nothing but zeros, as near as `f32` can say.
             if scale == 0.0 { scale = 1.0 }
-            floats = query.to_vec()
-            wide = [(x / scale).round().to_i16() for x in query]
+            wide = [(x / scale).round().to_i16() for x in floats]
+            scale = scale / lift
             // As for a stored row, the length is that of the rounded query, so that it goes with the
             // dot products.
             let squares: i64 = 0
@@ -249,7 +306,7 @@ pub fn Vectors.query(v: Vectors, query: [f32], metric: artery.core.Metric) -> Qu
             code = [x.to_u8() for x in query]
         }
     }
-    QueryScorer { vectors: v, metric, query: floats, code, wide, side }
+    QueryScorer { vectors: v, metric, query: floats, lift, code, wide, side }
 }
 
 /// Most steps an `I8` query is rounded to each way. A row has 127, and a query as coarse as that would
@@ -367,7 +424,7 @@ priv fn QueryScorer.far(s: QueryScorer, row: [u8], side: Side) -> f32 {
         .F32 | .F16 | .I8 => {
             let a: Vec<u8> = Vec.filled(s.query.len() * 4, 0)
             artery.kernel.store_f32(s.query, mut a)
-            v.far(s.metric, .F32, a, Side { scale: 1.0, norm2: s.side.norm2 }, b, side)
+            v.far(s.metric, .F32, a, Side { scale: 1.0 / s.lift, norm2: s.side.norm2 }, b, side)
         }
         .Bit | .U8 => v.far(s.metric, v.header.encoding, s.code, s.side, b, side)
     }

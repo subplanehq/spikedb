@@ -115,6 +115,27 @@ test "vector headers round-trip and check the row count" {
     assert (try artery.format.VectorHeader.open(out, 3)) is .Err(.Corrupt { .. })
 }
 
+test "only a file with turned vectors gets the version that older builds refuse" {
+    let h = artery.format.VectorHeader.new(.I8, .Cosine, 64)
+    for turned in [false, true] {
+        h.turned = turned
+        let rows = std.bytes.Bytes.new()
+        h.push(mut rows)
+        rows.resize(64 + 64, 0)
+        assert artery.format.VectorHeader.open(rows, 1)? == h
+        let file = artery.format.encode_segment(1, [artery.format.Part { kind: .Vectors, field: 0, bytes: rows }])
+        assert artery.format.Segment.open(file)?.version == if turned { 3u32 } else { 2 }
+    }
+    let odd = std.bytes.Bytes.new()
+    h.push(mut odd)
+    odd.put_u32_le(20, 2)
+    assert (try artery.format.VectorHeader.open(odd, 0)) is .Err(.Corrupt { .. })
+    odd.put_u32_le(20, 1)
+    odd.put_u32_le(0, 0)
+    odd.put_u32_le(12, 256)
+    assert (try artery.format.VectorHeader.open(odd, 0)) is .Err(.Corrupt { .. })
+}
+
 test "row stride pads to a cache line only when it is cheap" {
     assert artery.format.row_stride(.F32, 768) == 3072
     assert artery.format.row_stride(.I8, 1000) == 1024
