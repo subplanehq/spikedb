@@ -25,6 +25,49 @@ priv fn stored_text(m: artery.storage.Mapped, schema: artery.core.Schema) -> u64
     most
 }
 
+/// A string column of one segment stays under this: its offsets are 32 bits.
+priv const MOST_TEXT: u64 = 0xffff_ffff
+
+priv fn segment_sizes(t: Table) -> Vec<SegmentSize> {
+    let sizes: Vec<SegmentSize> = []
+    for i in 0..t.live.len() {
+        let docs = t.store.segments()[i].head.docs
+        sizes.push(SegmentSize {
+            docs
+            live: match t.live[i] { .Some(bits) => artery.core.DocBits.count(bits), .None => docs }
+            outdated: is_outdated(t.upgrades[i])
+            text: stored_text(t.store.segments()[i], t.schema)
+        })
+    }
+    sizes
+}
+
+priv fn logged_text(logged: Logged) -> u64 {
+    let most: u64 = 0
+    for c in logged.rows.columns { most = std.num.max(most, c.bytes.len()) }
+    most
+}
+
+/// Divides every segment into as few groups of neighbors as keep a string column under `most` bytes.
+/// The last group has room for logged rows with `fresh_text`, so it may be empty. A segment too large
+/// to share is a group by itself, where it fits as it did before.
+priv fn group_all(sizes: [SegmentSize], fresh_text: u64, most: u64) -> Vec<Vec<u64>> {
+    let groups: Vec<Vec<u64>> = []
+    let group: Vec<u64> = []
+    let text: u64 = 0
+    for i in 0..sizes.len() {
+        if !group.is_empty() && text + sizes[i].text >= most {
+            groups.push(std.mem.replace(mut group, []))
+            text = 0
+        }
+        group.push(i)
+        text += sizes[i].text
+    }
+    if !group.is_empty() && fresh_text > 0 && text + fresh_text >= most { groups.push(std.mem.replace(mut group, [])) }
+    groups.push(move group)
+    groups
+}
+
 /// Which segments to fold into the one `optimize` is about to write for `fresh` new rows, whose
 /// largest string column has `fresh_text` bytes.
 ///
@@ -47,7 +90,7 @@ priv fn choose_merge(fresh: u64, fresh_text: u64, sizes: [SegmentSize]) -> Vec<u
         let worn = sizes[i].outdated || (sizes[i].docs - sizes[i].live).to_u64() * 5 >= sizes[i].docs.to_u64()
         let small = live <= gathered * 2
         // By itself a segment always fits, even if its offsets take `text` over the limit.
-        let fits = gathered == 0 || text + sizes[i].text < std.u32.MAX.to_u64()
+        let fits = gathered == 0 || text + sizes[i].text < MOST_TEXT
         if (worn || small) && fits && gathered + live < std.u32.MAX.to_u64() {
             joins[i] = true
             text += sizes[i].text
@@ -98,9 +141,9 @@ impl artery.graph.Probes<artery.vector.CodeScorer> for RowProbes {
     fn probe(s: Self, doc: u32) -> artery.vector.CodeScorer { s.codes.query_row(s.vectors, doc) }
 }
 
-/// The file for one segment holding the live rows of the segments at positions `merge`, then the
-/// live logged rows. `.None` when there are none.
-priv fn build_segment(t: Table, merge: [u64], schema: artery.core.Schema, filter_fields: [Option<u32>]) -> Option<std.bytes.Bytes> needs { std.tasks.Tasks } fails { artery.core.Error } {
+/// The file for one segment holding the live rows of the segments at positions `merge`, then, if
+/// `with_logged`, the live logged rows. `.None` when there are none.
+priv fn build_segment(t: Table, merge: [u64], with_logged: bool, schema: artery.core.Schema, filter_fields: [Option<u32>]) -> Option<std.bytes.Bytes> needs { std.tasks.Tasks } fails { artery.core.Error } {
     let segments = t.store.segments()
     let rows = new_rows(schema.clone())
     let vectors: Vec<VectorColumn> = []
@@ -124,7 +167,7 @@ priv fn build_segment(t: Table, merge: [u64], schema: artery.core.Schema, filter
         }
         rows.len += docs.len().to_u32()
     }
-    let docs = docs_of(t.logged.live())
+    let docs = if with_logged { docs_of(t.logged.live()) } else { [] }
     for f in 0..schema.fields.len() {
         push_column(mut rows, f, in_memory(t.logged.rows), f.to_u32(), docs)?
     }
