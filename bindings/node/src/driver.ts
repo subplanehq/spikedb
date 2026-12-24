@@ -17,6 +17,7 @@ interface Addon {
 const Op = {
   connect: 0, disconnect: 1, tableNames: 2, createTable: 3, openTable: 4, dropTable: 5, closeTable: 6,
   schema: 7, add: 8, delete: 9, count: 10, optimize: 11, createIndex: 12, search: 13, searchVector: 14,
+  verify: 15,
 } as const;
 
 const here = (path: string): string => fileURLToPath(new URL(path, import.meta.url));
@@ -41,7 +42,7 @@ interface Queue {
 }
 
 /** Ops that change nothing a later call could see, so nothing waits for them. */
-const FREE: ReadonlySet<number> = new Set([Op.schema, Op.count, Op.search, Op.searchVector, Op.optimize]);
+const FREE: ReadonlySet<number> = new Set([Op.schema, Op.count, Op.search, Op.searchVector, Op.optimize, Op.verify]);
 
 /**
  * Calls the engine on Node's worker threads. A call sees every change made before it, awaited or not,
@@ -128,6 +129,9 @@ export class NativeDriver implements Driver {
   }
   async count(table: bigint, where: string): Promise<number> {
     return Number(await this.number(Op.count, table, utf8(where)));
+  }
+  async verify(table: bigint): Promise<void> {
+    await this.run(Op.verify, table);
   }
   async optimize(table: bigint): Promise<void> {
     await this.run(Op.optimize, table);

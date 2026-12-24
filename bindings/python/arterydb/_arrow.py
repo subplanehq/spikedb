@@ -8,7 +8,9 @@ time and searching does not need it.
 """
 
 from array import array
+from collections import Counter
 from collections.abc import Iterable, Mapping
+from math import isfinite
 from typing import Any
 
 import pyarrow as pa
@@ -49,6 +51,11 @@ def stored_type(field: pa.Field) -> pa.DataType | None:
     )
 
 
+def as_schema(schema: Any) -> pa.Schema:
+    """An Arrow schema, from itself or from a `LanceModel` class."""
+    return schema.to_arrow_schema() if hasattr(schema, "to_arrow_schema") else schema
+
+
 def stored_schema(schema: pa.Schema) -> pa.Schema:
     """`schema` in stored types, keeping nullability and per-field metadata."""
     fields = []
@@ -63,14 +70,22 @@ def stored_schema(schema: pa.Schema) -> pa.Schema:
     return pa.schema(fields)
 
 
-def to_table(data: Any, schema: pa.Schema | None = None) -> pa.Table:
+def to_table(
+    data: Any, schema: pa.Schema | None = None, on_bad_vectors: str = "error", fill_value: float = 0.0
+) -> pa.Table:
     """Rows in any form LanceDB accepts, as one Arrow table in stored types.
 
     With `schema`, the result has exactly its columns; missing nullable ones become null.
+    `on_bad_vectors` says what to do with a vector that is missing, has the wrong length, or holds a
+    number that is not finite: `error`, `drop` the row, `fill` the gaps with `fill_value`, or store `null`.
     """
+    if on_bad_vectors not in ("error", "drop", "fill", "null"):
+        raise ValueError(f"on_bad_vectors must be 'error', 'drop', 'fill' or 'null', not {on_bad_vectors!r}")
     table = _read(data, schema)
     if len(set(table.column_names)) != table.num_columns:
         raise InvalidInputError(f"two columns have the same name: {', '.join(table.column_names)}")
+    if on_bad_vectors != "error":
+        table = _repair(table, schema, on_bad_vectors, fill_value)
     if schema is None:
         return _infer(table)
     target = stored_schema(schema)
@@ -86,6 +101,36 @@ def to_table(data: Any, schema: pa.Schema | None = None) -> pa.Table:
         else:
             columns.append(_convert(table.column(field.name), field))
     return pa.table(columns, schema=target)
+
+
+def _repair(table: pa.Table, schema: pa.Schema | None, how: str, fill_value: float) -> pa.Table:
+    """Replaces or drops bad vectors. Without a schema, the most common length is the right one."""
+    keep = [True] * table.num_rows
+    for i, field in enumerate(table.schema):
+        if not (_is_list(field.type) and _is_number(field.type.value_type)):
+            continue
+        rows = table.column(i).to_pylist()
+        at = -1 if schema is None else schema.get_field_index(field.name)
+        if at >= 0 and is_vector(schema.field(at).type):
+            dim = schema.field(at).type.list_size
+        elif is_vector(field.type):
+            dim = field.type.list_size
+        else:
+            lengths = Counter(len(row) for row in rows if row is not None)
+            if not lengths:
+                continue
+            dim = lengths.most_common(1)[0][0]
+        for j, row in enumerate(rows):
+            if row is not None and len(row) == dim and all(x is not None and isfinite(x) for x in row):
+                continue
+            if how == "fill":
+                row = [x if x is not None and isfinite(x) else fill_value for x in (row or [])[:dim]]
+                rows[j] = row + [fill_value] * (dim - len(row))
+            else:
+                rows[j] = None
+                keep[j] = keep[j] and how != "drop"
+        table = table.set_column(i, field.name, pa.array(rows, pa.list_(pa.float32(), dim)))
+    return table if all(keep) else table.filter(pa.array(keep))
 
 
 def _read(data: Any, schema: pa.Schema | None) -> pa.Table:
@@ -182,6 +227,15 @@ def _check_vectors(column: pa.ChunkedArray, field: pa.Field) -> None:
         raise InvalidInputError(f"Vector column '{field.name}' has null values")
 
 
+def several_vectors(value: Any) -> bool:
+    """Whether `value` is a list of vectors and not one vector."""
+    if hasattr(value, "ndim"):
+        return value.ndim == 2 and len(value) > 0
+    if not isinstance(value, (list, tuple)) or not value:
+        return False
+    return isinstance(value[0], (list, tuple, pa.Array)) or getattr(value[0], "ndim", 0) > 0
+
+
 def query_vector(value: Any) -> array:
     """One query vector as 32-bit floats, from a list, tuple, NumPy or Arrow array.
 
@@ -191,7 +245,7 @@ def query_vector(value: Any) -> array:
         value = value.to_pylist()
     if hasattr(value, "astype"):  # NumPy: copy the memory, not the numbers one by one
         if value.ndim != 1:
-            raise _one_at_a_time()
+            raise InvalidInputError(f"a query vector has one dimension, not {value.ndim}")
         vector = array("f")
         vector.frombytes(value.astype("float32").tobytes())
         return vector
@@ -200,10 +254,4 @@ def query_vector(value: Any) -> array:
     try:
         return array("f", value)
     except TypeError as error:
-        if value and all(isinstance(x, (list, tuple)) or hasattr(x, "tolist") for x in value):
-            raise _one_at_a_time() from error
         raise TypeError(f"Unsupported query type: {type(value)}") from error
-
-
-def _one_at_a_time() -> NotImplementedError:
-    return NotImplementedError("searching several vectors at once is not supported; search one at a time")

@@ -94,13 +94,13 @@ pub fn last_error(mut out: [u8]) -> std.ffi.CSize {
 @derive(Copy, Eq)
 priv enum Op {
     Connect, TableNames, CreateTable, OpenTable, DropTable
-    Close, Add, Delete, Optimize, CreateIndex, Count, Schema, Search, SearchVector
+    Close, Add, Delete, Optimize, Verify, CreateIndex, Count, Schema, Search, SearchVector
 }
 
 /// An operation crosses `shim.c` as its position here.
-priv const OPS: [Op; 14] = [
+priv const OPS: [Op; 15] = [
     .Connect, .TableNames, .CreateTable, .OpenTable, .DropTable
-    .Close, .Add, .Delete, .Optimize, .CreateIndex, .Count, .Schema, .Search, .SearchVector
+    .Close, .Add, .Delete, .Optimize, .Verify, .CreateIndex, .Count, .Schema, .Search, .SearchVector
 ]
 
 /// An operation with its handle and its arguments, those it has.
@@ -186,6 +186,7 @@ priv fn perform(call: Call) -> u64 needs { std.sys.Fs, std.tasks.Tasks, Shim } f
         .Add => with_table(h, .Write, .Add(read_arrow(call.a)?))?
         .Delete => with_table(h, .Write, .Delete(text(call.a, "filter")?))?
         .Optimize => with_table(h, .Build, .Optimize)?
+        .Verify => with_table(h, .Build, .Verify)?
         .CreateIndex => with_table(h, .Build, .Index(read_index_options(call.a)?))?
         .Count => with_table(h, .Read, .Count(if call.a.len() == 0 { .None } else { .Some(text(call.a, "filter")?) }))?
         .Schema => with_table(h, .Read, .Schema)?
@@ -232,6 +233,7 @@ priv enum TableCall {
     Schema
     Search(artery.core.Query)
     Optimize
+    Verify
     Index(IndexOptions)
 }
 
@@ -258,6 +260,11 @@ priv fn run_on(mut t: artery.engine.Table, move call: TableCall) -> u64 needs { 
         }
         .Optimize => {
             t.optimize()?
+            0
+        }
+        .Verify => {
+            t.refresh()?
+            t.verify()?
             0
         }
         .Index(IndexOptions { column, metric, encoding, filter_column }) => {
@@ -297,6 +304,12 @@ pub fn table_count(table: u64, filter: [u8], mut rows: u64) -> i32 {
 pub fn table_optimize(table: u64) -> i32 {
     let none: u64 = 0
     provide { std.tasks.PoolTasks, Shim } { guarded(.Optimize, table, [], [], [], mut none) }
+}
+
+@export("artery_table_verify")
+pub fn table_verify(table: u64) -> i32 {
+    let none: u64 = 0
+    provide { std.tasks.PoolTasks, Shim } { guarded(.Verify, table, [], [], [], mut none) }
 }
 
 @export("artery_table_create_index")

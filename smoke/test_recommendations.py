@@ -79,7 +79,6 @@ def test_a_new_item_without_factors_yet(db):
         table.optimize()
 
 
-@pytest.mark.gap("one search takes one vector")
 def test_a_nightly_batch_for_everyone(table, people):
     rows = table.search([p.tolist() for p in people]).metric("dot").limit(3).to_arrow()
     assert rows.num_rows == 3 * len(people)

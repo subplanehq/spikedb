@@ -172,7 +172,6 @@ def test_metadata_kept_as_a_nested_object(db, embed):
     assert [row["metadata"]["file"] for row in table.search().where("metadata.page = 3").to_list()] == ["a.pdf"]
 
 
-@pytest.mark.gap("arterydb.pydantic does not exist")
 def test_a_schema_declared_as_a_pydantic_model(lib, db, embed):
     import importlib
 

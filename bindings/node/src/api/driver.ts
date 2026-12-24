@@ -14,6 +14,7 @@ export interface Driver {
   delete(table: bigint, where: string): Promise<number>;
   count(table: bigint, where: string): Promise<number>;
   optimize(table: bigint): Promise<void>;
+  verify(table: bigint): Promise<void>;
   createIndex(table: bigint, options: string): Promise<void>;
   /** `query` is the JSON from `docs/abi.md`, without its vector. */
   search(table: bigint, query: string, vector: Float32Array | null): Promise<Uint8Array>;

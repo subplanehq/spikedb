@@ -21,6 +21,10 @@ call sees every change made before it, by this process or another: any number of
 threads can read and write one table. Node has four such threads unless `UV_THREADPOOL_SIZE` says
 otherwise.
 
+A write is on the disk when its promise resolves. Searches do not check stored rows for damage by the
+disk, so they can return damaged ones: `await table.verify()` reads the whole table and rejects with kind
+`Corrupt` if there is any, and `optimize` refuses to copy it. Keep a copy of data you cannot make again.
+
 ## Coming from LanceDB
 
 Change the import. What is here behaves as in `@lancedb/lancedb`, except:

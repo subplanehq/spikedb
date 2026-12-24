@@ -12,8 +12,8 @@ The contract `artery.capi` exports and every binding calls.
 - Rows cross as Arrow IPC streams, in both directions, which Python, Node and browsers all read
   without extra code. The library copies incoming rows; results are read in place until freed.
 - Handles work from any thread, and from several at once. On one table, searches run side by side, as
-  many as there are cores, together with one write and one `artery_table_optimize` or
-  `artery_table_create_index`; more wait. `artery_last_error` belongs to the calling thread.
+  many as there are cores, together with one write and one `artery_table_optimize`,
+  `artery_table_create_index` or `artery_table_verify`; more wait. `artery_last_error` belongs to the calling thread.
 - Any number of handles and processes can have a table open and write to it. Every call sees what was
   written before it began. Writers take turns through a lock on the table's `LOCK` file, which works on
   local disks, not on every network file system. Browsers have one page at a time: there a second open
@@ -43,6 +43,7 @@ int32_t artery_table_add(uint64_t table, const uint8_t *arrow, size_t arrow_len)
 int32_t artery_table_delete(uint64_t table, const uint8_t *where, size_t where_len, uint64_t *deleted);
 int32_t artery_table_count(uint64_t table, const uint8_t *where, size_t where_len, uint64_t *rows);
 int32_t artery_table_optimize(uint64_t table);
+int32_t artery_table_verify(uint64_t table);
 int32_t artery_table_create_index(uint64_t table, const uint8_t *options, size_t options_len);
 int32_t artery_table_search(uint64_t table, const uint8_t *query, size_t query_len,
                             uint64_t *result);                        /* Arrow */
@@ -89,6 +90,14 @@ the build. It is off by default, stays on through later calls, and `""` turns it
 
 `{}` rebuilds every index from the stored rows, also in a table without a vector column. It does not
 read the old indexes, so it repairs a damaged one.
+
+## Damage
+
+Opening a table checks its log, its manifest and the header of every segment, but not the rows and
+indexes inside segments: **a search can return damaged rows, or miss some, without an error**.
+`artery_table_verify` reads the whole table and fails `6` if any of it is damaged. `artery_table_optimize`
+and `artery_table_create_index` fail `6` rather than copy damaged rows. Index options of `{}` repair
+damaged indexes; damaged rows have to come from a copy.
 
 ## Query JSON
 
