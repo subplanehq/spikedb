@@ -1,4 +1,4 @@
-import type { Driver } from "../../node/src/api/driver.js";
+import type { Changes, Driver } from "../../node/src/api/driver.js";
 import { ArteryError, errorOf } from "../../node/src/api/errors.js";
 import { FileSystem, imports, normal, type Store } from "./files.js";
 
@@ -26,6 +26,8 @@ interface Exports {
   artery_table_schema(table: Handle, result: Num): Num;
   artery_table_add(table: Handle, arrow: Num, arrowLength: Num): Num;
   artery_table_delete(table: Handle, where: Num, whereLength: Num, deleted: Num): Num;
+  artery_table_update(table: Handle, options: Num, optionsLength: Num, arrow: Num, arrowLength: Num, result: Num): Num;
+  artery_table_merge(table: Handle, options: Num, optionsLength: Num, arrow: Num, arrowLength: Num, result: Num): Num;
   artery_table_count(table: Handle, where: Num, whereLength: Num, rows: Num): Num;
   artery_table_optimize(table: Handle): Num;
   artery_table_verify(table: Handle): Num;
@@ -166,6 +168,16 @@ export class Engine implements Driver {
   }
   async delete(table: bigint, where: string): Promise<number> {
     return Number(await this.call([where], ([p], [n], out) => this.wasm.artery_table_delete(table, p!, n!, out)));
+  }
+  async update(table: bigint, options: string, arrow: Uint8Array): Promise<Changes> {
+    const json = await this.bytes([options, arrow], (at, n, out) =>
+      this.wasm.artery_table_update(table, at[0]!, n[0]!, at[1]!, n[1]!, out));
+    return JSON.parse(new TextDecoder().decode(json));
+  }
+  async merge(table: bigint, options: string, arrow: Uint8Array): Promise<Changes> {
+    const json = await this.bytes([options, arrow], (at, n, out) =>
+      this.wasm.artery_table_merge(table, at[0]!, n[0]!, at[1]!, n[1]!, out));
+    return JSON.parse(new TextDecoder().decode(json));
   }
   async count(table: bigint, where: string): Promise<number> {
     return Number(await this.call([where], ([p], [n], out) => this.wasm.artery_table_count(table, p!, n!, out)));

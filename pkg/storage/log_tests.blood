@@ -161,3 +161,74 @@ test "what an unfinished write left does not mix with later writes" {
         assert logged()? == [1, 4]
     }
 }
+
+test "a write whose first sector never landed is unfinished, wherever it starts" {
+    provide { std.sys.MemFs } {
+        let seen = artery.core.DocBits.none(64)
+        for size in 1..=64u32 {
+            let logs: Vec<Vec<u8>> = []
+            for ops in 1..=2u64 {
+                std.sys.Fs.remove_tree(DIR)?
+                let t = artery.storage.Table.create(DIR, schema(), .{})?
+                defer t.close()?
+                let _ = t.append(.Insert(rows(1, 70)))?
+                // A row id takes 8 bytes, so the operation after this one starts at every multiple of 8.
+                let _ = t.append(.Delete([artery.core.RowId { segment: artery.storage.LOG_SEGMENT, doc } for doc in 0..size]))?
+                if ops == 2 { let _ = t.append(.Insert(rows(2, 12)))? }
+                logs.push(std.sys.Fs.read(log_file())?)
+            }
+            let from = logs[0].len() - NOTE
+            leave(logs[0], [])?
+            let before = logged()?
+            seen.insert((from % 512 / 8).to_u32())
+            let torn = logs[1].slice(0, logs[1].len() - NOTE)
+            for at in from..std.num.min(artery.format.align_up(from + 1, 512), torn.len()) { torn[at] = if at < logs[0].len() { logs[0][at] } else { 0 } }
+            leave(torn, [])?
+            assert logged()? == before
+        }
+        assert seen.count() == 64
+    }
+}
+
+/// `log` as version 1 had it: without the time of each operation.
+priv fn as_version_1(log: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(log[0..8])
+    out.push_u32_le(1)
+    out.push_bytes(log[12..32])
+    let sum = std.hash.xxh64(out, 0)
+    out.push_u64_le(sum)
+    let at: u64 = 40
+    while artery.format.read_frame(log, at) is .Frame(f) {
+        let frame = std.bytes.Bytes.new()
+        let start = artery.format.begin_frame(mut frame)
+        frame.push_bytes(log[f.start..f.start + 8])
+        frame.push_bytes(log[f.start + 16..f.end])
+        artery.format.finish_frame(mut frame, start, f.seq, f.kind)
+        out.push_bytes(frame)
+        at = f.next
+    }
+    out
+}
+
+test "a log of version 1 is read, and written anew before anything is added" {
+    provide { std.sys.MemFs } {
+        for shared in [false, true] {
+            let whole = three_inserts()?
+            leave(as_version_1(whole), [])?
+            assert logged()? == [1, 2, 3]
+            leave(as_version_1(whole), [])?
+            let t = artery.storage.Table.open(DIR, .{ shared })?
+            defer t.close()?
+            t.set_time(5)
+            let _ = t.begin()?
+            assert t.append(.Change { gone: [artery.core.RowId { segment: artery.storage.LOG_SEGMENT, doc: 0 }], rows: rows(4, 2) })? == 4
+            t.end()
+            assert t.generation() == 2 && log_of(mut t)? == [1, 2, 3, MANY + 4]
+            t.verify()?
+            let log = std.sys.Fs.read("$DIR/wal-2.log")?
+            assert std.bytes.load_u32_le(log, 8) == 2 && std.bytes.load_u64_le(log, 40 + artery.format.FRAME_HEADER + 8) == 5
+            std.sys.Fs.remove_tree(DIR)?
+        }
+    }
+}

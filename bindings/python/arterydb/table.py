@@ -12,6 +12,7 @@ import pyarrow as pa
 from . import _arrow, _handles, _native
 from .exceptions import InvalidInputError
 from .index import FTS, IndexConfig
+from .merge import MergeInsertBuilder, MergeResult
 from .query import METRICS, QueryBuilder
 
 if TYPE_CHECKING:
@@ -25,6 +26,11 @@ WORDS = {"simple": "letters", "whitespace": "spaces", "raw": "whole"}
 @dataclass(frozen=True)
 class DeleteResult:
     num_deleted_rows: int
+
+
+@dataclass(frozen=True)
+class UpdateResult:
+    rows_updated: int
 
 
 class Table:
@@ -68,6 +74,46 @@ class Table:
         """Deletes the rows matching a SQL condition."""
         with self._shared.use() as table:
             return DeleteResult(_native.call_out("artery_table_delete", table, *_native.text(where)))
+
+    def update(
+        self, where: str | None = None, values: dict[str, Any] | None = None, *, values_sql: dict[str, str] | None = None
+    ) -> UpdateResult:
+        """Sets columns of the rows matching `where`, or of every row, in one step.
+
+        `values` are plain values, converted to the type of their column. The rows move to the end of the
+        table, and searches scan them until the next `optimize`.
+        """
+        if values is not None and values_sql is not None:
+            raise ValueError("give values or values_sql, not both")
+        if values is None and values_sql is None:
+            raise ValueError("update needs values or values_sql")
+        if values_sql is not None:
+            raise NotImplementedError("values_sql is not supported yet; use values")
+        if not values:
+            raise InvalidInputError("update needs at least one column to set")
+        options = json.dumps({"where": where or ""}).encode()
+        buffer, arguments = _native.rows(_arrow.assignment(values, self.schema))
+        with self._shared.use() as table:
+            result = _native.call_out("artery_table_update", table, options, len(options), *arguments)
+        del buffer
+        return UpdateResult(_native.take_json(result)["updated"])
+
+    def merge_insert(self, on: str | list[str]) -> MergeInsertBuilder:
+        """Updates, adds and deletes rows by comparing new ones to the table on the columns `on`.
+
+        To replace rows that exist and add the others:
+        `table.merge_insert("id").when_matched_update_all().when_not_matched_insert_all().execute(rows)`.
+        """
+        return MergeInsertBuilder(self, on)
+
+    def _merge(self, options: bytes, data: Any, on_bad_vectors: str, fill_value: float) -> MergeResult:
+        rows = _arrow.to_table(data, self.schema, on_bad_vectors, fill_value, partial=True)
+        buffer, arguments = _native.rows(rows)
+        with self._shared.use() as table:
+            result = _native.call_out("artery_table_merge", table, options, len(options), *arguments)
+        del buffer
+        done = _native.take_json(result)
+        return MergeResult(done["updated"], done["inserted"], done["deleted"])
 
     def optimize(
         self, *, cleanup_older_than: timedelta | None = None, delete_unverified: bool = False, retrain: bool = False

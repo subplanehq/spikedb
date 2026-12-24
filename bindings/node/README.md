@@ -38,13 +38,13 @@ Change the import. What is here behaves as in `@lancedb/lancedb`, except:
   `hamming` distance. In any other column it is bytes.
 - A vector in a result is a `Float32Array` that also has an Arrow vector's `get` and `toArray`.
 - A vector of the wrong length is an error, not a null.
-- `add` and `delete` do not return a version, because tables have no versions.
+- `add`, `update`, `delete` and `mergeInsert` do not return a version, because tables have no versions.
 - Text search works without an index. `Index.fts` knows English stems and stop words only, has the `simple`,
   `whitespace` and `raw` tokenizers, and refuses other settings. Accents go before stems, so "resume"
   also finds "résumé".
 - `apache-arrow` is needed only for `toArrow`, `schema` and `for await`.
 
-Not here: versions and tags, `update`, `mergeInsert`, changing columns, embedding functions, reranking
+Not here: versions and tags, `update` with `valuesSql`, `where` in `whenMatchedUpdateAll`, changing columns, embedding functions, reranking
 with your own code, `distanceRange`, `orderBy`, remote databases, and columns of unsigned 64-bit
 integers, maps and unions. Filters can only ask `IS NULL` of dates, bytes and lists. `nprobes` and `refineFactor` are accepted
 and do nothing; use `ef` to trade speed for recall.

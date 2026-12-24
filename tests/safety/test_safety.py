@@ -46,10 +46,12 @@ STEPS = [
     ["delete", 0, 700],
     ["optimize"],
     ["add", 1125, 1300],
+    ["merge", 1290, 1310],
 ]
 
 # Making and removing tables. No graph, so this is quick.
-TABLES = [["create", 0, 30], ["add", 30, 35], ["optimize"], ["reopen"], ["drop"], ["create", 100, 150], ["add", 200, 203]]
+TABLES = [["create", 0, 30], ["add", 30, 35], ["merge", 25, 40], ["optimize"], ["reopen"], ["merge", 38, 41],
+          ["replace", 32, 38], ["drop"], ["create", 100, 150], ["add", 200, 203]]
 # Replacing them, with a segment and a log, just a log, or nothing there.
 OVERWRITES = [
     ["overwrite", 0, 30], ["add", 30, 35], ["optimize"], ["delete", 2, 4], ["overwrite", 100, 150], ["add", 200, 203],

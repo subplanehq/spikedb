@@ -2,9 +2,11 @@
 
 import ctypes
 import functools
+import json
 import os
 import sys
 from pathlib import Path
+from typing import Any
 
 import pyarrow as pa
 
@@ -34,6 +36,8 @@ _STATUS_FUNCTIONS = {
     "artery_table_schema": (_U64, _OUT),
     "artery_table_add": (_U64, *_ROWS),
     "artery_table_delete": (_U64, *_TEXT, _OUT),
+    "artery_table_update": (_U64, *_TEXT, *_ROWS, _OUT),
+    "artery_table_merge": (_U64, *_TEXT, *_ROWS, _OUT),
     "artery_table_count": (_U64, *_TEXT, _OUT),
     "artery_table_optimize": (_U64,),
     "artery_table_verify": (_U64,),
@@ -137,6 +141,10 @@ def take_result(result: int) -> bytes:
         return ctypes.string_at(address, size.value) if address else b""
     finally:
         lib.artery_result_free(result)
+
+
+def take_json(result: int) -> Any:
+    return json.loads(take_result(result))
 
 
 def take_table(result: int) -> pa.Table:

@@ -54,13 +54,18 @@ priv fn floats(b: artery.core.Batch) -> Vec<f32> {
     values.clone()
 }
 
-/// The first `id` of each logged insert, and minus the number of rows of each logged delete.
+/// What the deletes of a change count for in [[log_of]].
+priv const MANY: i64 = 1_000_000
+
+/// The first `id` of each logged insert, and minus the number of rows of each logged delete. A change is
+/// its first `id` and [[MANY]] for each row it deletes.
 priv fn log_of(mut t: artery.storage.Table) -> Vec<i64> needs { std.sys.Fs } fails { artery.core.Error } {
     let out: Vec<i64> = []
     for op in t.replay()? {
         match op {
             .Insert(b) => out.push(b.int_at(0, 0))
             .Delete(ids) => out.push(0 - ids.len().to_i64())
+            .Change { gone, rows } => out.push(gone.len().to_i64() * MANY + rows.int_at(0, 0))
         }
     }
     out
