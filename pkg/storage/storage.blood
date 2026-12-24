@@ -315,6 +315,12 @@ priv fn Table.check_writable(t: Table) fails { artery.core.Error } {
     if t.options.read_only { fail .Invalid { what: "the table is open read-only" } }
 }
 
+priv fn Table.check_op(t: Table, op: Op) fails { artery.core.Error } {
+    let .Insert(batch) = op else { return }
+    if batch.schema != t.schema { fail .Invalid { what: "the batch does not have the table's schema" } }
+    batch.validate()?
+}
+
 /// The largest frame buffer an open table holds on to.
 priv const KEPT_FRAME: u64 = 4 << 20
 
@@ -322,10 +328,7 @@ priv const KEPT_FRAME: u64 = 4 << 20
 /// reappear after a crash, or the table is `Poisoned`. An inserted batch must have the table's schema.
 pub fn Table.append(mut t: Table, op: Op) -> u64 needs { std.sys.Fs } fails { artery.core.Error } {
     t.check_writable()?
-    if op is .Insert(batch) {
-        if batch.schema != t.schema { fail .Invalid { what: "the batch does not have the table's schema" } }
-        batch.validate()?
-    }
+    t.check_op(op)?
     let seq = t.next_seq
     t.opened = .None
     if (try encode_op(mut t.frame, seq, t.durable, op)) is .Err(e) {
@@ -399,16 +402,40 @@ pub fn Table.publish(
     deleted: [(u32, artery.core.DocBits)],
     through: u64,
 ) needs { std.sys.Fs } fails { artery.core.Error } {
+    t.commit(add, drop, deleted, through, [])?
+}
+
+/// Atomically replaces everything logged with `ops`, which must leave the table with the same rows,
+/// and replaces deleted-row bitmaps as [[Table.publish]] does. For a log that is mostly rows deleted
+/// again. The new operations are numbered on from the last one. Fails as `publish` does.
+pub fn Table.replace_log(mut t: Table, ops: [Op], deleted: [(u32, artery.core.DocBits)]) needs { std.sys.Fs } fails { artery.core.Error } {
+    for op in ops { t.check_op(op)? }
+    if t.last_seq() == t.published { fail .Invalid { what: "there is no log to replace" } }
+    t.commit([], [], deleted, t.last_seq(), ops)?
+}
+
+/// Publishes, and starts the new log with `ops` if there are any. Then `through` is the last operation.
+priv fn Table.commit(
+    mut t: Table,
+    add: [std.bytes.Bytes],
+    drop: [u32],
+    deleted: [(u32, artery.core.DocBits)],
+    through: u64,
+    ops: [Op],
+) needs { std.sys.Fs } fails { artery.core.Error } {
     t.check_writable()?
     t.opened = .None
     let m = t.plan(add, drop, deleted, through)?
     t.flush()?
-    let staged = try t.stage(m, add)
+    let staged = try t.stage(m, add, ops)
     match move staged {
         .Ok(staged) => {
             let committed = try { replace_file(current_path(t.dir), "MANIFEST-${m.number}")? }
             match committed {
-                .Ok(_) => t.adopt(m, move staged)
+                .Ok(_) => {
+                    t.next_seq += ops.len()
+                    t.adopt(m, move staged)
+                }
                 .Err(e) => {
                     release(move staged)
                     // Only if `CURRENT` still reads as before did nothing change.
@@ -491,7 +518,7 @@ priv fn release(move s: Staged) needs { std.sys.Fs } {
     close_some(move log)
 }
 
-priv fn Table.stage(t: Table, m: Manifest, add: [std.bytes.Bytes]) -> Staged needs { std.sys.Fs } fails { artery.core.Error } {
+priv fn Table.stage(t: Table, m: Manifest, add: [std.bytes.Bytes], ops: [Op]) -> Staged needs { std.sys.Fs } fails { artery.core.Error } {
     let segments: Vec<Mapped> = Vec.new_linear()
     errdefer { let _ = unmap_all(move segments) }
     let first = m.segments.len() - add.len()
@@ -504,7 +531,7 @@ priv fn Table.stage(t: Table, m: Manifest, add: [std.bytes.Bytes]) -> Staged nee
     let path = log_path(t.dir, m.log)
     let log_end = t.log_end
     if m.log != t.log_number {
-        let log = t.trimmed_log(m.published)?
+        let log = if ops.is_empty() { t.trimmed_log(m.published)? } else { log_holding(ops, m.published)? }
         write_new(path, log)?
         log_end = log.len()
     }
@@ -512,6 +539,17 @@ priv fn Table.stage(t: Table, m: Manifest, add: [std.bytes.Bytes]) -> Staged nee
     sync_dir(t.dir)?
     let log: Option<std.os.Fd> = if m.log == t.log_number { .None } else { .Some(open_file(path, .ReadWrite)?) }
     Staged { segments, log, log_end }
+}
+
+/// A new log holding `ops`, numbered from `base + 1`.
+priv fn log_holding(ops: [Op], base: u64) -> std.bytes.Bytes fails { artery.core.Error } {
+    let out = log_header(base, base + ops.len())
+    let frame = std.bytes.Bytes.new()
+    for i in 0..ops.len() {
+        encode_op(mut frame, base + 1 + i, base, ops[i])?
+        out.push_bytes(frame)
+    }
+    out
 }
 
 /// A log holding only the operations after `through`.

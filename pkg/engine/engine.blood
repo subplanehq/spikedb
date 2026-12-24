@@ -87,6 +87,8 @@ pub linear struct Table {
     split_min_rows: u64
     /// How many more searches expect their segments to be on disk.
     cold_searches: u32
+    /// The logged rows are written anew once this many of them are deleted, if that is at least half.
+    tidy_at: u64
 }
 
 priv fn close_store(move store: artery.storage.Table) needs { std.sys.Fs } {
@@ -122,6 +124,7 @@ priv fn Table.load(move store: artery.storage.Table) -> Table needs { std.sys.Fs
         scratch: artery.graph.Scratch.new()
         split_min_rows: SPLIT_MIN_ROWS
         cold_searches: if std.os.target() is .Wasm { 0 } else { COLD_SEARCHES }
+        tidy_at: TIDY_MIN_ROWS
     }
 }
 
@@ -261,7 +264,60 @@ pub fn Table.delete(mut t: Table, filter: str) -> u64 needs { std.sys.Fs } fails
     if op is .Delete(logged) {
         mark_deleted(t.store, t.logged.rows.len, logged, mut t.live, mut t.logged.gone)?
     }
+    let gone = t.logged.gone.len()
+    if gone >= t.tidy_at && gone * 2 >= t.logged.rows.len.to_u64() {
+        // The rows are deleted whether or not this works. If it does not, say for want of space, it
+        // is tried again when there is twice as much to gain.
+        t.tidy_at = if (try t.tidy()) is .Ok(_) { TIDY_MIN_ROWS } else { gone * 2 }
+    }
     n
+}
+
+/// Fewer deleted rows than this are not worth writing the others again.
+priv const TIDY_MIN_ROWS: u64 = 1024
+/// Rows to an operation when they are. An operation is limited to 4 GiB.
+priv const TIDY_BATCH: u64 = 16_384
+
+/// Drops deleted rows from the log and from memory, so that a table that is written to and deleted
+/// from but never optimized stays in proportion to the rows it holds. Costs no more than logging
+/// the remaining rows again, which there are at most as many of as were deleted since the last time.
+priv fn Table.tidy(mut t: Table) needs { std.sys.Fs } fails { artery.core.Error } {
+    let docs = docs_of(t.logged.live())
+    let fresh = new_logged(t.schema)?
+    let ops: Vec<artery.storage.Op> = []
+    let at: u64 = 0
+    while at < docs.len() {
+        let some = docs.view_of()[at..std.num.min(at + TIDY_BATCH, docs.len())]
+        let rows = new_rows(t.store.schema().to_owned())
+        for f in 0..rows.columns.len() {
+            push_column(mut rows, f, in_memory(t.logged.rows), f.to_u32(), some)?
+            if t.schema.fields[f].kind is .Vector { .. } {
+                let vectors = t.logged.vectors[f].open()?
+                for doc in some { vectors.decode(doc, mut rows.columns[f].values) }
+            }
+        }
+        rows.len = some.len().to_u32()
+        let batch = into_batch(move rows)
+        fresh.push(batch)?
+        ops.push(.Insert(move batch))
+        at += some.len()
+    }
+    t.store.replace_log(ops, deleted_rows(t, []))?
+    t.logged = move fresh
+}
+
+/// For each segment that has deleted rows, which they are. Leaves out the segments at positions `skip`.
+priv fn deleted_rows(t: Table, skip: [u64]) -> Vec<(u32, artery.core.DocBits)> {
+    let out: Vec<(u32, artery.core.DocBits)> = []
+    for i in 0..t.live.len() {
+        if skip.any({ at => at == i }) { continue }
+        if t.live[i] is .Some(live) {
+            let dead = live.clone()
+            dead.invert()
+            out.push((t.store.segments()[i].id, move dead))
+        }
+    }
+    out
 }
 
 /// Writes logged rows out as an indexed segment and merges small ones.
@@ -311,20 +367,9 @@ pub fn Table.create_index(
 priv fn rewrite(mut t: Table, merge: [u64], move schema: artery.core.Schema) needs { std.sys.Fs, std.tasks.Tasks } fails { artery.core.Error } {
     let add: Vec<std.bytes.Bytes> = []
     if build_segment(t, merge, schema)? is .Some(bytes) { add.push(move bytes) }
-    let drop: Vec<u32> = []
-    let deleted: Vec<(u32, artery.core.DocBits)> = []
-    for i in 0..t.live.len() {
-        let id = t.store.segments()[i].id
-        if merge.find_index({ at => at == i }) is .Some(_) {
-            drop.push(id)
-        } else if t.live[i] is .Some(live) {
-            let dead = live.clone()
-            dead.invert()
-            deleted.push((id, move dead))
-        }
-    }
+    let drop = [t.store.segments()[i].id for i in merge]
     let through = t.store.last_seq()
-    t.store.publish(add, drop, deleted, through)?
+    t.store.publish(add, drop, deleted_rows(t, merge), through)?
     t.live = live_rows(t.store)
     t.present = present_rows(t.store, schema)?
     t.logged = new_logged(schema)?

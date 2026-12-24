@@ -103,6 +103,31 @@ test "logged operations come back after reopening" {
     }
 }
 
+test "a log can be replaced by a shorter one" {
+    provide { std.sys.MemFs } {
+        {
+            let t = artery.storage.Table.create(DIR, schema(), .{})?
+            defer t.close()?
+            assert (try t.replace_log([.Insert(rows(1, 1))], [])) is .Err(.Invalid { .. })
+            let _ = t.append(.Insert(rows(0, 3)))?
+            t.publish([segment(0, 5)?], [], [], 1)?
+            for i in 1..5i64 { let _ = t.append(.Insert(rows(i * 100, 2)))? }
+            let gone = artery.core.DocBits.none(5)
+            gone.insert(4)
+            t.replace_log([.Insert(rows(700, 2)), .Insert(rows(800, 1))], [(0, move gone)])?
+            assert log_of(mut t)? == [700, 800] && t.published_seq() == 5 && t.last_seq() == 7
+            assert t.append(.Insert(rows(900, 1)))? == 8
+        }
+        let t = artery.storage.Table.open(DIR, .{})?
+        defer t.close()?
+        t.verify()?
+        assert log_of(mut t)? == [700, 800, 900] && t.last_seq() == 8
+        let .Some(gone) = t.segments()[0].deleted else { fail std.NotFound {} }
+        assert gone.count() == 1 && gone.contains(4)
+        assert std.sys.Fs.list(DIR)?.len() == 5
+    }
+}
+
 test "publishing swaps segments and trims the log" {
     provide { std.sys.MemFs } {
         {
