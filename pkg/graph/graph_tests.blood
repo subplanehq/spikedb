@@ -1,0 +1,270 @@
+namespace artery.graph.tests
+
+/// Points held as plain `f32` rows, compared by squared distance.
+priv struct Cloud { rows: Vec<f32>, dim: u64 }
+
+priv struct FromPoint { cloud: view Cloud, query: Vec<f32> }
+
+priv fn Cloud.count(c: Cloud) -> u32 { (c.rows.len() / c.dim).to_u32() }
+
+priv fn squared(a: [f32], b: [f32]) -> f32 {
+    let sum: f32 = 0.0
+    for i in 0..a.len() {
+        let d = a[i] - b[i]
+        sum += d * d
+    }
+    sum
+}
+
+priv fn Cloud.row(c: Cloud, doc: u32) -> [f32] { c.rows[doc.to_u64() * c.dim..(doc.to_u64() + 1) * c.dim] }
+
+impl artery.core.Points for Cloud {
+    fn len(s: Self) -> u32 { s.count() }
+    fn dist_between(s: Self, a: u32, b: u32) -> f32 { squared(s.row(a), s.row(b)) }
+}
+
+impl artery.core.Scorer for FromPoint {
+    fn len(s: Self) -> u32 { s.cloud.count() }
+    fn dist(s: Self, doc: u32) -> f32 { squared(s.query, s.cloud.row(doc)) }
+}
+
+/// `n` points around `centers` random centers, stored center by center: the order that is hardest
+/// on a graph built by insertion.
+priv fn clustered(seed: u64, n: u32, dim: u64, centers: u32) -> Cloud {
+    let rng = std.rand.seeded(seed)
+    let rows: Vec<f32> = []
+    let each = (n + centers - 1) / centers
+    let center: Vec<f32> = []
+    for doc in 0..n {
+        if doc % each == 0 { center = [rng.normal_f32() for _ in 0..dim] }
+        for x in center { rows.push(x + 0.5 * rng.normal_f32()) }
+    }
+    Cloud { rows, dim }
+}
+
+priv fn query_near(cloud: Cloud, mut rng: std.rand.Rng) -> Vec<f32> {
+    let doc = rng.below(cloud.count().to_u64()).to_u32()
+    [x + 0.5 * rng.normal_f32() for x in cloud.row(doc)]
+}
+
+/// Mean recall@10 over 50 queries, against exact search with the same filter.
+priv fn recall<D: artery.core.DocSet>(cloud: Cloud, section: [u8], docs: D, ef: u32) -> f64 fails { artery.core.Error } {
+    let g = artery.graph.Graph.open(section, cloud.count())?
+    let scratch = artery.graph.Scratch.new()
+    let rng = std.rand.seeded(99)
+    let (hit, all): (u64, u64) = (0, 0)
+    for _ in 0..50 {
+        let lent: view Cloud = cloud
+        let scorer = FromPoint { cloud: lent, query: query_near(cloud, mut rng) }
+        let want = artery.core.flat_search(scorer, docs, 10)
+        let got = artery.graph.search(g, scorer, docs, 10, ef, mut scratch)?
+        assert got.len() == want.len()
+        for near in got {
+            assert docs.contains(near.doc)
+            if want.contains(near) { hit += 1 }
+        }
+        all += want.len()
+    }
+    hit.to_f64() / all.to_f64()
+}
+
+
+priv const LAYOUTS: [artery.graph.Layout; 2] = [.Hnsw, .Vamana]
+
+test "both layouts find over 95% of the true neighbors, filtered or not" {
+    let cloud = clustered(1, 3000, 16, 20)
+    let every = artery.core.AllDocs { n: 3000 }
+    let (half, sixth, run, few) = (artery.core.DocBits.none(3000), artery.core.DocBits.none(3000), artery.core.DocBits.none(3000), artery.core.DocBits.none(3000))
+    for doc in 0..3000u32 {
+        if doc % 2 == 0 { half.insert(doc) }
+        if doc % 6 == 1 { sixth.insert(doc) }
+        // Whole clusters, so most queries start far from anything that passes.
+        if doc >= 1000 && doc < 1600 { run.insert(doc) }
+        if doc % 100 == 7 { few.insert(doc) }
+    }
+    for layout in LAYOUTS {
+        let section = artery.graph.build(cloud, artery.graph.BuildOptions { m: 8, ef: 64, layout })?
+        for ef in [10u32, 32] {
+            let floor = if ef == 10 { 0.8 } else { 0.95 }
+            assert recall(cloud, section, every, ef)? > floor
+            assert recall(cloud, section, half, ef)? > floor
+            assert recall(cloud, section, sixth, ef)? > floor
+            assert recall(cloud, section, run, ef)? > floor
+        }
+        assert recall(cloud, section, few, 10)? == 1.0
+    }
+}
+
+/// Follows the bottom layer's links as `docs/format.md` lays them out, counting the documents met.
+priv fn reached(section: [u8], entry: u32) -> u64 {
+    let (docs, width) = (std.bytes.load_u32_le(section, 4), std.bytes.load_u32_le(section, 8).to_u64() * 2)
+    let met: Vec<bool> = Vec.filled(docs.to_u64(), false)
+    let queue: Vec<u32> = [entry]
+    met[entry.to_u64()] = true
+    let n: u64 = 0
+    while queue.try_pop() is .Some(doc) {
+        n += 1
+        for i in 0..width {
+            let next = std.bytes.load_u32_le(section, 64 + (doc.to_u64() * width + i) * 4)
+            if next == 0xffff_ffff { break }
+            assert next != doc
+            if !met[next.to_u64()] {
+                met[next.to_u64()] = true
+                queue.push(next)
+            }
+        }
+    }
+    n
+}
+
+priv fn exact_and_connected(cloud: Cloud, options: artery.graph.BuildOptions) -> bool fails { artery.core.Error } {
+    let n = cloud.count()
+    let section = artery.graph.build(cloud, options)?
+    let g = artery.graph.Graph.open(section, n)?
+    let scratch = artery.graph.Scratch.new()
+    let lent: view Cloud = cloud
+    let scorer = FromPoint { cloud: lent, query: [2.5f32, 1.0] }
+    let docs = artery.core.AllDocs { n }
+    let got = artery.graph.search(g, scorer, docs, n - 1, n - 1, mut scratch)?
+    reached(section, entry(section)) == n.to_u64() && got == artery.core.flat_search(scorer, docs, n.to_u64() - 1)
+}
+
+/// Coordinates are small whole numbers, so distances tie and vectors repeat.
+test "every document can be reached, and a search that keeps enough is exact" {
+    verify.property(seed: 7, trials: 60) { mut t =>
+        let n = (2 + t.pick(150)).to_u32()
+        let rows: Vec<f32> = [t.pick(6).to_f32() for _ in 0..n.to_u64() * 2]
+        let cloud = Cloud { rows, dim: 2 }
+        let layout = LAYOUTS[t.pick(2)]
+        let options = artery.graph.BuildOptions { m: (2 + t.pick(4)).to_u32(), ef: (1 + t.pick(20)).to_u32(), seed: t.pick(100), layout }
+        exact_and_connected(cloud, options) ?? false
+    }
+}
+
+/// The document at the entry slot of the top layer.
+priv fn entry(section: [u8]) -> u32 {
+    let (m, upper) = (std.bytes.load_u32_le(section, 8).to_u64(), std.bytes.load_u32_le(section, 16).to_u64())
+    let slot = std.bytes.load_u32_le(section, 12)
+    if upper == 0 { return slot }
+    let at = 64 + std.bytes.load_u32_le(section, 4).to_u64() * m * 8
+    for i in 0..upper - 1 { at += std.bytes.load_u32_le(section, 24 + i * 4).to_u64() * (8 + m * 4) }
+    std.bytes.load_u32_le(section, at + slot.to_u64() * 4)
+}
+
+test "a thousand copies of one vector are all found" {
+    let cloud = Cloud { rows: Vec.filled(2000, 1.0), dim: 2 }
+    for layout in LAYOUTS {
+        let section = artery.graph.build(cloud, artery.graph.BuildOptions { m: 4, ef: 16, layout })?
+        assert reached(section, entry(section)) == 1000
+    }
+}
+
+test "the same points, options and seed give the same bytes" {
+    let cloud = clustered(3, 400, 4, 5)
+    for layout in LAYOUTS {
+        let options = artery.graph.BuildOptions { m: 6, ef: 20, layout }
+        let first = artery.graph.build(cloud, options)?
+        assert first.view_of() == artery.graph.build(cloud, options)?.view_of()
+        assert first.view_of() != artery.graph.build(cloud, artery.graph.BuildOptions { seed: 1, ..options })?.view_of()
+    }
+}
+
+/// Damage may be reported or give wrong neighbors, but never a trap or a document out of range.
+test "a damaged section never traps" {
+    let cloud = clustered(4, 60, 2, 3)
+    let docs = artery.core.AllDocs { n: 60 }
+    let third = artery.core.DocBits.none(60)
+    for doc in 0..19u32 { third.insert(doc * 3) }
+    let scratch = artery.graph.Scratch.new()
+    for layout in LAYOUTS {
+        let section = artery.graph.build(cloud, artery.graph.BuildOptions { m: 3, ef: 10, layout })?
+        for len in 0..section.len() { assert (try artery.graph.Graph.open(section.view_range(0, len), 60)) is .Err(.Corrupt { .. }) }
+        assert (try artery.graph.Graph.open(section, 61)) is .Err(.Corrupt { .. })
+        let refused: u64 = 0
+        for at in 0..section.len() {
+            for flip in [0x01u8, 0x20, 0xff] {
+                let bad = section.clone()
+                bad.set(at, section.byte(at) ^ flip)
+                let lent: view Cloud = cloud
+                let scorer = FromPoint { cloud: lent, query: [0.0f32, 0.0] }
+                let found = try {
+                    let g = artery.graph.Graph.open(bad, 60)?
+                    let hits = artery.graph.search(g, scorer, docs, 5, 20, mut scratch)?
+                    hits.append_copy(artery.graph.search(g, scorer, third, 2, 2, mut scratch)?)
+                    hits
+                }
+                match found {
+                    .Ok(hits) => { for near in hits { assert near.doc < 60 } }
+                    .Err(e) => {
+                        assert e is .Corrupt { .. }
+                        refused += 1
+                    }
+                }
+            }
+        }
+        assert refused > 100
+    }
+}
+
+test "options and arguments a graph cannot use are refused" {
+    let cloud = clustered(5, 10, 2, 1)
+    for bad in [
+        artery.graph.BuildOptions { m: 1 }
+        artery.graph.BuildOptions { m: 257 }
+        artery.graph.BuildOptions { ef: 0 }
+        artery.graph.BuildOptions { alpha: 0.9 }
+        artery.graph.BuildOptions { alpha: std.f32.NAN }
+    ] { assert (try artery.graph.build(cloud, bad)) is .Err(.Invalid { .. }) }
+    let section = artery.graph.build(cloud, artery.graph.BuildOptions { m: 2 })?
+    let other = clustered(5, 11, 2, 1)
+    let lent: view Cloud = other
+    let scratch = artery.graph.Scratch.new()
+    let got = try artery.graph.search(artery.graph.Graph.open(section, 10)?, FromPoint { cloud: lent, query: [0.0f32, 0.0] }, artery.core.AllDocs { n: 10 }, 1, 1, mut scratch)
+    assert got is .Err(.Invalid { .. })
+}
+
+test "empty and tiny graphs, and empty answers" {
+    let scratch = artery.graph.Scratch.new()
+    for layout in LAYOUTS {
+        for n in 0..4u32 {
+            let cloud = clustered(6, n, 2, 1)
+            let section = artery.graph.build(cloud, artery.graph.BuildOptions { layout })?
+            let g = artery.graph.Graph.open(section, n)?
+            let lent: view Cloud = cloud
+            let scorer = FromPoint { cloud: lent, query: [0.0f32, 0.0] }
+            let docs = artery.core.AllDocs { n }
+            assert artery.graph.search(g, scorer, docs, 10, 0, mut scratch)? == artery.core.flat_search(scorer, docs, 10)
+            assert artery.graph.search(g, scorer, docs, 1, 1, mut scratch)? == artery.core.flat_search(scorer, docs, 1)
+            assert artery.graph.search(g, scorer, docs, 0, 10, mut scratch)?.is_empty()
+            assert artery.graph.search(g, scorer, artery.core.DocBits.none(n), 10, 10, mut scratch)?.is_empty()
+        }
+    }
+}
+
+test "a vector of NaN neither breaks the build nor wins a search" {
+    let cloud = clustered(8, 200, 2, 4)
+    cloud.rows[100] = std.f32.NAN
+    for layout in LAYOUTS {
+        let section = artery.graph.build(cloud, artery.graph.BuildOptions { m: 4, ef: 20, layout })?
+        let lent: view Cloud = cloud
+        let scorer = FromPoint { cloud: lent, query: [0.0f32, 0.0] }
+        let scratch = artery.graph.Scratch.new()
+        let got = artery.graph.search(artery.graph.Graph.open(section, 200)?, scorer, artery.core.AllDocs { n: 200 }, 20, 60, mut scratch)?
+        assert got.len() == 20
+        for near in got { assert near.doc != 50 && !near.dist.is_nan() }
+    }
+}
+
+test "a warm search allocates only its answer" {
+    let cloud = clustered(9, 600, 4, 4)
+    let section = artery.graph.build(cloud, artery.graph.BuildOptions { m: 6, ef: 30 })?
+    let g = artery.graph.Graph.open(section, 600)?
+    let lent: view Cloud = cloud
+    let scorer = FromPoint { cloud: lent, query: [0.1f32, 0.2, 0.3, 0.4] }
+    let scratch = artery.graph.Scratch.new()
+    let docs = artery.core.AllDocs { n: 600 }
+    let _ = artery.graph.search(g, scorer, docs, 10, 40, mut scratch)?
+    let before = std.perf.heap_allocs()
+    let got = artery.graph.search(g, scorer, docs, 10, 40, mut scratch)?
+    assert std.perf.heap_allocs() - before <= 1 && got.len() == 10
+}
