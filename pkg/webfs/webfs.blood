@@ -1,0 +1,312 @@
+/// WebAssembly has no files of its own, so every operation here is one call to JavaScript, which
+/// keeps them in memory or in the browser's private file system.
+namespace artery.webfs
+
+/// Imported from the module `env`. A negative result is a failure, numbered as in [[kind_of]].
+/// Numbers are part of the contract with `bindings/wasm/src/files.ts`.
+pub shareable extern service Host {
+    fn open(path: [u8], flags: u32) -> i32 = "artery_fs_open";
+    fn close(fd: i32) -> i32 = "artery_fs_close";
+    /// `at` is a byte offset, or `CURSOR` to continue from the descriptor's own position.
+    fn read(fd: i32, at: f64, mut into: [u8]) -> i32 = "artery_fs_read";
+    fn write(fd: i32, at: f64, bytes: [u8]) -> i32 = "artery_fs_write";
+    fn size(fd: i32) -> f64 = "artery_fs_size";
+    fn truncate(fd: i32, len: f64) -> i32 = "artery_fs_truncate";
+    fn sync(fd: i32) -> i32 = "artery_fs_sync";
+    fn lock(fd: i32, mode: u32) -> i32 = "artery_fs_lock";
+    /// 0 is a file and 1 a directory.
+    fn kind(path: [u8]) -> i32 = "artery_fs_kind";
+    fn remove(path: [u8]) -> i32 = "artery_fs_remove";
+    fn rename(from: [u8], to: [u8]) -> i32 = "artery_fs_rename";
+    fn mkdir(path: [u8]) -> i32 = "artery_fs_mkdir";
+    /// Each entry is `f` or `d`, its name, then a zero byte. Returns the length of them all and
+    /// writes them only if they fit.
+    fn list(path: [u8], mut into: [u8]) -> i32 = "artery_fs_list";
+}
+
+priv const CURSOR: f64 = -1.0;
+
+priv const READ: u32 = 1
+priv const WRITE: u32 = 2
+priv const CREATE: u32 = 4
+priv const NEW: u32 = 8
+priv const TRUNCATE: u32 = 16
+priv const APPEND: u32 = 32
+
+/// The most one call moves, so its count fits the `i32` it comes back in.
+priv const CHUNK: u64 = 1_073_741_824
+
+priv fn kind_of(code: i32) -> std.sys.IoKind {
+    match code {
+        -1 => .NotFound
+        -2 => .Exists
+        -3 => .NotDir
+        -4 => .IsDir
+        -5 => .NotEmpty
+        -6 => .Invalid
+        -7 => .WouldBlock
+        -8 => .Other { code: std.os.ENOSPC }
+        -9 => .Other { code: std.os.EBADF }
+        _ => .Other { code: std.os.EIO }
+    }
+}
+
+priv fn check(code: i32, path: str) -> i32 fails { std.sys.IoError } {
+    if code < 0 { fail std.sys.io(kind_of(code), path) }
+    code
+}
+
+priv fn unsupported(path: str) -> std.sys.IoError { std.sys.io_of(std.os.ENOTSUP, path) }
+
+priv fn flags_of(how: std.sys.OpenHow) -> u32 {
+    match how {
+        .Read | .ReadNonBlock | .ReadNonBlockNoFollow => READ
+        .WriteOnly | .WriteOnlyNoFollow => WRITE
+        .ReadWrite | .ReadWriteNoFollow => READ | WRITE
+        .ReadWriteCreate | .ReadWriteCreateNoFollow => READ | WRITE | CREATE
+        .ReadCreate => READ | CREATE
+        .Truncate => WRITE | CREATE | TRUNCATE
+        .Append => WRITE | CREATE | APPEND
+        .CreateNew => WRITE | CREATE | NEW
+        .ReadWriteCreateNew => READ | WRITE | CREATE | NEW
+        .ReadWriteCreateTrunc => READ | WRITE | CREATE | TRUNCATE
+    }
+}
+
+priv fn open_at(path: str, how: std.sys.OpenHow) -> std.os.Fd needs { Host } fails { std.sys.IoError } {
+    std.os.from_raw(check(Host.open(path, flags_of(how)), path)?)
+}
+
+priv fn size_of(raw: i32) -> u64 needs { Host } fails { std.sys.IoError } {
+    let n = Host.size(raw)
+    if n < 0.0 { let _ = check(n.to_i32(), "")? }
+    n.to_u64()
+}
+
+/// Fills `into` from `at` and returns how much of it the file had.
+priv fn fill(raw: i32, at: u64, mut into: [u8]) -> u64 needs { Host } fails { std.sys.IoError } {
+    let done: u64 = 0
+    while done < into.len {
+        let end = std.num.min(done + CHUNK, into.len)
+        let got = check(Host.read(raw, (at + done).to_f64(), mut into[done..end]), "")?.to_u64()
+        if got == 0 { break }
+        done += got
+    }
+    done
+}
+
+priv fn put(raw: i32, at: Option<u64>, bytes: [u8]) needs { Host } fails { std.sys.IoError } {
+    let done: u64 = 0
+    while done < bytes.len {
+        let end = std.num.min(done + CHUNK, bytes.len)
+        let from = match at { .Some(base) => (base + done).to_f64(), .None => CURSOR }
+        let put = check(Host.write(raw, from, bytes[done..end]), "")?.to_u64()
+        if put == 0 { fail std.sys.io_of(std.os.EIO, "") }
+        done += put
+    }
+}
+
+priv fn whole(raw: i32) -> Vec<u8> needs { Host } fails { std.sys.IoError } {
+    let out = Vec.zeroed_u8(size_of(raw)?)
+    let n = out.len()
+    let got = fill(raw, 0, mut out.slice_mut(0, n))?
+    out.truncate(got)
+    out
+}
+
+priv fn read_path(path: str) -> Vec<u8> needs { Host } fails { std.sys.IoError } {
+    let fd = open_at(path, .Read)?
+    let raw = std.os.into_raw(move fd)
+    defer { let _ = Host.close(raw) }
+    try { whole(raw)? } catch { e => fail std.sys.io(e.kind, path) }
+}
+
+/// A sibling file, flushed and then renamed over `path`.
+priv fn save(path: str, bytes: [u8]) needs { Host } fails { std.sys.IoError } {
+    let tmp = "$path.tmp"
+    let raw = std.os.into_raw(open_at(tmp, .Truncate)?)
+    let wrote = try { put(raw, .None, bytes)?; check(Host.sync(raw), path)? } catch {
+        e => { let _ = Host.close(raw); let _ = Host.remove(tmp); fail std.sys.io(e.kind, path) }
+    }
+    let _ = wrote
+    let _ = check(Host.close(raw), path)?
+    let _ = check(Host.rename(tmp, path), path)?
+}
+
+priv fn entries(dir: str) -> Vec<std.sys.DirEntry> needs { Host } fails { std.sys.IoError } {
+    let raw: Vec<u8> = Vec.zeroed_u8(1024)
+    loop {
+        let room = raw.len()
+        let need = check(Host.list(dir, mut raw.slice_mut(0, room)), dir)?.to_u64()
+        if need <= room { raw.truncate(need); break }
+        raw = Vec.zeroed_u8(need)
+    }
+    let out: Vec<std.sys.DirEntry> = Vec.new()
+    let start: u64 = 0
+    for i in 0..raw.len() {
+        if raw[i] != 0 { continue }
+        let name = try { std.bytes.to_str(raw.view_of()[start + 1..i])? } catch { std.Malformed { .. } => fail std.sys.io(.Invalid, dir) }
+        out.push(std.sys.DirEntry { name, kind: if raw[start] == 100 { .Dir } else { .File } })
+        start = i + 1
+    }
+    out.sort_by(|a: std.sys.DirEntry, b: std.sys.DirEntry| -> std.Ordering { a.name.cmp(b.name) })
+    out
+}
+
+priv fn stat_path(path: str) -> std.sys.Stat needs { Host } fails { std.sys.IoError } {
+    if check(Host.kind(path), path)? == 1 { return meta(.Dir, 0) }
+    let raw = std.os.into_raw(open_at(path, .Read)?)
+    defer { let _ = Host.close(raw) }
+    meta(.File, size_of(raw)?)
+}
+
+priv fn meta(kind: std.sys.FileKind, len: u64) -> std.sys.Stat {
+    std.sys.Stat { kind, len, modified: std.time.Timestamp { ns: 0 }, inode: 0 }
+}
+
+priv fn there(path: str) -> bool needs { Host } fails { std.sys.IoError } {
+    let code = Host.kind(path)
+    if code == -1 || code == -3 { return false }
+    let _ = check(code, path)?
+    true
+}
+
+priv fn make_dirs(path: str) needs { Host } fails { std.sys.IoError } {
+    let bytes: [u8] = path
+    for i in 1..bytes.len + 1 {
+        if i < bytes.len && bytes[i] != 47 { continue }
+        let code = Host.mkdir(bytes[0..i])
+        if code == -2 && Host.kind(bytes[0..i]) == 1 { continue }
+        let _ = check(code, path)?
+    }
+}
+
+priv fn remove_all(path: str) needs { Host } fails { std.sys.IoError } {
+    if !there(path)? { return }
+    if check(Host.kind(path), path)? == 1 {
+        for e in entries(path)? { remove_all("$path/${e.name}")? }
+    }
+    let _ = check(Host.remove(path), path)?
+}
+
+priv fn os_str(path: std.path.OsPath) -> str fails { std.sys.IoError } { std.sys.os_path_vkey(path)? }
+
+/// `std.sys.Fs` over the page's files. There are no links, permission bits or modification times.
+/// A map is a copy of the file in the module's memory, taken when it is made.
+pub layer WebFs: std.sys.Fs needs { Host } {
+    fn read(path: str) -> Vec<u8> fails { std.sys.IoError } { read_path(path)? }
+    fn read_into(path: str, mut into: std.bytes.Bytes) fails { std.sys.IoError } {
+        into.push_bytes(read_path(path)?.view_of())
+    }
+    fn read_text(path: str) -> str fails { std.sys.IoError, std.Malformed } {
+        std.bytes.Bytes.into_str(std.bytes.Bytes.from_vec(read_path(path)?))?
+    }
+    fn write(path: str, bytes: Vec<u8>) fails { std.sys.IoError } { save(path, bytes.view_of())? }
+    fn list(dir: str) -> Vec<std.sys.DirEntry> fails { std.sys.IoError } { entries(dir)? }
+    fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError } { stat_path(path)? }
+    fn stat_fd(fd: std.os.Fd) -> std.sys.Stat fails { std.sys.IoError } {
+        meta(.File, size_of(fd.borrow().raw_fd())?)
+    }
+    fn remove(path: str) fails { std.sys.IoError } { let _ = check(Host.remove(path), path)? }
+    fn rename(from: str, to: str) fails { std.sys.IoError } {
+        let _ = check(Host.rename(from, to), from)?
+    }
+    fn create_dir_mode(path: str, _mode: u32) fails { std.sys.IoError } {
+        let _ = check(Host.mkdir(path), path)?
+    }
+    fn read_link(path: str) -> str fails { std.sys.IoError } { fail std.sys.io(.Invalid, path) }
+    fn resolve(path: str) -> str fails { std.sys.IoError } { path.clone() }
+    fn exists(path: str) -> bool fails { std.sys.IoError } { there(path)? }
+    fn make_dir_all(path: str) fails { std.sys.IoError } { make_dirs(path)? }
+    fn remove_tree(path: str) fails { std.sys.IoError } { remove_all(path)? }
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } { open_at(path, how)? }
+    fn read_some(fd: std.os.Fd, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        read_next(fd.borrow().raw_fd(), std.sys.READ_SPARE, mut into)?
+    }
+    fn read_some_max(fd: std.os.Fd, mut into: std.bytes.Bytes, max_bytes: u64) -> u64 fails { std.sys.IoError } {
+        read_next(fd.borrow().raw_fd(), std.num.min(max_bytes, std.sys.READ_SPARE), mut into)?
+    }
+    fn write_all(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } { put(fd.borrow().raw_fd(), .None, bytes)? }
+    fn sync(fd: std.os.Fd, _how: std.os.SyncMode) fails { std.sys.IoError } {
+        let _ = check(Host.sync(fd.borrow().raw_fd()), "")?
+    }
+    fn lock(fd: std.os.Fd, how: std.os.FlockMode) fails { std.sys.IoError } {
+        let mode: u32 = match how {
+            .Unlock => 0
+            .Shared | .SharedNonBlocking => 1
+            // With one thread, nobody could release a lock while this waited, so it does not wait.
+            .Exclusive | .ExclusiveNonBlocking => 2
+            _ => fail unsupported("")
+        }
+        let _ = check(Host.lock(fd.borrow().raw_fd(), mode), "")?
+    }
+    fn size(fd: std.os.Fd) -> u64 fails { std.sys.IoError } { size_of(fd.borrow().raw_fd())? }
+    fn read_at(fd: std.os.Fd, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        let raw = fd.borrow().raw_fd()
+        let size = size_of(raw)?
+        // Never reserve more than the file has: `len` may come from a damaged file.
+        let want = if at >= size { 0 } else { std.num.min(len, size - at) }
+        let start = into.len()
+        into.resize(start + want, 0)
+        let got = try { fill(raw, at, mut into.slice_mut(start, start + want))? } catch {
+            e => { into.truncate(start); fail e }
+        }
+        into.truncate(start + got)
+        got
+    }
+    fn write_at(fd: std.os.Fd, at: u64, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        put(fd.borrow().raw_fd(), .Some(at), bytes)?
+        bytes.len
+    }
+    fn truncate(fd: std.os.Fd, len: u64) fails { std.sys.IoError } {
+        let _ = check(Host.truncate(fd.borrow().raw_fd(), len.to_f64()), "")?
+    }
+    fn temp_seed(_leaf: str) -> (i32, u64) { (0, 0) }
+    fn copy_file_with(from: str, _to: str, _opts: std.sys.CopyOptions) -> u64 fails { std.sys.IoError } { fail unsupported(from) }
+    fn native_fd(_fd: std.os.Fd) -> Option<std.sys.NativeFileFd> { .None }
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError } {
+        let _ = check(Host.close(std.os.into_raw(move fd)), "")?
+    }
+    fn open_mode_os(path: std.path.OsPath, how: std.sys.OpenHow, _mode: u32) -> std.os.Fd fails { std.sys.IoError } {
+        open_at(os_str(path)?, how)?
+    }
+    fn read_into_os(path: std.path.OsPath, mut into: std.bytes.Bytes) fails { std.sys.IoError } {
+        into.push_bytes(read_path(os_str(path)?)?.view_of())
+    }
+    fn write_os(path: std.path.OsPath, bytes: Vec<u8>) fails { std.sys.IoError } {
+        save(os_str(path)?, bytes.view_of())?
+    }
+    fn stat_os(path: std.path.OsPath) -> std.sys.Stat fails { std.sys.IoError } { stat_path(os_str(path)?)? }
+    fn stat_follow_os(path: std.path.OsPath) -> std.sys.Stat fails { std.sys.IoError } { stat_path(os_str(path)?)? }
+    fn exists_os(path: std.path.OsPath) -> bool fails { std.sys.IoError } { there(os_str(path)?)? }
+    fn remove_os(path: std.path.OsPath) fails { std.sys.IoError } {
+        let p = os_str(path)?
+        let _ = check(Host.remove(p), p)?
+    }
+    fn rename_os(from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } {
+        let (f, t) = (os_str(from)?, os_str(to)?)
+        let _ = check(Host.rename(f, t), f)?
+    }
+    fn link_os(from: std.path.OsPath, _to: std.path.OsPath) fails { std.sys.IoError } { fail unsupported(os_str(from)?) }
+    fn create_dir_mode_os(path: std.path.OsPath, _mode: u32) fails { std.sys.IoError } {
+        let p = os_str(path)?
+        let _ = check(Host.mkdir(p), p)?
+    }
+    /// Creating, renaming and removing are durable by themselves on the other side.
+    fn sync_dir_os(_dir: std.path.OsPath) fails { std.sys.IoError } {}
+    fn mmap_ro_os(path: std.path.OsPath) -> std.ReadMap fails { std.sys.IoError } {
+        std.ReadMap.from_vec(read_path(os_str(path)?)?)
+    }
+    fn mmap_ro_fd(fd: std.os.Fd) -> std.ReadMap fails { std.sys.IoError } {
+        std.ReadMap.from_vec(whole(fd.borrow().raw_fd())?)
+    }
+    fn mmap_shm_ro_fd(_fd: std.os.Fd) -> std.SharedReadMap fails { std.sys.IoError } { fail unsupported("") }
+}
+
+priv fn read_next(raw: i32, max: u64, mut into: std.bytes.Bytes) -> u64 needs { Host } fails { std.sys.IoError } {
+    let start = into.len()
+    into.resize(start + max, 0)
+    let code = Host.read(raw, CURSOR, mut into.slice_mut(start, start + max))
+    into.truncate(start + std.num.max(code, 0).to_u64())
+    check(code, "")?.to_u64()
+}
