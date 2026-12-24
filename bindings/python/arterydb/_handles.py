@@ -1,7 +1,8 @@
 """Open library handles, shared so that one process opens each table once.
 
-The library locks a table for its writer, but LanceDB code opens the same table many times over.
-Every `Table` for one directory therefore shares one handle, which closes with its last user.
+LanceDB code opens the same table many times over. A handle holds memory of its own, and on Windows a
+table can be open only once, so every `Table` for one directory shares one handle, which closes with
+its last user. The library takes calls on it from several threads at once.
 """
 
 import contextlib
@@ -11,19 +12,14 @@ import weakref
 from collections.abc import Iterator
 
 from . import _native
-from .exceptions import AlreadyExistsError
+from .exceptions import AlreadyExistsError, ArteryError
 
 
 class Database:
     def __init__(self, path: str):
         self.path = path
-        self.lock = threading.Lock()
         self.raw = _native.call_out("artery_connect", *_native.text(path))
         self.close = weakref.finalize(self, _native.call, "artery_disconnect", self.raw)
-        _databases.add(self)
-
-
-_databases: weakref.WeakSet[Database] = weakref.WeakSet()
 
 
 def _close(key: "_Key", raw: int, released: threading.Event) -> None:
@@ -38,21 +34,48 @@ def _close(key: "_Key", raw: int, released: threading.Event) -> None:
 
 
 class OpenTable:
-    """One open table. The library allows one call at a time on a handle, so callers take `lock`."""
+    """One open table. Every call on `raw` is made between `begin` and `end`."""
 
     def __init__(self, key: "_Key", raw: int):
-        self.lock = threading.Lock()
         self.raw = raw
-        released = _closing[key] = threading.Event()
-        self._finalizer = weakref.finalize(self, _close, key, raw, released)
+        self.closed = False
+        self._calls = 0
+        self._changed = threading.Condition()
+        self._released = _closing[key] = threading.Event()
+        self._finalizer = weakref.finalize(self, _close, key, raw, self._released)
+        _tables.add(self)
 
-    @property
-    def closed(self) -> bool:
-        return not self._finalizer.alive
+    def begin(self) -> bool:
+        """Whether a call may start. If not, the table is closed: open it again."""
+        with self._changed:
+            self._calls += not self.closed
+            return not self.closed
+
+    def end(self) -> None:
+        with self._changed:
+            self._calls -= 1
+            if self.closed and not self._calls:
+                self._changed.notify_all()
 
     def close(self) -> None:
-        with self.lock:
+        """Waits for the calls under way, so that none meets a table dropped or created after this."""
+        with self._changed:
+            self.closed = True
+            while self._calls:
+                self._changed.wait()
+        self._finalizer()
+        self._released.wait()  # another thread may have got there first
+
+    def close_after_fork(self) -> None:
+        """Closes without waiting for threads, because the child has none of them."""
+        self.closed = True
+        self._calls = 0
+        self._changed = threading.Condition()
+        with contextlib.suppress(ArteryError):  # a thread was using it, which leaves it busy here
             self._finalizer()
+
+
+_tables: weakref.WeakSet[OpenTable] = weakref.WeakSet()
 
 
 _Key = tuple[str, str]
@@ -74,8 +97,7 @@ def _current(key: _Key) -> OpenTable | None:
 
 
 def _create(db: Database, name: str, arguments: tuple[int, int]) -> OpenTable:
-    with db.lock:
-        raw = _native.call_out("artery_create_table", db.raw, *_native.text(name), *arguments)
+    raw = _native.call_out("artery_create_table", db.raw, *_native.text(name), *arguments)
     table = _open[db.path, name] = OpenTable((db.path, name), raw)
     return table
 
@@ -97,8 +119,7 @@ def open_table(db: Database, name: str) -> OpenTable:
     with _registry:
         table = _current(key)
         if table is None:
-            with db.lock:
-                raw = _native.call_out("artery_open_table", db.raw, *_native.text(name))
+            raw = _native.call_out("artery_open_table", db.raw, *_native.text(name))
             table = _open[key] = OpenTable(key, raw)
         return table
 
@@ -108,8 +129,7 @@ def drop(db: Database, name: str) -> None:
         table = _current((db.path, name))
         if table is not None:
             table.close()
-        with db.lock:
-            _native.call("artery_drop_table", db.raw, *_native.text(name))
+        _native.call("artery_drop_table", db.raw, *_native.text(name))
 
 
 def _after_fork_in_child() -> None:
@@ -119,11 +139,8 @@ def _after_fork_in_child() -> None:
     """
     global _registry
     _registry = threading.RLock()
-    for db in list(_databases):
-        db.lock = threading.Lock()
-    for table in list(_open.values()):
-        table.lock = threading.Lock()
-        table.close()
+    for table in list(_tables):
+        table.close_after_fork()
     _open.clear()
     _closing.clear()
 
@@ -142,10 +159,12 @@ class SharedTable:
     def use(self) -> Iterator[int]:
         while True:
             table = self._table
-            with table.lock:
-                if not table.closed:
+            if table.begin():
+                try:
                     yield table.raw
-                    return
+                finally:
+                    table.end()
+                return
             self._table = open_table(self.db, self.name)
 
     def close(self) -> None:
