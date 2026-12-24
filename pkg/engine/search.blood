@@ -1,12 +1,5 @@
 namespace artery.engine
 
-/// The logged rows that have not been deleted.
-priv fn live_fresh(t: Table) -> artery.core.DocBits {
-    let bits = artery.core.DocBits.all(t.fresh.len)
-    for doc in t.fresh_gone { bits.remove(doc) }
-    bits
-}
-
 /// For each segment, then for the logged rows, the rows that are not deleted and match `filter`.
 /// `.None` when that is every row.
 priv fn allowed_rows(t: Table, filter: Option<str>) -> Vec<Option<artery.core.DocBits>> fails { artery.core.Error } {
@@ -26,10 +19,10 @@ priv fn allowed_rows(t: Table, filter: Option<str>) -> Vec<Option<artery.core.Do
             .None => out.push(t.live[i].clone())
         }
     }
-    let live: Option<artery.core.DocBits> = if t.fresh_gone.is_empty() { .None } else { .Some(live_fresh(t)) }
+    let live: Option<artery.core.DocBits> = if t.logged.gone.is_empty() { .None } else { .Some(t.logged.live()) }
     match expr {
         .Some(e) => {
-            let bits = artery.filter.eval(e, t.fresh)?
+            let bits = artery.filter.eval(e, t.logged.rows)?
             if live is .Some(l) { bits.intersect(l) }
             out.push(.Some(move bits))
         }
@@ -56,7 +49,7 @@ priv fn source_id(t: Table, i: u64) -> u32 {
 
 priv fn source_docs(t: Table, i: u64) -> u32 {
     let segments = t.store.segments()
-    if i < segments.len() { segments[i].head.docs } else { t.fresh.len }
+    if i < segments.len() { segments[i].head.docs } else { t.logged.rows.len }
 }
 
 /// The rows `filter` keeps, in storage order.
@@ -105,7 +98,7 @@ priv fn text_fields(schema: artery.core.Schema, name: Option<str>) -> Vec<u64> f
 ///
 /// A vector query for another metric than the index was built with is answered by scanning, which
 /// is exact but slower.
-pub fn Table.search(mut t: Table, query: artery.core.Query) -> artery.core.Batch fails { artery.core.Error } {
+pub fn Table.search(mut t: Table, query: artery.core.Query) -> artery.core.Batch needs { std.tasks.Tasks } fails { artery.core.Error } {
     let picked = pick_columns(t.schema, query.select)?
     let allowed = allowed_rows(t, query.filter)?
     // Each side of a hybrid query looks deeper than `limit`, so that a row ranked low by both can
@@ -130,11 +123,12 @@ pub fn Table.search(mut t: Table, query: artery.core.Query) -> artery.core.Batch
     let rows: Vec<(artery.core.RowId, f32)> = []
     for i in 0..allowed.len() {
         let segment = source_id(t, i)
-        for doc in 0..source_docs(t, i) {
-            if rows.len() == query.limit.to_u64() { break }
-            let keep = match allowed[i] { .Some(bits) => artery.core.DocBits.contains(bits, doc), .None => true }
-            if keep { rows.push((artery.core.RowId { segment, doc }, 0.0)) }
+        let room = query.limit.to_u64() - rows.len()
+        let docs = match allowed[i] {
+            .Some(bits) => first_docs(bits, room)
+            .None => [doc for doc in 0..std.num.min(source_docs(t, i).to_u64(), room).to_u32()]
         }
+        for doc in docs { rows.push((artery.core.RowId { segment, doc }, 0.0)) }
     }
     gather(t, picked, rows, .None)?
 }
@@ -147,7 +141,7 @@ priv fn search_vectors(
     allowed: [Option<artery.core.DocBits>],
     k: u32,
     ef: u32,
-) -> Vec<(artery.core.RowId, f32)> fails { artery.core.Error } {
+) -> Vec<(artery.core.RowId, f32)> needs { std.tasks.Tasks } fails { artery.core.Error } {
     let .Vector { dim, metric: indexed, .. } = t.schema.fields[field].kind else { return [] }
     if query.len() != dim.to_u64() { fail .Dimension { want: dim, got: query.len().to_u32() } }
     for x in query {
@@ -165,33 +159,25 @@ priv fn search_vectors(
         if by == vectors.header.metric && segments[i].head.find(.Graph, f) is .Some(_) {
             graph = .Some(artery.graph.Graph.open(segments[i].head.bytes(segments[i].bytes(), .Graph, f)?, segments[i].head.docs)?)
         }
-        let present = present_rows(segments[i], f)?
-        let found = match both(allowed[i], move present) {
-            .Some(bits) => nearest(scorer, graph, bits, k, ef, mut t.scratch)?
-            .None => nearest(scorer, graph, artery.core.AllDocs { n: segments[i].head.docs }, k, ef, mut t.scratch)?
+        let found = match (allowed[i], t.present[i][field]) {
+            (.Some(a), .Some(b)) => nearest(scorer, graph, both(a, b), k, ef, mut t.scratch)?
+            (.Some(bits), .None) | (.None, .Some(bits)) => nearest(scorer, graph, bits, k, ef, mut t.scratch)?
+            (.None, .None) => nearest(scorer, graph, artery.core.AllDocs { n: segments[i].head.docs }, k, ef, mut t.scratch)?
         }
         for x in found { best.push(nearer(segments[i].id, x)) }
     }
-    if t.fresh.len > 0 {
-        if t.fresh_vectors[field] is .None {
-            t.fresh_vectors[field] = .Some(artery.vector.encode(t.fresh.columns[field].values, dim, .F32, indexed)?)
+    if t.logged.rows.len > 0 {
+        let kept: Option<artery.core.DocBits> = match move t.logged.present(field) {
+            .Some(present) => .Some(if allowed[n] is .Some(bits) { both(bits, present) } else { move present })
+            .None => allowed[n].clone()
         }
-        if t.fresh_vectors[field] is .Some(encoded) {
-            let scorer = artery.vector.Vectors.open(encoded.rows, encoded.side, t.fresh.len)?.query(query, by)?
-            let present: Option<artery.core.DocBits> = .None
-            if !t.fresh.columns[field].missing.is_empty() {
-                let bits = artery.core.DocBits.all(t.fresh.len)
-                for doc in 0..t.fresh.len {
-                    if is_missing(t.fresh.columns[field], doc) { bits.remove(doc) }
-                }
-                present = .Some(move bits)
-            }
-            let found = match both(allowed[n], move present) {
-                .Some(bits) => nearest(scorer, .None, bits, k, ef, mut t.scratch)?
-                .None => nearest(scorer, .None, artery.core.AllDocs { n: t.fresh.len }, k, ef, mut t.scratch)?
-            }
-            for x in found { best.push(nearer(artery.storage.LOG_SEGMENT, x)) }
+        if t.logged.rows.len >= CODED_MIN_ROWS { t.logged.vectors[field].encode()? }
+        let log = t.logged.vectors[field]
+        let found = match kept {
+            .Some(bits) => log.nearest(query, by, bits, k)?
+            .None => log.nearest(query, by, artery.core.AllDocs { n: t.logged.rows.len }, k)?
         }
+        for x in found { best.push(nearer(artery.storage.LOG_SEGMENT, x)) }
     }
     [(s.row, -s.score) for s in best.finish()]
 }
@@ -201,20 +187,10 @@ priv fn nearer(segment: u32, x: artery.core.Near) -> artery.core.Scored {
     artery.core.Scored { row: artery.core.RowId { segment, doc: x.doc }, score: -x.dist }
 }
 
-/// The rows whose vector is not null. `.None` when none is.
-priv fn present_rows(m: artery.storage.Mapped, field: u32) -> Option<artery.core.DocBits> fails { artery.core.Error } {
-    if m.head.find(.ColumnValid, field) is .None { return .None }
-    let bytes = m.head.bytes(m.bytes(), .ColumnValid, field)?
-    let words = (m.head.docs.to_u64() + 63) / 64
-    if bytes.len() != words * 8 { fail .Corrupt { what: "validity bitmap of the wrong length", at: 0 } }
-    .Some(artery.core.DocBits.from_words([std.bytes.load_u64_le(bytes, i * 8) for i in 0..words], m.head.docs))
-}
-
-priv fn both(a: Option<artery.core.DocBits>, move b: Option<artery.core.DocBits>) -> Option<artery.core.DocBits> {
-    let .Some(x) = a else { return b }
-    let out = x.clone()
-    if b is .Some(y) { out.intersect(y) }
-    .Some(move out)
+priv fn both(a: artery.core.DocBits, b: artery.core.DocBits) -> artery.core.DocBits {
+    let out = a.clone()
+    out.intersect(b)
+    out
 }
 
 /// The best `k` of `docs`, through the graph when there is one. The graph scans by itself when that
@@ -258,23 +234,29 @@ priv fn search_text(
     let segments = t.store.segments()
     for field in fields {
         let f = field.to_u32()
-        if t.fresh.len > 0 && t.fresh_text[field] is .None {
-            t.fresh_text[field] = .Some(artery.text.build(t.fresh, f)?)
-        }
+        t.logged.index_text(field)?
         let indexes = [open_text(m, f)? for m in segments]
-        if t.fresh_text[field] is .Some(e) {
-            indexes.push(artery.text.Index.open(e.terms, e.postings, e.norms, t.fresh.len)?)
+        for run in t.logged.texts[field] {
+            indexes.push(artery.text.Index.open(run.index.terms, run.index.postings, run.index.norms, run.docs)?)
         }
         let stats = artery.text.Stats { found: Vec.filled(terms.len(), 0) }
         for index in indexes { index.add_stats(terms, mut stats)? }
         for i in 0..indexes.len() {
-            let segment = source_id(t, i)
-            let found = match allowed[i] {
-                .Some(bits) => indexes[i].search(terms, stats, artery.text.Bm25 {}, bits, k)?
-                .None => indexes[i].search(terms, stats, artery.text.Bm25 {}, artery.core.AllDocs { n: source_docs(t, i) }, k)?
+            let logged = i >= segments.len()
+            let from = if logged { t.logged.texts[field][i - segments.len()].from } else { 0 }
+            let docs = if logged { t.logged.texts[field][i - segments.len()].docs } else { segments[i].head.docs }
+            let source = std.num.min(i, segments.len())
+            let segment = source_id(t, source)
+            let found = match allowed[source] {
+                .Some(bits) => if docs == bits.len() {
+                    indexes[i].search(terms, stats, artery.text.Bm25 {}, bits, k)?
+                } else {
+                    indexes[i].search(terms, stats, artery.text.Bm25 {}, bits_in(bits, from, docs), k)?
+                }
+                .None => indexes[i].search(terms, stats, artery.text.Bm25 {}, artery.core.AllDocs { n: docs }, k)?
             }
             for x in found {
-                let row = artery.core.RowId { segment, doc: x.doc }
+                let row = artery.core.RowId { segment, doc: from + x.doc }
                 let better = match best.get_view(row) { .Some(s) => x.score > s, .None => true }
                 if better { best.insert(row, x.score) }
             }
@@ -315,11 +297,10 @@ priv fn gather(t: Table, picked: [u64], hits: [(artery.core.RowId, f32)], score:
         }
         if segment == artery.storage.LOG_SEGMENT {
             for c in 0..picked.len() {
-                push_column(mut rows, c, t.fresh, picked[c].to_u32(), docs)?
+                push_column(mut rows, c, t.logged.rows, picked[c].to_u32(), docs)?
                 if t.schema.fields[picked[c]].kind is .Vector { .. } {
-                    for doc in docs {
-                        for x in vector_at(t.fresh, picked[c], doc) { rows.columns[c].values.push(x) }
-                    }
+                    let vectors = t.logged.vectors[picked[c]].open()?
+                    for doc in docs { vectors.decode(doc, mut rows.columns[c].values) }
                 }
             }
         } else {
