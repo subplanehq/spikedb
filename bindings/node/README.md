@@ -29,7 +29,11 @@ disk, so they can return damaged ones: `await table.verify()` reads the whole ta
 
 Change the import. What is here behaves as in `@lancedb/lancedb`, except:
 
-- Every integer column comes back as `bigint`, not only `Int64`.
+- A list in a result is an array that also has an Arrow vector's `get` and `toArray`, and a struct is a
+  plain object.
+- A `Date` in a new table makes a timestamp column, and a `Uint8Array` a column of bytes. As in LanceDB,
+  moments come back as milliseconds since 1970.
+- A decimal is a string, such as `"12.34"`, both ways.
 - A vector in a result is a `Float32Array` that also has an Arrow vector's `get` and `toArray`.
 - A vector of the wrong length is an error, not a null.
 - `add` and `delete` do not return a version, because tables have no versions.
@@ -37,8 +41,8 @@ Change the import. What is here behaves as in `@lancedb/lancedb`, except:
 - `apache-arrow` is needed only for `toArrow`, `schema` and `for await`.
 
 Not here: versions and tags, `update`, `mergeInsert`, changing columns, embedding functions, reranking
-with your own code, `distanceRange`, `orderBy`, remote databases, and columns of other types than
-booleans, integers, doubles, strings and `Float32` vectors. `nprobes` and `refineFactor` are accepted
+with your own code, `distanceRange`, `orderBy`, remote databases, and columns of unsigned 64-bit
+integers, maps and unions. Filters can only ask `IS NULL` of dates, bytes and lists. `nprobes` and `refineFactor` are accepted
 and do nothing; use `ef` to trade speed for recall.
 
 ## Working on it

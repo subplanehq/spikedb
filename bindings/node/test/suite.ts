@@ -1,7 +1,11 @@
 /** What the package promises, whichever engine build is underneath. `bindings/wasm` runs it too. */
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { Field, FixedSizeList, Float32, Int32, makeData, RecordBatch, Schema, Struct, Table, tableFromArrays, Utf8 } from "apache-arrow";
+import {
+  type DataType, DateDay, DateMillisecond, Decimal, DurationMillisecond, Field, FixedSizeBinary, FixedSizeList, Float16, Float32,
+  Int32, Int64, Int8, makeData, Null, RecordBatch, Schema, Struct, Table, tableFromArrays, TimeMicrosecond, TimeSecond,
+  TimestampMicrosecond, TimestampNanosecond, TimestampSecond, Uint32, Utf8,
+} from "apache-arrow";
 import type * as arterydb from "arterydb";
 
 type Package = Omit<typeof arterydb, "connect">;
@@ -183,7 +187,9 @@ export function suite({ Index, rerankers, Vector }: Package, connect: (name: str
     await assert.rejects(db.createTable("e", []), /At least one record or a schema/);
     await assert.rejects(db.createTable("e", [{ a: null }]), /infer data type for field a/);
     await assert.rejects(db.createTable("e", [{ a: 1 }, { a: "s" }]), /'a' holds numbers, but row 1 has a string/);
-    await assert.rejects(db.createTable("e", [{ list: [1, 2] }]), { kind: "Unsupported" });
+    await assert.rejects(db.createTable("e", [{ a: { b: [] } }]), /infer data type for field a\.b/);
+    await assert.rejects(db.createTable("e", [{ a: { b: 1 } }, { a: { b: "s" } }]), /'a\.b' holds numbers, but row 1 has a string/);
+    await assert.rejects(db.createTable("e", [{ a: new Set() }]), { kind: "Unsupported" });
     await assert.rejects(db.createTable("e", [{ vector: [1, 2] }, { vector: [1] }]), { kind: "Dimension" });
     await assert.rejects(table.add([{ zzz: 1 }]), /Found field not in schema: zzz at row 0/);
     await assert.rejects(table.add([{ embedding: [1, 2, 3] }]), { kind: "Dimension" });
@@ -201,7 +207,7 @@ export function suite({ Index, rerankers, Vector }: Package, connect: (name: str
     const arrow = await table.toArrow();
     assert.equal(arrow.numRows, 3);
     assert.deepEqual([...arrow.getChild("s")!], ["a", "b", "c"]);
-    assert.deepEqual((await table.query().toArray()).map((row) => row.id), [1n, 2n, 3n]);
+    assert.deepEqual((await table.query().toArray()).map((row) => row.id), [1, 2, 3]);
 
     const copy = await db.createTable("copy", arrow);
     assert.deepEqual(await copy.query().toArray(), await table.query().toArray());
@@ -216,6 +222,81 @@ export function suite({ Index, rerankers, Vector }: Package, connect: (name: str
     const column = id.getChildAt(0)!.data[0]!;
     const twice = new Table(both, new RecordBatch(both, makeData({ type: new Struct(both.fields), length: 1, children: [column, column] })));
     await assert.rejects(table.add(twice), { kind: "Invalid" });
+  });
+
+  test("keeps dates, bytes, lists and objects", async () => {
+    const db = await fresh();
+    const at = new Date("2026-01-01T00:00:00.123Z");
+    const row = {
+      id: 1, at, raw: Uint8Array.of(255, 0), tags: ["a", null, "b"], sizes: [1, 2], vector: [1, 2],
+      meta: { page: 3, where: { file: "x" } }, parts: [{ n: 1, on: at }, null, { n: 2, on: null }],
+    };
+    const table = await db.createTable("t", [row, { id: 2, tags: [], meta: { page: null } }]);
+    const types = (await table.schema()).fields.map((f) => `${f.name}: ${f.type}`);
+    assert.deepEqual(types, [
+      "id: Float64", "at: Timestamp<MILLISECOND>", "raw: Binary", "tags: List<Utf8>", "sizes: List<Float64>",
+      "vector: FixedSizeList[2]<Float32>", "meta: Struct<{page:Float64, where:Struct<{file:Utf8}>}>",
+      "parts: List<Struct<{n:Float64, on:Timestamp<MILLISECOND>}>>",
+    ]);
+    const plain = (rows: unknown) => JSON.parse(JSON.stringify(rows));
+    const time = at.getTime();
+    const want = [
+      { ...row, at: time, raw: { 0: 255, 1: 0 }, parts: [{ n: 1, on: time }, null, { n: 2, on: null }] },
+      { id: 2, at: null, raw: null, tags: [], sizes: null, vector: null, meta: { page: null, where: null }, parts: null },
+    ];
+    for (let i = 0; i < 2; i++) {
+      assert.deepEqual(plain(await table.query().toArray()), plain(want));
+      await table.optimize();
+    }
+    assert.deepEqual((await table.query().where("meta.page = 3").select(["meta.where", "id"]).toArray()), [{ "meta.where": { file: "x" }, id: 1 }]);
+    const [found] = await table.query().limit(1).toArray();
+    assert.ok(found.raw instanceof Uint8Array && found.tags.get(1) === null && found.tags.toArray().length === 3);
+    await assert.rejects(table.add([{ meta: { nope: 1 } }]), /Found field not in schema: meta\.nope at row 0/);
+    await assert.rejects(table.add([{ tags: "a" }]), /'tags' holds lists, but row 0 has a string/);
+
+    const copy = await db.createTable("copy", await table.toArrow());
+    assert.deepEqual(plain(await copy.query().toArray()), plain(want));
+    assert.equal(String(await copy.schema()), String(await table.schema()));
+  });
+
+  test("reads and writes every type a schema can have", async () => {
+    const db = await fresh();
+    const day = Date.UTC(2026, 0, 1);
+    const at = day + 123;
+    const cases: [string, DataType, unknown, unknown][] = [
+      ["i8", new Int8(), -128, -128],
+      ["u32", new Uint32(), 4294967295, 4294967295],
+      ["i64", new Int64(), 5n, 5n],
+      ["f16", new Float16(), 0.1, 0.0999755859375],
+      ["f32", new Float32(), 0.5, 0.5],
+      ["day", new DateDay(), new Date(at), day],
+      ["before", new DateDay(), new Date(-1), -86_400_000],
+      ["ms", new DateMillisecond(), new Date(at), at],
+      ["seconds", new TimestampSecond(), new Date(at), day],
+      ["micros", new TimestampMicrosecond("UTC"), new Date(at), at],
+      ["exact", new TimestampMicrosecond(), 1_767_225_600_123_456n, 1_767_225_600_123.456],
+      ["nanos", new TimestampNanosecond(), new Date(at), at],
+      ["time", new TimeSecond(), 5, 5],
+      ["long", new TimeMicrosecond(), 5n, 5n],
+      ["took", new DurationMillisecond(), 5n, 5n],
+      ["price", new Decimal(2, 10, 128), "-12.34", "-12.34"],
+      ["hash", new FixedSizeBinary(2), Uint8Array.of(1, 2), Uint8Array.of(1, 2)],
+      ["none", new Null(), null, null],
+    ];
+    const schema = new Schema(cases.map(([name, type]) => new Field(name, type, true)));
+    const table = await db.createTable("t", [Object.fromEntries(cases.map(([name, , value]) => [name, value])), {}], { schema });
+    const nulls = Object.fromEntries(cases.map(([name]) => [name, null]));
+    const want = [Object.fromEntries(cases.map(([name, , , back]) => [name, back])), nulls];
+    assert.deepEqual(await table.query().toArray(), want);
+    assert.equal(String(await table.schema()), String(schema));
+    // Through Arrow and back. Its own rounding of microseconds is left out.
+    const copy = await db.createTable("copy", await table.query().select(cases.map(([name]) => name).filter((name) => name !== "exact")).toArrow());
+    const { exact: _, ...rest } = want[0]!;
+    assert.deepEqual((await copy.query().toArray())[0], rest);
+
+    for (const [name, value] of [["i8", 128], ["u32", -1], ["i8", 0.5], ["price", "1.234"], ["price", "123456789.5"], ["hash", Uint8Array.of(1)], ["none", 1], ["micros", "2026"]]) {
+      await assert.rejects(table.add([{ [name as string]: value }]), { kind: "Invalid" }, String(name));
+    }
   });
 
   test("creates, lists, reopens and drops tables", async () => {

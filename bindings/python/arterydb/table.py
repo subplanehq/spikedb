@@ -24,7 +24,7 @@ class DeleteResult:
 
 
 class Table:
-    """Made by `DBConnection.create_table` and `open_table`. Safe to use from several threads."""
+    """Made by `DBConnection.create_table` and `open_table`. Several threads can use one at the same time."""
 
     def __init__(self, db: "DBConnection", shared: _handles.SharedTable):
         self._db = db
