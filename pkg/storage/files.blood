@@ -103,7 +103,7 @@ priv fn write_file_at(fd: std.os.Fd, at: u64, bytes: [u8], path: str) needs { st
     try { let _ = std.sys.Fs.write_at(fd, at, bytes)? } catch { e => fail io_error(e, path) }
 }
 
-/// Takes the writer's lock on a table directory; closing the descriptor gives it back.
+/// Takes the writer's lock on a table directory. [[release_lock]] gives it back.
 priv fn take_lock(dir: str) -> std.os.Fd needs { std.sys.Fs } fails { artery.core.Error } {
     let path = lock_path(dir)
     let fd = open_file(path, .ReadWriteCreateNoFollow)?
@@ -123,4 +123,11 @@ priv fn take_lock(dir: str) -> std.os.Fd needs { std.sys.Fs } fails { artery.cor
         fail e.clone()
     }
     fd
+}
+
+/// Gives the writer's lock back. Closing the descriptor alone would not: a process forked while the
+/// table was open has a copy of it, and the lock lasts until every copy is closed.
+priv fn release_lock(move lock: std.os.Fd) needs { std.sys.Fs } {
+    let _ = try std.sys.Fs.lock(lock, .Unlock)
+    std.sys.Fs.close_quiet(move lock)
 }

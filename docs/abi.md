@@ -13,6 +13,8 @@ The contract `artery.capi` exports and every binding calls.
   `artery_last_error` belongs to the calling thread.
 - An open table holds its file lock, so opening it again fails `9`, in the same process too. Bindings
   that allow it keep one handle per table and share it.
+- After `fork`, a table the parent opened fails `1` in the child, for everything but
+  `artery_table_close`, which frees it there and leaves the parent's table and lock alone.
 - An empty filter counts every row in `artery_table_count`, and an empty query or options string means
   all defaults.
 
