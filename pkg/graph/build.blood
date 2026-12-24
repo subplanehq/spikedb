@@ -1,0 +1,338 @@
+namespace artery.graph
+
+/// How the graph is shaped. Both are searched the same way.
+@derive(Copy, Eq, Show)
+pub enum Layout {
+    /// Sparse layers on top lead a search near the query, then the bottom layer holds every document.
+    Hnsw
+    /// One layer, entered at a central document. Smaller and simpler, with a slower build.
+    Vamana
+}
+
+@derive(Copy)
+pub struct BuildOptions {
+    /// Most neighbors per document, 2 to 256; the bottom layer allows twice as many.
+    pub m: u32 = 16
+    /// Candidates kept while inserting: higher builds a better graph, slower.
+    pub ef: u32 = 200
+    /// Pruning slack, at least 1: above 1 keeps some longer edges, so searches take fewer hops.
+    pub alpha: f32 = 1.2
+    pub seed: u64 = 0
+    pub layout: Layout = .Hnsw
+}
+
+/// Builds an index over every point and returns the bytes of its `Graph` section. The same points
+/// and options always give the same bytes. Every document can be reached
+/// from where a search starts.
+pub fn build<P: artery.core.Points>(points: P, options: BuildOptions) -> std.bytes.Bytes fails { artery.core.Error } {
+    if options.m < 2 || options.m > MAX_M { fail .Invalid { what: "graph m must be 2 to $MAX_M" } }
+    if options.ef == 0 { fail .Invalid { what: "graph ef must be at least 1" } }
+    if !(options.alpha >= 1.0 && options.alpha < 1.0e6) { fail .Invalid { what: "graph alpha must be at least 1" } }
+    if points.len() == NONE { fail .Invalid { what: "too many documents for one graph" } }
+    let b = Builder.new(points, options)
+    b.run(points)?
+    b.encode()
+}
+
+/// One layer while it is being built. `ids` and `dists` hold `width` entries a slot; a row ends at
+/// the first `NONE`, and each distance is the one from the row's document to that neighbor.
+priv struct Layer {
+    width: u64
+    count: u32
+    ids: Vec<u32>
+    dists: Vec<f32>
+    /// Documents by slot, ascending. Empty on the bottom layer, where a slot is its document.
+    docs: Vec<u32>
+    /// Each slot's slot one layer down. Empty on the bottom layer.
+    down: Vec<u32>
+}
+
+impl Links for Layer {
+    @inline fn count(s: Self) -> u32 { s.count }
+    @inline fn width(s: Self) -> u64 { s.width }
+    @inline fn neighbor(s: Self, slot: u32, i: u64) -> u32 { s.ids[slot.to_u64() * s.width + i] }
+    @inline fn doc(s: Self, slot: u32) -> u32 { if s.docs.is_empty() { slot } else { s.docs[slot.to_u64()] } }
+}
+
+/// A stored document standing in for a query.
+@derive(Copy)
+priv struct FromDoc<P> { points: view P, doc: u32 }
+
+impl<P: artery.core.Points> artery.core.Scorer for FromDoc<P> {
+    fn len(s: Self) -> u32 { P.len(s.points) }
+    fn dist(s: Self, doc: u32) -> f32 { P.dist_between(s.points, s.doc, doc) }
+}
+
+priv struct Builder {
+    options: BuildOptions
+    /// Bottom layer first.
+    layers: Vec<Layer>
+    /// The entry document, then the rest shuffled, so sorted input does not skew the graph.
+    order: Vec<u32>
+    scratch: Scratch
+    /// Neighbor candidates, as keys, best first.
+    found: Vec<u64>
+    chosen: Vec<u64>
+    kept: Vec<u64>
+}
+
+/// How many upper layers hold `doc`: each layer keeps one document in `m`. It depends on nothing
+/// but the document and the seed, so every layer's documents are known before any is linked.
+priv fn upper_layers(seed: u64, doc: u32, m: u32) -> u32 {
+    let word = std.rand.splitmix_word(seed, doc.to_u64())
+    let n: u32 = 0
+    while n < MAX_UPPER && word % m.to_u64() == 0 {
+        word /= m.to_u64()
+        n += 1
+    }
+    n
+}
+
+priv fn Builder.new<P: artery.core.Points>(points: P, options: BuildOptions) -> Builder {
+    let n = points.len()
+    let layers: Vec<Layer> = [Layer.new(n, row_width(options.m, 0), [], [])]
+    if options.layout is .Hnsw {
+        for at in 1..=MAX_UPPER {
+            let (docs, down): (Vec<u32>, Vec<u32>) = ([], [])
+            let below = layers[(at - 1).to_u64()]
+            for slot in 0..below.count {
+                let doc = below.doc(slot)
+                if upper_layers(options.seed, doc, options.m) >= at {
+                    docs.push(doc)
+                    down.push(slot)
+                }
+            }
+            if docs.is_empty() { break }
+            layers.push(Layer.new(docs.len().to_u32(), row_width(options.m, at), move docs, move down))
+        }
+    }
+    let rng = std.rand.seeded(options.seed)
+    let order: Vec<u32> = [d for d in 0..n]
+    rng.shuffle(mut order)
+    if n > 0 {
+        let top = layers[layers.len() - 1]
+        let entry = if options.layout is .Hnsw { top.doc(0) } else { medoid(points, order) }
+        for i in 0..order.len() {
+            if order[i] == entry {
+                order.swap(0, i)
+                break
+            }
+        }
+    }
+    Builder { options, layers, order, scratch: Scratch.new(), found: [], chosen: [], kept: [] }
+}
+
+priv fn Layer.new(count: u32, width: u64, move docs: Vec<u32>, move down: Vec<u32>) -> Layer {
+    let cells = count.to_u64() * width
+    Layer { width, count, ids: Vec.filled(cells, NONE), dists: Vec.filled(cells, 0.0), docs, down }
+}
+
+/// A central document: of the first few in the shuffled `order`, the one nearest the others.
+priv fn medoid<P: artery.core.Points>(points: P, order: [u32]) -> u32 {
+    let sample = order[0..std.num.min(order.len(), 256)]
+    let best: u64 = 0xffff_ffff_ffff_ffff
+    for a in sample {
+        let sum: f32 = 0.0
+        for b in sample { sum += points.dist_between(a, b) }
+        best = std.num.min(best, pack(sum, a))
+    }
+    key_slot(best)
+}
+
+priv fn Builder.run<P: artery.core.Points>(mut b: Builder, points: P) fails { artery.core.Error } {
+    if b.order.is_empty() { return }
+    if b.options.layout is .Vamana {
+        // The first pass prunes hard to get a graph worth searching; the second adds long edges.
+        for i in 1..b.order.len() { b.insert(points, b.order[i], 1.0)? }
+    }
+    for i in 1..b.order.len() { b.insert(points, b.order[i], b.options.alpha)? }
+    b.connect(points)?
+}
+
+/// Links `doc` into every layer that holds it, replacing any links it had.
+priv fn Builder.insert<P: artery.core.Points>(mut b: Builder, points: P, doc: u32, alpha: f32) fails { artery.core.Error } {
+    let lent: view P = points
+    let from = FromDoc { points: lent, doc }
+    let own = if b.options.layout is .Hnsw { upper_layers(b.options.seed, doc, b.options.m) } else { 0 }
+    let at = b.layers.len() - 1
+    let slot: u32 = if b.options.layout is .Hnsw { 0 } else { b.order[0] }
+    loop {
+        let all = artery.core.AllDocs { n: b.layers[0].count }
+        let linked = at <= own.to_u64()
+        let ef = if linked { std.num.max(b.options.ef, b.options.m).to_u64() } else { 1 }
+        let _ = beam(from, b.layers[at], all, slot, slot, ef, EVERYWHERE, mut b.scratch)?
+        take_keys(mut b.scratch, mut b.found)
+        slot = key_slot(b.found[0])
+        if linked { b.link(points, at, doc, alpha) }
+        if at == 0 { break }
+        slot = b.layers[at].down[slot.to_u64()]
+        at -= 1
+    }
+}
+
+/// The layer's slot for `doc`, which must be in it.
+priv fn Layer.slot_of(l: Layer, doc: u32) -> u32 {
+    if l.docs.is_empty() { return doc }
+    (l.docs.binary_search(doc) ?? 0).to_u32()
+}
+
+/// Chooses neighbors for `doc` from the last `beam`, and links them both ways.
+priv fn Builder.link<P: artery.core.Points>(mut b: Builder, points: P, at: u64, doc: u32, alpha: f32) {
+    let slot = b.layers[at].slot_of(doc)
+    let most = b.layers[at].width
+    let keep = if b.options.layout is .Hnsw { b.options.m.to_u64() } else { most }
+    if b.options.layout is .Vamana {
+        b.found.append_copy(b.scratch.trail)
+        b.layers[at].append_row(slot, mut b.found)
+        b.found.retain { key => key_slot(key) != slot }
+        b.found.sort_unstable()
+        b.found.dedup()
+    }
+    choose(points, b.layers[at], b.found, keep, alpha, mut b.chosen)
+    b.layers[at].set_row(slot, b.chosen)
+    for i in 0..b.chosen.len() {
+        let (other, dist) = (key_slot(b.chosen[i]), key_dist(b.chosen[i]))
+        if b.layers[at].try_add(other, slot, dist) { continue }
+        b.found.clear()
+        b.layers[at].append_row(other, mut b.found)
+        b.found.push(pack(dist, slot))
+        b.found.sort_unstable()
+        choose(points, b.layers[at], b.found, most, alpha, mut b.kept)
+        b.layers[at].set_row(other, b.kept)
+    }
+}
+
+/// Picks up to `keep` of `found` (best first) that spread around the point they are measured from:
+/// one is skipped when a closer pick is nearer to it, by a factor of `alpha`, than the point is.
+priv fn choose<P: artery.core.Points>(points: P, layer: Layer, found: [u64], keep: u64, alpha: f32, mut out: Vec<u64>) {
+    out.clear()
+    for key in found {
+        if out.len() >= keep { break }
+        let (doc, dist) = (layer.doc(key_slot(key)), key_dist(key))
+        let covered = for picked in out {
+            let gap = points.dist_between(doc, layer.doc(key_slot(picked)))
+            // Dot distances can be negative, where slack has to shrink the gap instead.
+            let slack = if gap >= 0.0 { gap * alpha } else { gap / alpha }
+            if slack < dist { break true }
+        } else { false }
+        if !covered { out.push(key) }
+    }
+}
+
+priv fn Layer.append_row(l: Layer, slot: u32, mut out: Vec<u64>) {
+    let start = slot.to_u64() * l.width
+    for i in start..start + l.width {
+        if l.ids[i] == NONE { break }
+        out.push(pack(l.dists[i], l.ids[i]))
+    }
+}
+
+priv fn Layer.set_row(mut l: Layer, slot: u32, keys: [u64]) {
+    let start = slot.to_u64() * l.width
+    for i in 0..l.width {
+        if i < keys.len() {
+            l.ids[start + i] = key_slot(keys[i])
+            l.dists[start + i] = key_dist(keys[i])
+        } else {
+            l.ids[start + i] = NONE
+        }
+    }
+}
+
+/// Adds `other` to `slot`'s row unless it is there already. False if the row is full.
+priv fn Layer.try_add(mut l: Layer, slot: u32, other: u32, dist: f32) -> bool {
+    let start = slot.to_u64() * l.width
+    for i in start..start + l.width {
+        if l.ids[i] == other { return true }
+        if l.ids[i] == NONE {
+            l.ids[i] = other
+            l.dists[i] = dist
+            return true
+        }
+    }
+    false
+}
+
+/// Pruning can leave a document that nothing links to, and no search would ever return it. Walks
+/// the bottom layer from the entry and links each unreached document from the nearest reached one
+/// that has room, or that has an edge the walk did not need. There always is one: `n` rows have
+/// room for at least `4n` edges and the walk needs `n - 1`.
+priv fn Builder.connect<P: artery.core.Points>(mut b: Builder, points: P) fails { artery.core.Error } {
+    let entry = b.order[0]
+    // The document each was first reached from; its own number for the entry.
+    let parent: Vec<u32> = Vec.filled(b.order.len(), NONE)
+    parent[entry.to_u64()] = entry
+    let queue: Vec<u32> = [entry]
+    b.layers[0].walk(mut queue, mut parent)
+    // Where to look when none of the nearest will do. It only moves on, so many copies of one
+    // vector do not make this quadratic.
+    let next: u32 = 0
+    for doc in 0..b.layers[0].count {
+        if parent[doc.to_u64()] != NONE { continue }
+        let all = artery.core.AllDocs { n: b.layers[0].count }
+        let lent: view P = points
+        let _ = beam(FromDoc { points: lent, doc }, b.layers[0], all, entry, entry, b.options.ef.to_u64(), EVERYWHERE, mut b.scratch)?
+        take_keys(mut b.scratch, mut b.found)
+        let from = NONE
+        for key in b.found {
+            if b.layers[0].spare(key_slot(key), parent) is .Some(_) {
+                from = key_slot(key)
+                break
+            }
+        }
+        while from == NONE {
+            if parent[next.to_u64()] != NONE && b.layers[0].spare(next, parent) is .Some(_) { from = next } else { next = (next + 1) % b.layers[0].count }
+        }
+        let cell = b.layers[0].spare(from, parent) ?? 0
+        b.layers[0].ids[cell] = doc
+        b.layers[0].dists[cell] = points.dist_between(from, doc)
+        parent[doc.to_u64()] = from
+        queue.push(doc)
+        b.layers[0].walk(mut queue, mut parent)
+    }
+}
+
+/// Follows every link from `queue`, noting where each new document was reached from.
+priv fn Layer.walk(l: Layer, mut queue: Vec<u32>, mut parent: Vec<u32>) {
+    while queue.try_pop() is .Some(slot) {
+        for i in 0..l.width {
+            let next = l.neighbor(slot, i)
+            if next == NONE { break }
+            if parent[next.to_u64()] == NONE {
+                parent[next.to_u64()] = slot
+                queue.push(next)
+            }
+        }
+    }
+}
+
+/// Where `slot`'s row can take a new edge without cutting anything off: its free end, or its last
+/// edge that is not how the walk reached the neighbor.
+priv fn Layer.spare(l: Layer, slot: u32, parent: [u32]) -> Option<u64> {
+    let start = slot.to_u64() * l.width
+    let cell: Option<u64> = .None
+    for i in start..start + l.width {
+        if l.ids[i] == NONE { return .Some(i) }
+        if parent[l.ids[i].to_u64()] != slot { cell = .Some(i) }
+    }
+    cell
+}
+
+priv fn Builder.encode(b: Builder) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    let hnsw = b.options.layout is .Hnsw
+    out.push_u32_le(if hnsw { 0 } else { 1 })
+    out.push_u32_le(b.layers[0].count)
+    out.push_u32_le(b.options.m)
+    out.push_u32_le(if b.order.is_empty() { NONE } else if hnsw { 0 } else { b.order[0] })
+    out.push_u32_le(b.layers.len().to_u32() - 1)
+    out.resize(COUNTS_AT, 0)
+    for at in 1..b.layers.len() { out.push_u32_le(b.layers[at].count) }
+    out.resize(HEADER, 0)
+    for layer in b.layers {
+        for doc in layer.docs { out.push_u32_le(doc) }
+        for slot in layer.down { out.push_u32_le(slot) }
+        for id in layer.ids { out.push_u32_le(id) }
+    }
+    out
+}

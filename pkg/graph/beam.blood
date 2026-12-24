@@ -1,0 +1,197 @@
+namespace artery.graph
+
+/// Working memory for `search`, reused between queries so a warm search does not allocate.
+pub struct Scratch {
+    /// A bit per slot seen. Only the slots in `seen` are set, so clearing costs what the search did.
+    priv visited: Vec<u64>
+    priv seen: Vec<u32>
+    /// The batch being scored: slots, their documents, and their distances.
+    priv slots: Vec<u32>
+    priv docs: Vec<u32>
+    priv dists: Vec<f32>
+    /// Slots still to expand, as complemented keys so the nearest is on top.
+    priv frontier: std.BinaryHeap<u64>
+    /// The best slots found, as keys, the worst on top.
+    priv best: std.BinaryHeap<u64>
+    /// Keys of the slots expanded, in order. Vamana picks neighbors from these.
+    priv trail: Vec<u64>
+    /// Slots outside the filter being looked past.
+    priv hidden: Vec<u32>
+}
+
+pub fn Scratch.new() -> Scratch {
+    Scratch { visited: [], seen: [], slots: [], docs: [], dists: [], frontier: std.BinaryHeap.new(), best: std.BinaryHeap.new(), trail: [], hidden: [] }
+}
+
+/// A distance and a slot in one integer that sorts as `artery.core.Near` does: by distance, NaN
+/// last, then by slot. Comparing integers keeps the heaps fast.
+@inline priv fn pack(dist: f32, slot: u32) -> u64 {
+    let bits = if dist.is_nan() { 0xffff_ffffu32 } else {
+        // Adding zero turns -0.0 into 0.0, which compare equal.
+        let raw = (dist + 0.0).to_bits()
+        if raw >> 31 == 1 { ~raw } else { raw | 0x8000_0000 }
+    }
+    (bits.to_u64() << 32) | slot.to_u64()
+}
+
+@inline priv fn key_slot(key: u64) -> u32 { (key & 0xffff_ffff).to_u32() }
+
+@inline priv fn key_dist(key: u64) -> f32 {
+    let bits = (key >> 32).to_u32()
+    if bits == 0xffff_ffff { return std.f32.from_bits(0x7fc0_0000) }
+    std.f32.from_bits(if bits >> 31 == 1 { bits & 0x7fff_ffff } else { ~bits })
+}
+
+priv fn Scratch.reset(mut t: Scratch, slots: u32, batch: u64) {
+    for slot in t.seen { t.visited[(slot / 64).to_u64()] = 0 }
+    let words = (slots.to_u64() + 63) / 64
+    if t.visited.len() < words { t.visited = Vec.filled(words, 0) }
+    if t.dists.len() < batch { t.dists = Vec.filled(batch, 0.0) }
+    t.seen.clear()
+    t.slots.clear()
+    t.docs.clear()
+    t.frontier.clear()
+    t.best.clear()
+    t.trail.clear()
+}
+
+/// Marks `slot`, and says whether it was new.
+@inline(always) priv fn Scratch.visit(mut t: Scratch, slot: u32) -> bool {
+    let w = (slot / 64).to_u64()
+    let bit = 1u64 << (slot % 64)
+    if t.visited[w] & bit != 0 { return false }
+    t.visited[w] |= bit
+    t.seen.push(slot)
+    true
+}
+
+@inline priv fn Scratch.worst(t: Scratch) -> u64 {
+    if t.best.peek_view() is .Some(key) { key.to_owned() } else { 0xffff_ffff_ffff_ffff }
+}
+
+/// Looking past filtered documents stops after two links once it has this many to score, and always
+/// after reading this many rows for each neighbor a row holds.
+priv const PAST_ENOUGH: u64 = 4
+priv const PAST_ROWS: u64 = 4
+
+/// How `beam` treats documents outside the filter.
+@derive(Copy)
+priv enum Walk {
+    /// Score and expand them like any other. Gives up, returning false, once it has scored `limit`
+    /// slots.
+    Through { limit: u64 }
+    /// Never score them: look past them, to the nearest documents that pass. Far cheaper when few
+    /// do, but it can end early when they lie far apart.
+    Past
+}
+
+/// Best-first search of one layer from `start` and `root`, which may be the same slot, leaving in
+/// `t.best` the `ef` nearest slots found whose documents are in `docs`. On the bottom layer `root`
+/// is the document every other can be reached from. Traps unless both are below `links.count()`.
+priv fn beam<S: artery.core.Scorer, L: Links, D: artery.core.DocSet>(scorer: S, links: L, docs: D, start: u32, root: u32, ef: u64, walk: Walk, mut t: Scratch) -> bool fails { artery.core.Error } {
+    let (width, total) = (links.width(), scorer.len())
+    t.reset(links.count(), width * 2)
+    for slot in [start, root] {
+        if t.visit(slot) { t.queue(links, slot, total)? }
+    }
+    let past = walk is .Past
+    let scored: u64 = 0
+    loop {
+        let n = t.docs.len()
+        scored += n
+        scorer.dist_many(t.docs, mut t.dists)
+        for i in 0..n {
+            let key = pack(t.dists[i], t.slots[i])
+            let full = t.best.len() >= ef
+            if full && key >= t.worst() { continue }
+            t.frontier.push(~key)
+            if docs.contains(t.docs[i]) {
+                if full { let _ = t.best.replace_top(key) } else { t.best.push(key) }
+            }
+        }
+        if walk is .Through { limit } && scored > limit { return false }
+        t.slots.clear()
+        t.docs.clear()
+        while t.docs.is_empty() {
+            let .Some(flipped) = t.frontier.pop() else { return true }
+            let key = ~flipped
+            if t.best.len() >= ef && key > t.worst() { return true }
+            t.trail.push(key)
+            if past { t.expand_past(links, docs, key_slot(key), total)? } else { t.expand(links, key_slot(key), total)? }
+        }
+    }
+}
+
+/// Neighbor `i` of `slot`, checked, or `NONE` at the end of the row.
+@inline(always) priv fn checked_neighbor<L: Links>(links: L, slot: u32, i: u64) -> u32 fails { artery.core.Error } {
+    let next = links.neighbor(slot, i)
+    if next >= links.count() && next != NONE {
+        fail .Corrupt { what: "graph neighbor $next of ${links.count()}", at: 0 }
+    }
+    next
+}
+
+/// Adds `slot` to the batch to be scored.
+@inline(always) priv fn Scratch.queue<L: Links>(mut t: Scratch, links: L, slot: u32, total: u32) fails { artery.core.Error } {
+    let doc = links.doc(slot)
+    if doc >= total { fail .Corrupt { what: "graph document $doc of $total", at: 0 } }
+    t.slots.push(slot)
+    t.docs.push(doc)
+}
+
+/// Queues the unseen neighbors of `slot`.
+@inline(always) priv fn Scratch.expand<L: Links>(mut t: Scratch, links: L, slot: u32, total: u32) fails { artery.core.Error } {
+    for i in 0..links.width() {
+        let next = checked_neighbor(links, slot, i)?
+        if next == NONE { break }
+        if t.visit(next) { t.queue(links, next, total)? }
+    }
+}
+
+/// Queues unseen slots near `slot` that pass: its neighbors, then those of the neighbors that do
+/// not pass, up to about as many as a row holds. Looks further out only while it has found almost
+/// none, and then reads a bounded number of rows.
+priv fn Scratch.expand_past<L: Links, D: artery.core.DocSet>(mut t: Scratch, links: L, docs: D, slot: u32, total: u32) fails { artery.core.Error } {
+    let width = links.width()
+    t.hidden.clear()
+    t.hidden.push(slot)
+    let (at, near): (u64, u64) = (0, 1)
+    while at < t.hidden.len() && t.docs.len() < width && (at < near || (t.docs.len() < PAST_ENOUGH && at < width * PAST_ROWS)) {
+        let from = t.hidden[at]
+        at += 1
+        for i in 0..width {
+            let next = checked_neighbor(links, from, i)?
+            if next == NONE { break }
+            if !t.visit(next) { continue }
+            if docs.contains(links.doc(next)) { t.queue(links, next, total)? } else { t.hidden.push(next) }
+        }
+        if at == 1 { near = t.hidden.len() }
+    }
+    // Those not looked past yet may still lead somewhere from another slot.
+    while at < t.hidden.len() {
+        let skipped = t.hidden[at]
+        t.visited[(skipped / 64).to_u64()] &= ~(1u64 << (skipped % 64))
+        at += 1
+    }
+}
+
+/// The slot a beam of one ended on, or `start` if it returned nothing.
+priv fn nearest(t: Scratch, start: u32) -> u32 {
+    if t.best.peek_view() is .Some(key) { key_slot(key.to_owned()) } else { start }
+}
+
+/// Moves what `beam` found into `out` as keys, best first.
+priv fn take_keys(mut t: Scratch, mut out: Vec<u64>) {
+    out.clear()
+    while t.best.pop() is .Some(key) { out.push(key) }
+    out.reverse()
+}
+
+/// The nearest `k` found, best first. The bottom layer's slots are documents.
+priv fn take_nearest(mut t: Scratch, k: u64) -> Vec<artery.core.Near> {
+    while t.best.len() > k { let _ = t.best.pop() }
+    let out: Vec<artery.core.Near> = Vec.with_capacity(t.best.len())
+    while t.best.pop() is .Some(key) { out.push(artery.core.Near { doc: key_slot(key), dist: key_dist(key) }) }
+    out.reverse()
+    out
+}

@@ -66,6 +66,27 @@ For `Bit`, `dot(a, b)` is about `sqrt(norm2_a * norm2_b) * cos(pi * hamming(a, b
 for ranking candidates but not for reporting. NaN, infinities and, for `F16`, values that round past
 65,504 cannot be stored as `F16` or `I8`.
 
+## Graph (*built*)
+
+A 64-byte header, then the layers from the bottom up. All fields are `u32`.
+
+| Bytes | Field |
+|---|---|
+| 0..4 | layout: 0 HNSW, 1 Vamana |
+| 4..8 | number of documents |
+| 8..12 | `m`, 2 to 256 |
+| 12..16 | entry: a slot in the top layer, or `0xffffffff` in an empty graph |
+| 16..20 | number of upper layers, at most 8; Vamana has none |
+| 20..24 | zero |
+| 24..56 | slots in each upper layer, lowest first |
+| 56..64 | zero |
+
+The bottom layer is one row of `2 * m` neighbors a document. An upper layer of `n` slots is `n`
+document numbers in ascending order, then `n` slots saying where each document is one layer down,
+then `n` rows of `m` neighbors. Neighbors are slots in the same layer, which on the bottom layer are
+document numbers. `0xffffffff` ends a row early. Every document can be reached along the bottom
+layer from the entry's document.
+
 ## Scalar columns
 
 - `Bool`: one byte a row, 0 or 1.
