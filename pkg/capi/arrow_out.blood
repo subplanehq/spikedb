@@ -1,97 +1,191 @@
 /// [[artery.core.Batch]] to Arrow IPC.
 namespace artery.capi
 
+/// Metadata version 5, which every Arrow since 1.0 reads.
+priv const VERSION: u16 = 4
+
 /// The result columns whose Arrow type differs from the one they are held in.
 priv fn is_score(name: str) -> bool { name == "_distance" || name == "_score" || name == "_relevance_score" }
 
-priv fn write_field(f: artery.core.Field) -> arrow.Field {
-    let metadata: Vec<arrow.MetadataEntry> = []
-    let kind: arrow.DataType = match f.kind {
-        .Bool => .Boolean
-        .I64 => if f.name == "_rowid" { .UInt64 } else { .Int64 }
-        .F64 => if is_score(f.name) { .Float32 } else { .Float64 }
-        .Str => .Utf8
-        .Vector { dim, encoding, metric } => {
-            metadata.push(arrow.MetadataEntry { key: ENCODING_KEY, value: encoding_name(encoding) })
-            metadata.push(arrow.MetadataEntry { key: METRIC_KEY, value: metric_name(metric) })
-            .FixedSizeList { item: Box.new(vector_item()), list_size: dim.to_i32() }
-        }
-    }
-    arrow.Field { name: f.name.clone(), data_type: move kind, nullable: f.nullable, metadata: move metadata }
-}
-
-priv fn vector_item() -> arrow.Field { arrow.Field.new("item", .Float32, true) }
-
-priv fn write_schema(s: artery.core.Schema) -> arrow.Schema {
-    arrow.Schema.new([write_field(f) for f in s.fields])
-}
-
 /// A stream with the schema and no batches.
-priv fn schema_stream(s: artery.core.Schema) -> std.bytes.Bytes fails { artery.core.Error } {
-    try { arrow.write_stream(write_schema(s), [])? } catch { e => fail arrow_failed(e) }
+priv fn schema_stream(s: artery.core.Schema) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    put_schema(mut out, s)
+    put_end(mut out)
+    out
 }
 
 /// A stream with one record batch.
 priv fn batch_stream(b: artery.core.Batch) -> std.bytes.Bytes fails { artery.core.Error } {
-    let schema = write_schema(b.schema)
-    try {
-        let columns: Vec<arrow.Array> = []
-        for i in 0..b.columns.len() {
-            columns.push(write_column(b.columns[i], schema.fields[i].data_type, b.rows.to_u64())?)
+    let out = std.bytes.Bytes.new()
+    put_schema(mut out, b.schema)
+    put_batch(mut out, b)?
+    put_end(mut out)
+    out
+}
+
+priv fn put_end(mut out: std.bytes.Bytes) {
+    out.push_u32_le(0xffff_ffff)
+    out.push_u32_le(0)
+}
+
+/// A message being written: where its header starts, and the slots to fill in later.
+@derive(Copy)
+priv struct Message { start: u64, header: u64, body_length: u64 }
+
+/// Starts a message, up to its header table, which the caller appends next.
+priv fn put_message(mut out: std.bytes.Bytes, kind: u64) -> Message {
+    out.push_u32_le(0xffff_ffff)
+    out.push_u32_le(0)
+    let start = out.len()
+    out.push_u32_le(0)
+    let slots = put_table(mut out, start, [2, 1, 4, 8])
+    out.put_u16_le(slots[0], VERSION)
+    out.set(slots[1], kind.to_u8())
+    Message { start, header: slots[2], body_length: slots[3] }
+}
+
+/// Ends the message's metadata. The body follows.
+priv fn end_metadata(mut out: std.bytes.Bytes, m: Message) {
+    pad(mut out, 8)
+    out.put_u32_le(m.start - 4, (out.len() - m.start).to_u32())
+}
+
+priv fn put_schema(mut out: std.bytes.Bytes, s: artery.core.Schema) {
+    let m = put_message(mut out, SCHEMA)
+    let slots = put_table(mut out, m.header, [2, 4])
+    let refs = put_vector(mut out, slots[1], s.fields.len(), 4)
+    for i in 0..s.fields.len() { put_field(mut out, refs + i * 4, s.fields[i]) }
+    end_metadata(mut out, m)
+}
+
+priv fn put_field(mut out: std.bytes.Bytes, from: u64, f: artery.core.Field) {
+    match f.kind {
+        .Bool => { let _ = put_typed(mut out, from, f.name, f.nullable, BOOL, [], 0) }
+        .Str => { let _ = put_typed(mut out, from, f.name, f.nullable, UTF8, [], 0) }
+        .I64 => {
+            let at = put_typed(mut out, from, f.name, f.nullable, INT, [4, 1], 0)
+            out.put_u32_le(at.kind[0], 64)
+            out.set(at.kind[1], if f.name == "_rowid" { 0 } else { 1 })
         }
-        let batch = arrow.RecordBatch.with_row_count(schema.clone(), move columns, b.rows.to_u64())?
-        arrow.write_stream(schema, [move batch])?
-    } catch { e => fail arrow_failed(e) }
+        .F64 => {
+            let at = put_typed(mut out, from, f.name, f.nullable, FLOAT, [2], 0)
+            out.put_u16_le(at.kind[0], (if is_score(f.name) { SINGLE } else { DOUBLE }).to_u16())
+        }
+        .Vector { dim, encoding, metric } => {
+            let at = put_typed(mut out, from, f.name, f.nullable, FIXED_SIZE_LIST, [4], 1)
+            out.put_u32_le(at.kind[0], dim)
+            let item = put_typed(mut out, at.children, "item", true, FLOAT, [2], 0)
+            out.put_u16_le(item.kind[0], SINGLE.to_u16())
+            let entries = put_vector(mut out, at.metadata, 2, 4)
+            put_entry(mut out, entries, ENCODING_KEY, encoding_name(encoding))
+            put_entry(mut out, entries + 4, METRIC_KEY, metric_name(metric))
+        }
+    }
 }
 
-priv fn write_nulls(c: artery.core.Column, rows: u64) -> arrow.NullBuffer fails { arrow.Error } {
-    let .Some(valid) = c.valid else { return arrow.NullBuffer.none(rows) }
-    let bytes = std.bytes.Bytes.with_capacity(rows / 8 + 8)
-    for w in valid.words() { bytes.push_u64_le(w) }
-    arrow.NullBuffer.from_buffer(arrow.Buffer.from_bytes(move bytes), 0, rows)?
+/// What is left to fill in of a field: its type's slots, its children, and its metadata, whose slot
+/// is there only for a field with children.
+priv struct Typed { kind: Vec<u64>, children: u64, metadata: u64 }
+
+priv fn put_typed(mut out: std.bytes.Bytes, from: u64, name: str, nullable: bool, tag: u64, sizes: [u64], children: u64) -> Typed {
+    let slots = put_table(mut out, from, [4, 1, 1, 4, 0, 4, if children == 0 { 0 } else { 4 }])
+    put_string(mut out, slots[0], name)
+    out.set(slots[1], if nullable { 1 } else { 0 })
+    out.set(slots[2], tag.to_u8())
+    let kind = put_table(mut out, slots[3], sizes)
+    Typed { kind, children: put_vector(mut out, slots[5], children, 4), metadata: slots[6] }
 }
 
-priv fn primitive(move kind: arrow.DataType, move bytes: std.bytes.Bytes, move nulls: arrow.NullBuffer, rows: u64) -> arrow.Array fails { arrow.Error } {
-    .Primitive(arrow.PrimitiveArray.from_parts(move kind, arrow.Buffer.from_bytes(move bytes), move nulls, 0, rows)?)
+priv fn put_entry(mut out: std.bytes.Bytes, from: u64, key: str, value: str) {
+    let slots = put_table(mut out, from, [4, 4])
+    put_string(mut out, slots[0], key)
+    put_string(mut out, slots[1], value)
 }
 
-priv fn write_column(c: artery.core.Column, kind: arrow.DataType, rows: u64) -> arrow.Array fails { arrow.Error } {
-    let nulls = write_nulls(c, rows)?
+/// Fills in the record batch's list of buffers as the body is appended.
+@derive(Copy)
+priv struct Body { start: u64, next: u64 }
+
+/// Call with the length of `out` before the buffer went in.
+priv fn end_buffer(mut out: std.bytes.Bytes, mut b: Body, from: u64) {
+    out.put_u64_le(b.next, from - b.start)
+    out.put_u64_le(b.next + 8, out.len() - from)
+    b.next += 16
+    pad(mut out, 8)
+}
+
+priv fn put_batch(mut out: std.bytes.Bytes, b: artery.core.Batch) fails { artery.core.Error } {
+    let rows = b.rows.to_u64()
+    let nodes: Vec<(u64, u64)> = []
+    let buffers: u64 = 0
+    for c in b.columns {
+        nodes.push((rows, if c.valid is .Some(valid) { rows - valid.count().to_u64() } else { 0 }))
+        buffers += match c.data { .Bool(_) | .I64(_) | .F64(_) => 2, .Str { .. } => 3, .Vector { .. } => 3 }
+        if c.data is .Vector { values, .. } { nodes.push((values.len(), 0)) }
+    }
+    let m = put_message(mut out, RECORD_BATCH)
+    let slots = put_table(mut out, m.header, [8, 4, 4])
+    out.put_u64_le(slots[0], rows)
+    let at = put_vector(mut out, slots[1], nodes.len(), 16)
+    for node in nodes {
+        out.put_u64_le(at, node.0)
+        out.put_u64_le(at + 8, node.1)
+        at += 16
+    }
+    let next = put_vector(mut out, slots[2], buffers, 16)
+    end_metadata(mut out, m)
+    let body = Body { start: out.len(), next }
+    for i in 0..b.columns.len() { put_column(mut out, mut body, b.schema.fields[i], b.columns[i])? }
+    out.put_u64_le(m.body_length, out.len() - body.start)
+}
+
+priv fn put_column(mut out: std.bytes.Bytes, mut b: Body, f: artery.core.Field, c: artery.core.Column) fails { artery.core.Error } {
+    let from = out.len()
+    if c.valid is .Some(valid) {
+        for w in valid.words() { out.push_u64_le(w) }
+    }
+    end_buffer(mut out, mut b, from)
+    from = out.len()
     match c.data {
         .Bool(v) => {
-            let bits = arrow.BitmapBuilder.with_capacity(rows)
-            for x in v { bits.append(x) }
-            .Boolean(arrow.BooleanArray.from_parts(bits.finish_buffer(), move nulls, 0, rows)?)
+            let bits: u8 = 0
+            for i in 0..v.len() {
+                if v[i] { bits |= 1u8 << (i % 8).to_u8() }
+                if i % 8 == 7 || i + 1 == v.len() {
+                    out.push_byte(bits)
+                    bits = 0
+                }
+            }
         }
         .I64(v) => {
-            let bytes = std.bytes.Bytes.with_capacity(rows * 8)
-            for x in v { bytes.push_u64_le(x.to_u64()) }
-            primitive(kind.clone(), move bytes, move nulls, rows)?
+            out.reserve(v.len() * 8)
+            for x in v { out.push_u64_le(x.to_u64()) }
         }
         .F64(v) => {
-            let bytes = std.bytes.Bytes.with_capacity(rows * 8)
-            if kind is .Float32 {
-                for x in v { bytes.push_u32_le(x.to_f32().to_bits()) }
+            out.reserve(v.len() * 8)
+            if is_score(f.name) {
+                for x in v { out.push_u32_le(x.to_f32().to_bits()) }
             } else {
-                for x in v { bytes.push_u64_le(x.to_bits()) }
+                for x in v { out.push_u64_le(x.to_bits()) }
             }
-            primitive(kind.clone(), move bytes, move nulls, rows)?
         }
         .Str { ends, bytes } => {
             // Arrow's 32-bit offsets are signed.
-            if bytes.len() > std.i32.MAX.to_u64() { fail .SizeLimit }
-            let offsets = std.bytes.Bytes.with_capacity(rows * 4 + 4)
-            offsets.push_u32_le(0)
-            for end in ends { offsets.push_u32_le(end) }
-            .Binary(arrow.BinaryArray.from_parts(
-                .Utf8, arrow.Buffer.from_bytes(move offsets), arrow.Buffer.from_slice(bytes), move nulls, 0, rows,
-            )?)
+            if bytes.len() > std.i32.MAX.to_u64() { fail .Invalid { what: "more than 2 GB of text in '${f.name}'" } }
+            out.reserve(ends.len() * 4 + 4 + bytes.len())
+            out.push_u32_le(0)
+            for end in ends { out.push_u32_le(end) }
+            end_buffer(mut out, mut b, from)
+            from = out.len()
+            out.push_bytes(bytes)
         }
-        .Vector { dim, values } => {
-            let bytes = std.bytes.Bytes.with_capacity(values.len() * 4)
-            for x in values { bytes.push_u32_le(x.to_bits()) }
-            let items = primitive(.Float32, move bytes, arrow.NullBuffer.none(values.len()), values.len())?
-            .FixedSizeList(arrow.FixedSizeListArray.from_parts(vector_item(), dim.to_i32(), move items, move nulls, 0, rows)?)
+        .Vector { values, .. } => {
+            // Elements are never null, so their bitmap is left empty.
+            end_buffer(mut out, mut b, from)
+            out.reserve(values.len() * 4)
+            for x in values { out.push_u32_le(x.to_bits()) }
         }
     }
+    end_buffer(mut out, mut b, from)
 }

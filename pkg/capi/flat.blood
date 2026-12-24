@@ -1,0 +1,114 @@
+/// The part of FlatBuffers that Arrow's messages need. Reads check every offset, because the bytes
+/// come from the caller.
+namespace artery.capi
+
+priv fn damaged() -> artery.core.Error { .Invalid { what: "Arrow data is damaged or cut short" } }
+
+/// `bytes[at..at + len]`.
+priv fn part(bytes: [u8], at: u64, len: u64) -> [u8] fails { artery.core.Error } {
+    if at > bytes.len() || len > bytes.len() - at { fail damaged() }
+    bytes[at..at + len]
+}
+
+priv fn u16_in(bytes: [u8], at: u64) -> u64 fails { artery.core.Error } { std.bytes.load_u16_le(part(bytes, at, 2)?, 0).to_u64() }
+
+priv fn u32_in(bytes: [u8], at: u64) -> u64 fails { artery.core.Error } { std.bytes.load_u32_le(part(bytes, at, 4)?, 0).to_u64() }
+
+/// Where the offset stored at `at` leads.
+priv fn follow(bytes: [u8], at: u64) -> u64 fails { artery.core.Error } { at + u32_in(bytes, at)? }
+
+/// Where slot `slot` of the table at `table` is, or `.None` if it was left at its default.
+priv fn slot_at(bytes: [u8], table: u64, slot: u64) -> Option<u64> fails { artery.core.Error } {
+    let back = std.bytes.load_i32_le(part(bytes, table, 4)?, 0).to_i64()
+    let vtable = table.to_i64() - back
+    if vtable < 0 { fail damaged() }
+    let at = 4 + slot * 2
+    if at + 2 > u16_in(bytes, vtable.to_u64())? { return .None }
+    let offset = u16_in(bytes, vtable.to_u64() + at)?
+    if offset == 0 { .None } else { .Some(table + offset) }
+}
+
+/// A little-endian number of `width` bytes, 0 when absent.
+priv fn number(bytes: [u8], table: u64, slot: u64, width: u64) -> u64 fails { artery.core.Error } {
+    let .Some(at) = slot_at(bytes, table, slot)? else { return 0 }
+    let value: u64 = 0
+    let shift: u64 = 0
+    for b in part(bytes, at, width)? {
+        value |= b.to_u64() << shift
+        shift += 8
+    }
+    value
+}
+
+priv fn subtable(bytes: [u8], table: u64, slot: u64) -> u64 fails { artery.core.Error } {
+    let .Some(at) = slot_at(bytes, table, slot)? else { fail damaged() }
+    follow(bytes, at)?
+}
+
+/// The start and length of a vector whose items take `width` bytes, all of them in bounds.
+priv fn vector_in(bytes: [u8], table: u64, slot: u64, width: u64) -> (u64, u64) fails { artery.core.Error } {
+    let .Some(at) = slot_at(bytes, table, slot)? else { return (0, 0) }
+    let start = follow(bytes, at)?
+    let n = u32_in(bytes, start)?
+    let _ = part(bytes, start + 4, n * width)?
+    (start + 4, n)
+}
+
+priv fn string_in(bytes: [u8], table: u64, slot: u64) -> [u8] fails { artery.core.Error } {
+    let (start, n) = vector_in(bytes, table, slot, 1)?
+    part(bytes, start, n)?
+}
+
+/// Appends zeros up to a multiple of `to`. Messages start on 8, so positions in `out` serve.
+priv fn pad(mut out: std.bytes.Bytes, to: u64) {
+    while out.len() % to != 0 { out.push_byte(0) }
+}
+
+/// Appends a table with a slot of each size, 0 for one left out, and points the offset at `from` to
+/// it. Returns where each slot is, to be filled in: what a slot refers to goes after the table.
+priv fn put_table(mut out: std.bytes.Bytes, from: u64, sizes: [u64]) -> Vec<u64> {
+    pad(mut out, 2)
+    let vtable = out.len()
+    out.resize(vtable + 4 + sizes.len() * 2, 0)
+    pad(mut out, 8)
+    let table = out.len()
+    refer(mut out, from, table)
+    out.push_u32_le((table - vtable).to_u32())
+    let slots: Vec<u64> = []
+    for i in 0..sizes.len() {
+        if sizes[i] == 0 {
+            slots.push(0)
+            continue
+        }
+        pad(mut out, sizes[i])
+        slots.push(out.len())
+        out.put_u16_le(vtable + 4 + i * 2, (out.len() - table).to_u16())
+        out.resize(out.len() + sizes[i], 0)
+    }
+    out.put_u16_le(vtable, (4 + sizes.len() * 2).to_u16())
+    out.put_u16_le(vtable + 2, (out.len() - table).to_u16())
+    slots
+}
+
+/// Points the offset at `slot` to `target`, which must come after it.
+priv fn refer(mut out: std.bytes.Bytes, slot: u64, target: u64) { out.put_u32_le(slot, (target - slot).to_u32()) }
+
+/// Appends a vector of `n` items of `width` bytes, for the offset at `slot`, and returns where the first is.
+priv fn put_vector(mut out: std.bytes.Bytes, slot: u64, n: u64, width: u64) -> u64 {
+    // The items are aligned, and their count sits just before them.
+    pad(mut out, 4)
+    if width > 4 && out.len() % 8 == 0 { out.push_u32_le(0) }
+    refer(mut out, slot, out.len())
+    out.push_u32_le(n.to_u32())
+    let start = out.len()
+    out.resize(start + n * width, 0)
+    start
+}
+
+priv fn put_string(mut out: std.bytes.Bytes, slot: u64, s: str) {
+    pad(mut out, 4)
+    refer(mut out, slot, out.len())
+    out.push_u32_le(s.len().to_u32())
+    out.push_str(s)
+    out.push_byte(0)
+}
