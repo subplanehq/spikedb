@@ -236,6 +236,14 @@ pub fn dot_bits(planes: [u8], code: [u8]) -> u32 {
     sum.to_u32()
 }
 
+/// `sum(q[i] * c[i])` over 32 numbers of four bits: `c[i]` is the low half of byte `i` of `code`, and
+/// `c[i + 16]` the high half. Exact. Traps if either side is shorter.
+pub fn dot_nibbles(q: [i16], code: [u8]) -> i32 {
+    let both = std.simd.i16x16.widen_u8(std.simd.u8x16.load(code, 0))
+    let low = (both & std.simd.i16x16.splat(15)).madd(std.simd.i16x16.load_slice(q, 0))
+    low.wrapping_add((both >> 4).madd(std.simd.i16x16.load_slice(q, 16))).reduce_add()
+}
+
 /// Bits that differ.
 pub fn hamming(a: [u8], b: [u8]) -> u32 {
     let n = a.len()
