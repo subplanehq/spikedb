@@ -117,7 +117,8 @@ priv struct Scan {
     log: view VectorLog
     exact: artery.vector.QueryScorer
     metric: artery.core.Metric
-    code: std.bytes.Bytes
+    /// The query's code, widened for `dot_i8_wide`.
+    code: Vec<i16>
     mark: Mark
     slack: f32
 }
@@ -128,8 +129,9 @@ priv fn Scan.new(log: VectorLog, query: [f32], metric: artery.core.Metric) -> Sc
     let code = std.bytes.Bytes.new()
     let dim = query.len().to_u32()
     let mark = push_code(mut code, row, dim)
+    let wide = [b.to_i8().to_i16() for b in code.view_of()]
     let lent: view VectorLog = log
-    Scan { log: lent, exact: log.open()?.query(query, metric)?, metric, code, mark, slack: rounding(dim) }
+    Scan { log: lent, exact: log.open()?.query(query, metric)?, metric, code: wide, mark, slack: rounding(dim) }
 }
 
 /// The best `k` among documents `from..to` that are in `docs`.
@@ -162,7 +164,7 @@ priv fn Scan.run<D: artery.core.DocSet>(s: Scan, docs: D, from: u32, to: u32, k:
         next += 1
         let at = doc.to_u64() * stride
         let m = s.log.marks[doc.to_u64()]
-        let dot = artery.kernel.dot_i8(code, codes[at..at + stride]).to_f32() * q.scale * m.scale
+        let dot = artery.kernel.dot_i8_wide(code, codes[at..at + stride]).to_f32() * q.scale * m.scale
         // Every comparison is false for NaN, which leaves the row to be scored.
         let beyond = match s.metric {
             .L2 => {

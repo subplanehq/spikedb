@@ -234,7 +234,7 @@ priv fn check_vectors(b: artery.core.Batch) fails { artery.core.Error } {
         let .Vector { dim, encoding, .. } = field.kind else { continue }
         let .Vector { values, .. } = b.columns[i].data else { continue }
         let most: f32 = if encoding is .F16 { 65504.0 } else { std.f32.MAX }
-        if all_within(values, most) { continue }
+        if artery.kernel.largest(values) <= most { continue }
         for j in 0..values.len() {
             // Written so that NaN fails it too.
             if values[j].abs() <= most { continue }
@@ -243,23 +243,6 @@ priv fn check_vectors(b: artery.core.Batch) fails { artery.core.Error } {
             if !null { fail .Invalid { what: "'${field.name}' has a value in row $row that $encoding cannot hold" } }
         }
     }
-}
-
-/// Whether every magnitude is at most `most`. False if there is a NaN.
-priv fn all_within(values: [f32], most: f32) -> bool {
-    let limit = std.simd.f32x8.splat(most)
-    let i: u64 = 0
-    let good = std.simd.boolx8.splat(true)
-    while i + 8 <= values.len() {
-        good = good & (std.simd.f32x8.load_slice(values, i).abs() <= limit)
-        i += 8
-    }
-    let rest = true
-    while i < values.len() {
-        rest = rest && values[i].abs() <= most
-        i += 1
-    }
-    rest && good.all()
 }
 
 /// Deletes the rows matching `filter` and returns how many there were.
