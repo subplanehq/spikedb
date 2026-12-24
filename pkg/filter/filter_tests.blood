@@ -347,11 +347,12 @@ test "no text makes the parser trap" (seed: u64) {
             if rng.pick(4) != 0 { text.push(" ") }
         }
         if (try artery.filter.parse_value(text, s)) is .Ok(v) { let _ = try v.eval(sample(), [7u32, 0, 0, 3]) }
-        match (try artery.filter.parse(text, s)) {
-            .Ok(e) => { let _ = try artery.filter.eval(e, sample()) }
-            .Err(.Parse { at, .. }) => assert at <= text.len()
-            .Err(_) => assert false
+        let place = match (try artery.filter.parse(text, s)) {
+            .Ok(e) => { let _ = try artery.filter.eval(e, sample()); 0 }
+            .Err(.Parse { at, .. }) => at
+            .Err(_) => ~0u64
         }
+        assert place <= text.len()
     }
 }
 
