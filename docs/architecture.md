@@ -22,7 +22,7 @@
 | `artery.vector` | Quantization, and scoring a query against stored rows | none |
 | `artery.graph` | HNSW / Vamana build and search | none |
 | `artery.text` | Tokenizer, BM25 index, block-max search | none |
-| `artery.filter` | `where` parser and evaluator | none |
+| `artery.filter` | SQL expressions: parser, evaluator, column indexes | none |
 | `artery.fusion` | RRF and weighted fusion | none |
 | `artery.storage` | Log, manifest, segment files, mapping, locks, recovery | `std.sys.Fs` |
 | `artery.webfs` | `std.sys.Fs` for WebAssembly, answered by JavaScript | JavaScript imports |
@@ -105,6 +105,11 @@ searches again: with exact distances (`rescore`), or keeping 256 candidates (`is
 
 What earlier versions stored differently is found when a table opens and handled in `upgrade.blood`, which
 the next `optimize` makes unnecessary by rewriting those segments.
+
+An expression parses to a typed `Value`, which works out whole columns for a list of rows
+(`Value.eval`). `where` first lowers it to an `Expr`, whose comparisons with constants an index or a fast scan
+can answer; only what is left over runs as a `Value`, on the rows those kept. `select.blood` in the engine runs
+the `compute` columns of a query on the rows found.
 
 `Table.search` runs the filter to a `DocBits` for each segment and removes deleted rows. In a segment
 `artery.filter.eval_indexed` reads the `ColumnIndex` sections that `build_index` made at `optimize`;

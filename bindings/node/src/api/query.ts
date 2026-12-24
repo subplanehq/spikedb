@@ -44,7 +44,10 @@ const COMPUTED = ["_rowid", "_distance", "_score", "_relevance_score"];
 export class Query implements AsyncIterable<RecordBatch> {
   protected readonly params: Record<string, unknown> = {};
   protected vector: Promise<Float32Array> | null = null;
+  /** Names, each with the column or expression that gives it. */
   private columns: Map<string, string> | null = null;
+  /** Whether those are only column names. */
+  private plain = true;
   private wanted: number | null = null;
   private skipped = 0;
   private rowId = false;
@@ -57,7 +60,10 @@ export class Query implements AsyncIterable<RecordBatch> {
     }
   }
 
-  /** Columns to return, all of them by default. An object or map renames: `{ title: "text" }`. */
+  /**
+   * Columns to return, all of them by default. An object or map holds SQL expressions by name:
+   * `{ title: "text", days: "hours / 24", closeness: "1 - _distance" }`.
+   */
   select(columns: string | string[] | Map<string, string> | Record<string, string>): this {
     if (typeof columns !== "string" && (typeof columns !== "object" || columns === null)) {
       throw new ArteryError("Invalid", `select takes column names, not ${columns}`);
@@ -65,6 +71,13 @@ export class Query implements AsyncIterable<RecordBatch> {
     if (typeof columns === "string") this.columns = new Map([[columns, columns]]);
     else if (Array.isArray(columns)) this.columns = new Map(columns.map((name) => [name, name]));
     else this.columns = columns instanceof Map ? new Map(columns) : new Map(Object.entries(columns));
+    this.plain = typeof columns === "string" || Array.isArray(columns);
+    if (!this.plain) {
+      for (const [name, source] of this.columns) {
+        if (typeof source !== "string") throw new ArteryError("Invalid", `An expression is a string, not ${source}`);
+        if (COMPUTED.includes(name) && name !== source) throw new ArteryError("Invalid", `select cannot name a column '${name}'`);
+      }
+    }
     return this;
   }
 
@@ -139,10 +152,12 @@ export class Query implements AsyncIterable<RecordBatch> {
     const ranked = this.vector !== null || this.params.text !== undefined;
     const limit = this.wanted ?? (ranked ? DEFAULT_LIMIT : MAX_LIMIT);
     if (ranked && limit === 0) throw new ArteryError("Invalid", "limit must be positive");
+    const names = this.columns ? [...this.columns.keys()].filter((name) => !COMPUTED.includes(name)) : undefined;
     const query = {
       ...this.params,
       limit: Math.min(limit + this.skipped, MAX_LIMIT),
-      select: this.columns ? [...new Set(this.columns.values())].filter((name) => !COMPUTED.includes(name)) : undefined,
+      select: this.plain ? names : [],
+      compute: this.plain ? undefined : Object.fromEntries(names!.map((name) => [name, this.columns!.get(name)])),
     };
     const rows = decode(await this.source.search(JSON.stringify(query), await this.vector));
     return { rows, picks: this.pick(rows) };
@@ -150,10 +165,10 @@ export class Query implements AsyncIterable<RecordBatch> {
 
   private pick(rows: Rows): Pick[] {
     const names = rows.fields.map((f) => f.name);
-    const wanted = this.columns ?? new Map(names.filter((name) => !COMPUTED.includes(name)).map((name) => [name, name]));
-    const picks = [...wanted].map(([name, column]) => {
-      const from = names.indexOf(column);
-      if (from < 0) throw new ArteryError("NotFound", `This search has no column '${column}'`);
+    const wanted = this.columns?.keys() ?? names.filter((name) => !COMPUTED.includes(name));
+    const picks = [...wanted].map((name) => {
+      const from = names.indexOf(name);
+      if (from < 0) throw new ArteryError("NotFound", `This search has no column '${name}'`);
       return { from, name };
     });
     // As in LanceDB, the score comes along whether or not it was selected.

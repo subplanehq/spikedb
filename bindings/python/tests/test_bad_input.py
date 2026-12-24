@@ -208,6 +208,39 @@ FLOATS = [0.0, -0.0, 1.5, -1.5, math.nan, math.inf, -math.inf, 5e-324, 1.7e308, 
 OPERATORS = ["=", "!=", "<>", "<", "<=", ">", ">="]
 
 
+def random_number(rng: random.Random, depth: int, kind: str = "") -> str:
+    """Of one type throughout, because LanceDB refuses `i * 1.5`."""
+    kind = kind or rng.choice("if")
+    if not depth or rng.random() < 0.3:
+        return rng.choice([kind, kind, str(rng.choice([1, 2, -3, 10] if kind == "i" else [1.5, -0.25, 100.0]))])
+    inner = lambda: random_number(rng, depth - 1, kind)  # noqa: E731
+    choices = [f"{rng.choice(['coalesce', 'nullif', 'greatest', 'least'])}({inner()}, {inner()})"]
+    # Nothing that makes a NaN: to LanceDB it is the least or the greatest number, depending on its sign.
+    choices += [f"({inner()} {rng.choice('+-*/')} {rng.choice(['3', '-7'] if kind == 'i' else ['1.5', '-0.25'])})"]
+    if kind == "i":
+        choices += [f"({inner()} {rng.choice('+-*')} {inner()})", f"({inner()} % {rng.choice(['3', '-7'])})"]
+        choices += [f"length({random_string(rng, depth - 1)})", f"strpos({random_string(rng, depth - 1)}, 'a')"]
+    else:
+        choices += [f"{rng.choice(['floor', 'ceil', 'trunc', 'abs', 'round', 'signum'])}({inner()})", "cast(i as double)"]
+    return rng.choice(choices)
+
+
+def random_string(rng: random.Random, depth: int) -> str:
+    if not depth or rng.random() < 0.3:
+        return rng.choice(["s", "s", "'a'", "'é'", "' b '"])
+    inner = lambda: random_string(rng, depth - 1)  # noqa: E731
+    return rng.choice([
+        f"{rng.choice(['lower', 'upper', 'btrim', 'reverse', 'initcap'])}({inner()})",
+        f"{rng.choice(['left', 'right', 'substr'])}({inner()}, {rng.randint(-3, 5)})",
+        f"{rng.choice(['lpad', 'rpad'])}({inner()}, {rng.randint(0, 6)}, 'é-')",
+        f"({inner()} || {inner()})",
+        f"replace({inner()}, 'a', {inner()})",
+        f"split_part({inner()}, '_', {rng.choice([1, 2, -1])})",
+        f"concat({inner()}, {inner()})",
+        "cast(i as string)",
+    ])
+
+
 def random_filter(rng: random.Random, depth: int) -> str:
     shape = rng.random()
     if depth and shape < 0.6:
@@ -227,7 +260,7 @@ def random_filter(rng: random.Random, depth: int) -> str:
             return "'" + rng.choice(TEXTS[:-2]).replace("'", "''") + "'"
         return str(rng.choice([*INTS, 1.5, -0.5, ".5", "1e3", "1e19", "-1e400", "9223372036854775808", "9007199254740993"]))
 
-    kind = rng.randrange(6)
+    kind = rng.randrange(9)
     if kind == 0:
         return f"{column} IS{maybe_not} NULL"
     if kind == 1:
@@ -239,6 +272,13 @@ def random_filter(rng: random.Random, depth: int) -> str:
         return f"s{maybe_not} LIKE '{''.join(rng.choices(parts, k=rng.randrange(6)))}'"
     if kind == 4:
         return f"{literal()} {rng.choice(OPERATORS)} {column}"
+    if kind == 5:
+        number = rng.choice("if")
+        return f"{random_number(rng, 2, number)} {rng.choice(OPERATORS)} {random_number(rng, 2, number)}"
+    if kind == 6:
+        return f"{random_string(rng, 2)} {rng.choice(OPERATORS)} {random_string(rng, 2)}"
+    if kind == 7:
+        return f"({column} IS{maybe_not} DISTINCT FROM {column})"
     return f"{column} {rng.choice(OPERATORS)} {literal()}"
 
 
@@ -280,7 +320,7 @@ def test_random_filters(tmp_path, db):
     def kept(table, text: str) -> list[int] | None:
         try:
             return sorted(table.search().where(text).select(["k"]).limit(n).to_arrow()["k"].to_pylist())
-        except arterydb.exceptions.FilterError:
+        except (arterydb.exceptions.FilterError, arterydb.exceptions.InvalidInputError):
             return None
         finally:
             assert trapped() == 0, text
