@@ -29,6 +29,12 @@ test("a database moves between pages as files", async () => {
   assert.deepEqual(await (await arterydb.connect("my_db")).tableNames(), [], "storages are separate");
 });
 
+test("says that it has only English stems and stop words", async () => {
+  const table = await (await arterydb.connect("languages")).createTable("t", [{ text: "les élèves" }]);
+  await assert.rejects(table.createIndex("text", { config: arterydb.Index.fts({ language: "French" }) }), /English/);
+  await assert.rejects(table.createIndex("text", { config: arterydb.Index.fts({ baseTokenizer: "icu" }) }), /icu/);
+});
+
 test("the size is on record", () => {
   console.log(`arterydb.wasm: ${gzipSync(wasm, { level: 9 }).length} bytes gzipped`);
 });

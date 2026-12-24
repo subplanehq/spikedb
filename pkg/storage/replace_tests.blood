@@ -35,6 +35,10 @@ test "a manifest has the lowest version that holds its schema" {
     assert version_for(artery.core.Schema { fields: [text.clone()] }) == 1
     assert version_for(artery.core.Schema { fields: [text.clone(), bytes.clone(), list.clone()] }) == 2
     assert version_for(artery.core.Schema { fields: [bytes.clone(), artery.core.Field { name: "t", kind: .Str }] }) == 3
-    let all = artery.core.Schema { fields: [text, bytes, list, artery.core.Field { name: "t", kind: .Str }] }
+    let french = artery.core.Field { name: "f", kind: .Str, text: artery.core.TextRules { language: .French } }
+    let grams = artery.core.Field { name: "g", kind: .Str, text: artery.core.TextRules { words: .Grams { min: 3, max: 3, prefix: false }, ..plain } }
+    assert version_for(artery.core.Schema { fields: [french.clone(), bytes.clone()] }) == 4
+    assert version_for(artery.core.Schema { fields: [bytes.clone(), grams.clone()] }) == 4
+    let all = artery.core.Schema { fields: [text, bytes, list, artery.core.Field { name: "t", kind: .Str }, french, grams] }
     assert decode_schema(encode_schema(all).view_of())? == all
 }

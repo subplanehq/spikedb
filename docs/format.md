@@ -16,6 +16,7 @@ to its own. A higher one fails `Version` (status 7) before anything else in the 
 | Manifest | 2 | PR 74: bytes, lists, structs, dates | type 5, and fields with details; still 1 for a table that has neither |
 | | 2 | vectors of bytes | encoding 4 and metric 3, which builds of PR 74 take for damage |
 | | 3 | PR 78: text rules | the third number of a `Str` field, 0 before, says how its text is split; still 1 or 2 when that is 0 in all |
+| | 4 | PR 85: languages, runs of characters, code, icu | more bits of that number, and the fourth one; still 3 or less for a table without these |
 | Log | 2 | `update` and `merge_insert` | operation 3, and a time in every operation |
 | Segment file | 1 | the start | see below |
 | | 2 | PR 56 | none in the layout: it marks files free of what version 1 may hold |
@@ -52,8 +53,8 @@ change to the bytes of a file or to what they mean, including how words are spli
    Name it by the segment version, and by the commit if that has several. If the change is to
    something the sample table lacks, add that to a new table of its own in `sample_tests.blood`, as
    those with links by tag (`samples/links-*`), of every type (`samples/types-*`), with text rules
-   (`samples/texts-*`), with vectors of bytes (`samples/bytes-*`) and with changed rows
-   (`samples/changes-*`) are.
+   (`samples/texts-*`), with vectors of bytes (`samples/bytes-*`), with changed rows
+   (`samples/changes-*`) and with other languages and tokenizers (`samples/words-*`) are.
 6. Add a line to the table above.
 
 `blood test pkg/engine/` opens every saved table, compares every row and every kind of query with what
@@ -131,8 +132,12 @@ value: `pkg/core/cells.blood` has its bytes.
 
 For a `Str` field that is not in a list the dimension's place holds its text rules (`artery.core.TextRules`): bit 0 the column
 is picked for text search, 1 case is kept, 2 stems, 3 stop words are left out, 4 accents are folded, bits
-5 and 6 the words (0 runs of letters and digits, 1 between spaces, 2 the whole text), bits 16 to 31 the
-length from which words are left out, 0 for none. The other bits are zero, or the manifest is refused.
+5 and 6 and then 12 to 14 what a word is (0 a run of letters and digits, 1 what is between spaces, 2 the
+whole text, 3 every few characters, 4 a name in code), 7 to 11 the language (`artery.core.Language`), and 16 to
+31 the length from which words are left out, 0 for none. Bit 15 is zero. The encoding's place has more: for 3,
+the fewest characters in bits 0 to 7, the most in 8 to 15, and in 16 whether only the start of the text counts; for 4,
+in bits 0 to 3 whether names are split, digits split from letters, split names kept whole, and operators
+words. Whatever else is set, the manifest is refused.
 Every text index in the segments was built by its column's rules, so changing them rewrites those indexes
 and the manifest in one step. Tables from before have 0 there, which is how they split text.
 
@@ -245,7 +250,9 @@ layer from the entry's document.
 ## Text index (*built*)
 
 Terms are words as the column's text rules leave them: `pkg/text/tokenize.blood`, with English stems and
-stop words in `stem.blood` and accents in `fold.blood`. Changing what any rule does to a word changes the
+stop words in `stem.blood`, those of other languages in `languages.blood`, and accents in `fold.blood`.
+Words by dictionaries depend on `data/arterydb-icu-1.dat` too, so what is in it never changes: other data gets another
+name and a rule of its own. Changing what any rule does to a word changes the
 format, and needs a new rule beside the old one.
 
 - **Terms** (5): sorted by bytes, in front-coded blocks of 64, each LZ4 if that is shorter. A table

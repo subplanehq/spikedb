@@ -109,11 +109,17 @@ def test_full_text_search(table):
     assert ids(table.search("cat").limit(3)) == [3]
 
 
-FORMS = ["Refunds for the running customers", "a refund because others paid", "Le Café est fermé", "x" * 39 + " " + "y" * 40]
+FORMS = [
+    "Refunds for the running customers", "a refund because others paid", "Le Café est fermé", "x" * 39 + " " + "y" * 40,
+    "Les élèves étaient fermés", "self.parseHTTP2_reply -> x",
+    "南京市长江大桥 to foo.bar", "東京都 für ภาษาไทย",
+]
 
 
 @pytest.mark.parametrize("options, found", [
     ({}, {"refund": [0, 1], "run": [0], "customer": [0], "cafe": [2], "the": [], "x" * 39: [3], "y" * 40: []}),
+    ({"language": "French"}, {"élève": [4], "eleves": [4], "fermées": [2, 4], "les": [], "étaient": [], "the": [0]}),
+    ({"language": "German", "stem": False}, {"for": [0], "est": [2]}),
     ({"stem": False}, {"refund": [1], "refunds": [0], "CAFE": [2], "the": []}),
     ({"remove_stop_words": False}, {"the": [0], "refund": [0, 1]}),
     ({"ascii_folding": False}, {"cafe": [], "café": [2]}),
@@ -122,11 +128,42 @@ FORMS = ["Refunds for the running customers", "a refund because others paid", "L
     ({"max_token_length": 7}, {"refund": [1], "running": []}),
     ({"base_tokenizer": "whitespace"}, {"refund": [0, 1]}),
     ({"base_tokenizer": "raw", "stem": False}, {"le cafe est ferme": [2], "cafe": []}),
+    ({"base_tokenizer": "ngram"}, {"fund": [0, 1], "caf": [2], "HTTP": [5], "é e": [2], "zz": []}),
+    ({"base_tokenizer": "ngram", "ngram_min_length": 2, "ngram_max_length": 4, "prefix_only": True}, {"re": [0], "HTTP": [], "leeward": [2, 4]}),
+    ({"base_tokenizer": "icu"}, {"南京市": [6], "南京": [], "長江": [], "都": [7], "ไทย": [7], "bar": [], "foo.bar": [6], "refund": [0, 1], "für": [], "les": []}),
+    ({"base_tokenizer": "icu/split", "language": "French"}, {"bar": [6], "长江": [6], "élève": [4], "the": []}),
 ])
 def test_text_index_settings(db, options, found):
+    check_text_settings(db, lambda table: table.create_fts_index("text", **options), found)
+
+
+@pytest.mark.parametrize("options, found", [
+    ({"analyzer": "code"}, {"parseHTTP2_reply": [5], "reply": [], "->": [], "the": [0], "refund": [1]}),
+    ({"analyzer": "code", "split_identifiers": True, "index_operators": True}, {"http": [5], "2": [5], "->": [5], "parsehttp2_reply": [5]}),
+    ({"base_tokenizer": "code", "split_identifiers": True, "split_on_numerics": False, "preserve_original": False}, {"http2": [5], "parsehttp2_reply": [5], "2": []}),
+    ({"analyzer": "text", "base_tokenizer": "ngram", "ngram_max_length": 300}, {"fund": [0, 1]}),
+])
+def test_text_index_configs(module, db, options, found):
+    index = importlib.import_module(f"{module.__name__}.index")
+    check_text_settings(db, lambda table: table.create_index("text", config=index.FTS(**options)), found)
+
+
+def check_text_settings(db, pick, found):
     table = db.create_table("t", data=[{"id": i, "text": t} for i, t in enumerate(FORMS)])
-    table.create_fts_index("text", **options)
+    pick(table)
     assert {q: sorted(ids(table.search(q, query_type="fts"))) for q in found} == found
+
+
+@pytest.mark.parametrize("options", [
+    {"language": "Klingon"}, {"split_identifiers": True}, {"analyzer": "code", "base_tokenizer": "ngram"},
+    {"analyzer": "text", "base_tokenizer": "code"}, {"analyzer": "prose"},
+    {"base_tokenizer": "ngram", "ngram_min_length": 0}, {"base_tokenizer": "ngram", "ngram_min_length": 4},
+])
+def test_text_settings_that_make_no_sense(module, db, options):
+    index = importlib.import_module(f"{module.__name__}.index")
+    table = db.create_table("t", data=[{"id": 0, "text": "a"}])
+    with pytest.raises(ValueError):
+        table.create_index("text", config=index.FTS(**options))
 
 
 def test_text_search_looks_in_the_indexed_columns(db):

@@ -23,6 +23,28 @@ pub enum WordRule {
     Spaces
     /// The whole text.
     Whole
+    /// Every run of `min` to `max` characters, whatever they are, or with `prefix` only those the text
+    /// starts with. For finding a part of a word.
+    Grams { min: u32, max: u32, prefix: bool }
+    /// Runs of letters, digits and `_`, as the names in a program are.
+    Code { rules: CodeRules }
+    /// Words by Unicode's rules, and by dictionaries for Chinese, Japanese, Thai, Lao, Khmer and Burmese. With
+    /// `split` those are cut again at all but letters and digits: `foo.bar` is one word without it. Stop words
+    /// are then those of every language.
+    Icu { split: bool }
+}
+
+/// More that can be done with the names in a program. The defaults are LanceDB's.
+@derive(Copy, Eq, Show)
+pub struct CodeRules {
+    /// Whether `parseHTTP_reply` is also `parse`, `HTTP` and `reply`.
+    pub split: bool = false
+    /// Whether that splits digits from letters too.
+    pub split_digits: bool = true
+    /// Whether what is split is kept whole as well.
+    pub keep_whole: bool = true
+    /// Whether operators like `->` are words.
+    pub operators: bool = false
 }
 
 /// How a text column is split into the words that searches find it by. The defaults are LanceDB's.
@@ -33,9 +55,11 @@ pub struct TextRules {
     pub picked: bool = false
     pub words: WordRule = .Letters
     pub lower_case: bool = true
-    /// Whether forms of an English word count as one: "refunds" as "refund".
+    /// What `stem` and `drop_stop_words` go by.
+    pub language: Language = .English
+    /// Whether forms of a word count as one: "refunds" as "refund".
     pub stem: bool = true
-    /// Whether to leave out English words like "the".
+    /// Whether to leave out words like "the".
     pub drop_stop_words: bool = true
     /// Whether to drop accents, so that "café" is "cafe".
     pub fold_accents: bool = true
@@ -48,19 +72,57 @@ pub fn TextRules.plain() -> TextRules { TextRules { stem: false, drop_stop_words
 
 priv fn flag(on: bool, bit: u32) -> u32 { if on { 1 << bit } else { 0 } }
 
-/// The on-disk tag. Never renumber. 0 is [[TextRules.plain]], and stays so.
+/// The most characters in a run of [[WordRule.Grams]].
+pub const MAX_GRAM: u32 = 255
+
+/// Checks that every number is one the disk can hold.
+pub fn TextRules.validate(r: TextRules) fails { Error } {
+    if r.max_len > 65535 { fail .Invalid { what: "max_len must be at most 65535, or 0 for words of any length" } }
+    if r.words is .Grams { min, max, .. } && (min == 0 || min > max || max > MAX_GRAM) {
+        fail .Invalid { what: "runs of $min to $max characters: the least must be 1 or more, and the most no less and at most $MAX_GRAM" }
+    }
+}
+
+/// The on-disk tag. Never renumber. 0 is [[TextRules.plain]], and stays so. [[TextRules.details]] has the rest.
 pub fn TextRules.tag(r: TextRules) -> u32 {
     flag(r.picked, 0) | flag(!r.lower_case, 1) | flag(r.stem, 2) | flag(r.drop_stop_words, 3) | flag(r.fold_accents, 4)
-        | match r.words { .Letters => 0, .Spaces => 1 << 5, .Whole => 2 << 5 }
+        | match r.words { .Letters => 0, .Spaces => 1 << 5, .Whole => 2 << 5, .Grams { .. } => 3 << 5, .Code { .. } => 1 << 12, .Icu { .. } => (1 << 12) | (1 << 5) }
+        | (r.language.tag() << 7)
         | (std.num.min(r.max_len, 0xffff) << 16)
 }
 
-pub fn TextRules.from_tag(tag: u32) -> Option<TextRules> {
-    let words: WordRule = match (tag >> 5) & 3 { 0 => .Letters, 1 => .Spaces, 2 => .Whole, _ => return .None }
-    if tag & 0xff80 != 0 { return .None }
+/// The numbers that go with `words`.
+pub fn TextRules.details(r: TextRules) -> u32 {
+    match r.words {
+        .Grams { min, max, prefix } => min | (max << 8) | flag(prefix, 16)
+        .Code { rules } => flag(rules.split, 0) | flag(rules.split_digits, 1) | flag(rules.keep_whole, 2) | flag(rules.operators, 3)
+        .Icu { split } => flag(split, 0)
+        _ => 0
+    }
+}
+
+pub fn TextRules.from_tag(tag: u32, details: u32) -> Option<TextRules> {
+    let most = match ((tag >> 5) & 3) | ((tag >> 10) & 0x3c) { 3 => 0x1_ffff, 4 => 15, 5 => 1, _ => 0 }
+    if details > most { return .None }
+    let words: WordRule = match ((tag >> 5) & 3) | ((tag >> 10) & 0x3c) {
+        0 => .Letters
+        1 => .Spaces
+        2 => .Whole
+        3 => .Grams { min: details & 255, max: (details >> 8) & 255, prefix: details >> 16 == 1 }
+        4 => .Code { rules: CodeRules {
+            split: details & 1 != 0
+            split_digits: details & 2 != 0
+            keep_whole: details & 4 != 0
+            operators: details & 8 != 0
+        } }
+        5 => .Icu { split: details == 1 }
+        _ => return .None
+    }
+    let language = Language.from_tag((tag >> 7) & 31)?
     .Some(TextRules {
         picked: tag & 1 != 0
         words
+        language
         lower_case: tag & 2 == 0
         stem: tag & 4 != 0
         drop_stop_words: tag & 8 != 0
@@ -139,6 +201,7 @@ pub fn Schema.validate(s: Schema) fails { Error } {
         let field = s.fields[i]
         if field.name.is_empty() { fail .Invalid { what: "field $i has no name" } }
         if s.index_of(field.name) != .Some(i.to_u32()) { fail .Invalid { what: "duplicate field '${field.name}'" } }
+        if field.kind is .Str { field.text.validate()? }
         if field.kind is .Vector { dim, encoding, metric } {
             if dim == 0 || dim > MAX_DIM { fail .Invalid { what: "'${field.name}' has $dim dimensions" } }
             check_metric(encoding, metric)?

@@ -39,9 +39,11 @@ Change the import. What is here behaves as in `@lancedb/lancedb`, except:
 - A vector in a result is a `Float32Array` that also has an Arrow vector's `get` and `toArray`.
 - A vector of the wrong length is an error, not a null.
 - `add`, `update`, `delete` and `mergeInsert` do not return a version, because tables have no versions.
-- Text search works without an index. `Index.fts` knows English stems and stop words only, has the `simple`,
-  `whitespace` and `raw` tokenizers, and refuses other settings. Accents go before stems, so "resume"
-  also finds "résumé".
+- Text search works without an index. `Index.fts` has LanceDB's 18 languages (in a browser only
+  English) and its tokenizers `simple`, `whitespace`, `raw`, `ngram`, `code`, and outside browsers `icu` and
+  `icu/split`, and refuses others. For `code` it also
+  takes `splitIdentifiers`, `splitOnNumerics`, `preserveOriginal` and `indexOperators`. In English accents go
+  before stems, so "resume" also finds "résumé".
 - `apache-arrow` is needed only for `toArrow`, `schema` and `for await`.
 
 Not here: versions and tags, `update` with `valuesSql`, `where` in `whenMatchedUpdateAll`, changing columns, embedding functions, reranking

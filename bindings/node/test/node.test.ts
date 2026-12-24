@@ -22,6 +22,16 @@ after(() => {
 
 suite(arterydb, (name) => arterydb.connect(join(root, name)));
 
+test("finds Chinese words by dictionary", async () => {
+  const table = await (await arterydb.connect(join(root, "icu"))).createTable("t", [{ text: "南京市长江大桥 foo.bar" }]);
+  const count = async (words: string) => (await table.search(words, "fts").toArray()).length;
+  await table.createIndex("text", { config: arterydb.Index.fts({ baseTokenizer: "icu" }) });
+  assert.deepEqual([await count("长江"), await count("南京"), await count("bar")], [1, 0, 0]);
+  await table.createIndex("text", { config: arterydb.Index.fts({ baseTokenizer: "icu/split" }) });
+  assert.equal(await count("bar"), 1);
+  await table.close();
+});
+
 const ONE_AT_A_TIME = process.platform === "win32" && "one connection at a time has a table open there";
 
 test("a table that another process replaces goes on with its new columns", { skip: ONE_AT_A_TIME }, async () => {

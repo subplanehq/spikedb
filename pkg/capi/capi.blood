@@ -15,6 +15,7 @@ priv shareable extern service Shim {
     fn note_lane(lane: u32) = "artery_shim_note_lane"
     fn take_lane() -> u32 = "artery_shim_take_lane"
     fn can_run() -> i32 = "artery_shim_can_run"
+    fn library_dir(mut out: [u8]) -> std.ffi.CSize = "artery_shim_library_dir"
 }
 
 /// The status for a handle that is zero, closed, of another kind, or in use on another thread.
@@ -172,11 +173,19 @@ priv fn time() -> u64 needs { std.sys.Clock } {
     if ONE_THREAD { 0 } else { (std.num.max(std.sys.Clock.wall().ns, 0) / 1000).cast_unsigned() }
 }
 
+/// Where this library is, or nothing if that cannot be told.
+priv fn library_dir() -> str needs { Shim } {
+    if ONE_THREAD { return "" }
+    let out: [u8; 4096] = [0; 4096]
+    let len = Shim.library_dir(mut out).to_u64()
+    match (try std.text.from_utf8_slice(out[0..len])) { .Ok(dir) => dir.clone(), .Err(_) => "" }
+}
+
 priv fn perform(call: Call) -> u64 needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, Shim } fails { artery.core.Error, BadHandle } {
     let h = call.handle
     match call.op {
         .Connect => {
-            let opened = artery.engine.connect(text(call.a, "path")?)?
+            let opened = artery.engine.connect(text(call.a, "path")?)?.with_data(library_dir())
             match std.hot.try_box_new_shared_with_key(move opened, DATABASE) {
                 .Ok(h) => h
                 .Err(_) => fail full()

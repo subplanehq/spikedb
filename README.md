@@ -151,4 +151,6 @@ ArteryDB is currently **pre-alpha**, tracking the Blood compiler's evolution. Th
 
 ## License
 
-Apache-2.0 / MIT dual-licensed.
+Apache-2.0 / MIT dual-licensed. The stemmers and stop words in `pkg/text` come from the
+[Snowball project](https://snowballstem.org), whose BSD licence is in `pkg/text/languages.blood`. The dictionaries
+in `data` come from [ICU](https://icu.unicode.org), and their licences, which go with every copy, are beside them.

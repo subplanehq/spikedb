@@ -144,12 +144,24 @@ rules given, each of which may be left out:
 
 | Key | Default | Meaning |
 |---|---|---|
-| `words` | `"letters"` | A word is a run of letters and digits. `"spaces"`: whatever is between spaces. `"whole"`: the whole value. |
+| `words` | `"letters"` | A word is a run of letters and digits. `"spaces"`: whatever is between spaces. `"whole"`: the whole value. `"grams"`: every few characters. `"code"`: a name in a program, of letters, digits and `_`. `"icu"`: by Unicode's rules, and by dictionaries for Chinese, Japanese, Thai, Lao, Khmer and Burmese; stop words are then those of every language. `"icu_split"`: those cut again at all but letters and digits. |
+| `language` | `"english"` | What `stem` and `drop_stop_words` go by: also `arabic`, `danish`, `dutch`, `finnish`, `french`, `german`, `greek`, `hungarian`, `italian`, `norwegian`, `portuguese`, `romanian`, `russian`, `spanish`, `swedish`, `tamil` and `turkish`. The WebAssembly module has English only and fails `Unsupported` for others. |
 | `lower_case` | `true` | Upper and lower case match. |
-| `stem` | `true` | Forms of an English word match: "refund" and "refunds". |
-| `drop_stop_words` | `true` | Leaves out common English words such as "the". |
+| `stem` | `true` | Forms of a word match: "refund" and "refunds". |
+| `drop_stop_words` | `true` | Leaves out common words such as "the". |
 | `fold_accents` | `true` | "cafe" matches "café". |
 | `max_len` | `40` | Leaves out words of this many bytes or more. `0` keeps all; at most 65535. |
+| `min_gram`, `max_gram` | `3`, `3` | With `"grams"`: the fewest and most characters in a word. |
+| `prefix_only` | `false` | With `"grams"`: only those the text starts with. |
+| `split_names` | `false` | With `"code"`: `parseHTTP2` is also `parse`, `HTTP` and `2`. |
+| `split_digits` | `true` | With `"code"`: whether that splits digits from letters. |
+| `keep_whole` | `true` | With `"code"`: whether a name that is split is a word itself too. |
+| `operators` | `false` | With `"code"`: whether operators such as `->` are words. |
+
+The last two take the dictionaries, 4 MB, from the file `arterydb-icu-1.dat` in the directory the library is in, and
+only when a table that uses them is indexed or its text is searched. If the file is missing or not the right one,
+that call fails `Unsupported` or `Invalid` and changes nothing; the rest of the table goes on working. Ship the
+file and `arterydb-icu-1.LICENSE.txt` with the library. The WebAssembly module fails `Unsupported`.
 
 The defaults are also what a new table has before any call. A table from before there were rules matches
 words that differ only in case, until this call. It takes empty tables too, and later calls replace the rules.

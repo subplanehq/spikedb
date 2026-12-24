@@ -68,6 +68,26 @@ def test_text_settings_carry_over(source):
             assert [row["file"] for row in t.search(query, query_type="fts").to_list()] == files
 
 
+def test_tokenizers_carry_over(tmp_path):
+    db = lancedb.connect(tmp_path)
+    settings = {
+        "code": {"analyzer": "code", "split_identifiers": True},
+        "grams": {"base_tokenizer": "ngram", "ngram_min_length": 2},
+        "french": {"language": "French"},
+        "icu": {"base_tokenizer": "icu"},
+    }
+    for name, chosen in settings.items():
+        db.create_table(name, [{"text": "parseReply"}, {"text": "les élèves"}]).create_index("text", config=lancedb.index.FTS(**chosen))
+    assert migrate.main([str(tmp_path)]) == 0
+    for name, words in (("code", ["reply", "élève"]), ("grams", ["ly", "le"]), ("french", ["les", "élève", "reply"]), ("icu", ["parsereply", "les"])):
+        for word in words:
+            found = [
+                sorted(row["text"] for row in each.open_table(name).search(word, query_type="fts").to_list())
+                for each in (db, arterydb.connect(tmp_path))
+            ]
+            assert found[0] == found[1]
+
+
 def test_a_smaller_encoding_keeps_the_nearest_row(source):
     assert migrate.main([str(source), "--encoding", "i8"]) == 0
     copied = arterydb.connect(source).open_table("docs")
