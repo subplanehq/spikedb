@@ -162,3 +162,81 @@ test "a new table passes the checks that saved ones have to" {
         check_sample(mut t)?
     }
 }
+
+/// Rows enough for links between those of one tag, which the graph of [[write_sample]] is too small for.
+priv const LINKED_ROWS: u32 = 2400
+
+priv fn linked_vector(i: u32) -> Vec<f32> { [mixed(i, j) for j in 0..8u32] }
+
+priv fn write_linked(db: Database) needs { std.sys.Fs, std.tasks.Tasks } fails { artery.core.Error } {
+    let values: Vec<f32> = []
+    for i in 0..LINKED_ROWS { values.append_copy(linked_vector(i)) }
+    let t = db.create_table("linked", artery.core.Batch {
+        schema: artery.core.Schema {
+            fields: [
+                artery.core.Field { name: "id", kind: .I64 }
+                artery.core.Field { name: "tag", kind: .Str }
+                artery.core.Field { name: "vector", kind: .Vector { dim: 8, encoding: .I8, metric: .L2 } }
+            ]
+        }
+        rows: LINKED_ROWS
+        columns: [
+            artery.core.Column { data: .I64([i.to_i64() for i in 0..LINKED_ROWS]) }
+            artery.core.Column { data: sample_strings(["t${i % 4}" for i in 0..LINKED_ROWS]) }
+            artery.core.Column { data: .Vector { dim: 8, values } }
+        ]
+    })?
+    defer t.close()?
+    t.create_index(.None, .None, .None, .Some("tag"))?
+}
+
+/// A row is the nearest to its own vector, with or without its tag for a filter.
+priv fn check_linked(mut t: Table) needs { std.sys.Fs, std.tasks.Tasks } fails { artery.core.Error } {
+    assert t.filter_fields[2] == .Some(1)
+    for m in t.store.segments() { assert std.bytes.load_u32_le(m.head.bytes(m.bytes(), .Graph, 2)?, 60) > 0 }
+    let hits: u64 = 0
+    for i in 0..100u32 {
+        let at = i * 23
+        let filters: [Option<str>; 2] = [.None, .Some("tag = 't${at % 4}'")]
+        for by in filters {
+            let got = t.search(artery.core.Query { vector: .Some(linked_vector(at)), limit: 1, ef: 32, filter: by.clone() })?
+            if got.rows == 1 && artery.core.Columns.int_at(got, 0, 0) == at.to_i64() { hits += 1 }
+        }
+    }
+    assert hits >= 195
+}
+
+/// Set `ARTERY_LINKED_SAMPLE` to a new directory to have this leave a sample there.
+test "a table with links by tag passes the check that saved ones have to" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("artery")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let db = connect(std.sys.Env.var_non_empty("ARTERY_LINKED_SAMPLE") ?? dir.join("db")?)?
+        write_linked(db)?
+        let t = db.open_table("linked")?
+        defer t.close()?
+        check_linked(mut t)?
+    }
+}
+
+test "saved tables with links by tag still pass" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let seen: u32 = 0
+        for writer in std.sys.Fs.list(SAMPLES)? {
+            if !writer.name.starts_with("links-") { continue }
+            seen += 1
+            let dir = std.r#test.TempDir.with_prefix("artery")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let from = "$SAMPLES/${writer.name}/linked.artery"
+            let to = dir.join("linked.artery")?
+            std.sys.Fs.make_dir_all(to)?
+            for file in std.sys.Fs.list(from)? { std.sys.Fs.write_atomic("$to/${file.name}", std.sys.Fs.read("$from/${file.name}")?)? }
+            let t = connect(dir.path())?.open_table("linked")?
+            defer t.close()?
+            check_linked(mut t)?
+            t.create_index(.None, .None, .None, .None)?
+            check_linked(mut t)?
+        }
+        assert seen >= 1
+    }
+}
