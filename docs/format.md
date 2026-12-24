@@ -73,6 +73,30 @@ for ranking candidates but not for reporting. NaN, infinities and, for `F16`, va
 - `Str`: a `u32` end offset a row, then the UTF-8 bytes.
 - Validity: a bit a row in `u64` words, low bit first, as in `DocBits`. No section means no nulls.
 
+## Column value index (*built*)
+
+Which rows hold which values, so that a filter need not read the column. Version `u32` (1), key type
+`u32` (0 `Bool`, 1 `I64`, 2 `F64`, 3 `Str`), documents `u32`, bins `u32`, then a table of 40-byte
+entries:
+
+| Bytes | Field |
+|---|---|
+| 0..8 | offset in the section of a bitmap of rows |
+| 8..12 | its length in bytes |
+| 12..16 | number of rows in it |
+| 16..24, 24..32 | the entry's lowest and highest value |
+| 32..36, 36..40 | for `Str`, their lengths in bytes; otherwise 0 |
+
+The first entry is the null rows. Then comes a bin for each distinct value, in order, or for each run
+of neighboring values once there are more than 1,024. When there are more than 64 bins, an entry for
+every 64 of them follows, the last perhaps fewer, holding all their rows. The first and those last
+entries have no values.
+
+Bitmaps are in the portable [Roaring format](https://github.com/RoaringBitmap/RoaringFormatSpec). A
+`Str` value is the offset of its text in the section. A number is an `i64` key that sorts as the value
+does: `Bool` is 0 or 1; `F64` is 0 for either zero, the largest `i64` for NaN, and otherwise the bits
+without the sign, negated if the value is negative.
+
 ## Log frame (*built*)
 
 Payload length `u32`, kind `u32`, sequence `u64`, XXH64 `u64` over the first 16 bytes and the payload,

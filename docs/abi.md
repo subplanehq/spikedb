@@ -9,7 +9,8 @@ The contract `artery.capi` exports and every binding calls. Only `artery_abi_ver
 - Strings are UTF-8 pointer and length. Handles are nonzero `uint64_t`.
 - Rows cross as Arrow IPC streams, in both directions, which Python, Node and browsers all read
   without extra code. The library copies incoming rows; results are read in place until freed.
-- One handle must not be used from two threads at once.
+- Handles work from any thread, but one must not be used from two at once: the second call gets `100`.
+  `artery_last_error` belongs to the calling thread.
 
 ```c
 uint32_t artery_abi_version(void);
@@ -31,12 +32,41 @@ int32_t artery_table_add(uint64_t table, const uint8_t *arrow, size_t arrow_len)
 int32_t artery_table_delete(uint64_t table, const uint8_t *where, size_t where_len, uint64_t *deleted);
 int32_t artery_table_count(uint64_t table, const uint8_t *where, size_t where_len, uint64_t *rows);
 int32_t artery_table_optimize(uint64_t table);
+int32_t artery_table_create_index(uint64_t table, const uint8_t *options, size_t options_len);
 int32_t artery_table_search(uint64_t table, const uint8_t *query, size_t query_len,
                             uint64_t *result);                        /* Arrow */
+/* The same, with the query vector as `dim` floats in place of the JSON's "vector". */
+int32_t artery_table_search_vector(uint64_t table, const uint8_t *query, size_t query_len,
+                                   const float *vector, size_t dim, uint64_t *result);
 
 const uint8_t *artery_result_data(uint64_t result, size_t *len);
 int32_t artery_result_free(uint64_t result);
 ```
+
+## Arrow types
+
+| In | Stored and returned as |
+|---|---|
+| `Bool` | `Bool` |
+| `Int8` to `Int64`, `UInt8` to `UInt32` | `Int64` |
+| `Float32`, `Float64` | `Float64` |
+| `Utf8`, `LargeUtf8` | `Utf8` |
+| `FixedSizeList<Float32>` | `FixedSizeList<Float32>`, child field `item` |
+
+Anything else fails `Unsupported`. A vector field's metadata sets how it is stored, and
+`artery_table_schema` returns the same keys:
+
+- `artery.encoding`: `f32` (default), `f16`, `i8` or `bit`
+- `artery.metric`: `l2` (default), `cosine` or `dot`
+
+A search result's `_rowid` is `UInt64` and its score column `Float32`. A `_rowid` holds until the next
+`optimize` or `create_index`.
+
+## Index options
+
+`{"column": "vector", "metric": "cosine", "encoding": "i8"}`. `column` may be left out when there is
+one vector column, and the other two keep their value when left out. The call rebuilds the index
+before it returns, so the table must have rows; for an empty one, set the field metadata instead.
 
 ## Query JSON
 
@@ -58,4 +88,6 @@ The fields of `artery.core.Query`, all optional:
 ```
 
 `metric` is `l2`, `cosine` or `dot`. `fusion` is `{"rrf": {"k": 60}}` or `{"linear": {"weight": 0.7}}`.
-Results carry the selected columns, then `_rowid`, then `_distance`, `_score` or `_relevance_score`.
+Without `text_column` every string column is searched and a row gets its best column's score.
+`"select": []` returns no table columns, and a query with neither `vector` nor `text` returns rows in
+storage order. Results carry the selected columns, then `_rowid`, then `_distance`, `_score` or `_relevance_score`.

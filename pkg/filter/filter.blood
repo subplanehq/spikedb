@@ -10,26 +10,16 @@ pub enum Literal { Bool(bool), I64(i64), F64(f64), Str(str) }
 /// and checked types, so evaluating cannot fail.
 ///
 /// Nulls follow SQL: a comparison with one is unknown, unknown passes through `Not`, and only rows
-/// that are true are kept.
+/// that are true are kept. NaN sorts above every number and equals itself, and -0 equals 0.
 @derive(Eq, Show)
 pub enum Expr {
     Compare { op: Compare, field: u32, value: Literal }
     In { field: u32, values: Vec<Literal> }
     IsNull { field: u32 }
-    /// SQL `LIKE`: `%` is any run of characters, `_` any single one.
+    /// SQL `LIKE`: `%` is any run of characters, `_` any single one, and `\` makes the next
+    /// character literal.
     Like { field: u32, pattern: str }
     And(Vec<Expr>)
     Or(Vec<Expr>)
     Not(Box<Expr>)
-}
-
-/// Parses the subset of SQL that LanceDB's `where` takes: comparisons, `AND`, `OR`, `NOT`, `IN`,
-/// `BETWEEN`, `LIKE`, `IS [NOT] NULL` and parentheses.
-pub fn parse(_text: str, _schema: artery.core.Schema) -> Expr fails { artery.core.Error } {
-    fail .Unsupported { what: "where" }
-}
-
-/// The rows `expr` keeps, by scanning columns.
-pub fn eval<C: artery.core.Columns>(_expr: Expr, _columns: C) -> artery.core.DocBits fails { artery.core.Error } {
-    fail .Unsupported { what: "where" }
 }
