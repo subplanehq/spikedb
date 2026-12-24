@@ -47,7 +47,8 @@ priv fn too_big() -> artery.core.Error {
     .Invalid { what: "more than 4 billion rows or 4 GB of text in one column between calls to optimize" }
 }
 
-/// Appends a validated batch of the same schema that [[check_room]] accepted.
+/// Appends a validated batch of the same schema that [[check_room]] accepted. Vector columns only get
+/// their nulls, as in [[push_column]].
 priv fn push_batch(mut r: Rows, b: artery.core.Batch) {
     for i in 0..b.columns.len() {
         match b.columns[i].data {
@@ -60,7 +61,7 @@ priv fn push_batch(mut r: Rows, b: artery.core.Batch) {
                 for end in ends { r.columns[i].ends.push(base + end) }
                 r.columns[i].bytes.append_copy(bytes)
             }
-            .Vector { values, .. } => r.columns[i].values.append_copy(values)
+            .Vector { .. } => ()
         }
         if b.columns[i].valid is .Some(valid) {
             for row in 0..b.rows {
@@ -72,7 +73,7 @@ priv fn push_batch(mut r: Rows, b: artery.core.Batch) {
 }
 
 /// Appends one stored column's values for `docs` to column `to`. Vector columns only get their
-/// nulls here: their values come from [[push_vector]].
+/// nulls here: their values are kept elsewhere.
 priv fn push_column<C: artery.core.Columns>(mut r: Rows, to: u64, from: C, field: u32, docs: [u32]) fails { artery.core.Error } {
     let kind = r.schema.fields[to].kind
     for i in 0..docs.len() {
@@ -89,13 +90,6 @@ priv fn push_column<C: artery.core.Columns>(mut r: Rows, to: u64, from: C, field
         }
         .Vector { .. } => ()
     }
-}
-
-/// Row `row` of vector column `field`. Unspecified for a null.
-priv fn vector_at(r: Rows, field: u64, row: u32) -> [f32] {
-    let n = r.columns[field].values.len() / r.len.to_u64()
-    let at = row.to_u64() * n
-    r.columns[field].values.view_of()[at..at + n]
 }
 
 priv fn into_batch(move r: Rows) -> artery.core.Batch {
@@ -139,10 +133,21 @@ impl artery.core.Columns for Rows {
         let start = if i == 0 { 0 } else { c.ends[i - 1].to_u64() }
         c.bytes.view_of()[start..c.ends[i].to_u64()]
     }
+    fn null_word(s: Self, field: u32, i: u32) -> u64 {
+        let missing = s.columns[field.to_u64()].missing
+        if i.to_u64() < missing.len() { missing[i.to_u64()] } else { 0 }
+    }
+    fn read_ints(s: Self, field: u32, from: u32, mut out: [i64]) {
+        let _ = out.copy_from(s.columns[field.to_u64()].ints.view_of()[from.to_u64()..from.to_u64() + out.len()])
+    }
+    fn read_floats(s: Self, field: u32, from: u32, mut out: [f64]) {
+        let _ = out.copy_from(s.columns[field.to_u64()].floats.view_of()[from.to_u64()..from.to_u64() + out.len()])
+    }
 }
 
 /// Rearranges a batch into exactly `schema`: columns are matched by name, a missing nullable column
-/// is filled with nulls, and whole numbers are accepted where the table holds fractions.
+/// is filled with nulls, and whole numbers are accepted where the table holds fractions. Storage
+/// checks the result against the schema, so nulls where none may be are found there.
 priv fn conform(move rows: artery.core.Batch, schema: artery.core.Schema) -> artery.core.Batch fails { artery.core.Error } {
     rows.validate()?
     let artery.core.Batch { schema: from, rows: n, columns } = move rows
@@ -165,9 +170,7 @@ priv fn conform(move rows: artery.core.Batch, schema: artery.core.Schema) -> art
             }
         }
     }
-    let done = artery.core.Batch { schema: schema.clone(), rows: n, columns: out }
-    done.validate()?
-    done
+    artery.core.Batch { schema: schema.clone(), rows: n, columns: out }
 }
 
 priv fn widen(move c: artery.core.Column, kind: artery.core.ColumnType) -> artery.core.Column {

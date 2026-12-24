@@ -110,11 +110,12 @@ priv enum Call {
 }
 
 /// Where each target keeps its files: WebAssembly asks JavaScript for them. Only an export may choose
-/// a file system, so each export below that needs one picks between these two.
-priv bundle NativeFiles = { std.sys.SystemFs }
-priv bundle WebFiles = { artery.webfs.Host, artery.webfs.WebFs }
+/// a file system, so each export below that needs one picks between these two. Large work is spread
+/// over the machine's cores, which for WebAssembly is one.
+priv bundle NativeFiles = { std.sys.SystemFs, std.tasks.PoolTasks }
+priv bundle WebFiles = { artery.webfs.Host, artery.webfs.WebFs, std.tasks.PoolTasks }
 
-priv fn run(call: Call, mut out: u64) -> i32 needs { std.sys.Fs, Shim } {
+priv fn run(call: Call, mut out: u64) -> i32 needs { std.sys.Fs, std.tasks.Tasks, Shim } {
     try {
         out = perform(call)?
         0
@@ -124,7 +125,7 @@ priv fn run(call: Call, mut out: u64) -> i32 needs { std.sys.Fs, Shim } {
     }
 }
 
-priv fn perform(call: Call) -> u64 needs { std.sys.Fs } fails { artery.core.Error, BadHandle } {
+priv fn perform(call: Call) -> u64 needs { std.sys.Fs, std.tasks.Tasks } fails { artery.core.Error, BadHandle } {
     match call {
         .Connect { path } => {
             let opened = artery.engine.connect(text(path, "path")?)?
@@ -210,7 +211,7 @@ priv enum Action {
 }
 
 /// Runs `action` on the table behind `h` and returns how many rows it deleted, if any.
-priv fn change(h: u64, move action: Action) -> u64 needs { std.sys.Fs } fails { artery.core.Error, BadHandle } {
+priv fn change(h: u64, move action: Action) -> u64 needs { std.sys.Fs, std.tasks.Tasks } fails { artery.core.Error, BadHandle } {
     let .Claimed(held) = move std.hot.try_box_lease(h, TABLE) else { fail BadHandle {} }
     let (lease, t) = move held
     let done = try { apply(mut t, move action)? }
@@ -218,7 +219,7 @@ priv fn change(h: u64, move action: Action) -> u64 needs { std.sys.Fs } fails { 
     done?
 }
 
-priv fn apply(mut t: artery.engine.Table, move action: Action) -> u64 needs { std.sys.Fs } fails { artery.core.Error } {
+priv fn apply(mut t: artery.engine.Table, move action: Action) -> u64 needs { std.sys.Fs, std.tasks.Tasks } fails { artery.core.Error } {
     match move action {
         .Add(rows) => {
             t.add(move rows)?
@@ -310,16 +311,17 @@ pub fn table_create_index(table: u64, options: [u8]) -> i32 {
     provide { NativeFiles, Shim } { run(call, mut none) }
 }
 
-priv fn search(table: u64, query: artery.core.Query) -> u64 fails { artery.core.Error, BadHandle } {
-    match std.hot.try_with_box_mut<artery.engine.Table, Result<artery.core.Batch, artery.core.Error>>(table, { mut t => try t.search(query) }) {
-        .Some(found) => new_result(batch_stream(found?)?)?
-        .None => fail BadHandle {}
-    }
+priv fn search(table: u64, query: artery.core.Query) -> u64 needs { std.tasks.Tasks } fails { artery.core.Error, BadHandle } {
+    let .Claimed(held) = move std.hot.try_box_lease(table, TABLE) else { fail BadHandle {} }
+    let (lease, t) = move held
+    let found = try { t.search(query)? }
+    std.hot.box_restore(move lease, move t)
+    new_result(batch_stream(found?)?)?
 }
 
 @export("artery_table_search")
 pub fn table_search(table: u64, query: [u8], mut result: u64) -> i32 {
-    provide { Shim } {
+    provide { Shim, std.tasks.PoolTasks } {
         try {
             result = search(table, read_query(query, .None)?)?
             0
@@ -332,7 +334,7 @@ pub fn table_search(table: u64, query: [u8], mut result: u64) -> i32 {
 
 @export("artery_table_search_vector")
 pub fn table_search_vector(table: u64, query: [u8], vector: [f32], mut result: u64) -> i32 {
-    provide { Shim } {
+    provide { Shim, std.tasks.PoolTasks } {
         try {
             result = search(table, read_query(query, .Some(vector.to_vec()))?)?
             0
