@@ -86,6 +86,8 @@ pub linear struct Table {
     priv scratch: artery.graph.Scratch
     /// [[SPLIT_MIN_ROWS]], unless a test wants the threads sooner.
     split_min_rows: u64
+    /// [[MOST_TEXT]], unless a test wants several segments sooner.
+    most_text: u64
     /// How many more searches expect their segments to be on disk.
     cold_searches: u32
 }
@@ -122,6 +124,7 @@ priv fn Table.load(move store: artery.storage.Table) -> Table needs { std.sys.Fs
         present
         scratch: artery.graph.Scratch.new()
         split_min_rows: SPLIT_MIN_ROWS
+        most_text: MOST_TEXT
         cold_searches: if std.os.target() is .Wasm { 0 } else { COLD_SEARCHES }
     }
 }
@@ -284,21 +287,11 @@ pub fn Table.delete(mut t: Table, filter: str) -> u64 needs { std.sys.Fs } fails
 
 /// Writes logged rows out as an indexed segment and merges small ones.
 pub fn Table.optimize(mut t: Table) needs { std.sys.Fs, std.tasks.Tasks } fails { artery.core.Error } {
-    let sizes: Vec<SegmentSize> = []
-    for i in 0..t.live.len() {
-        let docs = t.store.segments()[i].head.docs
-        sizes.push(SegmentSize {
-            docs
-            live: match t.live[i] { .Some(bits) => artery.core.DocBits.count(bits), .None => docs }
-            text: stored_text(t.store.segments()[i], t.schema)
-        })
-    }
-    let text: u64 = 0
-    for c in t.logged.rows.columns { text = std.num.max(text, c.bytes.len()) }
-    let merge = choose_merge(t.logged.rows.len.to_u64() - t.logged.gone.len(), text, sizes)
+    let sizes = segment_sizes(t)
+    let merge = choose_merge(t.logged.rows.len.to_u64() - t.logged.gone.len(), logged_text(t.logged), sizes)
     if t.logged.rows.len == 0 && merge.is_empty() { return }
     let schema = t.schema.clone()
-    rewrite(mut t, merge, move schema)?
+    rewrite(mut t, [move merge], move schema)?
 }
 
 /// Rebuilds a vector column's index for `metric`, storing vectors as `encoding`. `.None` keeps what
@@ -323,15 +316,19 @@ pub fn Table.create_index(
     if t.count_rows(.None)? == 0 {
         fail .Invalid { what: "the table has no rows to index; set the column's metric and encoding when creating it" }
     }
-    let all = [i for i in 0..t.live.len()]
-    rewrite(mut t, all, move schema)?
+    let groups = group_all(segment_sizes(t), logged_text(t.logged), t.most_text)
+    rewrite(mut t, move groups, move schema)?
 }
 
-/// Replaces the segments at positions `merge`, and every logged row, with one segment built to
-/// `schema`, and publishes pending deletes for the rest.
-priv fn rewrite(mut t: Table, merge: [u64], move schema: artery.core.Schema) needs { std.sys.Fs, std.tasks.Tasks } fails { artery.core.Error } {
+/// Replaces each group of segments, given by their positions, with one segment built to `schema`. The
+/// last group also takes every logged row. Publishes pending deletes for the segments in no group.
+priv fn rewrite(mut t: Table, move groups: Vec<Vec<u64>>, move schema: artery.core.Schema) needs { std.sys.Fs, std.tasks.Tasks } fails { artery.core.Error } {
     let add: Vec<std.bytes.Bytes> = []
-    if build_segment(t, merge, schema)? is .Some(bytes) { add.push(move bytes) }
+    let merge: Vec<u64> = []
+    for g in 0..groups.len() {
+        if build_segment(t, groups[g], g + 1 == groups.len(), schema)? is .Some(bytes) { add.push(move bytes) }
+        merge.append_copy(groups[g])
+    }
     let drop: Vec<u32> = []
     let deleted: Vec<(u32, artery.core.DocBits)> = []
     for i in 0..t.live.len() {
