@@ -75,11 +75,17 @@ pub fn widen_f16(bits: u16) -> f32 {
 /// `widen_f16` for the eight elements from byte `at` on, which is what WebAssembly scans with.
 @inline(always)
 pub fn widen_f16x8(row: [u8], at: u64) -> simd<f32, 8> {
-    let bits = std.simd.i32x8.widen_i16(std.simd.i16x8.load(row, at))
-    let small = as_f32(((bits & std.simd.i32x8.splat(0x7fff)) << 13) | ((bits & std.simd.i32x8.splat(0x8000)) << 16))
-    let size = small * std.simd.f32x8.splat(std.f32.from_bits(0x7780_0000))
-    let top = std.simd.f32x8.abs(size) >= std.simd.f32x8.splat(65_536.0)
-    as_f32(as_i32(size) | std.simd.i32x8.select(top, std.simd.i32x8.splat(0x7f80_0000), std.simd.i32x8.splat(0)))
+    // Each element goes in the top half of a 32-bit lane. An index past 15 gives a zero byte.
+    let two = std.simd.u8x16.load(row, at)
+    let bytes: [u8; 32] = [0; 32]
+    two.swizzle(std.simd.u8x16.from_array([16, 16, 0, 1, 16, 16, 2, 3, 16, 16, 4, 5, 16, 16, 6, 7])).store(mut bytes, 0)
+    two.swizzle(std.simd.u8x16.from_array([16, 16, 8, 9, 16, 16, 10, 11, 16, 16, 12, 13, 16, 16, 14, 15])).store(mut bytes, 16)
+    let high = std.simd.i32x8.load(bytes, 0)
+    // As in `widen_f16`, with the sign carried through the multiply.
+    let small = as_f32(((high >> 3) & std.simd.i32x8.splat(0x0fff_e000)) | (high & std.simd.i32x8.splat(std.i32.MIN)))
+    let size = as_i32(small * std.simd.f32x8.splat(std.f32.from_bits(0x7780_0000)))
+    let top = (size & std.simd.i32x8.splat(std.i32.MAX)) >= std.simd.i32x8.splat(0x4780_0000)
+    as_f32(size | std.simd.i32x8.select(top, std.simd.i32x8.splat(0x7f80_0000), std.simd.i32x8.splat(0)))
 }
 
 @inline(always)
@@ -161,6 +167,7 @@ priv fn widen(row: [u8], at: u64) -> simd<i16, 16> { std.simd.i16x16.widen_i8(st
 /// LLVM to see the one instruction in them. In a shared library LLVM first reorders a chain of
 /// additions, which hides it and makes the loop three times slower. It leaves alone a value used
 /// twice, so `mix` uses each one again. Look for `vpmaddwd` in the built library, not in `blood bench`.
+/// WebAssembly has the instruction by name and needs none of this.
 priv struct Sums { a: simd<i32, 8>, b: simd<i32, 8>, mix: simd<i32, 8> }
 
 @inline(always)
@@ -173,7 +180,7 @@ priv fn Sums.new() -> Sums {
 priv fn Sums.add(mut s: Sums, x: simd<i32, 8>, y: simd<i32, 8>) {
     s.a = s.a.wrapping_add(x)
     s.b = s.b.wrapping_add(y)
-    s.mix = s.mix ^ x ^ y
+    if !FEW_REGISTERS { s.mix = s.mix ^ x ^ y }
 }
 
 @inline(always)
@@ -284,6 +291,10 @@ priv fn mul_add(a: simd<f32, 8>, b: simd<f32, 8>, c: simd<f32, 8>) -> simd<f32, 
     if std.os.target_os() == 3u8 { a * b + c } else { a.fma(b, c) }
 }
 
+/// WebAssembly splits each `f32x8` in two, and engines on x86-64 give it 16 registers: eight sums would
+/// not fit beside what is being added to them.
+priv const FEW_REGISTERS: bool = std.os.target_os() == 3u8
+
 /// The float loops keep eight sums going: a fused multiply-add takes about four cycles and two can
 /// start in each, so fewer sums would leave the processor waiting for itself.
 @inline(always)
@@ -301,10 +312,17 @@ priv fn dot<A: Lanes + std.Copy, B: Lanes + std.Copy>(a: A, b: B, n: u64) -> f32
         s1 = mul_add(x.eight(8), y.eight(8), s1)
         s2 = mul_add(x.eight(16), y.eight(16), s2)
         s3 = mul_add(x.eight(24), y.eight(24), s3)
-        s4 = mul_add(x.eight(32), y.eight(32), s4)
-        s5 = mul_add(x.eight(40), y.eight(40), s5)
-        s6 = mul_add(x.eight(48), y.eight(48), s6)
-        s7 = mul_add(x.eight(56), y.eight(56), s7)
+        if FEW_REGISTERS {
+            s0 = mul_add(x.eight(32), y.eight(32), s0)
+            s1 = mul_add(x.eight(40), y.eight(40), s1)
+            s2 = mul_add(x.eight(48), y.eight(48), s2)
+            s3 = mul_add(x.eight(56), y.eight(56), s3)
+        } else {
+            s4 = mul_add(x.eight(32), y.eight(32), s4)
+            s5 = mul_add(x.eight(40), y.eight(40), s5)
+            s6 = mul_add(x.eight(48), y.eight(48), s6)
+            s7 = mul_add(x.eight(56), y.eight(56), s7)
+        }
         i += 64
     }
     while i + 8 <= n {
@@ -331,10 +349,17 @@ priv fn l2<A: Lanes + std.Copy, B: Lanes + std.Copy>(a: A, b: B, n: u64) -> f32 
         s1 = add_square(x, y, 8, s1)
         s2 = add_square(x, y, 16, s2)
         s3 = add_square(x, y, 24, s3)
-        s4 = add_square(x, y, 32, s4)
-        s5 = add_square(x, y, 40, s5)
-        s6 = add_square(x, y, 48, s6)
-        s7 = add_square(x, y, 56, s7)
+        if FEW_REGISTERS {
+            s0 = add_square(x, y, 32, s0)
+            s1 = add_square(x, y, 40, s1)
+            s2 = add_square(x, y, 48, s2)
+            s3 = add_square(x, y, 56, s3)
+        } else {
+            s4 = add_square(x, y, 32, s4)
+            s5 = add_square(x, y, 40, s5)
+            s6 = add_square(x, y, 48, s6)
+            s7 = add_square(x, y, 56, s7)
+        }
         i += 64
     }
     while i + 8 <= n {
