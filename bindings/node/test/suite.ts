@@ -203,12 +203,12 @@ export function suite({ Index, rerankers, Vector }: Package, connect: (name: str
     const rows = await table.query().toArray();
     assert.deepEqual(rows.map((r) => r.twice), before.map((r) => r.id * 2));
     assert.deepEqual(rows.map((r) => [r.kind, r.later, r.more]), before.map(() => ["doc", null, null]));
-    await table.alterColumns([{ path: "twice", rename: "double", dataType: new Int32() }, { path: "later", rename: "soon" }]);
+    await table.alterColumns([{ path: "twice", rename: "double", dataType: new Float32() }, { path: "later", rename: "soon" }]);
     await table.alterColumns([{ path: "vector", dataType: new FixedSizeList(2, new Field("item", new Float16(), true)) }]);
     await table.dropColumns(["kind", "more"]);
     const names = (await table.schema()).fields.map((f) => f.name);
     assert.deepEqual(names.slice(-2), ["double", "soon"]);
-    assert.equal((await table.schema()).fields.find((f) => f.name === "double")!.type.toString(), "Int32");
+    assert.equal((await table.schema()).fields.find((f) => f.name === "double")!.type.toString(), "Float32");
     const vectors = async () => (await table.query().toArray()).map((r) => r.vector && [...r.vector]);
     assert.deepEqual(await vectors(), before.map((r) => r.vector && [...r.vector]));
     await table.add([{ id: 9, double: 1 }]);
