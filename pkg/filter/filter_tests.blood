@@ -1,0 +1,425 @@
+namespace artery.filter.tests
+
+priv fn str_column(texts: [str]) -> artery.core.ColumnData {
+    let ends: Vec<u32> = []
+    let bytes: Vec<u8> = []
+    for t in texts {
+        bytes.append_copy(std.bytes.of_str(t))
+        ends.push(bytes.len().to_u32())
+    }
+    .Str { ends, bytes }
+}
+
+priv fn field(name: str, kind: artery.core.ColumnType) -> artery.core.Field {
+    artery.core.Field { name: name.clone(), kind, nullable: true }
+}
+
+priv fn schema() -> artery.core.Schema {
+    artery.core.Schema {
+        fields: [
+            field("id", .I64)
+            field("tag", .Str)
+            field("score", .F64)
+            field("live", .Bool)
+            field("Odd name", .I64)
+            field("vector", .Vector { dim: 1, encoding: .F32 })
+        ]
+    }
+}
+
+/// Eight rows; row 7 is null everywhere but `id`.
+priv fn sample() -> artery.core.Batch {
+    let nan = 0.0 / 0.0
+    let known = artery.core.DocBits.all(8)
+    known.remove(7)
+    let b = artery.core.Batch {
+        schema: schema()
+        rows: 8
+        columns: [
+            artery.core.Column { data: .I64([1i64, 2, 3, 4, 5, std.i64.MAX, std.i64.MIN, 0].to_vec()) }
+            artery.core.Column { data: str_column(["systems", "storage", "it's", "50%", "é", "", "Systems", "systems"]), valid: .Some(known.clone()) }
+            artery.core.Column { data: .F64([0.5f64, -0.0, nan, 1e300, -2.5, 3.0, 0.0, 0.5].to_vec()), valid: .Some(known.clone()) }
+            artery.core.Column { data: .Bool([true, false, true, false, true, false, true, true].to_vec()), valid: .Some(known.clone()) }
+            artery.core.Column { data: .I64([1i64, 1, 1, 1, 2, 2, 2, 2].to_vec()), valid: .Some(known.clone()) }
+            artery.core.Column { data: .Vector { dim: 1, values: Vec.filled(8, 1.0f32) }, valid: .Some(move known) }
+        ]
+    }
+    b
+}
+
+priv fn docs(bits: artery.core.DocBits) -> Vec<u32> { [d for d in 0..bits.len() if bits.contains(d)] }
+
+/// The rows of `batch` that `text` keeps, having checked that indexes on every column agree.
+priv fn rows(batch: artery.core.Batch, text: str) -> Vec<u32> fails { artery.core.Error } {
+    let e = artery.filter.parse(text, batch.schema)?
+    let scanned = docs(artery.filter.eval(e, batch)?)
+    let sections = build_all(batch)?
+    let indexes = open_all(sections, batch)?
+    assert docs(artery.filter.eval_indexed(e, batch, indexes)?) == scanned
+    // With one index, scans and lookups mix.
+    for i in 0..indexes.len() {
+        assert docs(artery.filter.eval_indexed(e, batch, indexes.view_of()[i..i + 1])?) == scanned
+    }
+    scanned
+}
+
+/// Sections for every column but vectors.
+priv fn build_all(batch: artery.core.Batch) -> Vec<(u32, std.bytes.Bytes)> fails { artery.core.Error } {
+    let out: Vec<(u32, std.bytes.Bytes)> = []
+    for i in 0..batch.schema.fields.len() {
+        let kind = batch.schema.fields[i].kind
+        if !(kind is .Vector { .. }) { out.push((i.to_u32(), artery.filter.build_index(batch, i.to_u32(), kind)?)) }
+    }
+    out
+}
+
+priv fn open_all(sections: [(u32, std.bytes.Bytes)], batch: artery.core.Batch) -> Vec<artery.filter.Index> fails { artery.core.Error } {
+    let out: Vec<artery.filter.Index> = []
+    for s in sections { out.push(artery.filter.Index.open(s.1, s.0, batch.rows)?) }
+    out
+}
+
+struct Case { text: str, want: Vec<u32> }
+
+test "expressions keep the rows SQL says they keep" {
+    let b = sample()
+    b.validate()?
+    let cases: Vec<Case> = [
+        Case { text: "tag = 'systems'", want: [0] }
+        Case { text: "'systems' == tag", want: [0] }
+        Case { text: "tag = \"systems\"", want: [0] }
+        Case { text: "TAG = 'systems'", want: [0] }
+        Case { text: "tag != 'systems'", want: [1, 2, 3, 4, 5, 6] }
+        Case { text: "NOT tag = 'systems'", want: [1, 2, 3, 4, 5, 6] }
+        Case { text: "NOT NOT tag = 'systems'", want: [0] }
+        Case { text: "tag = 'it''s'", want: [2] }
+        Case { text: "tag = ''", want: [5] }
+        Case { text: "tag < 'a'", want: [3, 5, 6] }
+        Case { text: "tag >= 'storage' and tag <= 'systems'", want: [0, 1] }
+        Case { text: "tag in ('é', 'storage', 'nope')", want: [1, 4] }
+        Case { text: "tag not in ('é', 'storage', 'nope')", want: [0, 2, 3, 5, 6] }
+        Case { text: "tag like 's%'", want: [0, 1] }
+        Case { text: "tag like '%s'", want: [0, 2, 6] }
+        Case { text: "tag like '_ystems'", want: [0, 6] }
+        Case { text: "tag like '_'", want: [4] }
+        Case { text: "tag like '%\\%'", want: [3] }
+        Case { text: "tag like '%%'", want: [0, 1, 2, 3, 4, 5, 6] }
+        Case { text: "tag like ''", want: [5] }
+        Case { text: "tag not like '%s%'", want: [3, 4, 5] }
+        Case { text: "id > 3", want: [3, 4, 5] }
+        Case { text: "3 < id", want: [3, 4, 5] }
+        Case { text: "id > 3.5", want: [3, 4, 5] }
+        Case { text: "id < -0.5", want: [6] }
+        Case { text: "id = 3.0", want: [2] }
+        Case { text: "id = 3.5", want: [] }
+        Case { text: "id != 3.5", want: [0, 1, 2, 3, 4, 5, 6, 7] }
+        Case { text: "id <= 9223372036854775807", want: [0, 1, 2, 3, 4, 5, 6, 7] }
+        Case { text: "id < 9223372036854775807", want: [0, 1, 2, 3, 4, 6, 7] }
+        Case { text: "id < 9223372036854775808", want: [0, 1, 2, 3, 4, 5, 6, 7] }
+        Case { text: "id >= 1e30", want: [] }
+        Case { text: "id > -1e30", want: [0, 1, 2, 3, 4, 5, 6, 7] }
+        Case { text: "id < -1e30", want: [] }
+        Case { text: "id = -9223372036854775808", want: [6] }
+        Case { text: "id < -9223372036854775808", want: [] }
+        Case { text: "id in (1, 2.0, 2.5, +4)", want: [0, 1, 3] }
+        Case { text: "id between 2 and 4", want: [1, 2, 3] }
+        Case { text: "id not between 2 and 4", want: [0, 4, 5, 6, 7] }
+        Case { text: "id between 4 and 2", want: [] }
+        Case { text: "score = 0", want: [1, 6] }
+        Case { text: "score < 0", want: [4] }
+        Case { text: "score > 1", want: [2, 3, 5] }
+        Case { text: "score > 1e301", want: [2] }
+        Case { text: "score in (0, 3, .5)", want: [0, 1, 5, 6] }
+        Case { text: "live", want: [0, 2, 4, 6] }
+        Case { text: "not live", want: [1, 3, 5] }
+        Case { text: "live = false", want: [1, 3, 5] }
+        Case { text: "live is true", want: [0, 2, 4, 6] }
+        Case { text: "live is not true", want: [1, 3, 5, 7] }
+        Case { text: "not (live is true)", want: [1, 3, 5, 7] }
+        Case { text: "live is false", want: [1, 3, 5] }
+        Case { text: "tag is null", want: [7] }
+        Case { text: "tag is not null", want: [0, 1, 2, 3, 4, 5, 6] }
+        Case { text: "id is null", want: [] }
+        Case { text: "vector is null", want: [7] }
+        Case { text: "`Odd name` = 1", want: [0, 1, 2, 3] }
+        Case { text: "id = 1 or id = 2 and tag = 'systems'", want: [0] }
+        Case { text: "(id = 1 or id = 2) and tag = 'storage'", want: [1] }
+        Case { text: "tag is null or live and id < 3", want: [0, 6, 7] }
+        Case { text: "not (live or tag = 'storage')", want: [3, 5] }
+        Case { text: "not (live and id > 2)", want: [0, 1, 3, 5, 6, 7] }
+        Case { text: "true", want: [0, 1, 2, 3, 4, 5, 6, 7] }
+        Case { text: "false or id = 1", want: [0] }
+        Case { text: "id=1\n\tOR(id=2)", want: [0, 1] }
+    ]
+    for c in cases {
+        let got = rows(b, c.text)?
+        if got != c.want { std.test.fail_msg("${c.text}: got $got, want ${c.want}") }
+    }
+}
+
+test "a bad expression says where it goes wrong" {
+    let s = schema()
+    let cases: Vec<(str, u64)> = [
+        ("", 0), ("id", 2), ("id =", 4), ("id = 1 id", 7), ("nope = 1", 0), ("id = 'x'", 5), ("tag = 1", 6)
+        ("tag = 'open", 6), ("id = 1x", 5), ("id = 1.2.3", 5), ("id ~ 1", 3), ("(id = 1", 7), ("id in ()", 7), ("id in (1", 8)
+        ("id = null", 5), ("id in (1, null)", 10), ("id between 1 or 2", 13), ("id not 5", 7), ("tag like 5", 9)
+        ("id like 'x'", 0), ("id is true", 0), ("vector = 1", 9), ("and = 1", 0), ("5", 0), ("id = -", 6), ("id = tag", 5)
+        ("id = 1 and", 10), ("live = 1", 7), ("id ! 1", 3), ("id = 1;", 6)
+    ]
+    for c in cases {
+        match (try artery.filter.parse(c.0, s)) {
+            .Err(.Parse { at, .. }) => if at != c.1 { std.test.fail_msg("'${c.0}': at $at, want ${c.1}") }
+            _ => std.test.fail_msg("'${c.0}' was not refused as a parse error")
+        }
+    }
+    let twins = artery.core.Schema { fields: [field("Tag", .I64), field("tag", .I64)] }
+    assert (try artery.filter.parse("TAG = 1", twins)) is .Err(.Parse { .. })
+    assert artery.filter.parse("Tag = 1", twins)? == .Compare { op: .Eq, field: 0, value: .I64(1) }
+}
+
+test "deep nesting is refused and long chains are not" {
+    let s = schema()
+    let deep = "live"
+    for _ in 0..100_000u64 { deep.push(")") }
+    let open = ""
+    for _ in 0..100_000u64 { open.push("(") }
+    open.push(deep)
+    assert (try artery.filter.parse(open, s)) is .Err(.Parse { at: 100, .. })
+    let nots = ""
+    for _ in 0..100_000u64 { nots.push("not ") }
+    nots.push("live")
+    assert (try artery.filter.parse(nots, s)) is .Err(.Parse { .. })
+    let chain = "id = 0"
+    for i in 1..5_000u64 { chain.push(" or id = $i") }
+    assert rows(sample(), chain)?.len() == 6
+}
+
+test "no text makes the parser trap" (seed: u64) {
+    let rng = std.tape.fresh(seed)
+    let s = schema()
+    let words = ["id", "tag", "live", "score", "vector", "=", "<", ">=", "!", "(", ")", ",", "and", "or", "not", "in", "is", "null"
+        "like", "between", "true", "'a%'", "\"", "'", "`", "1", "-", "2.5", "1e999", "é", ".", "\\", "\0", " "]
+    for _ in 0..3_000u64 {
+        let text = ""
+        for _ in 0..rng.pick(12) {
+            text.push(words[rng.pick(words.len())])
+            if rng.pick(4) != 0 { text.push(" ") }
+        }
+        match (try artery.filter.parse(text, s)) {
+            .Ok(e) => { let _ = artery.filter.eval(e, sample())? }
+            .Err(.Parse { at, .. }) => assert at <= text.len()
+            .Err(_) => assert false
+        }
+    }
+}
+
+/// `LIKE` by its definition.
+priv fn like(text: [u8], pattern: [u8]) -> bool {
+    if pattern.len() == 0 { return text.len() == 0 }
+    if pattern[0] == '%' {
+        for i in 0..=text.len() { if like(text[i..text.len()], pattern[1..pattern.len()]) { return true } }
+        return false
+    }
+    if text.len() == 0 { return false }
+    (pattern[0] == '_' || pattern[0] == text[0]) && like(text[1..text.len()], pattern[1..pattern.len()])
+}
+
+priv fn passes(op: artery.filter.Compare, order: std.Ordering) -> bool {
+    match op {
+        .Eq => order is .Equal
+        .Ne => !(order is .Equal)
+        .Lt => order is .Less
+        .Le => !(order is .Greater)
+        .Gt => order is .Greater
+        .Ge => !(order is .Less)
+    }
+}
+
+priv fn order(b: artery.core.Batch, field: u32, doc: u32, value: artery.filter.Literal) -> std.Ordering {
+    match value {
+        .Bool(v) => (if b.bool_at(field, doc) { 1u32 } else { 0 }).cmp(if v { 1u32 } else { 0 })
+        .I64(v) => b.int_at(field, doc).cmp(v)
+        .F64(v) => {
+            // The random rows below hold no NaN.
+            let x = b.float_at(field, doc)
+            if x < v { .Less } else if x > v { .Greater } else { .Equal }
+        }
+        .Str(v) => std.bytes.cmp(b.bytes_at(field, doc), v)
+    }
+}
+
+/// SQL's three-valued logic one row at a time: the meaning `eval` must match.
+priv fn truth(e: artery.filter.Expr, b: artery.core.Batch, doc: u32) -> Option<bool> {
+    match e {
+        .Compare { op, field, value } => if b.is_null(field, doc) { .None } else { .Some(passes(op, order(b, field, doc, value))) }
+        .In { field, values } => {
+            if b.is_null(field, doc) { return .None }
+            for v in values { if order(b, field, doc, v) is .Equal { return .Some(true) } }
+            .Some(false)
+        }
+        .IsNull { field } => .Some(b.is_null(field, doc))
+        .Like { field, pattern } => if b.is_null(field, doc) { .None } else { .Some(like(b.bytes_at(field, doc), pattern)) }
+        .Not(inner) => match truth(inner.view(), b, doc) { .Some(t) => .Some(!t), .None => .None }
+        .And(parts) => {
+            let all: Option<bool> = .Some(true)
+            for p in parts {
+                let t = truth(p, b, doc)
+                if t == .Some(false) { return t }
+                if t is .None { all = .None }
+            }
+            all
+        }
+        .Or(parts) => {
+            let any: Option<bool> = .Some(false)
+            for p in parts {
+                let t = truth(p, b, doc)
+                if t == .Some(true) { return t }
+                if t is .None { any = .None }
+            }
+            any
+        }
+    }
+}
+
+priv fn random_text(mut rng: std.Tape, most: u64) -> str {
+    let s = ""
+    for _ in 0..rng.pick(most + 1) { s.push(["a", "b", "c"][rng.pick(3)]) }
+    s
+}
+
+/// `spread` sets how many distinct values the columns have.
+priv fn random_batch(mut rng: std.Tape, rows: u32, spread: u64) -> artery.core.Batch {
+    let n = rows.to_u64()
+    let half = (spread / 2).to_i64()
+    let columns: Vec<artery.core.Column> = [
+        artery.core.Column { data: .I64([rng.pick(spread).to_i64() - half for _ in 0..n]) }
+        artery.core.Column { data: str_column([random_text(mut rng, if spread > 100 { 12 } else { 3 }) for _ in 0..n]) }
+        artery.core.Column { data: .F64([(rng.pick(spread).to_i64() - half).to_f64() / 2.0 for _ in 0..n]) }
+        artery.core.Column { data: .Bool([rng.pick(3) == 0 for _ in 0..n]) }
+    ]
+    for c in mut columns {
+        let known = artery.core.DocBits.all(rows)
+        // Every column has its own share of nulls, sometimes none.
+        let every = rng.pick(4)
+        if every > 0 { for d in 0..rows { if rng.pick(every * 3) == 0 { known.remove(d) } } }
+        c.valid = .Some(move known)
+    }
+    artery.core.Batch {
+        schema: artery.core.Schema { fields: [field("i", .I64), field("s", .Str), field("f", .F64), field("b", .Bool)] }
+        rows
+        columns
+    }
+}
+
+priv fn random_literal(mut rng: std.Tape, field: u32, spread: u64) -> artery.filter.Literal {
+    let n = rng.pick(spread + 4).to_i64() - (spread / 2).to_i64() - 2
+    match field {
+        0 => .I64(n)
+        1 => .Str(random_text(mut rng, 4))
+        2 => .F64(n.to_f64() / 2.0)
+        _ => .Bool(rng.pick(2) == 0)
+    }
+}
+
+priv fn random_expr(mut rng: std.Tape, depth: u32, spread: u64) -> artery.filter.Expr {
+    let field = rng.pick(4).to_u32()
+    match rng.pick(if depth == 0 { 6 } else { 10 }) {
+        0 => .IsNull { field }
+        1 => .In { field, values: [random_literal(mut rng, field, spread) for _ in 0..rng.pick(5)] }
+        2 => {
+            let pattern = ""
+            for _ in 0..rng.pick(5) { pattern.push(["a", "b", "%", "_"][rng.pick(4)]) }
+            .Like { field: 1, pattern }
+        }
+        6 => .Not(Box.new(random_expr(mut rng, depth - 1, spread)))
+        7 | 8 => .And([random_expr(mut rng, depth - 1, spread) for _ in 0..rng.pick(4)])
+        9 => .Or([random_expr(mut rng, depth - 1, spread) for _ in 0..rng.pick(4)])
+        _ => {
+            let op: artery.filter.Compare = match rng.pick(6) { 0 => .Eq, 1 => .Ne, 2 => .Lt, 3 => .Le, 4 => .Gt, _ => .Ge }
+            .Compare { op, field, value: random_literal(mut rng, field, spread) }
+        }
+    }
+}
+
+priv fn agree(e: artery.filter.Expr, b: artery.core.Batch, indexes: [artery.filter.Index]) fails { artery.core.Error } {
+    let want = [d for d in 0..b.rows if truth(e, b, d) == .Some(true)]
+    assert docs(artery.filter.eval(e, b)?) == want
+    assert docs(artery.filter.eval_indexed(e, b, indexes)?) == want
+    let some = indexes[1..3]
+    assert docs(artery.filter.eval_indexed(e, b, some)?) == want
+}
+
+test "scans and indexes agree with SQL's logic row by row" (seed: u64) {
+    let rng = std.tape.fresh(seed)
+    for round in 0..12u64 {
+        let spread = [3u64, 40, 1000][round % 3]
+        let b = random_batch(mut rng, rng.pick(300).to_u32(), spread)
+        let sections = build_all(b)?
+        let indexes = open_all(sections, b)?
+        for _ in 0..40u64 { agree(random_expr(mut rng, 3, spread), b, indexes)? }
+    }
+}
+
+test "an index on more values than it has bins agrees too" (seed: u64) {
+    let rng = std.tape.fresh(seed)
+    let b = random_batch(mut rng, 6_000, 20_000)
+    let sections = build_all(b)?
+    let indexes = open_all(sections, b)?
+    for _ in 0..25u64 { agree(random_expr(mut rng, 2, 20_000), b, indexes)? }
+}
+
+test "bitmaps of every container shape read back" {
+    // Past 65,536 rows there are several containers; the values make runs, bitsets and arrays.
+    let n: u32 = 200_000
+    let ids: Vec<i64> = [(if d < 90_000 { 0i64 } else if d % 2 == 0 { 1 } else if d % 1000 == 1 { 2 } else { 3 }) for d in 0..n]
+    let b = artery.core.Batch {
+        schema: artery.core.Schema { fields: [field("i", .I64)] }
+        rows: n
+        columns: [artery.core.Column { data: .I64(ids) }]
+    }
+    let sections = build_all(b)?
+    let indexes = open_all(sections, b)?
+    for v in 0..4i64 {
+        for op in [artery.filter.Compare.Eq, .Ne, .Le, .Gt] {
+            let e: artery.filter.Expr = .Compare { op, field: 0, value: .I64(v) }
+            let (scanned, indexed) = (artery.filter.eval(e, b)?, artery.filter.eval_indexed(e, b, indexes)?)
+            assert scanned.words() == indexed.words()
+            assert indexed.count() > 0 || v == 3
+        }
+    }
+}
+
+test "a damaged index is refused or misread, never a trap" (seed: u64) {
+    let rng = std.tape.fresh(seed)
+    let b = random_batch(mut rng, 200, 40)
+    let sections = build_all(b)?
+    let exprs = [random_expr(mut rng, 1, 40) for _ in 0..12u64]
+    for s in sections {
+        assert (try artery.filter.Index.open(s.1, s.0, 201)) is .Err(.Corrupt { .. })
+        for _ in 0..400u64 {
+            let bad = s.1.view_of().to_vec()
+            if rng.pick(4) == 0 { bad.truncate(rng.pick(bad.len())) } else {
+                // Half the time aim at the header and table, where offsets are.
+                let reach = if rng.pick(2) == 0 { std.num.min(bad.len(), 200) } else { bad.len() }
+                bad[rng.pick(reach)] = rng.pick(256).to_u8()
+            }
+            let opened = try artery.filter.Index.open(bad, s.0, b.rows)
+            if opened is .Ok(index) {
+                for e in exprs { let _ = try artery.filter.eval_indexed(e, b, [index]) }
+            }
+        }
+    }
+}
+
+test "a newer index version says so" {
+    let b = sample()
+    let section = artery.filter.build_index(b, 0, .I64)?
+    section.put_u32_le(0, 2)
+    assert (try artery.filter.Index.open(section, 0, 8)) is .Err(.Version { found: 2, supported: 1 })
+    assert (try artery.filter.build_index(b, 5, .Vector { dim: 1, encoding: .F32 })) is .Err(.Invalid { .. })
+}
+
+test "an empty table has no rows to keep" {
+    let b = random_batch(mut std.tape.fresh(1), 0, 3)
+    assert rows(b, "i = 1 or s is null or not b")?.is_empty()
+}
