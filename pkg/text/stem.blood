@@ -38,7 +38,11 @@ priv const ENDINGS_4: [str; 17] = [
 priv const STOP_WORDS: str = " a about above after again against all am an and any are as at be because been before being below between both but by can did do does doing down during each few for from further had has have having he he'd he'll her here hers herself he's him himself his how i i'd if i'll i'm in into is it it'd it'll it's its itself i've just me more most my myself now of off on once only or other our ours ourselves out over own re same she she'd she'll she's should should've so some such than that that'll the their theirs them themselves then there these they they'd they'll they're they've this those through to too under until up very was we we'd we'll we're were we've what when where which while who whom why will with won you you'd you'll your you're yours yourself yourselves you've "
 
 priv fn is_stop_word(word: [u8]) -> bool {
-    let all = std.bytes.of_str(STOP_WORDS)
+    has_word(std.bytes.of_str(STOP_WORDS), word)
+}
+
+/// Whether `word` is one of `all`, which have a space before and after each.
+fn has_word(all: [u8], word: [u8]) -> bool {
     let at: u64 = 1
     while at < all.len() {
         let end = at
@@ -207,12 +211,16 @@ priv fn drop_past(mut w: std.bytes.Bytes, r1: u64) {
     } else if at == r1 && is_short(w, at) { w.push_byte('e') }
 }
 
+priv fn goes_before_li(b: u8) -> bool {
+    match b { 'c' | 'd' | 'e' | 'g' | 'h' | 'k' | 'm' | 'n' | 'r' | 't' => true, _ => false }
+}
+
 priv fn replace_2(mut w: std.bytes.Bytes, r1: u64) {
     if replace_any(mut w, r1, ENDINGS_2) { return }
     let n = w.len()
     if ends_in(w, "logi") {
         if n - 3 >= r1 { w.truncate(n - 1) }
-    } else if n > 2 && ends_in(w, "li") && n - 2 >= r1 && std.bytes.find_byte_opt(std.bytes.of_str("cdeghkmnrt"), w.byte(n - 3)) is .Some(_) {
+    } else if n > 2 && ends_in(w, "li") && n - 2 >= r1 && goes_before_li(w.byte(n - 3)) {
         w.truncate(n - 2)
     }
 }

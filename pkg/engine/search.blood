@@ -142,7 +142,10 @@ pub fn Table.search(mut t: Table, query: artery.core.Query) -> artery.core.Batch
     let columns: Vec<u64> = []
     if query.text is .Some(_) {
         columns = text_fields(t.schema, query.text_column)?
-        for f in columns { t.logged.index_text(f)? }
+        for f in columns {
+            t.need_data(t.schema.fields[f].text)?
+            t.logged.index_text(f, t.icu.bytes())?
+        }
     }
     // Lent out and put back, because the threads below may share the table but not its scratch. A
     // search that fails loses it, and the next one makes another.
@@ -156,8 +159,9 @@ pub fn Table.search(mut t: Table, query: artery.core.Query) -> artery.core.Batch
     let wide = hybrid && rows >= t.split_min_rows && !(std.os.target() is .Wasm)
     if wide && query.vector is .Some(v) && query.text is .Some(text) {
         let parts = text_parts(t, columns)?
+        let text_data = t.text_data()
         scope {
-            let words = fork { search_text(parts, text, allowed, k)? }
+            let words = fork { search_text(parts, text, text_data, allowed, k)? }
             let mine = try search_vectors(t, mut scratch, field, v, query.metric, allowed, fixed, k, query.ef, cold)
             let theirs = std.tasks.Task.join(move words)
             match move mine {
@@ -171,7 +175,7 @@ pub fn Table.search(mut t: Table, query: artery.core.Query) -> artery.core.Batch
         }
     } else {
         if query.vector is .Some(v) { near = search_vectors(t, mut scratch, field, v, query.metric, allowed, fixed, k, query.ef, cold)? }
-        if query.text is .Some(text) { matches = search_text(text_parts(t, columns)?, text, allowed, k)? }
+        if query.text is .Some(text) { matches = search_text(text_parts(t, columns)?, text, t.text_data(), allowed, k)? }
     }
     t.scratch = move scratch
     if hybrid {
@@ -357,6 +361,7 @@ priv fn text_parts(t: Table, fields: [u64]) -> Vec<TextPart> from { t } fails { 
 priv fn search_text(
     parts: [TextPart],
     text: str,
+    text_data: [u8],
     allowed: [Option<artery.core.DocBits>],
     k: u32,
 ) -> Vec<(artery.core.RowId, f32)> fails { artery.core.Error } {
@@ -367,7 +372,7 @@ priv fn search_text(
         // A word is as rare as it is in the whole column.
         let end = start
         // A word that is there twice, or in two forms, counts twice, as in LanceDB.
-        let terms = artery.text.tokenize(text, parts[start].rules)?
+        let terms = artery.text.tokenize(text, parts[start].rules, text_data)?
         artery.core.sort(mut terms)
         let stats = artery.text.Stats { found: Vec.filled(terms.len(), 0) }
         while end < parts.len() && parts[end].field == parts[start].field {

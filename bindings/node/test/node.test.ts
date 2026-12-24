@@ -22,6 +22,16 @@ after(() => {
 
 suite(arterydb, (name) => arterydb.connect(join(root, name)));
 
+test("finds Chinese words by dictionary", async () => {
+  const table = await (await arterydb.connect(join(root, "icu"))).createTable("t", [{ text: "南京市长江大桥 foo.bar" }]);
+  const count = async (words: string) => (await table.search(words, "fts").toArray()).length;
+  await table.createIndex("text", { config: arterydb.Index.fts({ baseTokenizer: "icu" }) });
+  assert.deepEqual([await count("长江"), await count("南京"), await count("bar")], [1, 0, 0]);
+  await table.createIndex("text", { config: arterydb.Index.fts({ baseTokenizer: "icu/split" }) });
+  assert.equal(await count("bar"), 1);
+  await table.close();
+});
+
 const ONE_AT_A_TIME = process.platform === "win32" && "one connection at a time has a table open there";
 
 test("a table that another process replaces goes on with its new columns", { skip: ONE_AT_A_TIME }, async () => {
@@ -138,6 +148,39 @@ test("worker threads share a table", { skip: ONE_AT_A_TIME }, async () => {
   }));
   await Promise.all(done);
   assert.equal(await table.countRows(), 31);
+});
+
+test("more calls than threads all get their own answer", async () => {
+  const db = await arterydb.connect(join(root, "many"));
+  const rows = Array.from({ length: 200 }, (_, id) => ({ id, vector: [id, 1] }));
+  const table = await db.createTable("t", rows);
+  for (let round = 0; round < 5; round++) {
+    const found = await Promise.all(rows.map(({ vector }) => table.search(vector).limit(1).toArray()));
+    assert.deepEqual(found.map(([row]) => Number(row.id)), rows.map(({ id }) => id));
+    const mixed = await Promise.allSettled(rows.map(({ id }) => table.countRows(id % 2 ? "id < 7" : "no such column = 1")));
+    assert(mixed.every((one, id) => (id % 2 ? one.status === "fulfilled" && one.value === 7 : one.status === "rejected")));
+  }
+});
+
+test("a process or worker may end in the middle of calls", async () => {
+  const module = JSON.stringify(new URL("../dist/index.js", import.meta.url).href);
+  const start = (path: string): string => `
+    const { connect } = await import(${module});
+    const db = await connect(${JSON.stringify(join(root, path))});
+    const row = (id) => ({ id, vector: Array.from({ length: 64 }, (_, i) => Math.sin(id * i)) });
+    const table = await db.createTable("t", Array.from({ length: 3000 }, (_, id) => row(id)));
+    const calls = [table.optimize()];
+    for (let i = 0; i < 100; i++) calls.push(table.search(row(i).vector).toArray());`;
+  const node = (code: string): string =>
+    execFileSync(process.execPath, ["--input-type=module", "-e", code], { encoding: "utf8", timeout: 60_000 });
+  assert.equal(node(`${start("exits")} console.log("calling"); process.exit(0);`), "calling\n");
+  // Calls under way keep a process running, and nothing else does.
+  assert.equal(node(`${start("ends")} Promise.all(calls).then(() => console.log("answered"));`), "answered\n");
+
+  const worker = new Worker(`(async () => { ${start("terminated")}
+    require("node:worker_threads").parentPort.postMessage("calling"); await Promise.all(calls); })();`, { eval: true });
+  await new Promise((resolve, reject) => worker.once("message", resolve).once("error", reject));
+  await worker.terminate();
 });
 
 test("only opens directories on this machine", async () => {

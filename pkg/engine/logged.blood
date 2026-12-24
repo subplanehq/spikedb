@@ -63,7 +63,7 @@ impl artery.core.Columns for Span {
 
 /// Indexes the text of rows added since the last call. The new run takes in earlier ones up to twice
 /// its size, so there are only ever a few and each row is indexed a logarithmic number of times.
-fn Logged.index_text(mut l: Logged, field: u64) fails { artery.core.Error } {
+fn Logged.index_text(mut l: Logged, field: u64, text_data: [u8]) fails { artery.core.Error } {
     let end = l.rows.len
     let runs = l.texts[field].len()
     let from = if runs == 0 { 0 } else { l.texts[field][runs - 1].from + l.texts[field][runs - 1].docs }
@@ -75,7 +75,7 @@ fn Logged.index_text(mut l: Logged, field: u64) fails { artery.core.Error } {
     let lent: view Rows = l.rows
     let span = Span { rows: lent, from, docs: end - from }
     let rules = lent.schema.fields[field].text
-    let index = if SINGLE { artery.text.build(AnyColumns.Logged { span }, field.to_u32(), rules)? } else { artery.text.build(span, field.to_u32(), rules)? }
+    let index = if SINGLE { artery.text.build(AnyColumns.Logged { span }, field.to_u32(), rules, text_data)? } else { artery.text.build(span, field.to_u32(), rules, text_data)? }
     l.texts[field].truncate(runs)
     l.texts[field].push(TextRun { from, docs: end - from, index })
 }

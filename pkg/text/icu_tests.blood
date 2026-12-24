@@ -1,0 +1,55 @@
+/// The words of LanceDB 0.42.1. All of its words were the same on 90,000 texts, made from the dictionaries and
+/// of random characters, but for characters newer than the table in `letters.blood`.
+namespace artery.text
+
+priv fn icu(split: bool) -> artery.core.TextRules {
+    artery.core.TextRules { words: .Icu { split }, stem: false, drop_stop_words: false, fold_accents: false }
+}
+
+test "words are found by dictionaries and by Unicode's rules" {
+    provide { std.sys.Host } {
+        let data = std.sys.Fs.read("data/$ICU_DATA")?
+        check_icu_data(data)?
+        assert tokenize("南京市长江大桥 is a bridge", icu(false), data)? == ["南京市", "长江", "大", "桥", "is", "a", "bridge"]
+        assert tokenize("東京都に住んでいます。", icu(false), data)? == ["東京", "都", "に", "住", "んで", "いま", "す"]
+        assert tokenize("ภาษาไทยง่ายมาก", icu(false), data)? == ["ภาษา", "ไทย", "ง่าย", "มาก"]
+        assert tokenize("Can't foo.bar 3.14, a_b -> 한국어", icu(false), data)? == ["can't", "foo.bar", "3.14", "a_b", "한국어"]
+        assert tokenize("Can't foo.bar 3.14, a_b", icu(true), data)? == ["can", "t", "foo", "bar", "3", "14", "a", "b"]
+        assert tokenize("", icu(false), data)?.is_empty() && tokenize("。、 ->", icu(false), data)?.is_empty()
+        // Stop words of every language, whichever the stems are for, before accents go.
+        let all = artery.core.TextRules { words: .Icu { split: false } }
+        assert tokenize("the 的 für Cafés 和 bridges", all, data)? == ["cafe", "和", "bridg"]
+        assert tokenize("the les élèves", artery.core.TextRules { language: .French, ..all }, data)? == ["elev"]
+    }
+}
+
+test "without the right data no text is split" {
+    provide { std.sys.Host } {
+        assert (try tokenize("a", icu(false), [])) is .Err(.Unsupported { .. })
+        let data = std.sys.Fs.read("data/$ICU_DATA")?
+        data[data.len() / 2] ^= 1
+        assert (try check_icu_data(data)) is .Err(.Invalid { .. })
+        assert (try check_icu_data(data[1..])) is .Err(.Invalid { .. }) && (try check_icu_data([])) is .Err(.Invalid { .. })
+    }
+}
+
+test "every text is cut into words that are in it" (seed: u64) {
+    provide { std.sys.Host } {
+        let data = std.sys.Fs.read("data/$ICU_DATA")?
+        let rng = std.tape.fresh(seed)
+        // Where scripts with and without a dictionary, marks and symbols start.
+        let places: [u32; 14] = [0x20, 0x300, 0x5d0, 0x900, 0xe01, 0xe80, 0x1000, 0x1780, 0x200b, 0x3040, 0x4e00, 0xac00, 0x1f1e6, 0x20000]
+        for _ in 0..200u32 {
+            let text = std.bytes.Bytes.new()
+            for _ in 0..rng.pick(40) { let _ = text.push_scalar(places[rng.pick(14)] + rng.pick(60).to_u32()) }
+            let ends: Vec<u32> = []
+            icu_breaks(text.view_of(), data, mut ends)
+            let before: u32 = 0
+            for end in ends {
+                assert end > before && (end.to_u64() == text.len() || text.byte(end.to_u64()) & 0xc0 != 0x80)
+                before = end
+            }
+            assert before.to_u64() == text.len()
+        }
+    }
+}

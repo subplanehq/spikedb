@@ -8,7 +8,7 @@ import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 
 const folder = mkdtempSync(join(tmpdir(), "wasm-small-"));
-const names = ["differ", "equal", "order", "push_number", "malformed", "hash_new", "hash_add", "hash_end", "hash"];
+const names = ["differ", "equal", "order", "push_number", "malformed", "past_ascii", "hash_new", "hash_add", "hash_end", "hash"];
 const module = join(folder, "small.wasm");
 try {
   execFileSync(process.env.WASM_CC ?? "clang", [
@@ -67,6 +67,15 @@ test("numbers are written in decimal", () => {
     assert.equal(last, String(n));
     small.push_number(A, n, 1);
     assert.equal(last, `-${n}`);
+  }
+});
+
+test("the first byte that is not ASCII is found from any place on", () => {
+  for (let i = 0; i < 20_000; i++) {
+    const bytes = Buffer.from(Array.from({ length: random(60) }, () => (random(30) ? random(128) : 128 + random(128))));
+    const [from, to] = [random(bytes.length + 1), random(bytes.length + 1)].sort((a, b) => a - b);
+    const found = bytes.subarray(from, to).findIndex((b) => b > 127);
+    assert.equal(small.past_ascii(put(A + 1, bytes), from, to), found < 0 ? to : from + found);
   }
 });
 

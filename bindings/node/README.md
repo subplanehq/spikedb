@@ -16,10 +16,9 @@ await table.search("crash recovery").toArray(); // by text
 await table.query().nearestTo([0.1, 0.8]).fullTextSearch("crash recovery").toArray(); // both
 ```
 
-Calls run on Node's worker threads. Searches run side by side, and keep running during `optimize`. A
-call sees every change made before it, by this process or another: any number of processes and worker
-threads can read and write one table. Node has four such threads unless `UV_THREADPOOL_SIZE` says
-otherwise.
+Calls run on threads of the package's own, up to one for each processor and at least four, so
+`UV_THREADPOOL_SIZE` does not matter. Searches run side by side, and keep running during `optimize`. A call sees every change made before it, by this process or another: any number of
+processes and `Worker`s can read and write one table.
 
 A write is on the disk when its promise resolves. Searches do not check stored rows for damage by the
 disk, so they can return damaged ones: `await table.verify()` reads the whole table and rejects with kind
@@ -39,9 +38,11 @@ Change the import. What is here behaves as in `@lancedb/lancedb`, except:
 - A vector in a result is a `Float32Array` that also has an Arrow vector's `get` and `toArray`.
 - A vector of the wrong length is an error, not a null.
 - `add`, `update`, `delete` and `mergeInsert` do not return a version, because tables have no versions.
-- Text search works without an index. `Index.fts` knows English stems and stop words only, has the `simple`,
-  `whitespace` and `raw` tokenizers, and refuses other settings. Accents go before stems, so "resume"
-  also finds "résumé".
+- Text search works without an index. `Index.fts` has LanceDB's 18 languages (in a browser only
+  English) and its tokenizers `simple`, `whitespace`, `raw`, `ngram`, `code`, and outside browsers `icu` and
+  `icu/split`, and refuses others. For `code` it also
+  takes `splitIdentifiers`, `splitOnNumerics`, `preserveOriginal` and `indexOperators`. In English accents go
+  before stems, so "resume" also finds "résumé".
 - `apache-arrow` is needed only for `toArrow`, `schema` and `for await`.
 
 Not here: versions and tags, `update` with `valuesSql`, `where` in `whenMatchedUpdateAll`, changing columns, embedding functions, reranking

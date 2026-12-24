@@ -97,7 +97,12 @@ whose filter keeps one value of it follows those (`fixed_fields`, `Graph.in_one_
 
 How a string column's text is split into words is part of the schema (`Field.text`), since a query has to
 be split the same way. `Table.create_text_index` changes it: it writes every segment again with new text
-indexes, copies the other sections as they are, and publishes both with one manifest.
+indexes, copies the other sections as they are, and publishes both with one manifest. Stemmers for languages
+other than English are small programs in `pkg/text/languages.blood`, which `tools/snowball.py` makes from
+Snowball's own and `pkg/text/snowball.blood` runs. They take 80 KB, so the browser module leaves them out.
+Words by dictionaries (`WordRule.Icu`, `pkg/text/icu.blood`) need 4 MB of data, which `tools/icu_words.py` makes from
+ICU4X's. The engine maps that file when a table first needs it (`Table.need_data`), from the directory
+`Database.with_data` was given; the C library gives its own.
 
 A query unlike anything stored, such as a caption searched against pictures, misleads the vector codes
 and is about equally far from every row. `artery.graph` sees both in what a search found, and only then
@@ -148,6 +153,10 @@ tests this on a simulated disk and as a model (`protocol_tests.blood`). `tests/s
 outside: it runs sessions through the Python and Node packages with `disk.c` preloaded, which kills the
 process or fails the call at any change to a file, and writes the changes down so that `disk.py` can make
 the files a power loss might leave.
+
+A call that finds the disk full changes nothing. Deletes are logged, except those of 1,024 rows or more
+that leave a segment empty or free more of the log than is left: `Table.tidy` publishes these, which
+frees the space at once and takes less of it than logging every row id.
 
 The log, manifest and segment headers are checked on opening. The sections of a segment are not, because
 that means reading all of it: `optimize` and `create_index` check those that hold rows before they copy

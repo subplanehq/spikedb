@@ -259,8 +259,9 @@ priv fn doc_of(posting: u64) -> u32 { (posting >> 32).to_u32() }
 @inline @overflow(wrap)
 priv fn tf_of(posting: u64) -> u32 { (posting & 0xffff_ffff).to_u32() }
 
-/// Indexes a column. `text.bytes_at(field, doc)` must be UTF-8; nulls index as empty.
-pub fn build<C: artery.core.Columns>(text: C, field: u32, rules: artery.core.TextRules) -> Encoded fails { artery.core.Error } {
+/// Indexes a column. `data` is as for [[tokenize]]. `text.bytes_at(field, doc)` must be UTF-8; nulls index as empty.
+pub fn build<C: artery.core.Columns>(text: C, field: u32, rules: artery.core.TextRules, data: [u8]) -> Encoded fails { artery.core.Error } {
+    check_data(rules, data)?
     let docs = text.len()
     let words = Dictionary.new()
     // The words as they are in the text, and the number in `words` each has once finished, or `NO_WORD`.
@@ -281,10 +282,10 @@ pub fn build<C: artery.core.Columns>(text: C, field: u32, rules: artery.core.Tex
     for doc in 0..docs {
         let len: u64 = 0
         if !text.is_null(field, doc) {
-            if !row.split(text.bytes_at(field, doc), rules) { fail .Invalid { what: "row $doc is not UTF-8 or too long" } }
+            if !row.split(text.bytes_at(field, doc), rules, data) { fail .Invalid { what: "row $doc is not UTF-8 or too long" } }
             if two { forms.ids_of(row, mut keys, mut ids)? } else { words.ids_of(row, mut keys, mut ids)? }
             for form in finished.len()..forms.terms.len() {
-                finished.push(if finish(forms.word(form), rules, mut term) { words.id_of(key_of(term.view_of()), term.view_of())? } else { NO_WORD })
+                finished.push(if finish(forms.word(form), rules, data, mut term) { words.id_of(key_of(term.view_of()), term.view_of())? } else { NO_WORD })
             }
             let start = pairs.len()
             for found in ids {
@@ -301,6 +302,9 @@ pub fn build<C: artery.core.Columns>(text: C, field: u32, rules: artery.core.Tex
                     pairs.push(posting(id.to_u32(), 1))
                 }
             }
+        }
+        if !row.repeats.is_empty() && len > 0 {
+            for i in row.repeats { if !two || (finished[ids[i]] != NO_WORD && finished[ids[i - 1]] != NO_WORD) { len -= 1 } }
         }
         tokens += len
         ends.push(pairs.len())

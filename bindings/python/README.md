@@ -51,8 +51,9 @@ This writes a `<name>.artery` beside each `<name>.lance`, keeps the metric of ea
 - There are no embedding functions: pass vectors, not strings, to a vector or hybrid search.
 - Every column but bytes, lists and structs is indexed, so `create_scalar_index` only indexes the newest rows, and `list_indices` lists every such column.
 - Text search works before `create_fts_index`, in every string column. After it, only the columns you called it for are searched unless `fts_columns` names another.
-- `create_fts_index` knows English stems and stop words only, and the `simple`, `whitespace` and `raw` tokenizers. Asking for others warns. It takes several columns at once, and calling it again replaces the settings without `replace=True`.
-- Accents are removed before stemming, so "resume" also finds "résumé", which it does not in LanceDB.
+- `create_fts_index` has all 18 of LanceDB's languages, and its tokenizers `simple`, `whitespace`, `raw`, `ngram`, `code`, `icu` and `icu/split`. Asking for another, such as `jieba/default`, warns. There are no custom stop words. It takes several columns at once, and calling it again replaces the settings without `replace=True`.
+- In English, accents are removed before stemming, so "resume" also finds "résumé", which it does not in LanceDB.
+- Accents and vowel signs written as characters of their own belong to the word they are in, which matters most in Tamil and Hindi: LanceDB splits words there. Chinese characters and hiragana are a word each, unless you choose `icu`, which knows the words of Chinese, Japanese, Thai, Lao, Khmer and Burmese.
 - A table made by a version of ArteryDB without these rules keeps matching exact words until you call `create_fts_index`.
 - Rows added since the last `optimize()` are found by scanning, so call it after a large `add`.
 - `create_index(filter_column="tag")` makes vector searches that filter on `tag = '...'` faster, for about 60 bytes a row and a slower `optimize`. It is off by default.

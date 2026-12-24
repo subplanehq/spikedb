@@ -21,7 +21,7 @@ priv enum Step {
     Publish { keep: u64, add: u32, drop: bool, delete: bool }
     /// Publishes other rules for the text, with a segment that follows them if `add` is not 0.
     Rules { max_len: u32, add: u32 }
-    /// Replaces the log with one insert.
+    /// Replaces the log with one insert, and drops the oldest segment.
     Rewrite { start: i64, rows: u32 }
     /// Replaces the whole table with one insert, or with nothing if `rows` is 0.
     Replace { start: i64, rows: u32 }
@@ -65,7 +65,8 @@ priv fn Model.after(m: Model, step: Step) -> Model {
             next = m.after(.Publish { keep: std.u64.MAX, add, drop: false, delete: false })
             next.max_len = max_len
         }
-        .Rewrite { start, .. } => if !next.log.is_empty() {
+        .Rewrite { start, .. } => {
+            if !next.segments.is_empty() { next.segments = next.segments.slice(1, next.segments.len()) }
             next.published += next.log.len()
             next.log = [start]
         }
@@ -136,7 +137,10 @@ priv fn perform(mut t: artery.storage.Table, before: Model, step: Step) needs { 
             let files: Vec<std.bytes.Bytes> = if add > 0 { [segment_as(wanted, before.next.to_i64() * 1000, add)?] } else { [] }
             t.publish_moved(files, [], [], before.published, [], wanted)?
         }
-        .Rewrite { start, rows: n } => if !before.log.is_empty() { t.replace_log([.Insert(rows_as(t.schema(), start, n))], [])? }
+        .Rewrite { start, rows: n } => {
+            let drop: Vec<u32> = if before.segments.is_empty() { [] } else { [before.segments[0].0] }
+            t.replace_log([.Insert(rows_as(t.schema(), start, n))], drop, [])?
+        }
         .Replace { start, rows: n } => {
             let ops: Vec<artery.storage.Op> = if n > 0 { [.Insert(rows(start, n))] } else { [] }
             t.replace_all(schema(), ops)?
