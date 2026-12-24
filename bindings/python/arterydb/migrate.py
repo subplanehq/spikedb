@@ -9,6 +9,7 @@ import argparse
 import shutil
 import sys
 import tempfile
+import warnings
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -20,6 +21,9 @@ from .db import connect
 from .exceptions import ArteryError, InvalidInputError
 
 _SUFFIX = ".lance"
+_TEXT_SETTINGS = (
+    "base_tokenizer", "language", "max_token_length", "lower_case", "stem", "remove_stop_words", "ascii_folding"
+)
 _ENCODINGS = ("f32", "f16", "i8", "bit")
 
 
@@ -64,6 +68,21 @@ def _metrics(dataset) -> dict[str, str]:
             if metric := part.get("metric_type"):
                 metrics[index["fields"][0]] = metric.lower()
     return metrics
+
+
+def _text_settings(dataset) -> dict[str, dict]:
+    """How each column indexed for text is split into words, as arguments of `Table.create_fts_index`."""
+    settings = {}
+    for index in dataset.list_indices():
+        for part in dataset.stats.index_stats(index["name"]).get("indices", []):
+            params = part.get("params", {})
+            if "base_tokenizer" in params:
+                chosen = {name: params[name] for name in _TEXT_SETTINGS if name in params}
+                if params.get("custom_stop_words") is not None:
+                    warnings.warn("ArteryDB has no custom stop words, so it keeps every word", stacklevel=2)
+                    chosen["remove_stop_words"] = False
+                settings[index["fields"][0]] = chosen
+    return settings
 
 
 def _plan(dataset, encoding: str, skip_unsupported: bool) -> tuple[pa.Schema, list[str]]:
@@ -136,6 +155,9 @@ def migrate_table(
     staging = Path(tempfile.mkdtemp(prefix=".arterydb-migrate-", dir=destination))
     try:
         table = connect(staging).create_table(name, schema=schema)
+        for column, settings in _text_settings(dataset).items():
+            if column in schema.names:
+                table.create_fts_index(column, **settings)
         done = 0
         for batch in dataset.to_batches(columns=schema.names, batch_size=batch_rows, scan_in_order=True):
             if batch.num_rows:

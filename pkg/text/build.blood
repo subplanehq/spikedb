@@ -260,9 +260,15 @@ priv fn doc_of(posting: u64) -> u32 { (posting >> 32).to_u32() }
 priv fn tf_of(posting: u64) -> u32 { (posting & 0xffff_ffff).to_u32() }
 
 /// Indexes a column. `text.bytes_at(field, doc)` must be UTF-8; nulls index as empty.
-pub fn build<C: artery.core.Columns>(text: C, field: u32) -> Encoded fails { artery.core.Error } {
+pub fn build<C: artery.core.Columns>(text: C, field: u32, rules: artery.core.TextRules) -> Encoded fails { artery.core.Error } {
     let docs = text.len()
     let words = Dictionary.new()
+    // The words as they are in the text, and the number in `words` each has once finished, or `NO_WORD`.
+    // Every form is finished only once.
+    let forms = Dictionary.new()
+    let finished: Vec<u64> = []
+    let two = finishes(rules)
+    let term = std.bytes.Bytes.new()
     // A `Posting` for each document and term, in document order, with the term in place of the document.
     let pairs: Vec<u64> = []
     let ends: Vec<u64> = Vec.with_capacity(docs.to_u64())
@@ -275,11 +281,16 @@ pub fn build<C: artery.core.Columns>(text: C, field: u32) -> Encoded fails { art
     for doc in 0..docs {
         let len: u64 = 0
         if !text.is_null(field, doc) {
-            if !row.split(text.bytes_at(field, doc)) { fail .Invalid { what: "row $doc is not UTF-8 or too long" } }
-            words.ids_of(row, mut keys, mut ids)?
-            len = ids.len()
+            if !row.split(text.bytes_at(field, doc), rules) { fail .Invalid { what: "row $doc is not UTF-8 or too long" } }
+            if two { forms.ids_of(row, mut keys, mut ids)? } else { words.ids_of(row, mut keys, mut ids)? }
+            for form in finished.len()..forms.terms.len() {
+                finished.push(if finish(forms.word(form), rules, mut term) { words.id_of(key_of(term.view_of()), term.view_of())? } else { NO_WORD })
+            }
             let start = pairs.len()
-            for id in ids {
+            for found in ids {
+                let id = if two { finished[found] } else { found }
+                if id == NO_WORD { continue }
+                len += 1
                 let term = words.terms[id]
                 if term.docs > 0 && term.last_doc == doc {
                     pairs[start + term.last_at.to_u64()] += 1
@@ -298,6 +309,8 @@ pub fn build<C: artery.core.Columns>(text: C, field: u32) -> Encoded fails { art
     norms.put_u64_le(0, tokens)
     norms.put_u32_le(8, LAYOUT)
 
+    // Frees them.
+    forms = Dictionary.new()
     // Regroup the pairs by term. Going through them in order keeps each term's documents ascending.
     let next: Vec<u64> = Vec.with_capacity(words.terms.len())
     let total: u64 = 0

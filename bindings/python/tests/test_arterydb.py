@@ -113,8 +113,10 @@ def test_refuses_what_it_would_get_wrong(table):
         table.create_index("nope")
     with pytest.raises(NotImplementedError, match="relevance score"):
         RRFReranker(return_score="all")
-    with pytest.warns(UserWarning, match="one tokenizer"):
-        table.create_fts_index("text", stem=True)
+    with pytest.warns(UserWarning, match="no 'ngram' tokenizer"):
+        table.create_fts_index("text", base_tokenizer="ngram")
+    with pytest.warns(UserWarning, match="no French stems"):
+        table.create_fts_index("text", language="French")
     with pytest.raises(InvalidInputError, match="'m' has type"):
         table._db.create_table("u", data=pa.table({"m": pa.array([[("k", 1)]], pa.map_(pa.string(), pa.int64()))}))
 
@@ -183,11 +185,11 @@ def test_one_filter_cannot_undo_another(table):
 
 
 def test_returns_every_row_without_a_limit(table):
-    table.add([{"id": i, "text": "more", "vector": [0.0, 0.0]} for i in range(5000)])
+    table.add([{"id": i, "text": "extra", "vector": [0.0, 0.0]} for i in range(5000)])
     assert table.to_arrow().num_rows == 5020
-    assert table.search("more").limit(None).to_arrow().num_rows == 5000
+    assert table.search("extra").limit(None).to_arrow().num_rows == 5000
     table.optimize()
-    assert table.search().where("text = 'more'").to_arrow().num_rows == 5000
+    assert table.search().where("text = 'extra'").to_arrow().num_rows == 5000
 
 
 def test_verify_finds_damage(db, tmp_path):

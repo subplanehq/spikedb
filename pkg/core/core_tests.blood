@@ -300,3 +300,9 @@ test "a schema says how its structs and lists fit together" {
     assert (try artery.core.Schema { fields: [list_of(artery.core.Field { name: "v", kind: .Vector { dim: 2, encoding: .F32, metric: .L2 } }, 0)] }.validate()) is .Err(_)
     assert artery.core.field_span([marker(1), x], 0) == 2
 }
+
+test "text rules keep their tags" {
+    assert artery.core.TextRules.plain().tag() == 0 && artery.core.TextRules {}.tag() == 0x0028_001c
+    for tag in 0u32..0x60 { assert artery.core.TextRules.from_tag(tag | (7 << 16)) is .Some(rules) && rules.tag() == tag | (7 << 16) }
+    assert artery.core.TextRules.from_tag(0x60) is .None && artery.core.TextRules.from_tag(0x80) is .None && artery.core.TextRules.from_tag(0x8000) is .None
+}

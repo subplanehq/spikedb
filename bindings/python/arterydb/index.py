@@ -76,7 +76,7 @@ class LabelList:
 
 @dataclass
 class FTS:
-    """Text settings. ArteryDB has one tokenizer; it lower-cases and does not stem."""
+    """Text settings: the arguments of `Table.create_fts_index`, which says what they do."""
 
     with_position: bool = False
     base_tokenizer: str = "simple"
