@@ -1,0 +1,155 @@
+namespace artery.engine
+
+priv fn field(name: str, kind: artery.core.ColumnType) -> artery.core.Field {
+    artery.core.Field { name: name.clone(), kind, nullable: true }
+}
+
+priv fn strings(words: [str]) -> artery.core.Column {
+    let (ends, bytes): (Vec<u32>, Vec<u8>) = ([], [])
+    for w in words {
+        bytes.push_bytes(std.bytes.of_str(w))
+        ends.push(bytes.len().to_u32())
+    }
+    artery.core.Column { data: .Str { ends, bytes } }
+}
+
+/// Rows `from..to`: `id`, `tag` cycling through three words, `text` naming the id, and `vector`
+/// on a circle, so a neighbor's id is close to the query's.
+priv fn sample(from: u32, to: u32) -> artery.core.Batch {
+    let tags = ["red", "green", "blue"]
+    let (ids, words, texts, values): (Vec<i64>, Vec<str>, Vec<str>, Vec<f32>) = ([], [], [], [])
+    for i in from..to {
+        ids.push(i.to_i64())
+        words.push(tags[(i % 3).to_u64()].clone())
+        texts.push("row number$i of the sample")
+        for x in circle(i.to_f32()) { values.push(x) }
+    }
+    artery.core.Batch {
+        schema: sample_schema()
+        rows: to - from
+        columns: [
+            artery.core.Column { data: .I64(ids) }
+            strings(words)
+            strings(texts)
+            artery.core.Column { data: .Vector { dim: 4, values } }
+        ]
+    }
+}
+
+priv fn sample_schema() -> artery.core.Schema {
+    artery.core.Schema {
+        fields: [
+            field("id", .I64)
+            field("tag", .Str)
+            field("text", .Str)
+            field("vector", .Vector { dim: 4, encoding: .F32 })
+        ]
+    }
+}
+
+priv fn circle(at: f32) -> Vec<f32> {
+    let a = at * 0.001
+    [a.cos(), a.sin(), (a * 2.0).cos(), (a * 2.0).sin()]
+}
+
+priv fn ids(b: artery.core.Batch) -> Vec<i64> {
+    let .Some(i) = b.schema.index_of("id") else { return [] }
+    [artery.core.Columns.int_at(b, i, row) for row in 0..b.rows]
+}
+
+/// Runs the same questions against a table whatever mix of segments and logged rows holds it.
+priv fn check_answers(mut t: Table, rows: u32) fails { artery.core.Error } {
+    assert t.count_rows(.None)? == rows.to_u64()
+    assert t.count_rows(.Some("id < 9 AND tag = 'red'"))? == 3
+
+    let near = t.search(artery.core.Query { vector: .Some(circle(50.2)), limit: 3 })?
+    assert ids(near) == [50, 51, 49]
+    assert near.schema.index_of("_distance") is .Some(_) && near.schema.index_of("_rowid") is .Some(_)
+
+    let filtered = t.search(artery.core.Query { vector: .Some(circle(50.2)), limit: 2, filter: .Some("tag = 'red'") })?
+    assert ids(filtered) == [51, 48]
+
+    let text = t.search(artery.core.Query { text: .Some("number77"), text_column: .Some("text"), limit: 5 })?
+    assert ids(text) == [77]
+    assert text.schema.index_of("_score") is .Some(_)
+
+    let both = t.search(artery.core.Query { vector: .Some(circle(20.0)), text: .Some("number20"), limit: 1 })?
+    assert ids(both) == [20]
+    assert both.schema.index_of("_relevance_score") is .Some(_)
+
+    let scan = t.search(artery.core.Query { filter: .Some("id >= 60"), limit: 2, select: .Some(["id"]) })?
+    assert ids(scan) == [60, 61] && scan.schema.fields.len() == 2
+}
+
+test "a table answers the same from the log, from segments, and after reopening" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("artery")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let db = connect(dir.join("db"))?
+        let t = db.create_table("docs", sample(0, 60))?
+        defer t.close()?
+        t.add(sample(60, 100))?
+        check_answers(mut t, 100)?
+        t.optimize()?
+        check_answers(mut t, 100)?
+        t.add(sample(100, 120))?
+        check_answers(mut t, 120)?
+        t.optimize()?
+        check_answers(mut t, 120)?
+        assert db.table_names()? == ["docs"]
+    }
+}
+
+test "merging folds small and worn segments and leaves large ones" {
+    assert choose_merge(0, []).is_empty()
+    assert choose_merge(0, [SegmentSize { docs: 100, live: 100 }]).is_empty()
+    let sizes: [SegmentSize; 4] = [
+        SegmentSize { docs: 100_000, live: 100_000 }
+        SegmentSize { docs: 150, live: 150 }
+        SegmentSize { docs: 400, live: 400 }
+        SegmentSize { docs: 90_000, live: 60_000 }
+    ]
+    assert choose_merge(100, sizes) == [0, 1, 2, 3]
+    assert choose_merge(10, sizes) == [0, 3]
+    assert choose_merge(10, sizes[0..3]).is_empty()
+}
+
+test "a batch is rearranged to the table's columns" {
+    let schema = artery.core.Schema {
+        fields: [field("a", .F64), artery.core.Field { name: "b", kind: .I64 }, field("c", .Str)]
+    }
+    let rows = artery.core.Batch {
+        schema: artery.core.Schema { fields: [field("b", .I64), field("a", .I64)] }
+        rows: 2
+        columns: [artery.core.Column { data: .I64([7, 8]) }, artery.core.Column { data: .I64([1, 2]) }]
+    }
+    let got = conform(rows.clone(), schema)?
+    assert got.schema == schema
+    assert artery.core.Columns.float_at(got, 0, 1) == 2.0 && artery.core.Columns.int_at(got, 1, 0) == 7
+    assert artery.core.Columns.is_null(got, 2, 0) && artery.core.Columns.is_null(got, 2, 1)
+
+    let extra = artery.core.Schema { fields: [field("a", .F64)] }
+    assert (try conform(rows.clone(), extra)) is .Err(.Invalid { .. })
+    let needs = artery.core.Schema { fields: [field("a", .F64), field("b", .I64), artery.core.Field { name: "d", kind: .I64 }] }
+    assert (try conform(rows, needs)) is .Err(.Invalid { .. })
+}
+
+test "rows gathered from batches keep their values, offsets and nulls" {
+    let all = new_rows(sample_schema())
+    push_batch(mut all, sample(0, 70))
+    let holes = sample(70, 75)
+    let valid = artery.core.DocBits.all(5)
+    valid.remove(3)
+    holes.columns[1].valid = .Some(move valid)
+    push_batch(mut all, holes)
+    let some = new_rows(sample_schema())
+    let docs: Vec<u32> = [74, 73, 2]
+    for f in 0..4u64 { push_column(mut some, f, all, f.to_u32(), docs)? }
+    some.len = 3
+    for doc in docs { for x in vector_at(all, 3, doc) { some.columns[3].values.push(x) } }
+    let got = into_batch(move some)
+    got.validate()?
+    assert ids(got) == [74, 73, 2]
+    assert artery.core.Columns.is_null(got, 1, 1) && !artery.core.Columns.is_null(got, 1, 0)
+    assert artery.core.Columns.bytes_at(got, 2, 2) == b"row number2 of the sample"[..]
+}

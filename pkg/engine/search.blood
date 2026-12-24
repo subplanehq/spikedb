@@ -19,7 +19,7 @@ priv fn allowed_rows(t: Table, filter: Option<str>) -> Vec<Option<artery.core.Do
     for i in 0..segments.len() {
         match expr {
             .Some(e) => {
-                let bits = artery.filter.eval(e, segments[i].columns()?)?
+                let bits = filter_segment(segments[i], t.schema, e)?
                 if t.live[i] is .Some(live) { bits.intersect(live) }
                 out.push(.Some(move bits))
             }
@@ -36,6 +36,16 @@ priv fn allowed_rows(t: Table, filter: Option<str>) -> Vec<Option<artery.core.Do
         .None => out.push(move live)
     }
     out
+}
+
+priv fn filter_segment(m: artery.storage.Mapped, schema: artery.core.Schema, expr: artery.filter.Expr) -> artery.core.DocBits fails { artery.core.Error } {
+    let indexes: Vec<artery.filter.Index> = []
+    for f in 0..schema.fields.len().to_u32() {
+        if m.head.find(.ColumnIndex, f) is .Some(_) {
+            indexes.push(artery.filter.Index.open(m.head.bytes(m.bytes(), .ColumnIndex, f)?, f, m.head.docs)?)
+        }
+    }
+    artery.filter.eval_indexed(expr, m.columns()?, indexes)?
 }
 
 /// The id of source `i`, as [[allowed_rows]] orders them.

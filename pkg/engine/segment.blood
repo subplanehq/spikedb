@@ -117,7 +117,10 @@ priv fn encode_rows(move rows: Rows, move vectors: Vec<VectorColumn>) -> std.byt
     let batch = into_batch(move rows)
     let parts = artery.storage.encode_columns(batch)?
     for f in 0..batch.schema.fields.len() {
-        if batch.schema.fields[f].kind is .Str {
+        let kind = batch.schema.fields[f].kind
+        if kind is .Vector { .. } { continue }
+        parts.push(artery.format.Part { kind: .ColumnIndex, field: f.to_u32(), bytes: artery.filter.build_index(batch, f.to_u32(), kind)? })
+        if kind is .Str {
             let artery.text.Encoded { terms, postings, norms } = artery.text.build(batch, f.to_u32())?
             parts.push(artery.format.Part { kind: .TextTerms, field: f.to_u32(), bytes: terms })
             parts.push(artery.format.Part { kind: .TextPostings, field: f.to_u32(), bytes: postings })

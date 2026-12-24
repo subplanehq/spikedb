@@ -1,6 +1,6 @@
 # C ABI, version 1
 
-The contract `artery.capi` exports and every binding calls. Only `artery_abi_version` is built.
+The contract `artery.capi` exports and every binding calls.
 `tools/build.sh` writes the real header to `target/artery.h`.
 
 - Functions return `0` or an `artery.core.Error` code (`Error.code`), and never unwind. `100` means a
@@ -11,6 +11,10 @@ The contract `artery.capi` exports and every binding calls. Only `artery_abi_ver
   without extra code. The library copies incoming rows; results are read in place until freed.
 - Handles work from any thread, but one must not be used from two at once: the second call gets `100`.
   `artery_last_error` belongs to the calling thread.
+- An open table holds its file lock, so opening it again fails `9`, in the same process too. Bindings
+  that allow it keep one handle per table and share it.
+- An empty filter counts every row in `artery_table_count`, and an empty query or options string means
+  all defaults.
 
 ```c
 uint32_t artery_abi_version(void);
