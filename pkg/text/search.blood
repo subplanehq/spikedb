@@ -96,14 +96,19 @@ priv fn Cursor.open(index: Index, found: Found, weight: f32, scale: Scale) -> Cu
         fail .Corrupt { what: "postings out of place", at: found.at }
     }
     // Keeps the padding in view, so a bit stream at the end can be read a word at a time.
-    let list = index.postings[found.at..found.at + found.len + POSTINGS_PAD]
+    let end = found.at + found.len + POSTINGS_PAD
+    let list = index.postings[found.at..end]
     let df = found.docs.to_u64()
     let docs = index.docs.to_u64()
-    let dense = is_dense(df, docs)
+    let dense = index.layout > 0 && is_dense(df, docs)
     let short = df < BLOCK
+    if index.layout == 0 && !short {
+        if found.len < 8 { fail .Corrupt { what: "postings cut short", at: found.at } }
+        list = index.postings[found.at + 8..end]
+    }
     let blocks = if dense { (docs + CODED - 1) / CODED } else { (df + BLOCK - 1) / BLOCK }
     let data = if dense { bounds_bytes(docs) + blocks * 8 } else if short { 0 } else { blocks * BLOCK_ENTRY }
-    if found.len < data + if dense { blocks * CODES } else { 0 } { fail .Corrupt { what: "postings cut short", at: found.at } }
+    if list.len() - POSTINGS_PAD < data + if dense { blocks * CODES } else { 0 } { fail .Corrupt { what: "postings cut short", at: found.at } }
     let c = Cursor { list, df, dense, short, blocks, data, limit: index.docs, weight, share: df * WINDOW / docs + 1 }
     if dense { return c }
     if short {
@@ -423,7 +428,7 @@ pub fn Index.search<D: artery.core.DocSet>(index: Index, terms: [str], stats: St
     let unit = 1.0f32
     while unit * 8_388_608.0 <= sum { unit *= 2.0 }
     while unit * 4_194_304.0 > sum && unit > 0.000_000_000_001 { unit /= 2.0 }
-        let average = if stats.docs == 0 { 1.0f64 } else { std.num.max(stats.tokens.to_f64() / stats.docs.to_f64(), 1.0) }
+    let average = if stats.docs == 0 { 1.0f64 } else { std.num.max(stats.tokens.to_f64() / stats.docs.to_f64(), 1.0) }
     let scale = Scale { norm: [0.0; 256], unit, round: unit * 8_388_608.0, inverse: [0.0; 256] }
     for tf in 1..255u64 { scale.inverse[tf] = 0.999_999 / tf.to_f32() }
     for norm in 0..256u64 {
@@ -647,7 +652,7 @@ priv fn Page.start<D: artery.core.DocSet>(mut page: Page, from: u32, to: u32, do
 }
 
 /// Sets the open documents of word `i`. The caller resets `count` before it goes through the words.
-@inline
+@inline @overflow(wrap)
 priv fn Page.keep(mut page: Page, i: u64, open: u64) {
     page.open[i & 63] = open
     page.count += open.popcount()

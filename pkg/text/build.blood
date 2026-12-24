@@ -25,6 +25,8 @@
 /// - the counts of 15 and more, less 15, in the order of their codes: a bit stream for each 256.
 ///
 /// The section ends with 8 zero bytes, so a bit stream can be read a word at a time.
+///
+/// Layout 0, which is still read, had no dense lists, and 8 more bytes before a list's entries.
 namespace artery.text
 
 priv const BLOCK_ENTRY: u64 = 16
@@ -36,6 +38,9 @@ priv const CODED: u64 = 256
 priv const CODES: u64 = 128
 /// The code for any count from here up.
 priv const MANY: u32 = 15
+
+/// The layout described above, as the norms section names it.
+priv const LAYOUT: u32 = 1
 
 /// Whether a term in `df` of `docs` documents has a dense list.
 priv fn is_dense(df: u64, docs: u64) -> bool { df >= BLOCK && df * 6 >= docs }
@@ -248,7 +253,7 @@ priv fn mix(x: u64) -> u64 {
 
 /// A document and its count, as one number.
 @inline
-priv fn posting(doc: u32, tf: u32) -> u64 { (doc.to_u64() << 32) | tf.to_u64() }
+fn posting(doc: u32, tf: u32) -> u64 { (doc.to_u64() << 32) | tf.to_u64() }
 @inline
 priv fn doc_of(posting: u64) -> u32 { (posting >> 32).to_u32() }
 @inline @overflow(wrap)
@@ -291,6 +296,7 @@ pub fn build<C: artery.core.Columns>(text: C, field: u32) -> Encoded fails { art
         norms.push_byte(norm_of(std.num.min(len, 0xffff_ffff).to_u32()))
     }
     norms.put_u64_le(0, tokens)
+    norms.put_u32_le(8, LAYOUT)
 
     // Regroup the pairs by term. Going through them in order keeps each term's documents ascending.
     let next: Vec<u64> = Vec.with_capacity(words.terms.len())
@@ -374,7 +380,7 @@ priv fn push_dense(list: [u64], norms: [u8], mut out: std.bytes.Bytes) {
 }
 
 /// Appends one term's postings.
-priv fn push_list(list: [u64], norms: [u8], mut out: std.bytes.Bytes) fails { artery.core.Error } {
+fn push_list(list: [u64], norms: [u8], mut out: std.bytes.Bytes) fails { artery.core.Error } {
     let n = list.len()
     let gaps: [u32; 128] = [0; 128]
     let counts: [u32; 128] = [0; 128]
