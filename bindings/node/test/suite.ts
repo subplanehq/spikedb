@@ -112,6 +112,9 @@ export function suite({ Index, rerankers, Vector }: Package, connect: (name: str
       const hits = exact.flatMap((ids, i) => ids.filter((id) => found[i]!.includes(id))).length;
       assert.ok(hits >= 190, `${hits} of 200 true neighbors`);
     }
+    await table.createIndex("vector", { config: Index.graph({ filterColumn: "id" }) });
+    assert.deepEqual((await table.search(probes[0]!).where("id = 0").select(["id"]).toArray()).map((r) => r.id), [0]);
+    await assert.rejects(table.createIndex("vector", { config: Index.graph({ filterColumn: "nope" }) }), /nope/);
     await table.createIndex("text", { config: Index.fts() });
     assert.equal((await table.search("word7", "fts").limit(100).toArray()).length, 40);
   });

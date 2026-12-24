@@ -65,18 +65,18 @@ priv const ALIKE_SOUGHT: u32 = ALIKE * 3 / 2
 priv const ALIKE_MIN_DOCS: u64 = 512
 
 /// `build_coarse`, with more links between documents of the same group, for searches that keep one
-/// group: see `Graph.in_one_group`. `groups` has a number for each document, best small ones, or
-/// `NO_GROUP`. They take about 60 bytes a document, and most of the build's time again. There are
+/// group: see `Graph.in_one_group`. `groups` has a number for each document, or `NO_GROUP`, and is empty
+/// if there are no groups. The links take about 60 bytes a document, and most of the build's time again. There are
 /// none when no group could use them, because all are small, or hold so much that a search may as well
 /// go through the rest.
 pub fn build_grouped<P: artery.core.Points + std.Shareable, S: artery.core.Scorer, Q: Probes<S> + std.Shareable>(points: P, probes: Q, groups: [u32], options: BuildOptions) -> std.bytes.Bytes needs { std.tasks.Tasks } fails { artery.core.Error } {
     let n = points.len()
     check(n, options)?
-    if groups.len() != n.to_u64() { fail .Invalid { what: "${groups.len()} groups for $n documents" } }
+    if !groups.is_empty() && groups.len() != n.to_u64() { fail .Invalid { what: "${groups.len()} groups for $n documents" } }
     let b = Builder.new(points, options)
     b.run<P, S, Q>(points, probes)
     let order: Vec<u64> = []
-    for doc in 0..n {
+    for doc in 0..groups.len().to_u32() {
         if groups[doc.to_u64()] != NO_GROUP { order.push((groups[doc.to_u64()].to_u64() << 32) | doc.to_u64()) }
     }
     artery.core.sort(mut order)

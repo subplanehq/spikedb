@@ -73,16 +73,22 @@ class Table:
         replace: bool = True,
         *,
         encoding: str | None = None,
+        filter_column: str | None = None,
     ) -> None:
         """Rebuilds the vector index, optionally with another metric or encoding.
 
         `metric` is `l2`, `cosine` or `dot`, and `encoding` is `f32`, `f16`, `i8` or `bit`. Left out,
-        each keeps its value. `num_partitions`, `num_sub_vectors` and `replace` are accepted because
+        each keeps its value.
+
+        `filter_column` names a column you often filter on with `=`. Vector searches with such a filter
+        get faster, for about 60 bytes a row and a slower `optimize`. It stays on until you pass `""`.
+
+        `num_partitions`, `num_sub_vectors` and `replace` are accepted because
         LanceDB code passes them, and do nothing: there is one graph index per vector column.
         """
         if metric is not None and metric.lower() not in METRICS:
             raise ValueError(f"metric must be one of {', '.join(METRICS)}, not {metric!r}")
-        options = {"column": vector_column_name, "metric": metric and metric.lower(), "encoding": encoding}
+        options = {"column": vector_column_name, "metric": metric and metric.lower(), "encoding": encoding, "filter_column": filter_column}
         raw = json.dumps({k: v for k, v in options.items() if v is not None}).encode()
         with self._shared.use() as table:
             _native.call("artery_table_create_index", table, raw, len(raw))
