@@ -1,0 +1,60 @@
+/// Segments written by earlier versions. Their rows are always read; what this version stores
+/// differently is worked out when the table opens, and written the new way by the next `optimize`.
+namespace artery.engine
+
+/// What to do differently for one segment. Both lists are empty when there is nothing, and otherwise
+/// have an entry for each field.
+priv struct Upgrade {
+    /// Side data to use in place of the stored.
+    sides: Vec<Option<std.bytes.Bytes>>
+    /// Whether the graph is unusable, so that the rows are scanned.
+    no_graph: Vec<bool>
+}
+
+priv fn is_outdated(u: Upgrade) -> bool { !u.no_graph.is_empty() }
+
+priv fn skips_graph(u: Upgrade, field: u32) -> bool { is_outdated(u) && u.no_graph[field.to_u64()] }
+
+priv fn find_upgrades(store: artery.storage.Table, schema: artery.core.Schema) -> Vec<Upgrade> fails { artery.core.Error } {
+    let out: Vec<Upgrade> = []
+    for m in store.segments() { out.push(find_upgrade(m, schema)?) }
+    out
+}
+
+priv fn find_upgrade(m: artery.storage.Mapped, schema: artery.core.Schema) -> Upgrade fails { artery.core.Error } {
+    let sides: Vec<Option<std.bytes.Bytes>> = []
+    let no_graph: Vec<bool> = []
+    for f in 0..schema.fields.len().to_u32() {
+        let side: Option<std.bytes.Bytes> = .None
+        let skip = false
+        if schema.fields[f.to_u64()].kind is .Vector { .. } {
+            // Only version 1 can have wrong lengths, and finding out reads every row.
+            if m.head.version == 1 { side = stored_vectors(m, f)?.repaired_side() }
+            // A graph built from wrong lengths links the wrong rows.
+            skip = side is .Some(_) || has_old_graph(m, f)?
+        }
+        sides.push(move side)
+        no_graph.push(skip)
+    }
+    if no_graph.contains(true) { Upgrade { sides, no_graph } } else { Upgrade { sides: [], no_graph: [] } }
+}
+
+/// Whether the graph is of a layout this version does not read. Version 1 has two under one name, so
+/// there any graph that does not open counts. In later versions that is damage, for searches to report.
+priv fn has_old_graph(m: artery.storage.Mapped, field: u32) -> bool fails { artery.core.Error } {
+    if m.head.find(.Graph, field) is .None { return false }
+    match (try artery.graph.Graph.open(m.head.bytes(m.bytes(), .Graph, field)?, m.head.docs)) {
+        .Ok(_) => false
+        .Err(.Version { .. }) => true
+        .Err(_) => m.head.version == 1
+    }
+}
+
+/// The vectors of column `field` in segment `i`.
+priv fn column_vectors(t: Table, i: u64, field: u32) -> artery.vector.Vectors from { t } fails { artery.core.Error } {
+    let segments = t.store.segments()
+    if is_outdated(t.upgrades[i]) && t.upgrades[i].sides[field.to_u64()] is .Some(side) {
+        return artery.vector.Vectors.open(segments[i].head.bytes(segments[i].bytes(), .Vectors, field)?, side, segments[i].head.docs)?
+    }
+    stored_vectors(segments[i], field)?
+}

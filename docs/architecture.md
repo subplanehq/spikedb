@@ -88,6 +88,9 @@ column, and for each vector column its rows plus, from 1,024 rows up, a graph. A
 encoding and metric come from the newest segment's vector header, which is how `Table.create_index`
 changes them: it rewrites the whole table.
 
+What earlier versions stored differently is found when a table opens and handled in `upgrade.blood`, which
+the next `optimize` makes unnecessary by rewriting those segments.
+
 `Table.search` runs the filter to a `DocBits` for each segment and removes deleted rows. In a segment
 `artery.filter.eval_indexed` reads the `ColumnIndex` sections that `build_index` made at `optimize`;
 rows not yet in one are scanned with `eval`. It then searches the graph, which scans instead when few
