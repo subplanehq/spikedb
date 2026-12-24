@@ -229,13 +229,19 @@ priv fn Scratch.expand_past<L: Links, D: artery.core.DocSet>(mut t: Scratch, lin
     while at < near && t.n - from < width {
         let row = t.hidden[at]
         let n = t.read(links, row)?
-        for i in 0..n {
-            let next = t.row[i]
-            // Few pass, so this branch is easy to guess, and the rest need no marking.
-            if docs.contains(links.doc(next)) {
+        let seen = t.row.view_of()[0..n]
+        // Few pass, and the rest need no marking. Finding those first, without storing anything
+        // meanwhile, is what makes this fast.
+        let i: u64 = 0
+        while i < n {
+            let left = passing(links, docs, seen[i..std.num.min(i + 64, n)])
+            while left != 0 {
+                let next = t.row[i + left.trailing_zeros()]
                 t.queued[t.n] = next
                 t.n += t.visit(next)
+                left &= left - 1
             }
+            i += 64
         }
         t.passed.push(row)
         at += 1
@@ -253,6 +259,13 @@ priv fn Scratch.expand_past<L: Links, D: artery.core.DocSet>(mut t: Scratch, lin
         at = std.num.max(at, read)
         t.forget(at, hidden)
     } else { t.forget(at, near) }
+}
+
+/// A bit for each of up to 64 `slots` whose document passes, the first slot's lowest.
+@inline(always) priv fn passing<L: Links, D: artery.core.DocSet>(links: L, docs: D, slots: [u32]) -> u64 {
+    let out: u64 = 0
+    for i in 0..slots.len() { out |= (if docs.contains(links.doc(slots[i])) { 1u64 } else { 0 }) << i }
+    out
 }
 
 /// Queues the unseen neighbors of `slot` that pass, and adds the others to the first `hidden` of
