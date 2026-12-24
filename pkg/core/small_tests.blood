@@ -43,3 +43,39 @@ test "the small number parser agrees with the standard one" (seed: u64) {
         assert same_f64("$digits.${rng.pick(1_000_000)}e${rng.pick(700).to_i64() - 350}")
     }
 }
+
+test "whole numbers are read up to the last that fits" {
+    assert parse_u64("0") == .Some(0) && parse_u64("007") == .Some(7)
+    assert parse_u64("18446744073709551615") == .Some(std.u64.MAX)
+    for bad in ["", "-1", "1 ", "18446744073709551616", "99999999999999999999"] { assert parse_u64(bad) is .None }
+}
+
+test "the small search finds the first place" (seed: u64) {
+    let rng = std.tape.fresh(seed)
+    for _ in 0..300 {
+        let text: Vec<u8> = ['a' + rng.pick(3).to_u8() for _ in 0..rng.pick(80)]
+        let from = rng.pick(text.len() + 1)
+        let to = from + rng.pick(text.len() - from + 1)
+        let part: Vec<u8> = ['a' + rng.pick(3).to_u8() for _ in 0..rng.pick(6)]
+        let want = from
+        while want < to && !(want + part.len() <= to && text.view_of()[want..want + part.len()] == part.view_of()) { want += 1 }
+        assert small_find(text, from, to, part) == want
+    }
+}
+
+test "ids number things in the order they appear" (seed: u64) {
+    let rng = std.tape.fresh(seed)
+    let ids = Ids.new()
+    let seen: Vec<Vec<u8>> = []
+    for _ in 0..500 {
+        let word: Vec<u8> = ['a' + rng.pick(3).to_u8() for _ in 0..rng.pick(12)]
+        // A poor hash as well, so that some of them collide.
+        let hash = if word.len() % 2 == 0 { hash_bytes(word) } else { word.len() }
+        let id = ids.add(hash, { i => seen[i.to_u64()] == word }).to_u64()
+        if id == seen.len() {
+            assert !seen.contains(word)
+            seen.push(word.clone())
+        }
+        assert seen[id] == word && ids.len().to_u64() == seen.len()
+    }
+}

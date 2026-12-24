@@ -1,5 +1,5 @@
-/// Sorting and number parsing that are small to download. The standard library's are faster, and for
-/// parsing it carries 10 KB of tables, so only WebAssembly takes the small ones.
+/// Everyday work done with little code, which is what WebAssembly has to download. Where the standard
+/// library's way is faster, only WebAssembly takes the small one.
 namespace artery.core
 
 /// Sorts by `cmp`. Equal items may change places.
@@ -30,6 +30,106 @@ priv fn heap_sort<T>(mut v: [T], cmp: |T, T| -> Ordering) {
             i = child
         }
     }
+}
+
+/// The digits as a number, or `.None` if there are none, another byte, or it passes a `u64`.
+pub fn parse_u64(text: [u8]) -> Option<u64> {
+    if text.len() == 0 { return .None }
+    let out: u64 = 0
+    for b in text {
+        if b < '0' || b > '9' { return .None }
+        let digit = (b - '0').to_u64()
+        if out > (std.u64.MAX - digit) / 10 { return .None }
+        out = out * 10 + digit
+    }
+    .Some(out)
+}
+
+/// The offset of the first `part` in `text[from..to]`, or `to` if there is none. An empty `part` is at `from`.
+pub fn find(text: [u8], from: u64, to: u64, part: [u8]) -> u64 {
+    if !(std.os.target() is .Wasm) { return std.bytes.find(text, from, to, part) }
+    small_find(text, from, to, part)
+}
+
+priv fn small_find(text: [u8], from: u64, to: u64, part: [u8]) -> u64 {
+    if part.len() == 0 || to - from < part.len() { return if part.len() == 0 { from } else { to } }
+    let ends = to - part.len() + 1
+    let first = std.simd.u8x16.splat(part[0])
+    let at = from
+    while at < ends {
+        // Whole blocks without the first byte are passed at once.
+        if at + 16 <= to && !(std.simd.u8x16.load(text, at) == first).any() {
+            at += 16
+            continue
+        }
+        let stop = std.num.min(at + 16, ends)
+        while at < stop {
+            if text[at] == part[0] && text[at..at + part.len()] == part { return at }
+            at += 1
+        }
+    }
+    to
+}
+
+/// Numbers things from 0 in the order they are first seen. It holds only their hashes: the caller
+/// keeps the things and says whether one with an equal hash is the same.
+pub struct Ids { priv hashes: Vec<u64>, priv slots: Vec<u32> }
+
+pub fn Ids.new() -> Ids { Ids { hashes: [], slots: [] } }
+
+pub fn Ids.len(ids: Ids) -> u32 { ids.hashes.len().to_u32() }
+
+/// The number of the thing with `hash` for which `same` holds. If there is none, it gets the next one,
+/// which is `len` from before the call. At most 2^31 fit.
+@inline
+pub fn Ids.add(mut ids: Ids, hash: u64, same: |u32| -> bool) -> u32 {
+    if ids.hashes.len() * 2 >= ids.slots.len() { ids.grow() }
+    let mask = ids.slots.len() - 1
+    let at = hash & mask
+    loop {
+        // A slot holds a number plus one.
+        let slot = ids.slots[at]
+        if slot == 0 { break }
+        if ids.hashes[(slot - 1).to_u64()] == hash && same(slot - 1) { return slot - 1 }
+        at = (at + 1) & mask
+    }
+    ids.hashes.push(hash)
+    ids.slots[at] = ids.hashes.len().to_u32()
+    ids.hashes.len().to_u32() - 1
+}
+
+priv fn Ids.grow(mut ids: Ids) {
+    let size = std.num.max(ids.slots.len() * 2, 32)
+    ids.slots = Vec.filled(size, 0)
+    for i in 0..ids.hashes.len() {
+        let at = ids.hashes[i] & (size - 1)
+        while ids.slots[at] != 0 { at = (at + 1) & (size - 1) }
+        ids.slots[at] = (i + 1).to_u32()
+    }
+}
+
+/// Mixes `x` into `hash` so that every bit of both reaches the low bits of the result.
+@inline
+@overflow(wrap)
+pub fn mix(hash: u64, x: u64) -> u64 {
+    let h = (hash ^ x) * 0x9e37_79b9_7f4a_7c15
+    h ^ (h >> 32)
+}
+
+/// A hash for [[Ids]]. Like the standard library's map, it can be made to collide on purpose.
+pub fn hash_bytes(bytes: [u8]) -> u64 {
+    let hash = bytes.len()
+    let at: u64 = 0
+    while at + 8 <= bytes.len() {
+        hash = mix(hash, std.bytes.load_u64_le(bytes, at))
+        at += 8
+    }
+    let rest: u64 = 0
+    while at < bytes.len() {
+        rest = (rest << 8) | bytes[at].to_u64()
+        at += 1
+    }
+    mix(hash, rest)
 }
 
 /// The `f64` nearest to a decimal number: digits, perhaps with a sign, a point and an exponent.
