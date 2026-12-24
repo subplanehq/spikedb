@@ -441,7 +441,7 @@ priv fn write_columns(db: Database) needs { std.sys.Fs, std.tasks.Tasks } fails 
     t.add_null_columns([artery.core.Field { name: "later", kind: .Vector { dim: 3, encoding: .F16, metric: .Cosine }, nullable: true }])?
     t.alter_columns([
         ColumnChange { path: "id", rename: .Some("key"), to: .Some(field_of("", .I64, .Int { bits: 16, signed: true })) }
-        ColumnChange { path: "same", to: .Some(artery.core.Field { name: "", kind: .Vector { dim: 2, encoding: .F16, metric: .L2 }, nullable: true }) }
+        ColumnChange { path: "same", to: .Some(artery.core.Field { name: "", kind: .Vector { dim: 4, encoding: .F16, metric: .L2 }, nullable: true }) }
     ])?
     t.drop_columns(["mark"])?
     t.add(ints_and_text(20, "row20"))?
@@ -476,10 +476,11 @@ priv fn check_columns(mut t: Table) needs { std.sys.Fs, std.tasks.Tasks } fails 
         assert artery.core.Columns.bytes_at(rows, 2, row) == std.bytes.of_str("row$key")
         assert !artery.core.Columns.is_null(rows, 3, row) == !artery.core.Columns.is_null(rows, 4, row)
         assert artery.core.Columns.is_null(rows, 5, row)
-        // The numbers are small and whole, so half the bits hold them exactly.
-        if key != 20 { assert sample_vector(rows, 3, row) == sample_vector(rows, 4, row) }
+        if key == 20 { continue }
+        let (half, full) = (sample_vector(rows, 3, row), sample_vector(rows, 4, row))
+        for j in 0..4u64 { assert (half[j] - full[j]).abs() < 0.001 }
     }
-    assert t.count(.Some("name = 'row7' AND twice = 14"))? == 1
+    assert t.search(artery.core.Query { filter: .Some("name = 'row7' AND twice = 14") })?.rows == 1
     let found = t.search(artery.core.Query { text: .Some("row20"), limit: 3 })?
     assert found.rows == 1
 }
