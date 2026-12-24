@@ -12,7 +12,21 @@ pub enum Durability {
 }
 
 @derive(Copy)
-pub struct Options { pub durability: Durability = .Commit, pub read_only: bool = false }
+pub struct Options {
+    pub durability: Durability = .Commit
+    pub read_only: bool = false
+    /// Lets any number of others have the table open and write to it. Then the lock is held only from
+    /// [[Table.begin]] to [[Table.end]], which every write goes between, and [[Table.refresh]] brings
+    /// in what others wrote.
+    pub shared: bool = false
+}
+
+/// Whether tables can be shared here. In a browser one page has the files to itself, and asking this
+/// way leaves the code for more out of the module, which has to be small. On Windows a file that someone
+/// has open cannot be replaced or removed, which every publish does.
+pub const CAN_SHARE: bool = !(std.os.target() is .Wasm | .Windows)
+
+priv fn Options.can_share(o: Options) -> bool { CAN_SHARE && o.shared }
 
 /// One replayable change.
 pub enum Op {
@@ -69,7 +83,7 @@ pub fn Mapped.read_values_ahead(m: Mapped, field: u32, docs: [u32]) needs { std.
         .Vector { .. } => ()
         .Bool => for doc in docs { m.read_ahead(p.data.0 + doc.to_u64(), 1) }
         .I64 | .F64 => for doc in docs { m.read_ahead(p.data.0 + doc.to_u64() * 8, 8) }
-        .Str => {
+        .Str | .Bytes => {
             for doc in docs {
                 let before = std.num.min(doc, 1)
                 m.read_ahead(p.data.0 + (doc - before).to_u64() * 4, 4 + before.to_u64() * 4)
@@ -94,7 +108,8 @@ pub fn Mapped.columns(m: Mapped) -> SegmentColumns fails { artery.core.Error } {
 }
 
 /// An open table directory. Linear, so forgetting to `close` it does not compile. One writer at a
-/// time, held by a file lock; a read-only table takes no lock and keeps showing the state that was
+/// time, held by a file lock: for as long as the table is open, or if it is `shared` for as long as a
+/// write takes. A read-only table takes no lock and keeps showing the state that was
 /// published, and the operations that were logged, when it was opened.
 pub linear struct Table {
     priv dir: str
@@ -118,8 +133,28 @@ pub linear struct Table {
     priv opened: Option<std.bytes.Bytes>
     /// Where frames are put together, kept so that not every append allocates.
     priv frame: std.bytes.Bytes
-    /// `.None` when read-only.
+    /// The lock file. `.None` when read-only.
     priv lock: Option<std.os.Fd>
+    /// Whether the lock is taken.
+    priv held: bool
+    /// `CURRENT` as it was read, only when shared. Held open so that its inode is not used again: the
+    /// name leads to another one exactly when something was published since.
+    priv current: Option<std.os.Fd>
+    /// Whether the manifest is known to survive a power loss. One that another process published may
+    /// not, if it stopped right then.
+    priv settled: bool
+    /// Where the last frame is and its checksum, if another process wrote it: it may yet be cut off.
+    priv tail: Option<(u64, u64)>
+}
+
+/// What [[Table.refresh]] found.
+pub enum Change {
+    None
+    /// Operations were logged. These are the new ones.
+    Logged(LogReader)
+    /// Another state was published. Everything read from the table is out of date: start over from
+    /// [[Table.segments]] and [[Table.read_log]].
+    Published
 }
 
 /// Creates an empty table. Fails `Exists` if there is one already.
@@ -132,10 +167,10 @@ pub fn Table.create(dir: str, schema: artery.core.Schema, options: Options) -> T
 /// fails `Poisoned`: then there may be either.
 pub fn Table.create_with(dir: str, schema: artery.core.Schema, first: Option<Op>, options: Options) -> Table needs { std.sys.Fs } fails { artery.core.Error } {
     if options.read_only { fail .Invalid { what: "a new table cannot be read-only" } }
-    check_schema(schema)?
+    schema.validate()?
     if exists(current_path(dir))? { fail .Exists { what: "table $dir" } }
     make_dirs(dir)?
-    let lock = take_lock(dir)?
+    let lock = take_lock(dir, options.can_share())?
     match (try exists(current_path(dir))) {
         .Ok(false) => ()
         .Ok(true) => {
@@ -165,6 +200,8 @@ pub fn Table.create_with(dir: str, schema: artery.core.Schema, first: Option<Op>
                 if undone is .Err(_) { fail .Poisoned }
                 fail e.clone()
             }
+            if options.can_share() { close_some(std.mem.replace(mut t.current, open_current(dir))) }
+            t.end()
             t
         }
     }
@@ -206,6 +243,10 @@ priv fn stage_new(dir: str, schema: artery.core.Schema, first: Option<Op>, optio
         opened: .None
         frame: std.bytes.Bytes.new()
         lock
+        held: true
+        current: .None
+        settled: true
+        tail: .None
         schema: schema.clone()
     }
     let filled = try {
@@ -226,7 +267,8 @@ priv fn stage_new(dir: str, schema: artery.core.Schema, first: Option<Op>, optio
 
 /// Closes everything without writing anything.
 priv fn release_all(move t: Table) -> bool needs { std.sys.Fs } {
-    let Table { segments, log, lock, .. } = move t
+    let Table { segments, log, lock, current, .. } = move t
+    close_some(move current)
     let unmapped = unmap_all(move segments)
     std.sys.Fs.close_quiet(move log)
     unlock(move lock)
@@ -239,22 +281,42 @@ priv fn release_all(move t: Table) -> bool needs { std.sys.Fs } {
 pub fn Table.open(dir: str, options: Options) -> Table needs { std.sys.Fs } fails { artery.core.Error } {
     if !exists(current_path(dir))? { fail .NotFound { what: "table $dir" } }
     if options.read_only { return open_reader(dir, options)? }
-    open_files(dir, options, .Some(take_lock(dir)?))?
+    if options.can_share() { return open_shared(dir, options)? }
+    open_files(dir, options, .Some(take_lock(dir, false)?))?
 }
 
-/// Opens every file the live manifest names. A writer, which passes the lock it took, also repairs
-/// the log's end.
+/// Whoever is writing leaves the table in order, so it needs repair only if nobody is.
+priv fn open_shared(dir: str, options: Options) -> Table needs { std.sys.Fs } fails { artery.core.Error } {
+    let lock = try take_lock(dir, false)
+    match move lock {
+        .Ok(lock) => {
+            let t = open_files(dir, options, .Some(move lock))?
+            t.end()
+            t
+        }
+        .Err(.Locked { .. }) => open_reader(dir, options)?
+        .Err(e) => fail e
+    }
+}
+
+/// Opens every file the live manifest names. With the lock, which it is passed, it also repairs the
+/// log's end and removes files no longer used.
 priv fn open_files(dir: str, options: Options, move lock: Option<std.os.Fd>) -> Table needs { std.sys.Fs } fails { artery.core.Error } {
     errdefer unlock(move lock)
-    let m = read_manifest(dir)?
+    let repair = lock is .Some(_)
+    let current: Option<std.os.Fd> = if options.can_share() { .Some(open_file(current_path(dir), .Read)?) } else { .None }
+    errdefer close_some(move current)
+    let named = if current is .Some(fd) { read_open(fd, current_path(dir))? } else { read_file(current_path(dir))? }
+    let m = named_manifest(dir, named)?
     let segments = map_segments(dir, m)?
     errdefer { let _ = unmap_all(move segments) }
     let log = open_file(log_path(dir, m.log), if options.read_only { .Read } else { .ReadWrite })?
     errdefer std.sys.Fs.close_quiet(move log)
     let bytes = std.bytes.Bytes.new()
-    let scan = recover_log(log, m, log_path(dir, m.log), seal_path(dir, m.log), options.read_only, mut bytes)?
+    let scan = recover_log(log, m, log_path(dir, m.log), seal_path(dir, m.log), !repair, mut bytes)?
     bytes.truncate(scan.end)
-    if !options.read_only { sweep(dir, live_files(m), m.number == 1)? }
+    if repair { sweep(dir, live_files(m), m.number == 1)? }
+    let tail: Option<(u64, u64)> = if repair || scan.last == scan.base { .None } else { .Some((scan.tail, std.bytes.load_u64_le(bytes, scan.tail + 16))) }
     Table {
         dir: dir.clone()
         options
@@ -266,17 +328,27 @@ priv fn open_files(dir: str, options: Options, move lock: Option<std.os.Fd>) -> 
         log
         log_end: scan.end
         next_seq: scan.last + 1
-        durable: scan.last
+        durable: if repair || options.read_only { scan.last } else { m.published }
         poisoned: false
         opened: if scan.end == LOG_HEADER { .None } else { .Some(move bytes) }
         frame: std.bytes.Bytes.new()
         lock
+        held: repair
+        current
+        settled: repair
+        tail
         schema: m.schema.clone()
     }
 }
 
 priv fn unlock(move held: Option<std.os.Fd>) needs { std.sys.Fs } {
     if move held is .Some(fd) { release_lock(move fd) }
+}
+
+/// `CURRENT` as this process just wrote it. Without it the next refresh starts over, which is only slower.
+priv fn open_current(dir: str) -> Option<std.os.Fd> needs { std.sys.Fs } {
+    let current = try open_file(current_path(dir), .Read)
+    match move current { .Ok(fd) => .Some(move fd), .Err(_) => .None }
 }
 
 priv fn close_some(move held: Option<std.os.Fd>) needs { std.sys.Fs } {
@@ -287,6 +359,7 @@ priv fn close_some(move held: Option<std.os.Fd>) needs { std.sys.Fs } {
 priv const READER_TRIES: u32 = 100
 
 priv fn open_reader(dir: str, options: Options) -> Table needs { std.sys.Fs } fails { artery.core.Error } {
+    let damaged: u32 = 0
     for _ in 0..READER_TRIES {
         let before = read_file(current_path(dir))?
         let opened = try open_files(dir, options, .None)
@@ -294,7 +367,9 @@ priv fn open_reader(dir: str, options: Options) -> Table needs { std.sys.Fs } fa
             .Ok(t) => return t
             .Err(e) => {
                 let now = read_file(current_path(dir))?
-                if now.view_of() == before.view_of() { fail e }
+                if e is .Corrupt { .. } { damaged += 1 }
+                // A log that is cut off and written again while it is read can look damaged.
+                if now.view_of() == before.view_of() && (!(e is .Corrupt { .. }) || damaged == 3) { fail e }
             }
         }
     }
@@ -304,17 +379,11 @@ priv fn open_reader(dir: str, options: Options) -> Table needs { std.sys.Fs } fa
 /// Reads the log into `bytes` and finds its end. For a writer, an unfinished write is cut off for
 /// good and the rest is flushed: later frames will claim that what came before them is durable.
 priv fn recover_log(fd: std.os.Fd, m: Manifest, path: str, seal: str, read_only: bool, mut bytes: std.bytes.Bytes) -> LogScan needs { std.sys.Fs } fails { artery.core.Error } {
-    try {
-        let size = std.sys.Fs.size(fd)?
-        // Read by position, so a file cut short meanwhile gives fewer bytes and not an error.
-        while bytes.len() < size {
-            let at = bytes.len()
-            if std.sys.Fs.read_at(fd, at, size - at, mut bytes)? == 0 { break }
-        }
-    } catch { e => fail io_error(e, path) }
+    // Read first: once it is there the log is at least as long, also if someone is writing.
+    let sealed = read_seal(seal)
+    read_from(fd, 0, mut bytes, path)?
     let scan = scan_log(bytes)?
     if scan.base != m.published { fail corrupt("log starts after operation ${scan.base}, expected ${m.published}") }
-    let sealed = read_seal(seal)
     if scan.last < sealed { fail .Corrupt { what: "log ends at operation ${scan.last}, but it was closed with $sealed", at: scan.end } }
     if !read_only {
         if scan.end != bytes.len() { truncate_file(fd, scan.end, path)? }
@@ -391,6 +460,9 @@ pub fn Table.last_seq(t: Table) -> u64 { t.next_seq - 1 }
 /// is operation `published_seq() + 1 + i`.
 pub fn Table.published_seq(t: Table) -> u64 { t.published }
 
+/// The number of the published state it shows. Every publish makes a higher one.
+pub fn Table.generation(t: Table) -> u64 { t.manifest }
+
 /// The id the next published segment gets. Ids are never used again.
 pub fn Table.next_segment_id(t: Table) -> u32 { t.next_segment }
 
@@ -422,6 +494,117 @@ priv fn Table.log_on_disk(t: Table) -> LogReader needs { std.sys.Fs } fails { ar
 priv fn Table.check_writable(t: Table) fails { artery.core.Error } {
     if t.poisoned { fail .Poisoned }
     if t.options.read_only { fail .Invalid { what: "the table is open read-only" } }
+    if !t.held { fail .Invalid { what: "writes to a shared table go between begin and end" } }
+}
+
+/// Waits for the lock on a shared table, and then brings in what others wrote: nobody else can write
+/// until [[Table.end]]. Not for a table that is not shared, whose lock is taken once, on opening.
+pub fn Table.begin(mut t: Table) -> Change needs { std.sys.Fs } fails { artery.core.Error } {
+    if !t.options.can_share() || t.held { return .None }
+    if t.poisoned { fail .Poisoned }
+    if !exists(current_path(t.dir))? { fail .NotFound { what: "table ${t.dir}" } }
+    let same = match t.lock { .Some(fd) => wait_for(fd, lock_path(t.dir))?, .None => false }
+    if !same {
+        // The table was dropped, and there may be another of its name.
+        unlock(std.mem.replace(mut t.lock, .None))
+        close_some(std.mem.replace(mut t.lock, .Some(take_lock(t.dir, true)?)))
+    }
+    t.held = true
+    let caught_up = try t.catch_up()
+    if caught_up is .Err(_) { t.end() }
+    caught_up?
+}
+
+/// Lets others write to a shared table again.
+pub fn Table.end(mut t: Table) needs { std.sys.Fs } {
+    if !t.options.can_share() || !t.held { return }
+    if t.lock is .Some(fd) { let _ = try std.sys.Fs.lock(fd, .Unlock) }
+    t.held = false
+}
+
+/// [[Table.refresh]] for whoever holds the lock, which also repairs what a writer that died left.
+priv fn Table.catch_up(mut t: Table) -> Change needs { std.sys.Fs } fails { artery.core.Error } {
+    let change = t.refresh()?
+    if !t.settled {
+        // Writes made on top of a manifest whose name is lost in a power loss would go with it.
+        sync_dir(t.dir)?
+        let m = read_manifest(t.dir)?
+        sweep(t.dir, live_files(m), false)?
+        t.settled = true
+    }
+    let path = log_path(t.dir, t.log_number)
+    if !t.ends_cleanly()? {
+        // Nobody is writing, so this is the start of a write that never ended, or damage. Finding out
+        // which takes the whole log.
+        let bytes = std.bytes.Bytes.new()
+        let scan = recover_log(t.log, read_manifest(t.dir)?, path, seal_path(t.dir, t.log_number), false, mut bytes)?
+        if scan.end != t.log_end { fail .Corrupt { what: "log changed under the lock", at: t.log_end } }
+    }
+    change
+}
+
+/// Whether nothing but a note for the last operation follows it.
+priv fn Table.ends_cleanly(t: Table) -> bool needs { std.sys.Fs } fails { artery.core.Error } {
+    let path = log_path(t.dir, t.log_number)
+    let size = file_size(t.log, path)?
+    if size != t.log_end + NOTE_SIZE { return size == t.log_end }
+    let rest = std.bytes.Bytes.new()
+    read_from(t.log, t.log_end, mut rest, path)?
+    read_note(rest, 0) == t.next_seq - 1
+}
+
+/// Brings a shared table up to date with what others have written, at the cost of a few calls to
+/// the system when that is nothing. Fails `NotFound` once the table was dropped.
+pub fn Table.refresh(mut t: Table) -> Change needs { std.sys.Fs } fails { artery.core.Error } {
+    if !t.options.can_share() { return .None }
+    if t.poisoned { fail .Poisoned }
+    if t.superseded()? { return t.reopen()? }
+    let path = log_path(t.dir, t.log_number)
+    let size = file_size(t.log, path)?
+    // A write that failed is cut off again, and may have been read before it was.
+    if size < t.log_end { return t.reopen()? }
+    if t.tail is .Some((at, sum)) {
+        let head = std.bytes.Bytes.new()
+        let got = try { std.sys.Fs.read_at(t.log, at + 16, 8, mut head)? } catch { e => fail io_error(e, path) }
+        if got != 8 || std.bytes.load_u64_le(head, 0) != sum { return t.reopen()? }
+    }
+    // Too little for an operation: nothing, or a note.
+    if size <= t.log_end + NOTE_SIZE { return .None }
+    let bytes = std.bytes.Bytes.new()
+    read_from(t.log, t.log_end, mut bytes, path)?
+    let at: u64 = 0
+    // Stops at a write still under way.
+    while artery.format.read_frame(bytes, at) is .Frame(f) {
+        if f.seq != t.next_seq || !is_whole(bytes, f) { return t.reopen()? }
+        t.tail = .Some((t.log_end + at, std.bytes.load_u64_le(bytes, at + 16)))
+        t.next_seq += 1
+        at = f.next
+    }
+    if at == 0 { return .None }
+    bytes.truncate(at)
+    t.log_end += at
+    t.opened = .None
+    .Logged(LogReader { log: move bytes, at: 0, schema: t.schema.clone(), scanned: true })
+}
+
+/// Whether `CURRENT` is no longer the file that was read.
+priv fn Table.superseded(t: Table) -> bool needs { std.sys.Fs } fails { artery.core.Error } {
+    let .Some(fd) = t.current else { return true }
+    let path = current_path(t.dir)
+    try { !same_file(fd, path)? } catch {
+        e => if e.kind is .NotFound { fail .NotFound { what: "table ${t.dir}" } } else { fail io_error(e, path) }
+    }
+}
+
+/// Opens the state that is live now in place of the one `t` has.
+priv fn Table.reopen(mut t: Table) -> Change needs { std.sys.Fs } fails { artery.core.Error } {
+    let fresh = open_reader(t.dir, t.options)?
+    let old = std.mem.replace(mut t, move fresh)
+    let held = old.held
+    close_some(std.mem.replace(mut t.lock, std.mem.replace(mut old.lock, .None)))
+    t.held = held
+    old.abandon()
+    .Published
 }
 
 priv fn Table.check_op(t: Table, op: Op) fails { artery.core.Error } {
@@ -468,6 +651,7 @@ pub fn Table.append(mut t: Table, op: Op) -> u64 needs { std.sys.Fs } fails { ar
     }
     t.log_end += size
     t.next_seq = seq + 1
+    t.tail = .None
     if commit { note_durable(t.log, t.log_end, seq, path) }
     seq
 }
@@ -513,7 +697,20 @@ pub fn Table.publish(
     deleted: [(u32, artery.core.DocBits)],
     through: u64,
 ) needs { std.sys.Fs } fails { artery.core.Error } {
-    t.commit(add, drop, deleted, through, [])?
+    t.publish_moved(add, drop, deleted, through, [])?
+}
+
+/// [[Table.publish]] when rows that move to a new segment were deleted by operations after `through`.
+/// Those stay in the log, so `moved` gives, by sequence, the ids they are to delete instead.
+pub fn Table.publish_moved(
+    mut t: Table,
+    add: [std.bytes.Bytes],
+    drop: [u32],
+    deleted: [(u32, artery.core.DocBits)],
+    through: u64,
+    moved: [(u64, Vec<artery.core.RowId>)],
+) needs { std.sys.Fs } fails { artery.core.Error } {
+    t.commit(add, drop, deleted, through, [], moved)?
 }
 
 /// Atomically replaces everything logged with `ops`, which must leave the table with the same rows,
@@ -522,7 +719,7 @@ pub fn Table.publish(
 pub fn Table.replace_log(mut t: Table, ops: [Op], deleted: [(u32, artery.core.DocBits)]) needs { std.sys.Fs } fails { artery.core.Error } {
     for op in ops { t.check_op(op)? }
     if t.last_seq() == t.published { fail .Invalid { what: "there is no log to replace" } }
-    t.commit([], [], deleted, t.last_seq(), ops)?
+    t.commit([], [], deleted, t.last_seq(), ops, [])?
 }
 
 /// Publishes, and starts the new log with `ops` if there are any. Then `through` is the last operation.
@@ -533,12 +730,13 @@ priv fn Table.commit(
     deleted: [(u32, artery.core.DocBits)],
     through: u64,
     ops: [Op],
+    moved: [(u64, Vec<artery.core.RowId>)],
 ) needs { std.sys.Fs } fails { artery.core.Error } {
     t.check_writable()?
     t.opened = .None
     let m = t.plan(add, drop, deleted, through)?
     t.flush()?
-    let staged = try t.stage(m, add, ops)
+    let staged = try t.stage(m, add, ops, moved)
     match move staged {
         .Ok(staged) => {
             let committed = try { replace_file(current_path(t.dir), "MANIFEST-${m.number}")? }
@@ -629,7 +827,7 @@ priv fn release(move s: Staged) needs { std.sys.Fs } {
     close_some(move log)
 }
 
-priv fn Table.stage(t: Table, m: Manifest, add: [std.bytes.Bytes], ops: [Op]) -> Staged needs { std.sys.Fs } fails { artery.core.Error } {
+priv fn Table.stage(t: Table, m: Manifest, add: [std.bytes.Bytes], ops: [Op], moved: [(u64, Vec<artery.core.RowId>)]) -> Staged needs { std.sys.Fs } fails { artery.core.Error } {
     let segments: Vec<Mapped> = Vec.new_linear()
     errdefer { let _ = unmap_all(move segments) }
     let first = m.segments.len() - add.len()
@@ -642,7 +840,7 @@ priv fn Table.stage(t: Table, m: Manifest, add: [std.bytes.Bytes], ops: [Op]) ->
     let path = log_path(t.dir, m.log)
     let log_end = t.log_end
     if m.log != t.log_number {
-        let log = if ops.is_empty() { t.trimmed_log(m.published)? } else { log_holding(ops, m.published)? }
+        let log = if ops.is_empty() { t.trimmed_log(m.published, moved)? } else { log_holding(ops, m.published)? }
         write_new(path, log)?
         log_end = log.len()
     }
@@ -663,20 +861,26 @@ priv fn log_holding(ops: [Op], base: u64) -> std.bytes.Bytes fails { artery.core
     out
 }
 
-/// A log holding only the operations after `through`.
-priv fn Table.trimmed_log(t: Table, through: u64) -> std.bytes.Bytes needs { std.sys.Fs } fails { artery.core.Error } {
+/// A log holding only the operations after `through`, with other ids for the deletes in `moved`.
+priv fn Table.trimmed_log(t: Table, through: u64, moved: [(u64, Vec<artery.core.RowId>)]) -> std.bytes.Bytes needs { std.sys.Fs } fails { artery.core.Error } {
     let last = t.next_seq - 1
     let out = log_header(through, last)
     if through == last { return out }
     let log = read_prefix(t.log, t.log_end, log_path(t.dir, t.log_number))?
     let at = LOG_HEADER
-    let from = log.len()
+    let frame = std.bytes.Bytes.new()
     while at < log.len() {
         let f = logged_frame(log, at)?
-        if f.seq == through + 1 { from = at }
+        if f.seq > through {
+            if !(std.os.target() is .Wasm) && moved.find_index({ m => m.0 == f.seq }) is .Some(i) {
+                encode_op(mut frame, f.seq, f.seq - 1, .Delete(moved[i].1.clone()))?
+                out.push_bytes(frame)
+            } else {
+                out.push_bytes(log.view_of()[at..f.next])
+            }
+        }
         at = f.next
     }
-    out.push_bytes(log.view_of()[from..])
     out
 }
 
@@ -704,6 +908,11 @@ priv fn Table.adopt(mut t: Table, m: Manifest, move staged: Staged) needs { std.
     }
     discard_file(manifest_path(t.dir, t.manifest))
     t.manifest = m.number
+    if t.options.can_share() {
+        close_some(std.mem.replace(mut t.current, open_current(t.dir)))
+    }
+    t.settled = true
+    t.tail = .None
     t.published = m.published
     t.next_segment = m.next_segment
 }
@@ -732,10 +941,18 @@ pub fn Table.verify(t: Table) needs { std.sys.Fs } fails { artery.core.Error } {
 /// Leaves a file beside the log that says how many operations it holds, all of them flushed, so that
 /// opening it notices if the end is missing. Like [[note_durable]] it need not be flushed itself: if
 /// it is lost or cut short, it says nothing.
-priv fn Table.seal(t: Table) needs { std.sys.Fs } {
+priv fn Table.seal(mut t: Table) needs { std.sys.Fs } {
     if std.os.target() is .Wasm { return }
     if t.poisoned || t.options.read_only || t.durable == t.published || t.durable + 1 != t.next_seq { return }
     let path = seal_path(t.dir, t.log_number)
+    if !t.held {
+        // The log has to be the live one still, or the seal would speak of another. Whoever has the
+        // lock now goes on writing, and leaves a seal later.
+        let live = try {
+            match t.lock { .Some(fd) => try_for(fd, lock_path(t.dir))? && !t.superseded()?, .None => false }
+        }
+        if !(live is .Ok(true)) || read_seal(path) >= t.durable { return }
+    }
     let _ = try {
         let fd = open_file(path, .Truncate)?
         defer std.sys.Fs.close_quiet(move fd)
@@ -751,7 +968,8 @@ priv fn read_seal(path: str) -> u64 needs { std.sys.Fs } {
 
 /// Flushes, unmaps, unlocks and closes. Everything is released even if this fails.
 pub fn Table.close(move t: Table) needs { std.sys.Fs } fails { artery.core.Error } {
-    let flushed: Result<(), artery.core.Error> = if t.poisoned || t.options.read_only { .Ok(()) } else { try t.flush() }
+    // A shared table has nothing left to flush: `end` cannot fail, so its writes are flushed before.
+    let flushed: Result<(), artery.core.Error> = if t.poisoned || !t.held { .Ok(()) } else { try t.flush() }
     if flushed is .Ok(_) { t.seal() }
     let dir = t.dir.clone()
     let unmapped = release_all(move t)
@@ -762,7 +980,8 @@ pub fn Table.close(move t: Table) needs { std.sys.Fs } fails { artery.core.Error
 /// Lets go of a table that belongs to the process this one was forked from. That process still has it
 /// open, so nothing is written and its lock stays taken.
 pub fn Table.abandon(move t: Table) needs { std.sys.Fs } {
-    let Table { segments, log, lock, .. } = move t
+    let Table { segments, log, lock, current, .. } = move t
+    close_some(move current)
     let _ = unmap_all(move segments)
     std.sys.Fs.close_quiet(move log)
     close_some(move lock)

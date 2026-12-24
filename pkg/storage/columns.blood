@@ -5,7 +5,7 @@ namespace artery.storage
 /// `artery.format.encode_segment`. The values of a vector column are not looked at if there are none,
 /// so a caller that stores them itself can leave them out.
 pub fn encode_columns(rows: artery.core.Batch) -> Vec<artery.format.Part> fails { artery.core.Error } {
-    check_schema(rows.schema)?
+    rows.schema.validate()?
     if rows.columns.len() != rows.schema.fields.len() {
         fail .Invalid { what: "${rows.columns.len()} columns for ${rows.schema.fields.len()} fields" }
     }
@@ -89,7 +89,7 @@ priv fn place_columns(docs: u32, places: [ColumnPlace], file: [u8]) -> SegmentCo
         let (data, valid) = (file[p.data.0..p.data.1], file[p.valid.0..p.valid.1])
         let sized = match p.kind {
             .Vector { .. } => true
-            .Str => {
+            .Str | .Bytes => {
                 let ends = docs.to_u64() * 4
                 data.len() >= ends
                     && (if docs == 0 { 0 } else { std.bytes.load_u32_le(data, ends - 4).to_u64() }) == data.len() - ends
@@ -128,7 +128,7 @@ impl artery.core.Columns for SegmentColumns {
     /// Offsets that make no sense read as empty text: only a checksum can tell which row is damaged.
     fn bytes_at(s: Self, field: u32, doc: u32) -> [u8] {
         let c = s.columns[field.to_u64()]
-        assert c.kind is .Str && doc < s.docs
+        assert c.kind is .Str | .Bytes && doc < s.docs
         let i = doc.to_u64()
         let text = c.data[s.docs.to_u64() * 4..]
         let start = if i == 0 { 0 } else { std.bytes.load_u32_le(c.data, i * 4 - 4).to_u64() }

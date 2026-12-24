@@ -4,16 +4,22 @@ The contract `artery.capi` exports and every binding calls.
 `tools/build.sh` writes the real header to `target/artery.h`.
 
 - Functions return `0` or an `artery.core.Error` code (`Error.code`), and never unwind. `100` means a
-  bad handle. A library trap, such as running out of memory, also returns 0, with outputs untouched and
-  the work not done. So after every `0` check `blood_last_trap_code()`, on the same thread. A table that
-  a call trapped on answers `100` from then on, and stays locked until the process ends.
+  bad handle. `101` means the call ran out of memory or hit a bug in the library: it changed nothing or
+  finished its change, its locks are free, and the table can still be used, but what it had allocated
+  is not freed. Other traps return 0 with outputs untouched, so callers that get `0` with a zero
+  handle or length check `blood_last_trap_code()`.
 - Strings are UTF-8 pointer and length. Handles are nonzero `uint64_t`.
 - Rows cross as Arrow IPC streams, in both directions, which Python, Node and browsers all read
   without extra code. The library copies incoming rows; results are read in place until freed.
-- Handles work from any thread, but one must not be used from two at once: the second call gets `100`.
-  `artery_last_error` belongs to the calling thread.
-- An open table holds its file lock, so opening it again fails `9`, in the same process too. Bindings
-  that allow it keep one handle per table and share it.
+- Handles work from any thread, and from several at once. On one table, searches run side by side, as
+  many as there are cores, together with one write and one `artery_table_optimize`,
+  `artery_table_create_index` or `artery_table_verify`; more wait. `artery_last_error` belongs to the
+  calling thread.
+- Any number of handles and processes can have a table open and write to it. Every call sees what was
+  written before it began. Writers take turns through a lock on the table's `LOCK` file, which works on
+  local disks, not on every network file system. In a browser one page, and on Windows one process,
+  has a table open at a time: there a second open fails `9`, and on Windows a table that a call answered
+  `101` on stays locked until the process ends.
 - After `fork`, a table the parent opened fails `1` in the child, for everything but
   `artery_table_close`, which frees it there and leaves the parent's table and lock alone.
 - An empty filter counts every row in `artery_table_count`, and an empty query or options string means
@@ -56,10 +62,21 @@ int32_t artery_result_free(uint64_t result);
 | In | Stored and returned as |
 |---|---|
 | `Bool` | `Bool` |
-| `Int8` to `Int64`, `UInt8` to `UInt32` | `Int64` |
-| `Float32`, `Float64` | `Float64` |
+| `Int8` to `Int64`, `UInt8` to `UInt32` | the same |
+| `Float16`, `Float32`, `Float64` | the same |
+| `Date`, `Time`, `Timestamp`, `Duration` | the same |
+| `Decimal` of 128 or 256 bits, `FixedSizeBinary`, `Null` | the same |
 | `Utf8`, `LargeUtf8` | `Utf8` |
-| `FixedSizeList<Float32>` | `FixedSizeList<Float32>`, child field `item` |
+| `Binary`, `LargeBinary` | `Binary` |
+| `FixedSizeList<Float32>` | a vector: the same, child field `item` |
+| `Struct` | the same; its fields are nullable if it is |
+| `List`, `LargeList` of any of these | `List` |
+| `FixedSizeList` of any other of these | the same |
+
+`artery_table_add` also takes integers and floats of another width than the column's, if the values fit,
+and `Null` for any nullable column. A struct may leave out nullable fields. Filters and `select` name a
+field of a struct by its path, `address.city`. Filters can compare numbers, text and booleans; on other
+columns they can only ask `IS NULL`. A `FixedSizeList<Float32>` inside a list is a list, not a vector.
 
 NaN and infinities are refused in vectors, as are values over 65,504 in an `f16` column. One text may
 have up to 1 GB, one call 4 GB, and a string column 4 GB between two calls of `optimize`.

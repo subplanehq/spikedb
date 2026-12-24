@@ -55,6 +55,67 @@ test "bad Arrow bytes are refused, never trapped on" {
     }
 }
 
+priv fn field_of(name: str, kind: artery.core.ColumnType, move meaning: Option<artery.core.Meaning>) -> artery.core.Field {
+    artery.core.Field { name: name.clone(), kind, nullable: true, meaning }
+}
+
+/// `points: list<struct<at: timestamp[ms], tags: list<string>, on: bool>>` and `moved: struct<by: int16, raw: binary>`.
+priv fn nested() -> artery.core.Batch {
+    let items: Vec<artery.core.Field> = [
+        field_of("item", .Bool, .Some(.Struct { fields: 3 }))
+        field_of("item.at", .I64, .Some(.Timestamp { unit: .Milli, zone: "" }))
+        field_of("item.tags", .Bytes, .Some(.List { size: 0, items: [field_of("item", .Str, .None)] }))
+        field_of("item.on", .Bool, .None)
+    ]
+    let point = b"\x02\0\0\0\x01\x01\x01\x07\0\0\0\0\0\0\0\x01\x01\0\0\0\0\x02\0\0\0hi\x01\x01\0"
+    let cells = point.to_vec()
+    cells.push_bytes([0, 0, 0, 0, 0])
+    let some = artery.core.DocBits.all(3)
+    some.remove(1)
+    artery.core.Batch {
+        schema: artery.core.Schema {
+            fields: [
+                field_of("points", .Bytes, .Some(.List { size: 0, items }))
+                field_of("moved", .Bool, .Some(.Struct { fields: 2 }))
+                field_of("moved.by", .I64, .Some(.Int { bits: 16, signed: true }))
+                field_of("moved.raw", .Bytes, .None)
+            ]
+        }
+        rows: 3
+        columns: [
+            artery.core.Column { data: .Str { ends: [point.len().to_u32(), point.len().to_u32(), point.len().to_u32() + 5], bytes: cells }, valid: .Some(some.clone()) }
+            artery.core.Column { data: .Bool([true, true, true]), valid: .Some(some.clone()) }
+            artery.core.Column { data: .I64([-3, 0, 4]), valid: .Some(some.clone()) }
+            artery.core.Column { data: .Str { ends: [1, 1, 1], bytes: [0xff] }, valid: .Some(some) }
+        ]
+    }
+}
+
+test "lists and structs survive a trip through Arrow, and damage to them is not trapped on" {
+    let sent = nested()
+    sent.validate()?
+    let good = batch_stream(sent)?
+    let got = read_arrow(good)?
+    got.validate()?
+    assert got.schema == sent.schema
+    for f in 0..4u32 {
+        for row in 0..3u32 { assert artery.core.Columns.is_null(got, f, row) == (row == 1) }
+    }
+    for f in [0u32, 3] {
+        for row in [0u32, 2] { assert artery.core.Columns.bytes_at(got, f, row) == artery.core.Columns.bytes_at(sent, f, row) }
+    }
+    assert artery.core.Columns.int_at(got, 2, 0) == -3 && artery.core.Columns.int_at(got, 2, 2) == 4
+    for at in 0..good.len() {
+        for flip in [0x01u8, 0x55, 0xff] {
+            let bad = good.view_of().to_vec()
+            bad[at] ^= flip
+            if (try read_arrow(bad)) is .Ok(b) {
+                if (try b.validate()) is .Ok(_) { let _ = try batch_stream(b) }
+            }
+        }
+    }
+}
+
 test "narrow integers widen and sliced text starts at its first offset" {
     let bytes = b"\xff\x80\xff\xff\xff\xff\xff\xff"
     assert int_at(bytes, 0, 1, true) == -1 && int_at(bytes, 0, 1, false) == 255

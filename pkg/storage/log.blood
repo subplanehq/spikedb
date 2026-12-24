@@ -123,9 +123,10 @@ priv fn is_whole(log: [u8], f: artery.format.Frame) -> bool {
     f.end - f.start >= FRAME_EXTRA && f.end % 8 == 0 && log[f.end - 8..f.end] == FRAME_MARK[..]
 }
 
-/// What a log file holds: operations `base + 1 ..= last` in bytes `LOG_HEADER..end`.
+/// What a log file holds: operations `base + 1 ..= last` in bytes `LOG_HEADER..end`, the last
+/// of them at `tail`.
 @derive(Copy, Eq, Show)
-priv struct LogScan { base: u64, last: u64, end: u64 }
+priv struct LogScan { base: u64, last: u64, tail: u64, end: u64 }
 
 /// Finds the end of the log. Bytes past `end` are an unfinished write; anything else that does not
 /// check out fails `Corrupt`.
@@ -136,12 +137,13 @@ priv fn scan_log(log: [u8]) -> LogScan fails { artery.core.Error } {
     if std.hash.xxh64(log[0..32], 0) != std.bytes.load_u64_le(log, 32) { fail .Corrupt { what: "log header checksum", at: 32 } }
     let base = std.bytes.load_u64_le(log, 16)
     let sealed = std.bytes.load_u64_le(log, 24)
-    let (last, at) = (base, LOG_HEADER)
+    let (last, tail, at) = (base, LOG_HEADER, LOG_HEADER)
     loop {
         match artery.format.read_frame(log, at) {
             .Frame(f) => {
                 if f.seq != last + 1 || !is_whole(log, f) { fail .Corrupt { what: "log record out of order", at } }
                 last = f.seq
+                tail = at
                 at = f.next
             }
             .End => break
@@ -152,7 +154,7 @@ priv fn scan_log(log: [u8]) -> LogScan fails { artery.core.Error } {
         }
     }
     if last < sealed { fail .Corrupt { what: "log ends at operation $last, expected $sealed", at } }
-    LogScan { base, last, end: at }
+    LogScan { base, last, tail, end: at }
 }
 
 /// Whether a crash can explain the bad bytes at `at`, where operation `seq` should be.

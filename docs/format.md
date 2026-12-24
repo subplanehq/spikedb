@@ -13,6 +13,7 @@ to its own. A higher one fails `Version` (status 7) before anything else in the 
 |---|---|---|---|
 | Manifest, log | 1 | the start | |
 | | 1 | PR 59 | notes after a log's end and in `wal-<n>.end`; older builds cut off the first and skip the second |
+| Manifest | 2 | bytes, lists, structs, dates | type 5, and fields with details; still 1 for a table that has neither |
 | Segment file | 1 | the start | see below |
 | | 2 | PR 56 | none in the layout: it marks files free of what version 1 may hold |
 | Column value index | 1, 2 | the start, PR 23 | cuts in place of a bitmap for every 64 bins |
@@ -47,7 +48,7 @@ change to the bytes of a file or to what they mean, including how words are spli
    `ARTERY_SAMPLE=$PWD/pkg/engine/samples/<name> blood test pkg/engine/ -k "a new table passes"`.
    Name it by the segment version, and by the commit if that has several. If the change is to
    something the sample table lacks, add that to a new table of its own in `sample_tests.blood`, as
-   the one with links by tag is (`samples/links-*`).
+   those with links by tag (`samples/links-*`) and of every type (`samples/types-*`) are.
 6. Add a line to the table above.
 
 `blood test pkg/engine/` opens every saved table, compares every row and every kind of query with what
@@ -62,12 +63,12 @@ was written, then does so again after `optimize` and after rebuilding all indexe
   wal-<n>.log         log frames
   wal-<n>.end         how much of that log there was when it was closed, optional
   seg-<id>.art        segments, immutable
-  LOCK                held by the writer
+  LOCK                locked with flock by whoever is writing
 ```
 
 Files are written and flushed before anything names them, so renaming `CURRENT` is the only step that
 changes the table. Numbers and segment ids are never used again, and segment `0xffffffff` never
-exists: row ids of logged rows use it. A writer that finds files no manifest names removes them.
+exists: row ids of logged rows use it. Whoever holds the lock removes files no manifest names.
 
 `CURRENT` holds `MANIFEST-<n>` and nothing else.
 
@@ -76,7 +77,7 @@ exists: row ids of logged rows use it. A writer that finds files no manifest nam
 | Bytes | Field |
 |---|---|
 | 0..8 | `ARTERYM\0` |
-| 8..12 | version, 1 |
+| 8..12 | version, 1 or 2 |
 | 12..16 | zero |
 | 16..24 | file length |
 | 24..32 | XXH64 of the file without this field |
@@ -92,7 +93,33 @@ segment's header `u64`, and a `u32` that is 1 when a bitmap of deleted rows foll
 column validity.
 
 A schema is the number of fields as `u32`, then for each field six `u32`s and its name: type (0 `Bool`,
-1 `I64`, 2 `F64`, 3 `Str`, 4 vector), nullable, dimension, encoding tag, metric tag, name length.
+1 `I64`, 2 `F64`, 3 `Str`, 4 vector, 5 `Bytes`), nullable, dimension, encoding tag, metric tag, name
+length. `Bytes` is laid out as `Str` is everywhere, without having to be UTF-8, and has no indexes.
+
+A type with 256 added has details after its name, as `u32`s unless said otherwise. They say what the
+values mean to the caller:
+
+| Kind | Type | What follows the kind |
+|---|---|---|
+| 0 none | any | |
+| 1 integer | `I64` | bits, signed |
+| 2 float | `F64` | bits: 16 or 32 |
+| 3 date | `I64` | bits: 32 for days since 1970, 64 for milliseconds |
+| 4 time of day | `I64` | unit: 0 seconds, 1 milli-, 2 micro-, 3 nanoseconds |
+| 5 timestamp | `I64` | unit; length of the time zone and its name, empty for none |
+| 6 duration | `I64` | unit |
+| 7 decimal | `Bytes` | bits: 128 or 256; precision; scale as `i32` |
+| 8 fixed length | `Bytes` | length |
+| 9 struct | `Bool` | how many of the next fields are in it, at any depth |
+| 10 list | `Bytes` | length of every list, 0 if they differ; the fields of an item, as a schema |
+| 11 null | `Bool` | |
+
+Then the number of notes the caller left on the field, and for each the length and text of its key and
+of its value.
+
+A struct is stored as its fields, each a column named by its path, such as `address.city`. The struct
+itself is a column of `true`, null where the whole struct is, and so are its fields there. A list is one
+value: `pkg/core/cells.blood` has its bytes.
 
 ## Segment file (*built*)
 

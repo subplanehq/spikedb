@@ -45,7 +45,7 @@ priv fn too_long() -> artery.core.Error { .Invalid { what: "an expression gives 
 /// Adds what stands in for a null.
 fn Block.push_nothing(mut b: Block, kind: Kind) {
     match kind {
-        .F64 => b.floats.push(0.0)
+        .F32 | .F64 => b.floats.push(0.0)
         .Str => b.ends.push(b.bytes.len().to_u32())
         _ => b.ints.push(0)
     }
@@ -54,7 +54,7 @@ fn Block.push_nothing(mut b: Block, kind: Kind) {
 /// Adds value `i` of `from`, which is not null.
 fn Block.push_from(mut b: Block, kind: Kind, from: Block, i: u64) fails { artery.core.Error } {
     match kind {
-        .F64 => b.floats.push(from.float(i))
+        .F32 | .F64 => b.floats.push(from.float(i))
         .Str => {
             append(mut b.bytes, from.text(i))
             b.end_text()?
@@ -130,7 +130,7 @@ priv fn load<C: artery.core.Columns>(columns: C, kind: Kind, field: u32, docs: [
             let out = b.ints.view_of_mut()
             columns.read_ints(field, first, mut out)
         } else { for doc in docs { b.ints.push(columns.int_at(field, doc)) } }
-        .F64 => if whole {
+        .F32 | .F64 => if whole {
             b.floats = Vec.filled(n, 0.0)
             let out = b.floats.view_of_mut()
             columns.read_floats(field, first, mut out)
@@ -141,7 +141,7 @@ priv fn load<C: artery.core.Columns>(columns: C, kind: Kind, field: u32, docs: [
             b.ends.push(b.bytes.len().to_u32())
         }
         // Only its nulls are asked for.
-        .Vector | .Null => {}
+        .Other | .Null => {}
     }
     b
 }
@@ -175,7 +175,7 @@ priv fn apply(f: Func, of: Kind, holds: Kind, args: [Block], docs: u64, mut patt
         }
     }
     match f {
-        .Is(op) if of is .F64 => {
+        .Is(op) if is_float(of) => {
             out.ints = Vec.filled(n, 0)
             compare_floats(op, args[0], args[1], mut out.ints)
         }
@@ -187,11 +187,11 @@ priv fn apply(f: Func, of: Kind, holds: Kind, args: [Block], docs: u64, mut patt
             out.ints = Vec.filled(n, 0)
             whole_numbers(f, args[0], args[1], mut out.ints)
         }
-        .Add | .Sub | .Mul | .Div | .Rem if holds is .F64 => {
+        .Add | .Sub | .Mul | .Div | .Rem if is_float(holds) => {
             out.floats = Vec.filled(n, 0.0)
             fractions(f, args[0], args[1], mut out.floats)
         }
-        .ToFloat => { for i in 0..n { out.floats.push(args[0].int(i).to_f64()) } }
+        .ToFloat => { for i in 0..n { out.floats.push(if of is .I64 { args[0].int(i).to_f64() } else { args[0].float(i) }) } }
         _ => for i in 0..n {
             let known = out.valid.is_empty() || out.valid[i]
             let strict = !takes_nulls(f)
@@ -206,6 +206,7 @@ priv fn apply(f: Func, of: Kind, holds: Kind, args: [Block], docs: u64, mut patt
             } else if holds is .Str { out.end_text()? }
         }
     }
+    if holds is .F32 { for x in mut out.floats { x = as_held(x, .F32) } }
     out
 }
 
@@ -310,7 +311,7 @@ priv fn remainder(x: f64, y: f64) -> f64 {
 /// How value `i` of `a` compares with value `j` of `b`, neither being null.
 priv fn order(kind: Kind, a: Block, i: u64, b: Block, j: u64) -> std.Ordering {
     match kind {
-        .F64 => float_key(a.float(i)).cmp(float_key(b.float(j)))
+        .F32 | .F64 => float_key(a.float(i)).cmp(float_key(b.float(j)))
         .Str => std.bytes.cmp(a.text(i), b.text(j))
         _ => a.int(i).cmp(b.int(j))
     }
@@ -319,7 +320,7 @@ priv fn order(kind: Kind, a: Block, i: u64, b: Block, j: u64) -> std.Ordering {
 /// As functions compare in LanceDB, unlike operators: -0 is less than 0.
 priv fn strict_order(kind: Kind, a: Block, i: u64, b: Block, j: u64) -> std.Ordering {
     let by = order(kind, a, i, b, j)
-    if !(by is .Equal && kind is .F64) { return by }
+    if !(by is .Equal && is_float(kind)) { return by }
     let (x, y) = (a.float(i), b.float(j))
     if x != 0.0 { .Equal } else { (y.to_bits() >> 63).cmp(x.to_bits() >> 63) }
 }
@@ -384,7 +385,7 @@ priv fn one_row(f: Func, of: Kind, holds: Kind, args: [Block], i: u64, mut out: 
             } else { out.ints.push(if f is .Div { a / b } else { a % b }) }
         }
         .Negate | .Abs => {
-            if of is .F64 {
+            if is_float(of) {
                 let x = args[0].float(i)
                 out.floats.push(if f is .Abs { x.abs() } else { -x })
             } else {
@@ -414,7 +415,7 @@ priv fn one_row(f: Func, of: Kind, holds: Kind, args: [Block], i: u64, mut out: 
 /// Adds value `i` of `from`, leaving a text for the caller to end.
 priv fn push_value(kind: Kind, from: Block, i: u64, mut out: Block) {
     match kind {
-        .F64 => out.floats.push(from.float(i))
+        .F32 | .F64 => out.floats.push(from.float(i))
         .Str => append(mut out.bytes, from.text(i))
         _ => out.ints.push(from.int(i))
     }
@@ -432,7 +433,7 @@ priv fn cast_row(of: Kind, to: Target, from: Block, i: u64, mut out: Block) fail
     match to {
         .Str => push_shown(of, from, i, mut out.bytes)
         .Bool => out.ints.push(match of {
-            .F64 => if from.float(i) != 0.0 { 1 } else { 0 }
+            .F32 | .F64 => if from.float(i) != 0.0 { 1 } else { 0 }
             .Str => match read_bool(from.text(i)) {
                 .Some(x) => if x { 1 } else { 0 }
                 .None => fail failed("cannot cast ${quote(from.text(i))} to a boolean")
@@ -441,7 +442,7 @@ priv fn cast_row(of: Kind, to: Target, from: Block, i: u64, mut out: Block) fail
         })
         .Int { bits, signed } => {
             let n: Option<i64> = match of {
-                .F64 => {
+                .F32 | .F64 => {
                     let x = from.float(i).trunc()
                     if x >= -TWO_63 && x < TWO_63 { .Some(x.to_i64()) } else { .None }
                 }
@@ -461,11 +462,11 @@ priv fn cast_row(of: Kind, to: Target, from: Block, i: u64, mut out: Block) fail
         }
         .F32 | .F64 => {
             let x: f64 = match of {
-                .F64 => from.float(i)
+                .F32 | .F64 => from.float(i)
                 .Str => match read_float(from.text(i)) { .Some(x) => x, .None => fail failed("cannot cast ${quote(from.text(i))} to a number") }
                 _ => from.int(i).to_f64()
             }
-            out.floats.push(if to is .F32 { x.to_f32().to_f64() } else { x })
+            out.floats.push(x)
         }
     }
 }
@@ -475,7 +476,7 @@ priv fn push_shown(of: Kind, from: Block, i: u64, mut out: Vec<u8>) {
     match of {
         .Str => append(mut out, from.text(i))
         .Bool => out.push_str(if from.int(i) != 0 { "true" } else { "false" })
-        .F64 => push_float(mut out, from.float(i))
+        .F32 | .F64 => push_float(mut out, from.float(i), of is .F32)
         _ => out.push_str("${from.int(i)}")
     }
 }

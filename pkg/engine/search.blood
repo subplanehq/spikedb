@@ -397,7 +397,11 @@ priv fn pick_columns(schema: artery.core.Schema, select: Option<Vec<str>>) -> Ve
     for name in names {
         if is_reserved(name) { continue }
         let .Some(i) = schema.index_of(name) else { fail .Invalid { what: "the table has no column '$name'" } }
-        if !out.contains(i.to_u64()) { out.push(i.to_u64()) }
+        if out.contains(i.to_u64()) { continue }
+        // A struct brings all that is in it, right after it.
+        let end = i.to_u64() + artery.core.field_span(schema.fields, i.to_u64())
+        out = [j for j in out if j < i.to_u64() || j >= end]
+        for j in i.to_u64()..end { out.push(j) }
     }
     out
 }

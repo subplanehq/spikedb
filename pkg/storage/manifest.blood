@@ -3,7 +3,9 @@
 namespace artery.storage
 
 priv const MANIFEST_MAGIC: [u8; 8] = b"ARTERYM\0"
-priv const MANIFEST_VERSION: u32 = 1
+/// Version 1 knows five column types and nothing more of a column. It is still written for tables that need no more,
+/// so that earlier versions of ArteryDB can read them.
+priv const MANIFEST_VERSION: u32 = 2
 priv const MANIFEST_HEADER: u64 = 72
 
 /// One live segment. `head` is the checksum in the segment's own header, so a manifest cannot be
@@ -23,7 +25,7 @@ priv struct Manifest {
 priv fn encode_manifest(m: Manifest) -> std.bytes.Bytes {
     let out = std.bytes.Bytes.new()
     out.push_bytes(MANIFEST_MAGIC)
-    out.push_u32_le(MANIFEST_VERSION)
+    out.push_u32_le(if is_basic(m.schema) { 1 } else { MANIFEST_VERSION })
     out.push_u32_le(0)
     out.push_u64_le(0)
     out.push_u64_le(0)
@@ -65,7 +67,7 @@ priv fn manifest_checksum(bytes: [u8]) -> u64 {
 priv fn decode_manifest(bytes: [u8]) -> Manifest fails { artery.core.Error } {
     if bytes.len() < MANIFEST_HEADER || bytes[0..8] != MANIFEST_MAGIC[..] { fail corrupt("not an ArteryDB manifest") }
     let version = std.bytes.load_u32_le(bytes, 8)
-    if version != MANIFEST_VERSION { fail .Version { found: version, supported: MANIFEST_VERSION } }
+    if version == 0 || version > MANIFEST_VERSION { fail .Version { found: version, supported: MANIFEST_VERSION } }
     if std.bytes.load_u64_le(bytes, 16) != bytes.len() { fail .Corrupt { what: "manifest length", at: 16 } }
     if manifest_checksum(bytes) != std.bytes.load_u64_le(bytes, 24) { fail .Corrupt { what: "manifest checksum", at: 24 } }
     let r = std.bytes.Reader.new(bytes[32..])
@@ -102,7 +104,11 @@ priv fn segment_path(dir: str, id: u32) -> str { "$dir/seg-$id.art" }
 
 /// The manifest `CURRENT` names.
 priv fn read_manifest(dir: str) -> Manifest needs { std.sys.Fs } fails { artery.core.Error } {
-    let current = read_file(current_path(dir))?
+    named_manifest(dir, read_file(current_path(dir))?)?
+}
+
+/// The manifest that `current`, the contents of `CURRENT`, names.
+priv fn named_manifest(dir: str, current: std.bytes.Bytes) -> Manifest needs { std.sys.Fs } fails { artery.core.Error } {
     let text = current.to_str() ?? ""
     let number = if text.starts_with("MANIFEST-") { artery.core.parse_u64(text["MANIFEST-".len()..]) ?? 0 } else { 0 }
     // Written back, the number must give the same bytes: no other spelling is accepted.

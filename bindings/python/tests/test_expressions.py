@@ -14,6 +14,7 @@ ROWS = pa.table({
     "a": pa.array([1, -7, None, 2**63 - 1, 0, 10], pa.int64()),
     "b": pa.array([2, 2, 3, 1, 4, None], pa.int64()),
     "x": pa.array([1.5, -0.0, math.nan, None, math.inf, 2.5], pa.float64()),
+    "f": pa.array([1.1, 2.5, None, 0.1, 3.0, -3.7], pa.float32()),
     "s": pa.array(["Hello", "été Ünï", "", None, "12", "a.b%c_"]),
     "u": pa.array(["hello", "x", "", "q", "12.5", " pad  "]),
     "p": pa.array([True, False, None, True, False, True]),
@@ -75,6 +76,11 @@ s || u = 'Hellohello'
 "s" = 'Hello'
 not (a > 0 or x > 2)
 abs(x) = 0 -- a comment
+f = 1.1
+f in (1.1, 0.1)
+f + 1 > 2.1
+f <= x
+f is distinct from 2.5
 """.strip().splitlines()
 
 VALUES = """
@@ -198,6 +204,17 @@ cbrt(b)
 factorial(b)
 gcd(a, b)
 lcm(b, 6)
+f
+f * 1.1
+f * f
+f + a
+f - x
+cast(f as string)
+cast(x as float)
+round(f, 1)
+sqrt(abs(f))
+greatest(f, 2.0)
+coalesce(f, x)
 """.strip().splitlines()
 
 REFUSED_WHERE = ["nope = 1", "s = 1.5 + 1", 'u = "hello"', "a +", "nope(a) = 1", "a in ()", "s ~ '('", "a", "s + 1 = 2", "10 / a > 1", "cast(s as int) = 1"]
@@ -230,6 +247,8 @@ def test_values(tables, text):
     theirs, *ours = [table.search().select({"v": text, "id": "id"}).to_arrow() for table in tables]
     for found in ours:
         assert found.column_names == ["v", "id"]
+        # Whole numbers all come out as 64 bits.
+        assert found["v"].type == theirs["v"].type or pa.types.is_integer(found["v"].type)
         assert all(map(same, found["v"].to_pylist(), theirs["v"].to_pylist())), (found["v"], theirs["v"])
 
 
@@ -255,6 +274,17 @@ def test_expressions_over_a_search(tables):
         rows = run(table, closeness="1 - _distance", again="v", id="id", _distance="_distance")
         assert rows == [{"closeness": 1.0, "again": [0.0, 1.0], "id": i, "_distance": 0.0} for i in (0, 1)]
         assert [row["id"] for row in run(table, id="id + 1")] == [1, 2]
+
+
+def test_columns_of_any_type_under_another_name(tmp_path):
+    rows = pa.table({"id": [1, 2], "at": pa.array([5, None], pa.date32()), "l": [[1], None], "m": [{"a": {"b": 1}, "c": "x"}, None]})
+    table = arterydb.connect(tmp_path).create_table("t", rows)
+    found = table.search().select({"m": "m", "day": "at", "n": "m.a.b + 1", "list": "l", "inner": "m.a", "m2": "m"}).to_arrow()
+    assert found["day"].combine_chunks() == rows["at"].combine_chunks()
+    assert found.drop(["day"]).to_pylist() == [
+        {"m": m, "n": n, "list": l, "inner": m and m["a"], "m2": m}
+        for m, n, l in [({"a": {"b": 1}, "c": "x"}, 2, [1]), (None, None, None)]
+    ]
 
 
 def test_a_deleted_row_cannot_fail_a_query(tmp_path):

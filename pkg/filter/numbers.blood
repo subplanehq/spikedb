@@ -36,7 +36,7 @@ priv fn number_row(f: Func, of: Kind, args: [Block], i: u64, mut out: Block) -> 
         out.floats.push(std.f64.PI)
         return true
     }
-    if !(of is .F64) { return false }
+    if !is_float(of) { return false }
     let x = args[0].float(i)
     if f is .IsNan | .IsZero {
         out.ints.push(if f is .IsNan && x.is_nan() || f is .IsZero && x == 0.0 { 1 } else { 0 })
@@ -107,9 +107,9 @@ priv fn round_whole(n: i64, places: i64) -> i64 fails { artery.core.Error } {
     if n < 0 { -rounded.to_i64() } else { rounded.to_i64() }
 }
 
-/// Writes the fewest digits that read back as `x`, as LanceDB does: `2.5`, `100.0`, `1e16`, `1.5e-7`. The
+/// Writes the fewest digits that read back as `x`, as an `f32` if `single`, as LanceDB does: `2.5`, `100.0`, `1e16`, `1.5e-7`. The
 /// standard library's way would add 16 KB to the WebAssembly module.
-priv fn push_float(mut out: Vec<u8>, x: f64) {
+priv fn push_float(mut out: Vec<u8>, x: f64, single: bool) {
     if x.is_nan() {
         out.push_str("NaN")
         return
@@ -125,7 +125,7 @@ priv fn push_float(mut out: Vec<u8>, x: f64) {
     }
     let digits: Vec<u8> = []
     // The value is 0.DIGITS times 10 to the power `point`.
-    let point = shortest(x.abs(), mut digits)
+    let point = shortest(x.abs(), single, mut digits)
     let n = digits.len().to_i64()
     if point > 16 || point < -4 {
         out.push(digits[0])
@@ -148,12 +148,12 @@ priv fn push_float(mut out: Vec<u8>, x: f64) {
 
 /// Steele and White's algorithm, with whole numbers of any length: the digits are cut off as soon as what is
 /// left is less than half the way to the next number.
-priv fn shortest(x: f64, mut digits: Vec<u8>) -> i64 {
-    let bits = x.to_bits()
-    let raw = bits >> 52
-    let part = bits & 0xf_ffff_ffff_ffff
-    let whole = if raw == 0 { part } else { part | (1u64 << 52) }
-    let power = std.num.max(raw, 1).to_i64() - 1075
+priv fn shortest(x: f64, single: bool, mut digits: Vec<u8>) -> i64 {
+    let (bits, width, bias) = if single { (x.to_f32().to_bits().to_u64(), 23u64, 150i64) } else { (x.to_bits(), 52u64, 1075i64) }
+    let raw = bits >> width
+    let part = bits & ((1u64 << width) - 1)
+    let whole = if raw == 0 { part } else { part | (1u64 << width) }
+    let power = std.num.max(raw, 1).to_i64() - bias
     let even = whole % 2 == 0
     // The number below a power of two is only half as far away as the one above.
     let uneven: u64 = if part == 0 && raw > 1 { 1 } else { 0 }

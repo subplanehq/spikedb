@@ -1,9 +1,12 @@
 /// Expressions that have a value: what `select`, `update` and the general part of a `where` work out.
 namespace artery.filter
 
-/// What an expression gives. `Null` is a bare `NULL`, which fits in with any other.
+/// What an expression gives. `Null` is a bare `NULL`, which fits in with any other. `F32` is held as an `f64`
+/// that has been rounded. Only `IS NULL` applies to `Other`: vectors, lists, structs and the like.
 @derive(Copy, Eq, Show)
-priv enum Kind { Null, Bool, I64, F64, Str, Vector }
+priv enum Kind { Null, Bool, I64, F32, F64, Str, Other }
+
+priv fn is_float(kind: Kind) -> bool { kind is .F32 | .F64 }
 
 /// An expression with its names resolved and its types checked, made by [[parse_value]]. Running it can
 /// still fail, for instance on a division by zero.
@@ -15,6 +18,8 @@ pub struct Value {
     /// Where in the text it starts.
     priv at: u64
     priv depth: u32
+    /// Of `Other`, what it is.
+    priv what: str
 }
 
 @derive(Eq, Show)
@@ -23,22 +28,41 @@ priv enum Node { Column(u32), Const(Option<Literal>), Call { f: Func, args: Vec<
 /// Values may nest this deep, so that running one cannot exhaust the stack.
 priv const MAX_NESTED: u32 = 200
 
-/// The type of the values, or `.None` for a bare `NULL`, which has none, and for a vector column.
-pub fn Value.kind(v: Value) -> Option<artery.core.ColumnType> {
-    match v.holds {
-        .Bool => .Some(.Bool)
-        .I64 => .Some(.I64)
-        .F64 => .Some(.F64)
-        .Str => .Some(.Str)
-        .Null | .Vector => .None
+/// The column, called `name`, that would hold the values. It is nullable if, as far as the schema tells, any
+/// can be null. An expression that is only a column of some special type is better copied: see [[Value.column]].
+pub fn Value.field(v: Value, name: str) -> artery.core.Field {
+    let (kind, meaning): (artery.core.ColumnType, Option<artery.core.Meaning>) = match v.holds {
+        .Bool | .Other => (.Bool, .None)
+        .Null => (.Bool, .Some(.Null))
+        .I64 => (.I64, .None)
+        .F32 => (.F64, .Some(.Float { bits: 32 }))
+        .F64 => (.F64, .None)
+        .Str => (.Str, .None)
     }
+    artery.core.Field { name: name.clone(), kind, nullable: v.nullable, meaning }
 }
 
-/// The values of column `field` as they are. Those of a vector column cannot be worked out.
+/// The values of column `field` as they are. Only simple types can be worked out.
 pub fn Value.of_column(schema: artery.core.Schema, field: u32) -> Value {
     let f = schema.fields[field.to_u64()]
-    let holds: Kind = match f.kind { .Bool => .Bool, .I64 => .I64, .F64 => .F64, .Str => .Str, .Vector { .. } => .Vector }
-    Value { node: .Column(field), holds, nullable: f.nullable, at: 0, depth: 0 }
+    let what = match f.meaning {
+        .None | .Some(.Int { .. } | .Float { .. }) => match f.kind { .Vector { .. } => "a vector", .Bytes => "bytes", _ => "" }
+        .Some(.Struct { .. }) => "a struct, whose fields go by names like ${f.name}.field"
+        .Some(.List { .. }) => "a list"
+        .Some(.Decimal { .. }) => "a decimal number"
+        .Some(.Fixed { .. }) => "bytes"
+        .Some(.Null) => "a column of nulls"
+        .Some(_) => "a date or time, which expressions cannot use yet"
+    }
+    let holds: Kind = if !what.is_empty() { .Other } else {
+        match f.kind {
+            .Bool => .Bool
+            .I64 => .I64
+            .F64 => if f.meaning is .Some(.Float { bits: 32 }) { .F32 } else { .F64 }
+            _ => .Str
+        }
+    }
+    Value { node: .Column(field), holds, nullable: f.nullable, at: 0, depth: 0, what }
 }
 
 /// Which column it is, if it is no more than that.
@@ -60,21 +84,20 @@ pub fn Value.renumbered(v: Value, to: [u32]) -> Value {
         .Const(c) => .Const(c.clone())
         .Call { f, args } => .Call { f, args: [arg.renumbered(to) for arg in args] }
     }
-    Value { node, holds: v.holds, nullable: v.nullable, at: v.at, depth: v.depth }
+    Value { node, holds: v.holds, nullable: v.nullable, at: v.at, depth: v.depth, what: v.what.clone() }
 }
 
-/// Whether any row can come out as null, as far as the schema tells.
-pub fn Value.nullable(v: Value) -> bool { v.nullable }
-
-/// The same values as another type, converted as `CAST` does: fractions are cut off, and running it fails
-/// where a value does not fit. This is what assigning to a column does.
-pub fn Value.cast(move v: Value, to: artery.core.ColumnType) -> Value fails { artery.core.Error } {
-    let target: Target = match to {
-        .Bool => .Bool
-        .I64 => .Int { bits: 64, signed: true }
-        .F64 => .F64
-        .Str => .Str
-        .Vector { .. } => fail bad("an expression cannot give vectors", v.at)
+/// The same values as column `to` holds them, converted as `CAST` does: fractions are cut off, and running it
+/// fails where a value does not fit. This is what assigning to a column does.
+pub fn Value.cast(move v: Value, to: artery.core.Field) -> Value fails { artery.core.Error } {
+    let target: Target = match (to.kind, to.meaning) {
+        (.Bool, .None) => .Bool
+        (.I64, .None) => .Int { bits: 64, signed: true }
+        (.I64, .Some(.Int { bits, signed })) => .Int { bits, signed }
+        (.F64, .None) => .F64
+        (.F64, .Some(.Float { bits: 32 })) => .F32
+        (.Str, .None) => .Str
+        _ => fail bad("an expression cannot give what '${to.name}' holds", v.at)
     }
     cast_to(move v, target, false)?
 }
@@ -93,7 +116,7 @@ pub fn Value.eval<C: artery.core.Columns>(v: Value, columns: C, docs: [u32]) -> 
     let Block { ints, floats, ends, bytes, .. } = move block
     let data: artery.core.ColumnData = match v.holds {
         .I64 => .I64(move ints)
-        .F64 => .F64(move floats)
+        .F32 | .F64 => .F64(move floats)
         .Str => .Str { ends: move ends, bytes: move bytes }
         _ => .Bool([x != 0 for x in ints])
     }
@@ -228,7 +251,7 @@ priv fn constant(value: Option<Literal>, at: u64) -> Value {
         .Some(.Str(_)) => .Str
         .None => .Null
     }
-    Value { nullable: value.is_none(), node: .Const(value.clone()), holds, at, depth: 0 }
+    Value { nullable: value.is_none(), node: .Const(value.clone()), holds, at, depth: 0, what: "" }
 }
 
 priv fn is_const(v: Value) -> bool { v.node is .Const(_) }
@@ -270,7 +293,7 @@ priv fn call(f: Func, move args: Vec<Value>, holds: Kind, at: u64) -> Value fail
             .Err(e) => fail e
         }
     }
-    Value { node: .Call { f, args: move args }, holds, nullable, at, depth }
+    Value { node: .Call { f, args: move args }, holds, nullable, at, depth, what: "" }
 }
 
 priv fn literal_in(b: Block, holds: Kind) -> Option<Literal> {
@@ -278,7 +301,7 @@ priv fn literal_in(b: Block, holds: Kind) -> Option<Literal> {
     match holds {
         .Bool => .Some(.Bool(b.ints[0] != 0))
         .I64 => .Some(.I64(b.ints[0]))
-        .F64 => .Some(.F64(b.floats[0]))
+        .F32 | .F64 => .Some(.F64(b.floats[0]))
         .Str => .Some(.Str(std.text.from_utf8_lossy(b.text(0))))
         _ => .None
     }
@@ -290,9 +313,9 @@ priv fn describe(v: Value) -> str {
         .Null => "NULL"
         .Bool => "true or false"
         .I64 => "a whole number"
-        .F64 => "a number"
+        .F32 | .F64 => "a number"
         .Str => "text"
-        .Vector => "a vector"
+        .Other => v.what.clone()
     }
 }
 
@@ -304,15 +327,15 @@ priv fn widen(move v: Value, kind: Kind) -> Value fails { artery.core.Error } {
         v.holds = kind
         return v
     }
-    if v.holds is .I64 && kind is .F64 { return call(.ToFloat, [move v], .F64, at)? }
-    let wanted = match kind { .Bool => "a condition", .I64 => "a whole number", .F64 => "a number", .Str => "text", _ => "another type" }
+    if v.holds is .I64 | .F32 | .F64 && is_float(kind) { return call(.ToFloat, [move v], kind, at)? }
+    let wanted = match kind { .Bool => "a condition", .I64 => "a whole number", .F32 | .F64 => "a number", .Str => "text", _ => "another type" }
     fail bad("expected $wanted, and this is ${describe(v)}", at)
 }
 
 priv fn cast_to(move v: Value, to: Target, soft: bool) -> Value fails { artery.core.Error } {
-    let holds: Kind = match to { .Bool => .Bool, .Int { .. } => .I64, .F32 | .F64 => .F64, .Str => .Str }
-    if is_matches(v) || v.holds is .Vector { fail bad("${describe(v)} cannot be cast", v.at) }
-    if v.holds is .Null || v.holds == holds && (to is .Bool | .Str | .F64 || to == .Int { bits: 64, signed: true }) {
+    let holds: Kind = match to { .Bool => .Bool, .Int { .. } => .I64, .F32 => .F32, .F64 => .F64, .Str => .Str }
+    if is_matches(v) || v.holds is .Other { fail bad("${describe(v)} cannot be cast", v.at) }
+    if v.holds is .Null || v.holds == holds && (to is .Bool | .Str | .F32 | .F64 || to == .Int { bits: 64, signed: true }) {
         v.holds = holds
         return v
     }
@@ -326,14 +349,22 @@ priv fn is_matches(v: Value) -> bool { v.node is .Call { f: .Matches, .. } }
 /// Refuses what only stands in a condition or before `IS NULL`.
 priv fn plain(v: Value) fails { artery.core.Error } {
     if is_matches(v) { fail bad("the list that regexp_match gives is not supported; use regexp_like", v.at) }
-    if v.holds is .Vector { fail bad("this is a vector column; only IS NULL applies", v.at) }
+    if v.holds is .Other { fail bad("this is ${v.what}; only IS NULL applies", v.at) }
 }
 
 /// The type both values can take, as SQL widens them.
 priv fn common(a: Kind, b: Kind) -> Option<Kind> {
     if a == b || b is .Null { return .Some(a) }
     if a is .Null { return .Some(b) }
-    if a is .I64 | .F64 && b is .I64 | .F64 { .Some(.F64) } else { .None }
+    if !(a is .I64 || is_float(a)) || !(b is .I64 || is_float(b)) { return .None }
+    .Some(if a is .F64 || b is .F64 { .F64 } else { .F32 })
+}
+
+/// [[common]] for two values. A constant takes the precision of the other: 1.1 is not what a 32-bit column
+/// holds for 1.1, so the two are only equal once both are rounded.
+priv fn common_of(a: Value, b: Value) -> Option<Kind> {
+    if a.holds is .F32 && b.holds is .F64 && is_const(b) || a.holds is .F64 && b.holds is .F32 && is_const(a) { return .Some(.F32) }
+    common(a.holds, b.holds)
 }
 
 /// Applies the function called `name`.
@@ -355,24 +386,30 @@ priv fn call_named(name: str, move args: Vec<Value>, at: u64) -> Value fails { a
         fail bad("$name does not take ${args.len()} arguments", at)
     }
     let same: Kind = .Null
+    // Fractions keep the precision of the columns that come in.
+    let single = false
+    let double = false
     let i: u64 = 0
     for arg in args {
         plain(arg)?
+        single = single || arg.holds is .F32
+        double = double || arg.holds is .F64 && !is_const(arg)
         if kinds[std.num.min(i, kinds.len() - 1)] == 's' {
             let .Some(kind) = common(same, arg.holds) else { fail bad("this is ${describe(arg)}, and the arguments before it are not", arg.at) }
             same = kind
         }
         i += 1
     }
+    let fraction: Kind = if single && !double { .F32 } else { .F64 }
     let out: Vec<Value> = []
     for arg in move args {
         out.push(match kinds[std.num.min(out.len(), kinds.len() - 1)] {
             't' => widen(move arg, .Str)?
             'x' => cast_to(move arg, .Str, false)?
             'i' => widen(move arg, .I64)?
-            'f' => widen(move arg, .F64)?
+            'f' => widen(move arg, fraction)?
             'b' => widen(move arg, .Bool)?
-            'n' => if arg.holds is .I64 { arg } else { widen(move arg, .F64)? }
+            'n' => if arg.holds is .I64 { arg } else { widen(move arg, fraction)? }
             's' => widen(move arg, same)?
             _ => arg
         })
@@ -380,7 +417,7 @@ priv fn call_named(name: str, move args: Vec<Value>, at: u64) -> Value fails { a
     let holds: Kind = match gives {
         't' => .Str
         'i' => .I64
-        'f' => .F64
+        'f' => fraction
         'b' => .Bool
         'n' => out[0].holds
         _ => if f is .Abs { out[0].holds } else { same }
@@ -394,7 +431,7 @@ priv fn call_named(name: str, move args: Vec<Value>, at: u64) -> Value fails { a
 }
 
 priv fn number_only(v: Value) fails { artery.core.Error } {
-    if !(v.holds is .I64 | .F64 | .Null) { fail bad("expected a number, and this is ${describe(v)}", v.at) }
+    if !(v.holds is .I64 | .F32 | .F64 | .Null) { fail bad("expected a number, and this is ${describe(v)}", v.at) }
 }
 
 priv fn arithmetic(f: Func, move a: Value, move b: Value, at: u64) -> Value fails { artery.core.Error } {
@@ -402,7 +439,7 @@ priv fn arithmetic(f: Func, move a: Value, move b: Value, at: u64) -> Value fail
     plain(b)?
     number_only(a)?
     number_only(b)?
-    let kind: Kind = if f is .ShiftLeft | .ShiftRight { .I64 } else { common(a.holds, b.holds) ?? .I64 }
+    let kind: Kind = if f is .ShiftLeft | .ShiftRight { .I64 } else { common_of(a, b) ?? .I64 }
     if kind is .Null { kind = .I64 }
     call(f, [widen(move a, kind)?, widen(move b, kind)?], kind, at)?
 }
@@ -422,11 +459,15 @@ priv fn negate(move v: Value) -> Value fails { artery.core.Error } {
     call(.Not, [condition(move v)?], .Bool, at)?
 }
 
+/// `x` with the precision of `kind`.
+@inline priv fn as_held(x: f64, kind: Kind) -> f64 { if kind is .F32 { x.to_f32().to_f64() } else { x } }
+
 /// `value` as `kind`, or `.None` when it is a number no value of that type can equal.
 priv fn to_kind(value: Literal, kind: Kind) -> Option<Literal> {
     match value {
         .F64(x) if kind is .I64 => if x.floor() == x && x >= -TWO_63 && x < TWO_63 { .Some(.I64(x.to_i64())) } else { .None }
-        .I64(n) if kind is .F64 => .Some(.F64(n.to_f64()))
+        .I64(n) if is_float(kind) => .Some(.F64(as_held(n.to_f64(), kind)))
+        .F64(x) if kind is .F32 => .Some(.F64(as_held(x, kind)))
         _ => .Some(value.clone())
     }
 }
@@ -443,12 +484,12 @@ priv fn comparable(a: Value, b: Value, names: [str]) fails { artery.core.Error }
 }
 
 priv fn plain_beside(v: Value, other: Value, names: [str]) fails { artery.core.Error } {
-    if v.holds is .Vector && v.node is .Column(f) { fail bad("'${names[f.to_u64()]}' is a vector column; only IS NULL applies", other.at) }
+    if v.holds is .Other && v.node is .Column(f) { fail bad("'${names[f.to_u64()]}' is ${v.what}; only IS NULL applies", other.at) }
     plain(v)?
 }
 
 priv fn plural(kind: Kind) -> str {
-    match kind { .Bool => "true or false", .I64 => "whole numbers", .F64 => "numbers", .Str => "text", _ => "vectors" }
+    match kind { .Bool => "true or false", .I64 => "whole numbers", .Str => "text", _ => "numbers" }
 }
 
 priv const TWO_63: f64 = 9223372036854775808.0
@@ -482,7 +523,7 @@ priv fn compare(op: Compare, move a: Value, move b: Value, names: [str]) -> Valu
         }
         return call(.Is(rounded), [move a, constant(.Some(.I64(n)), b.at)], .Bool, at)?
     }
-    let kind = common(a.holds, b.holds) ?? .Null
+    let kind = common_of(a, b) ?? .Null
     call(.Is(op), [widen(move a, kind)?, widen(move b, kind)?], .Bool, at)?
 }
 
@@ -534,7 +575,7 @@ priv fn distinct(move a: Value, move b: Value, names: [str]) -> Value fails { ar
         let .Some(whole) = to_kind(value, .I64) else { return constant(.Some(.Bool(true)), at) }
         return call(.Distinct, [move a, constant(.Some(whole), b.at)], .Bool, at)?
     }
-    let kind = common(a.holds, b.holds) ?? .Null
+    let kind = common_of(a, b) ?? .Null
     call(.Distinct, [widen(move a, kind)?, widen(move b, kind)?], .Bool, at)?
 }
 

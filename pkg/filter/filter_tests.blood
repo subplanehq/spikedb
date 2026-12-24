@@ -188,7 +188,7 @@ test "expressions keep the rows SQL says they keep" {
 /// What `text` gives for the first row, as text.
 priv fn shown(b: artery.core.Batch, text: str) -> str fails { artery.core.Error } {
     let v = artery.filter.parse_value(text, b.schema)?
-    let c = v.cast(.Str)?.eval(b, [0])?
+    let c = v.cast(field("shown", .Str))?.eval(b, [0])?
     if c.valid is .Some(_) { return "NULL" }
     match c.data {
         .Str { bytes, .. } => std.text.from_utf8_lossy(bytes)
@@ -215,7 +215,7 @@ test "values come out as LanceDB gives them" {
         ("abs(-3)", "3"), ("ceil(1.2)", "2.0"), ("round(2.5)", "3.0"), ("round(-1.257, 2)", "-1.26"), ("round(1255, -1)", "1260"), ("trunc(-1.9)", "-1.0")
         ("power(2, 10)", "1024.0"), ("sqrt(2)", "1.4142135623730951"), ("factorial(5)", "120"), ("gcd(12, 18)", "6"), ("lcm(4, 6)", "12")
         ("cast(2.9 as int)", "2"), ("cast(' 7 ' as bigint)", "7"), ("'1e3'::double", "1000.0"), ("cast('yes' as boolean)", "true"), ("cast(live as int)", "1")
-        ("cast(1e16 as string)", "1e16"), ("cast(0.1 as float)", "0.10000000149011612"), ("try_cast('x' as int)", "NULL")
+        ("cast(1e16 as string)", "1e16"), ("cast(0.1 as float)", "0.1"), ("try_cast('x' as int)", "NULL")
         ("id = 1 and score < 1", "true"), ("id is distinct from null", "true"), ("score is null", "false")
     ]
     for c in cases {
@@ -235,18 +235,18 @@ test "values come out as LanceDB gives them" {
 test "a value knows its type, and gives columns for any rows" {
     let b = sample()
     let v = artery.filter.parse_value("id * 2", b.schema)?
-    assert v.kind() == .Some(.I64) && v.nullable()
-    assert !artery.filter.parse_value("coalesce(id, 0)", b.schema)?.nullable()
-    assert artery.filter.parse_value("null", b.schema)?.kind() is .None
-    assert artery.filter.parse_value("lower(tag)", b.schema)?.kind() == .Some(.Str)
+    assert v.field("twice") == field("twice", .I64)
+    assert !artery.filter.parse_value("coalesce(id, 0)", b.schema)?.field("x").nullable
+    assert artery.filter.parse_value("null", b.schema)?.field("x").meaning == .Some(.Null)
+    assert artery.filter.parse_value("lower(tag)", b.schema)?.field("x").kind == .Str
     let c = v.eval(b, [3u32, 0, 0])?
     assert c.data is .I64(xs) && xs == [8i64, 2, 2].to_vec()
     assert v.eval(b, [])?.data is .I64(none) && none.is_empty()
     // One constant stands for every row asked for.
     assert artery.filter.parse_value("'a'", b.schema)?.eval(b, [1u32, 2])?.data is .Str { ends, .. } && ends == [1u32, 2].to_vec()
-    assert artery.filter.parse_value("5", b.schema)?.cast(.F64)?.eval(b, [1u32])?.data is .F64(ys) && ys == [5.0f64].to_vec()
+    assert artery.filter.parse_value("5", b.schema)?.cast(field("x", .F64))?.eval(b, [1u32])?.data is .F64(ys) && ys == [5.0f64].to_vec()
     let nested = artery.core.Schema { fields: [field("target.price", .I64), field("price", .F64)] }
-    assert artery.filter.parse_value("target.price", nested)?.kind() == .Some(.I64)
+    assert artery.filter.parse_value("target.price", nested)?.column() == .Some(0)
 }
 
 /// The digits of a number without its exponent and the zeros at either end.

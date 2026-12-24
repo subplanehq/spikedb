@@ -10,8 +10,10 @@
     table.search(query).to_pydantic(Document)
 """
 
+import enum
 import types
 import typing
+from datetime import date, datetime, time, timedelta
 from typing import Annotated, Any
 
 import pyarrow as pa
@@ -19,7 +21,17 @@ import pydantic
 
 from .exceptions import InvalidInputError
 
-_SCALARS = {bool: pa.bool_(), int: pa.int64(), float: pa.float64(), str: pa.string()}
+_SCALARS = {
+    bool: pa.bool_(),
+    int: pa.int64(),
+    float: pa.float64(),
+    str: pa.string(),
+    bytes: pa.binary(),
+    date: pa.date32(),
+    datetime: pa.timestamp("us"),
+    time: pa.time64("us"),
+    timedelta: pa.duration("us"),
+}
 
 
 class _Dimensions(int):
@@ -42,23 +54,49 @@ def _dimensions(annotation: Any, metadata: Any = ()) -> int | None:
     return None
 
 
+def _optional(name: str, kind: Any) -> tuple[Any, bool]:
+    """The type without `None`, and whether that was an option."""
+    if typing.get_origin(kind) not in (typing.Union, types.UnionType):
+        return kind, False
+    options = [option for option in typing.get_args(kind) if option is not type(None)]
+    if len(options) != 1:
+        raise InvalidInputError(f"field '{name}' has more than one type")
+    return options[0], len(options) < len(typing.get_args(kind))
+
+
+def _arrow_type(name: str, kind: Any) -> pa.DataType:
+    if (dim := _dimensions(kind)) is not None:
+        return pa.list_(pa.float32(), dim)
+    if typing.get_origin(kind) is Annotated:
+        return _arrow_type(name, typing.get_args(kind)[0])
+    if kind in _SCALARS:
+        return _SCALARS[kind]
+    if typing.get_origin(kind) is typing.Literal:
+        return _one_type(name, typing.get_args(kind))
+    if typing.get_origin(kind) in (list, tuple):
+        items = {item for item in typing.get_args(kind) if item is not Ellipsis}
+        if len(items) == 1:
+            item, _ = _optional(name, items.pop())
+            # LanceDB says that items may be null either way.
+            return pa.list_(pa.field("item", _arrow_type(name, item), True))
+    if isinstance(kind, type) and issubclass(kind, enum.Enum):
+        return _one_type(name, [member.value for member in kind])
+    if isinstance(kind, type) and issubclass(kind, pydantic.BaseModel):
+        return pa.struct([_field(inner, info) for inner, info in kind.model_fields.items()])
+    raise InvalidInputError(f"field '{name}' has type {kind}, which ArteryDB does not store")
+
+
+def _one_type(name: str, values: Any) -> pa.DataType:
+    kinds = {type(value) for value in values}
+    if len(kinds) != 1:
+        raise InvalidInputError(f"field '{name}' has values of several types")
+    return _arrow_type(name, kinds.pop())
+
+
 def _field(name: str, info: "pydantic.fields.FieldInfo") -> pa.Field:
-    kind, nullable = info.annotation, False
-    dim = _dimensions(kind, info.metadata)
-    if typing.get_origin(kind) in (typing.Union, types.UnionType):
-        options = [option for option in typing.get_args(kind) if option is not type(None)]
-        nullable = len(options) < len(typing.get_args(kind))
-        if len(options) != 1:
-            raise InvalidInputError(f"field '{name}' has more than one type")
-        kind = options[0]
-        dim = dim or _dimensions(kind)
-    if dim is not None:
-        return pa.field(name, pa.list_(pa.float32(), dim), nullable)
-    if kind not in _SCALARS:
-        raise InvalidInputError(
-            f"field '{name}' has type {kind}, which ArteryDB does not store; use bool, int, float, str or Vector(dim)"
-        )
-    return pa.field(name, _SCALARS[kind], nullable)
+    kind, nullable = _optional(name, info.annotation)
+    dim = _dimensions(info.annotation, info.metadata)
+    return pa.field(name, _arrow_type(name, kind) if dim is None else pa.list_(pa.float32(), dim), nullable)
 
 
 class LanceModel(pydantic.BaseModel):
