@@ -37,7 +37,7 @@ priv fn encode_schema(schema: artery.core.Schema) -> std.bytes.Bytes {
             .I64 => (TYPE_I64, 0u32, 0u32, 0u32)
             .F64 => (TYPE_F64, 0u32, 0u32, 0u32)
             .Str => (TYPE_STR, 0u32, 0u32, 0u32)
-            .Vector { dim, encoding, .. } => (TYPE_VECTOR, dim, encoding.tag(), 0u32)
+            .Vector { dim, encoding, metric } => (TYPE_VECTOR, dim, encoding.tag(), metric.tag())
         }
         out.push_u32_le(tag)
         out.push_u32_le(if field.nullable { 1 } else { 0 })
@@ -59,7 +59,7 @@ priv fn decode_schema(bytes: [u8]) -> artery.core.Schema fails { artery.core.Err
         let nullable = need_u32(mut r, "schema")? != 0
         let dim = need_u32(mut r, "schema")?
         let encoding = need_u32(mut r, "schema")?
-        let _metric = need_u32(mut r, "schema")?
+        let metric = need_u32(mut r, "schema")?
         let len = need_u32(mut r, "schema")?
         let raw = need_bytes(mut r, len.to_u64(), "schema")?
         let name = std.bytes.to_str(raw) ?? ""
@@ -70,7 +70,8 @@ priv fn decode_schema(bytes: [u8]) -> artery.core.Schema fails { artery.core.Err
             3 => .Str
             4 => {
                 let .Some(encoding) = artery.core.Encoding.from_tag(encoding) else { fail corrupt("unknown vector encoding") }
-                .Vector { dim, encoding }
+                let .Some(metric) = artery.core.Metric.from_tag(metric) else { fail corrupt("unknown vector metric") }
+                .Vector { dim, encoding, metric }
             }
             _ => fail corrupt("unknown column type $tag")
         }
@@ -147,17 +148,9 @@ priv fn bits_len(n: u32) -> u64 { (n.to_u64() + 63) / 64 * 8 }
 
 priv fn read_bits(raw: [u8], n: u32) -> artery.core.DocBits fails { artery.core.Error } {
     if raw.len() != bits_len(n) { fail corrupt("bitmap is ${raw.len()} bytes for $n rows") }
-    let bits = artery.core.DocBits.none(n)
-    for w in 0..raw.len() / 8 {
-        let word = std.bytes.load_u64_le(raw, w * 8)
-        while word != 0 {
-            let doc = w * 64 + word.trailing_zeros()
-            if doc >= n.to_u64() { fail corrupt("bitmap marks a row past the end") }
-            bits.insert(doc.to_u32())
-            word &= word - 1
-        }
-    }
-    bits
+    let words = [std.bytes.load_u64_le(raw, w * 8) for w in 0..raw.len() / 8]
+    if n % 64 != 0 && words[words.len() - 1] >> (n % 64) != 0 { fail corrupt("bitmap marks a row past the end") }
+    artery.core.DocBits.from_words(move words, n)
 }
 
 /// Rows, then for each column: whether a validity bitmap follows, the bitmap, the data's length and
