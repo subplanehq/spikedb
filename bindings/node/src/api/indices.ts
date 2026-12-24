@@ -49,7 +49,7 @@ export interface FtsOptions {
   indexOperators?: boolean;
   /** Leaves out these in place of the language's. They are compared with words after stemming, as in LanceDB. */
   customStopWords?: string[];
-  /** Stores where each word is, which phrases need. The index takes about 40% more room. */
+  /** Stores where each word is, which phrases need. The index takes about 60% more room. */
   withPosition?: boolean;
 }
 

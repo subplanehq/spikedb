@@ -294,7 +294,7 @@ class Table:
         like "the" are left out, unless you turn that off. `custom_stop_words` are left out in place of those of
         the language; as in LanceDB they are compared with words that are lower-cased and stemmed already, so
         it takes "run" to leave out "running". `with_position` stores where each word is, which searches for
-        phrases need, and takes about 40% more room. Calling this again replaces the settings.
+        phrases need, and takes about 60% more room. Calling this again replaces the settings.
 
         `base_tokenizer` says what a word is. `simple`: a run of letters and digits. `whitespace`: what is
         between spaces. `raw`: the whole text. `ngram`: every `ngram_min_length` to `ngram_max_length`

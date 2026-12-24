@@ -174,7 +174,7 @@ rules given, each of which may be left out:
 | `drop_stop_words` | `true` | Leaves out common words such as "the". |
 | `fold_accents` | `true` | "cafe" matches "café". |
 | `stop_words` | | A list of words to leave out in place of the language's. They are compared with words as they are after `lower_case` and `stem`: `"run"` leaves out "running", and `"running"` nothing. |
-| `positions` | `false` | Stores where each word is, which phrases need, for about 40% more room. Not with `"grams"`. |
+| `positions` | `false` | Stores where each word is, which phrases need, for about 60% more room. Not with `"grams"`. |
 | `max_len` | `40` | Leaves out words of this many bytes or more. `0` keeps all; at most 65535. |
 | `min_gram`, `max_gram` | `3`, `3` | With `"grams"`: the fewest and most characters in a word. |
 | `prefix_only` | `false` | With `"grams"`: only those the text starts with. |
