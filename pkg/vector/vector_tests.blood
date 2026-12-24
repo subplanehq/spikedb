@@ -105,9 +105,10 @@ test "dist_many, dist_from and dist_between give exactly what dist gives" (seed:
             let out: Vec<f32> = Vec.filled(90, 0.0)
             s.dist_many(docs, mut out)
             for i in 0..90u64 { assert out[i] == s.dist(docs[i]) }
-            // The query is row 1 itself. `F16` rounds the row but not the query.
+            // The query is row 1 itself. `F16` rounds the row but not the query, and `I8` rounds the
+            // query less than the row.
             if !(encoding is .F16) {
-                for d in 0..50u32 { assert v.dist_between(1, d) == s.dist(d) }
+                if !(encoding is .I8) { for d in 0..50u32 { assert v.dist_between(1, d) == s.dist(d) } }
                 let from: Vec<f32> = Vec.filled(docs.len(), 0.0)
                 v.dist_from(1, docs, mut from)
                 for i in 0..docs.len() { assert from[i] == v.dist_between(1, docs[i]) }
@@ -185,7 +186,8 @@ test "a zero vector scores as documented in every encoding" {
     for encoding in ENCODINGS {
         let e = artery.vector.encode([0.0f32, 0.0], 2, encoding, .Cosine)?
         let v = artery.vector.Vectors.open(e.rows, e.side, 1)?
-        assert v.query([1.0f32, 0.0], .Cosine)?.dist(0) == 1.0 && v.query([1.0f32, 0.0], .L2)?.dist(0) == 1.0
+        assert v.query([1.0f32, 0.0], .Cosine)?.dist(0) == 1.0
+        assert (v.query([1.0f32, 0.0], .L2)?.dist(0) - 1.0).abs() < 0.000001
         assert v.query([1.0f32, 0.0], .Dot)?.dist(0) == 1.0
     }
 }
@@ -330,13 +332,15 @@ test "long vectors near each other keep their int8 distances" {
         for d in 0..300u32 {
             let at = d.to_u64() * 3
             let own = v.query(values[at..at + 3], metric)?
-            if !(metric is .Dot) { assert own.dist(d) == 0.0 && v.dist_between(d, d) == 0.0 }
+            if !(metric is .Dot) { assert v.dist_between(d, d) == 0.0 }
+            if metric is .Cosine { assert own.dist(d) < 0.0001 }
             if metric is .L2 {
-                let best = artery.core.flat_search(own, artery.core.AllDocs { n: 300 }, 1)[0]
-                assert best.dist == 0.0 && best.doc + 2 >= d
-                // Each side moves by at most half a step in three dimensions.
-                let far = v.query(values[0..3], metric)?.dist(d).sqrt()
+                // Each side moves by at most half a step in three dimensions, the query far less.
                 let step = std.num.max(d, 1).to_f32() / 127.0
+                assert own.dist(d).sqrt() <= step
+                let best = artery.core.flat_search(own, artery.core.AllDocs { n: 300 }, 1)[0]
+                assert best.dist <= own.dist(d) && best.doc + 3 >= d && best.doc <= d + 3
+                let far = v.query(values[0..3], metric)?.dist(d).sqrt()
                 assert (far - exact(.L2, values[0..3], values[at..at + 3]).sqrt()).abs() <= step + 0.01
             }
         }
@@ -364,4 +368,23 @@ test "bytes come back whole and compare by how many bits differ" (seed: u64) {
     for bad in [0.5f32, -1.0, 256.0, std.f32.NAN] { assert (try artery.vector.encode([bad], 1, .U8, .Hamming)) is .Err(.Invalid { .. }) }
     let floats = artery.vector.encode([1.0], 1, .F32, .L2)?
     assert (try artery.vector.Vectors.open(floats.rows, floats.side, 1)?.query([1.0], .Hamming)) is .Err(.Invalid { .. })
+}
+
+/// Rounded as coarsely as the rows, the query would add as much error as they do.
+test "an int8 query is rounded far less than the rows" (seed: u64) {
+    let rng = std.tape.fresh(seed)
+    let values = noise(mut rng, 256 * 50)
+    let query = values[0..256]
+    let e = artery.vector.encode(values, 256, .I8, .Cosine)?
+    let v = artery.vector.Vectors.open(e.rows, e.side, 50)?
+    let s = v.query(query, .Cosine)?
+    let (fine, coarse): (f32, f32) = (0.0, 0.0)
+    for d in 1..50u32 {
+        let row: Vec<f32> = []
+        v.decode(d, mut row)
+        let want = exact(.Cosine, query, row)
+        fine += (s.dist(d) - want).abs()
+        coarse += (v.dist_between(0, d) - want).abs()
+    }
+    assert fine * 8.0 < coarse
 }

@@ -201,11 +201,11 @@ pub fn Vectors.decode(v: Vectors, doc: u32, mut out: Vec<f32>) {
 pub struct QueryScorer {
     priv vectors: Vectors
     priv metric: artery.core.Metric
-    /// The query itself, for `F32` and `F16`.
+    /// The query itself, for `F32`, `F16` and `I8`.
     priv query: Vec<f32>
-    /// The query encoded like a row, for `I8`, `Bit` and `U8`.
+    /// The query encoded like a row, for `Bit` and `U8`.
     priv code: Vec<u8>
-    /// The query encoded like a row and widened, for `I8`.
+    /// The query rounded to whole steps, up to `FINE` of them each way, for `I8`.
     priv wide: Vec<i16>
     priv side: Side
 }
@@ -228,11 +228,17 @@ pub fn Vectors.query(v: Vectors, query: [f32], metric: artery.core.Metric) -> Qu
     match v.header.encoding {
         .F32 | .F16 => { floats = query.to_vec() }
         .I8 => {
-            let scale = i8_scale(query)?
-            code = Vec.filled(query.len(), 0)
-            artery.kernel.store_i8(query, scale, mut code)
-            side = Side { scale, norm2: i8_dot(code, code, scale, scale) }
-            wide = [x.to_i8().to_i16() for x in code]
+            let steps = fine_steps(v.header.dim)
+            let scale = i8_scale(query)? * (127.0 / steps)
+            // A scale that vanished belongs to a query of nothing but zeros, as near as `f32` can say.
+            if scale == 0.0 { scale = 1.0 }
+            floats = query.to_vec()
+            wide = [(x / scale).round().to_i16() for x in query]
+            // As for a stored row, the length is that of the rounded query, so that it goes with the
+            // dot products.
+            let squares: i64 = 0
+            for x in wide { squares += x.to_i64() * x.to_i64() }
+            side = Side { scale, norm2: (squares.to_f64() * scale.to_f64() * scale.to_f64()).to_f32() }
         }
         .Bit => {
             code = Vec.filled((query.len() + 7) / 8, 0)
@@ -245,6 +251,13 @@ pub fn Vectors.query(v: Vectors, query: [f32], metric: artery.core.Metric) -> Qu
     }
     QueryScorer { vectors: v, metric, query: floats, code, wide, side }
 }
+
+/// Most steps an `I8` query is rounded to each way. A row has 127, and a query as coarse as that would
+/// add as much error again. More steps than this find no more of the nearest.
+priv const FINE: f32 = 4095.0
+
+/// Steps each way for a query of `dim` values, few enough that no dot product with a row overflows.
+priv fn fine_steps(dim: u32) -> f32 { std.num.clamp(2_147_483_647 / (128 * dim), 127, FINE.to_u32()).to_f32() }
 
 /// Squared lengths below this may have lost digits, and so may distances that use them.
 priv const LEAST_NORM2: f32 = 1.0e-30
@@ -351,12 +364,12 @@ priv fn QueryScorer.far(s: QueryScorer, row: [u8], side: Side) -> f32 {
     let v = s.vectors
     let b = row[0..v.header.encoding.row_bytes(v.header.dim)]
     match v.header.encoding {
-        .F32 | .F16 => {
+        .F32 | .F16 | .I8 => {
             let a: Vec<u8> = Vec.filled(s.query.len() * 4, 0)
             artery.kernel.store_f32(s.query, mut a)
-            v.far(s.metric, .F32, a, s.side, b, side)
+            v.far(s.metric, .F32, a, Side { scale: 1.0, norm2: s.side.norm2 }, b, side)
         }
-        .I8 | .Bit | .U8 => v.far(s.metric, v.header.encoding, s.code, s.side, b, side)
+        .Bit | .U8 => v.far(s.metric, v.header.encoding, s.code, s.side, b, side)
     }
 }
 
