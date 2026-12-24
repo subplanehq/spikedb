@@ -15,10 +15,16 @@ priv const BAD_HANDLE: i32 = 100
 @derive(Copy)
 priv struct BadHandle {}
 
+/// A table, and the process that opened it. A fork copies both, file lock included, so a child that
+/// went on using the table would write over its parent's rows: see [[check_process]].
+priv linear struct OpenTable { table: artery.engine.Table, process: u32 }
+
+priv fn this_process() -> u32 { if std.os.target() is .Wasm { 0 } else { std.os.current_pid() } }
+
 priv struct ResultBytes { bytes: std.bytes.Bytes }
 
 priv const DATABASE: std.hot.BoxKey<artery.engine.Database> = std.hot.box_key<artery.engine.Database>()
-priv const TABLE: std.hot.BoxKey<artery.engine.Table> = std.hot.box_key<artery.engine.Table>()
+priv const TABLE: std.hot.BoxKey<OpenTable> = std.hot.box_key<OpenTable>()
 priv const RESULT: std.hot.BoxKey<ResultBytes> = std.hot.box_key<ResultBytes>()
 
 /// The longest message kept, which `shim.c` sizes its buffer for.
@@ -70,10 +76,11 @@ priv fn new_result(move bytes: std.bytes.Bytes) -> u64 fails { artery.core.Error
 }
 
 priv fn new_table(move t: artery.engine.Table) -> u64 needs { std.sys.Fs } fails { artery.core.Error } {
-    match move std.hot.try_box_new_shared_with_key(move t, TABLE) {
+    match move std.hot.try_box_new_shared_with_key(OpenTable { table: move t, process: this_process() }, TABLE) {
         .Ok(h) => h
         .Err(back) => {
-            back.close()?
+            let OpenTable { table, .. } = move back
+            table.close()?
             fail full()
         }
     }
@@ -146,8 +153,9 @@ priv fn perform(call: Call) -> u64 needs { std.sys.Fs, std.tasks.Tasks } fails {
             0
         }
         .Close { table } => {
-            let .Some(t) = std.hot.try_box_into_inner<artery.engine.Table>(table) else { fail BadHandle {} }
-            t.close()?
+            let .Some(t) = std.hot.try_box_into_inner<OpenTable>(table) else { fail BadHandle {} }
+            let OpenTable { table: open, process } = move t
+            if process == this_process() { open.close()? } else { open.abandon() }
             0
         }
         .Add { table, arrow } => change(table, .Add(read_arrow(arrow)?))?
@@ -200,6 +208,17 @@ pub fn drop_table(db: u64, name: [u8]) -> i32 {
     provide { NativeFiles, Shim } { run(call, mut none) }
 }
 
+priv fn check_process(t: OpenTable) fails { artery.core.Error } {
+    if t.process != this_process() {
+        fail .Invalid { what: "the table was opened before this process was forked: open it again here" }
+    }
+}
+
+priv fn count(t: OpenTable, keep: Option<str>) -> u64 fails { artery.core.Error } {
+    check_process(t)?
+    t.table.count_rows(keep)?
+}
+
 /// What a call does to an open table. Data rather than a closure, which could not use the file system.
 priv enum Action {
     Add(artery.core.Batch)
@@ -212,7 +231,10 @@ priv enum Action {
 priv fn change(h: u64, move action: Action) -> u64 needs { std.sys.Fs, std.tasks.Tasks } fails { artery.core.Error, BadHandle } {
     let .Claimed(held) = move std.hot.try_box_lease(h, TABLE) else { fail BadHandle {} }
     let (lease, t) = move held
-    let done = try { apply(mut t, move action)? }
+    let done = try {
+        check_process(t)?
+        apply(mut t.table, move action)?
+    }
     std.hot.box_restore(move lease, move t)
     done?
 }
@@ -247,7 +269,7 @@ pub fn table_close(table: u64) -> i32 {
 pub fn table_schema(table: u64, mut result: u64) -> i32 {
     provide { Shim } {
         try {
-            let schema = match std.hot.try_with_box<artery.engine.Table, artery.core.Schema>(table, { t => t.schema().to_owned() }) {
+            let schema = match std.hot.try_with_box<OpenTable, artery.core.Schema>(table, { t => t.table.schema().to_owned() }) {
                 .Some(s) => s
                 .None => fail BadHandle {}
             }
@@ -281,7 +303,7 @@ pub fn table_count(table: u64, filter: [u8], mut rows: u64) -> i32 {
     provide { Shim } {
         try {
             let keep: Option<str> = if filter.len() == 0 { .None } else { .Some(text(filter, "filter")?) }
-            match std.hot.try_with_box<artery.engine.Table, Result<u64, artery.core.Error>>(table, { t => try t.count_rows(keep) }) {
+            match std.hot.try_with_box<OpenTable, Result<u64, artery.core.Error>>(table, { t => try count(t, keep) }) {
                 .Some(counted) => rows = counted?
                 .None => fail BadHandle {}
             }
@@ -312,7 +334,10 @@ pub fn table_create_index(table: u64, options: [u8]) -> i32 {
 priv fn search(table: u64, query: artery.core.Query) -> u64 needs { std.sys.Fs, std.tasks.Tasks } fails { artery.core.Error, BadHandle } {
     let .Claimed(held) = move std.hot.try_box_lease(table, TABLE) else { fail BadHandle {} }
     let (lease, t) = move held
-    let found = try { t.search(query)? }
+    let found = try {
+        check_process(t)?
+        t.table.search(query)?
+    }
     std.hot.box_restore(move lease, move t)
     new_result(batch_stream(found?)?)?
 }

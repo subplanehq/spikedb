@@ -130,7 +130,7 @@ pub fn Table.create(dir: str, schema: artery.core.Schema, options: Options) -> T
     make_dirs(dir)?
     {
         let lock = take_lock(dir)?
-        defer std.sys.Fs.close_quiet(move lock)
+        defer release_lock(move lock)
         if exists(current_path(dir))? { fail .Exists { what: "table $dir" } }
         // Without `CURRENT` this is no table yet, only what an interrupted create or drop left.
         sweep(dir, [], true)?
@@ -155,7 +155,7 @@ pub fn Table.open(dir: str, options: Options) -> Table needs { std.sys.Fs } fail
 /// Opens every file the live manifest names. A writer, which passes the lock it took, also repairs
 /// the log's end.
 priv fn open_files(dir: str, options: Options, move lock: Option<std.os.Fd>) -> Table needs { std.sys.Fs } fails { artery.core.Error } {
-    errdefer close_some(move lock)
+    errdefer unlock(move lock)
     let m = read_manifest(dir)?
     let segments = map_segments(dir, m)?
     errdefer { let _ = unmap_all(move segments) }
@@ -183,6 +183,10 @@ priv fn open_files(dir: str, options: Options, move lock: Option<std.os.Fd>) -> 
         lock
         schema: m.schema.clone()
     }
+}
+
+priv fn unlock(move held: Option<std.os.Fd>) needs { std.sys.Fs } {
+    if move held is .Some(fd) { release_lock(move fd) }
 }
 
 priv fn close_some(move held: Option<std.os.Fd>) needs { std.sys.Fs } {
@@ -581,7 +585,16 @@ pub fn Table.close(move t: Table) needs { std.sys.Fs } fails { artery.core.Error
     let Table { dir, segments, log, lock, .. } = move t
     let unmapped = unmap_all(move segments)
     std.sys.Fs.close_quiet(move log)
-    close_some(move lock)
+    unlock(move lock)
     flushed?
     if !unmapped { fail .Io { path: dir, what: "unmap" } }
+}
+
+/// Lets go of a table that belongs to the process this one was forked from. That process still has it
+/// open, so nothing is written and its lock stays taken.
+pub fn Table.abandon(move t: Table) needs { std.sys.Fs } {
+    let Table { segments, log, lock, .. } = move t
+    let _ = unmap_all(move segments)
+    std.sys.Fs.close_quiet(move log)
+    close_some(move lock)
 }
