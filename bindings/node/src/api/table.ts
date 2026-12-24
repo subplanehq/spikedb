@@ -114,7 +114,7 @@ export class Table implements AsyncDisposable {
   /** Deletes the rows matching a `where` expression. */
   async delete(predicate: string): Promise<{ numDeletedRows: number }> {
     const { handle } = this.live();
-    if (predicate.trim() === "") throw new ArteryError("Invalid", "delete needs an expression; \"true\" matches every row");
+    if (typeof predicate !== "string" || predicate.trim() === "") throw new ArteryError("Invalid", "delete needs an expression; \"true\" matches every row");
     return { numDeletedRows: await this.driver.delete(handle, predicate) };
   }
 
