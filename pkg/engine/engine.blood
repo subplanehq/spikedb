@@ -6,6 +6,9 @@ priv const DISTANCE: str = "_distance"
 priv const SCORE: str = "_score"
 priv const RELEVANCE: str = "_relevance_score"
 
+/// How tables are opened. In a browser one page has the files to itself, so there is nothing to share.
+priv const OPEN: artery.storage.Options = artery.storage.Options { shared: !SINGLE }
+
 priv fn is_reserved(name: str) -> bool {
     name == ROW_ID || name == DISTANCE || name == SCORE || name == RELEVANCE
 }
@@ -35,13 +38,13 @@ pub fn Database.create_table(db: Database, name: str, move rows: artery.core.Bat
         if is_reserved(field.name) { fail .Invalid { what: "'${field.name}' is a name search results use" } }
     }
     check_vectors(rows)?
-    let store = artery.storage.Table.create(artery.storage.table_dir(db.dir, name), rows.schema, artery.storage.Options {})?
+    let store = artery.storage.Table.create(artery.storage.table_dir(db.dir, name), rows.schema, OPEN)?
     let t = Table.load(move store)?
     if rows.rows > 0 {
         try { t.add(move rows)? } catch {
             e => {
                 close_quiet(move t)
-                let _ = try artery.storage.drop_table(db.dir, name)
+                let _ = try artery.storage.drop_table(db.dir, name, !SINGLE)
                 fail e
             }
         }
@@ -52,13 +55,13 @@ pub fn Database.create_table(db: Database, name: str, move rows: artery.core.Bat
 /// Opens a table and replays its log.
 pub fn Database.open_table(db: Database, name: str) -> Table needs { std.sys.Fs } fails { artery.core.Error } {
     check_name(name)?
-    let store = artery.storage.Table.open(artery.storage.table_dir(db.dir, name), artery.storage.Options {})?
+    let store = artery.storage.Table.open(artery.storage.table_dir(db.dir, name), OPEN)?
     Table.load(move store)?
 }
 
 pub fn Database.drop_table(db: Database, name: str) needs { std.sys.Fs } fails { artery.core.Error } {
     check_name(name)?
-    artery.storage.drop_table(db.dir, name)?
+    artery.storage.drop_table(db.dir, name, !SINGLE)?
 }
 
 /// A table name becomes a directory name, so it may not reach outside the database.
@@ -87,6 +90,8 @@ pub linear struct Table {
     split_min_rows: u64
     /// How many more searches expect their segments to be on disk.
     cold_searches: u32
+    /// Whether what is above the store no longer matches it, because reading it failed.
+    priv stale: bool
 }
 
 priv fn close_store(move store: artery.storage.Table) needs { std.sys.Fs } {
@@ -98,31 +103,94 @@ priv fn close_quiet(move t: Table) needs { std.sys.Fs } {
 }
 
 priv fn Table.load(move store: artery.storage.Table) -> Table needs { std.sys.Fs } fails { artery.core.Error } {
-    errdefer close_store(move store)
-    let schema = indexed_schema(store)?
-    let logged = new_logged(schema)?
-    let live = live_rows(store)
-    let present = present_rows(store, schema)?
-    let log = store.read_log()?
-    while log.next()? is .Some(op) {
-        match op {
-            .Insert(rows) => {
-                check_room(logged.rows, rows)?
-                logged.push(rows)?
-            }
-            .Delete(ids) => mark_deleted(store, logged.rows.len, ids, mut live, mut logged.gone)?
+    let schema = store.schema().to_owned()
+    let logged = match (try new_logged(schema)) {
+        .Ok(l) => l
+        .Err(e) => {
+            close_store(move store)
+            fail e
         }
     }
-    Table {
+    let t = Table {
         store
         schema
         logged
-        live
-        present
+        live: []
+        present: []
         scratch: artery.graph.Scratch.new()
         split_min_rows: SPLIT_MIN_ROWS
-        cold_searches: if std.os.target() is .Wasm { 0 } else { COLD_SEARCHES }
+        cold_searches: if SINGLE { 0 } else { COLD_SEARCHES }
+        stale: true
     }
+    errdefer close_quiet(move t)
+    t.reload()?
+    t
+}
+
+/// Reads everything kept in memory from the store again.
+priv fn Table.reload(mut t: Table) needs { std.sys.Fs } fails { artery.core.Error } {
+    t.stale = true
+    t.schema = indexed_schema(t.store)?
+    t.logged = new_logged(t.schema)?
+    t.live = live_rows(t.store)
+    t.present = present_rows(t.store, t.schema)?
+    let log = t.store.read_log()?
+    let _ = t.replay(mut log)?
+    t.stale = false
+}
+
+/// Applies logged operations, and returns the row ids of each delete among them.
+priv fn Table.replay(mut t: Table, mut log: artery.storage.LogReader) -> Vec<Vec<artery.core.RowId>> fails { artery.core.Error } {
+    let deletes: Vec<Vec<artery.core.RowId>> = []
+    while log.next()? is .Some(op) {
+        match move op {
+            .Insert(rows) => {
+                check_room(t.logged.rows, rows)?
+                t.logged.push(rows)?
+                deletes.push([])
+            }
+            .Delete(ids) => {
+                mark_deleted(t.store, t.logged.rows.len, ids, mut t.live, mut t.logged.gone)?
+                deletes.push(move ids)
+            }
+        }
+    }
+    deletes
+}
+
+/// Brings in what other processes, and other `Table`s in this one, have written since the last call.
+/// The functions that write do so themselves. The ones that only read answer from the state as of
+/// the last call, so that several of them can be made on one state.
+pub fn Table.refresh(mut t: Table) needs { std.sys.Fs } fails { artery.core.Error } {
+    let change = t.store.refresh()?
+    let _ = t.take_in(move change)?
+}
+
+/// What [[Table.replay]] returns for the operations of `change`. `.None` if the table was reloaded,
+/// and no segment or logged row need be what it was.
+priv fn Table.take_in(mut t: Table, move change: artery.storage.Change) -> Option<Vec<Vec<artery.core.RowId>>> needs { std.sys.Fs } fails { artery.core.Error } {
+    match move change {
+        .Logged(log) => if !SINGLE && !t.stale {
+            // If this stops half way, the next call starts over.
+            t.stale = true
+            let deletes = t.replay(mut log)?
+            t.stale = false
+            return .Some(move deletes)
+        }
+        .Published => t.stale = true
+        .None => ()
+    }
+    if !t.stale { return .Some([]) }
+    t.reload()?
+    .None
+}
+
+/// Takes the table's lock and catches up, so that what follows is based on what everyone wrote.
+priv fn Table.begin(mut t: Table) -> Option<Vec<Vec<artery.core.RowId>>> needs { std.sys.Fs } fails { artery.core.Error } {
+    let change = t.store.begin()?
+    let deletes = try t.take_in(move change)
+    if deletes is .Err(_) { t.store.end() }
+    deletes?
 }
 
 /// The stored schema with every vector column's encoding and metric taken from the newest segment,
@@ -212,6 +280,9 @@ priv fn mark_deleted(
 /// The table's columns. A vector column's encoding and metric are those of its index.
 pub fn Table.schema(t: Table) -> view artery.core.Schema { t.schema }
 
+/// Changes when segments are published, by anyone, once the table has seen it.
+pub fn Table.generation(t: Table) -> u64 { t.store.generation() }
+
 pub fn Table.count_rows(t: Table, filter: Option<str>) -> u64 fails { artery.core.Error } {
     let allowed = allowed_rows(t, filter)?
     let segments = t.store.segments()
@@ -227,10 +298,18 @@ pub fn Table.add(mut t: Table, move rows: artery.core.Batch) needs { std.sys.Fs 
     let batch = conform(move rows, t.store.schema())?
     if batch.rows == 0 { return }
     check_vectors(batch)?
-    check_room(t.logged.rows, batch)?
-    let op: artery.storage.Op = .Insert(move batch)
-    let _ = t.store.append(op)?
-    if op is .Insert(added) { t.logged.push(added)? }
+    let _ = t.begin()?
+    let done = try {
+        check_room(t.logged.rows, batch)?
+        // In memory first, which can run out: once the rows are logged nothing may fail any more. If
+        // logging them does, the next call reads everything from the log again.
+        t.stale = true
+        t.logged.push(batch)?
+        let _ = t.store.append(.Insert(move batch))?
+        t.stale = false
+    }
+    t.store.end()
+    done?
 }
 
 /// Refuses vectors an index cannot hold, before they reach the log.
@@ -253,31 +332,26 @@ priv fn check_vectors(b: artery.core.Batch) fails { artery.core.Error } {
 
 /// Deletes the rows matching `filter` and returns how many there were.
 pub fn Table.delete(mut t: Table, filter: str) -> u64 needs { std.sys.Fs } fails { artery.core.Error } {
-    let ids = matching_rows(t, .Some(filter.clone()))?
-    let n = ids.len()
-    if n == 0 { return 0 }
-    let op: artery.storage.Op = .Delete(move ids)
-    let _ = t.store.append(op)?
-    if op is .Delete(logged) {
-        mark_deleted(t.store, t.logged.rows.len, logged, mut t.live, mut t.logged.gone)?
+    let _ = t.begin()?
+    let done = try {
+        let ids = matching_rows(t, .Some(filter.clone()))?
+        let n = ids.len()
+        if n > 0 {
+            t.stale = true
+            mark_deleted(t.store, t.logged.rows.len, ids, mut t.live, mut t.logged.gone)?
+            let _ = t.store.append(.Delete(move ids))?
+            t.stale = false
+        }
+        n
     }
-    n
+    t.store.end()
+    done?
 }
 
-/// Writes logged rows out as an indexed segment and merges small ones.
+/// Writes logged rows out as an indexed segment and merges small ones. Others can go on writing until
+/// it is built.
 pub fn Table.optimize(mut t: Table) needs { std.sys.Fs, std.tasks.Tasks } fails { artery.core.Error } {
-    let sizes: Vec<SegmentSize> = []
-    for i in 0..t.live.len() {
-        let docs = t.store.segments()[i].head.docs
-        sizes.push(SegmentSize {
-            docs
-            live: match t.live[i] { .Some(bits) => artery.core.DocBits.count(bits), .None => docs }
-        })
-    }
-    let merge = choose_merge(t.logged.rows.len.to_u64() - t.logged.gone.len(), sizes)
-    if t.logged.rows.len == 0 && merge.is_empty() { return }
-    let schema = t.schema.clone()
-    rewrite(mut t, merge, move schema)?
+    rebuild(mut t, .Fold)?
 }
 
 /// Rebuilds a vector column's index for `metric`, storing vectors as `encoding`. `.None` keeps what
@@ -291,26 +365,109 @@ pub fn Table.create_index(
     metric: Option<artery.core.Metric>,
     encoding: Option<artery.core.Encoding>,
 ) needs { std.sys.Fs, std.tasks.Tasks } fails { artery.core.Error } {
-    let field = vector_field(t.schema, column)?
-    let schema = t.schema.clone()
-    let .Vector { dim, encoding: old_encoding, metric: old_metric } = schema.fields[field].kind else { return }
-    schema.fields[field].kind = .Vector {
-        dim
-        encoding: encoding.unwrap_or(old_encoding)
-        metric: metric.unwrap_or(old_metric)
-    }
-    if t.count_rows(.None)? == 0 {
-        fail .Invalid { what: "the table has no rows to index; set the column's metric and encoding when creating it" }
-    }
-    let all = [i for i in 0..t.live.len()]
-    rewrite(mut t, all, move schema)?
+    rebuild(mut t, .Index { column: column.clone(), metric, encoding })?
 }
 
-/// Replaces the segments at positions `merge`, and every logged row, with one segment built to
-/// `schema`, and publishes pending deletes for the rest.
-priv fn rewrite(mut t: Table, merge: [u64], move schema: artery.core.Schema) needs { std.sys.Fs, std.tasks.Tasks } fails { artery.core.Error } {
-    let add: Vec<std.bytes.Bytes> = []
-    if build_segment(t, merge, schema)? is .Some(bytes) { add.push(move bytes) }
+/// Why segments are rewritten.
+priv enum Rebuild {
+    Fold
+    Index { column: Option<str>, metric: Option<artery.core.Metric>, encoding: Option<artery.core.Encoding> }
+}
+
+/// How often to build a segment while others may write. If someone else publishes first it was built
+/// from segments that are gone, so after this many times nobody may write meanwhile.
+priv const OPEN_BUILDS: u32 = 2
+
+priv fn rebuild(mut t: Table, why: Rebuild) needs { std.sys.Fs, std.tasks.Tasks } fails { artery.core.Error } {
+    for tried in 0..=OPEN_BUILDS {
+        let alone = SINGLE || tried == OPEN_BUILDS
+        if alone { let _ = t.begin()? } else { t.refresh()? }
+        let done = try { rebuild_once(mut t, why)? }
+        t.store.end()
+        if done? { return }
+    }
+}
+
+/// False if another process published first.
+priv fn rebuild_once(mut t: Table, why: Rebuild) -> bool needs { std.sys.Fs, std.tasks.Tasks } fails { artery.core.Error } {
+    let schema = t.schema.clone()
+    let merge: Vec<u64> = []
+    match why {
+        .Fold => {
+            let sizes: Vec<SegmentSize> = []
+            for i in 0..t.live.len() {
+                let docs = t.store.segments()[i].head.docs
+                sizes.push(SegmentSize {
+                    docs
+                    live: match t.live[i] { .Some(bits) => artery.core.DocBits.count(bits), .None => docs }
+                })
+            }
+            merge = choose_merge(t.logged.rows.len.to_u64() - t.logged.gone.len(), sizes)
+            if t.logged.rows.len == 0 && merge.is_empty() { return true }
+        }
+        .Index { column, metric, encoding } => {
+            let field = vector_field(t.schema, column)?
+            let .Vector { dim, encoding: old_encoding, metric: old_metric } = schema.fields[field].kind else { return true }
+            schema.fields[field].kind = .Vector {
+                dim
+                encoding: encoding.unwrap_or(old_encoding)
+                metric: metric.unwrap_or(old_metric)
+            }
+            if t.count_rows(.None)? == 0 {
+                fail .Invalid { what: "the table has no rows to index; set the column's metric and encoding when creating it" }
+            }
+            merge = [i for i in 0..t.live.len()]
+        }
+    }
+    let plan = plan_rewrite(t, move merge, schema)?
+    publish_rewrite(mut t, move plan)?
+}
+
+/// The rows of `segment` that go into a new one.
+priv struct Moving { segment: u32, live: artery.core.DocBits }
+
+/// A new segment, and what is needed to put it in place of the rows it was built from.
+priv struct Rewrite {
+    /// Positions of the segments it replaces.
+    merge: Vec<u64>
+    /// `.None` if no rows were left.
+    file: Option<std.bytes.Bytes>
+    /// Its rows, in order.
+    moving: Vec<Moving>
+    /// The last operation in it, and how many rows were logged by then.
+    through: u64
+    logged: u32
+}
+
+/// Builds one segment to `schema` from the segments at positions `merge` and every logged row.
+priv fn plan_rewrite(t: Table, move merge: Vec<u64>, schema: artery.core.Schema) -> Rewrite needs { std.tasks.Tasks } fails { artery.core.Error } {
+    let moving: Vec<Moving> = []
+    if !SINGLE {
+        for i in merge {
+            let m = t.store.segments()[i]
+            moving.push(Moving { segment: m.id, live: match t.live[i] { .Some(bits) => bits.clone(), .None => artery.core.DocBits.all(m.head.docs) } })
+        }
+        moving.push(Moving { segment: artery.storage.LOG_SEGMENT, live: t.logged.live() })
+    }
+    let file = build_segment(t, merge, schema)?
+    Rewrite { merge, file, moving, through: t.store.last_seq(), logged: t.logged.rows.len }
+}
+
+/// Publishes a rewrite, and pending deletes for the segments it leaves alone. What others logged
+/// meanwhile stays in the log. False if another process published first, which may have taken the
+/// segments away. Leaves the table's lock taken.
+priv fn publish_rewrite(mut t: Table, move plan: Rewrite) -> bool needs { std.sys.Fs } fails { artery.core.Error } {
+    let .Some(later) = t.begin()? else { return false }
+    let Rewrite { merge, file, moving, through, logged } = move plan
+    let moved: Vec<(u64, Vec<artery.core.RowId>)> = []
+    if !SINGLE && later.any({ ids => !ids.is_empty() }) {
+        let places = new_places(moving)
+        for i in 0..later.len() {
+            if !later[i].is_empty() {
+                moved.push((through + 1 + i, new_ids(later[i], moving, places, logged, t.store.next_segment_id())))
+            }
+        }
+    }
     let drop: Vec<u32> = []
     let deleted: Vec<(u32, artery.core.DocBits)> = []
     for i in 0..t.live.len() {
@@ -323,12 +480,42 @@ priv fn rewrite(mut t: Table, merge: [u64], move schema: artery.core.Schema) nee
             deleted.push((id, move dead))
         }
     }
-    let through = t.store.last_seq()
-    t.store.publish(add, drop, deleted, through)?
-    t.live = live_rows(t.store)
-    t.present = present_rows(t.store, schema)?
-    t.logged = new_logged(schema)?
-    t.schema = move schema
+    let add: Vec<std.bytes.Bytes> = []
+    if move file is .Some(bytes) { add.push(move bytes) }
+    t.store.publish_moved(add, drop, deleted, through, moved)?
+    t.reload()?
+    true
+}
+
+/// For each source, its moving rows in order, and the new number of the first.
+priv fn new_places(moving: [Moving]) -> Vec<(u32, Vec<u32>)> {
+    let out: Vec<(u32, Vec<u32>)> = []
+    let at: u32 = 0
+    for m in moving {
+        let docs = docs_of(m.live)
+        let n = docs.len().to_u32()
+        out.push((at, move docs))
+        at += n
+    }
+    out
+}
+
+/// What the deleted rows `ids` are called once `moving` is segment `segment` and the first `logged`
+/// logged rows are out of the log. Rows that were deleted before the move are not in it.
+priv fn new_ids(ids: [artery.core.RowId], moving: [Moving], places: [(u32, Vec<u32>)], logged: u32, segment: u32) -> Vec<artery.core.RowId> {
+    let out: Vec<artery.core.RowId> = []
+    for id in ids {
+        if id.segment == artery.storage.LOG_SEGMENT && id.doc >= logged {
+            out.push(artery.core.RowId { segment: id.segment, doc: id.doc - logged })
+            continue
+        }
+        let .Some(i) = moving.find_index({ m => m.segment == id.segment }) else {
+            out.push(id)
+            continue
+        }
+        if (try places[i].1.binary_search(id.doc)) is .Ok(at) { out.push(artery.core.RowId { segment, doc: places[i].0 + at.to_u32() }) }
+    }
+    out
 }
 
 pub fn Table.close(move t: Table) needs { std.sys.Fs } fails { artery.core.Error } {

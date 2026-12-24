@@ -100,7 +100,11 @@ priv fn segment_path(dir: str, id: u32) -> str { "$dir/seg-$id.art" }
 
 /// The manifest `CURRENT` names.
 priv fn read_manifest(dir: str) -> Manifest needs { std.sys.Fs } fails { artery.core.Error } {
-    let current = read_file(current_path(dir))?
+    named_manifest(dir, read_file(current_path(dir))?)?
+}
+
+/// The manifest that `current`, the contents of `CURRENT`, names.
+priv fn named_manifest(dir: str, current: std.bytes.Bytes) -> Manifest needs { std.sys.Fs } fails { artery.core.Error } {
     let text = current.to_str() ?? ""
     let number = if text.starts_with("MANIFEST-") { artery.core.parse_u64(text["MANIFEST-".len()..]) ?? 0 } else { 0 }
     // Written back, the number must give the same bytes: no other spelling is accepted.

@@ -1,0 +1,182 @@
+/// Open tables behind one handle. An [[artery.engine.Table]] does one thing at a time, so a handle
+/// has several of the same table: one for each search under way, and one each for a write and for an
+/// index build, so that neither holds up searches. They find each other's writes as those of another
+/// process.
+namespace artery.capi
+
+/// What a call does with its table. Calls of one kind wait for each other when there are too many.
+@derive(Copy, Eq)
+priv enum Lane { Read, Write, Build }
+
+/// Lanes as `shim.c` remembers them, where 0 is none.
+priv fn lane_number(lane: Lane) -> u32 { match lane { .Read => 1, .Write => 2, .Build => 3 } }
+priv fn lane_of(number: u32) -> Option<Lane> {
+    match number { 1 => .Some(.Read), 2 => .Some(.Write), 3 => .Some(.Build), _ => .None }
+}
+
+/// Behind every table handle. Claimed only to take a table out or put it back, never for the call
+/// itself.
+priv linear struct Pool {
+    /// The process that opened it. A fork copies the tables with their files and locks, so a child
+    /// that went on using them would write over its parent's rows.
+    process: u32
+    /// Tables not in use, the last one used at the end. More are opened as they are needed.
+    idle: Vec<artery.engine.Table>
+    shared: std.sync.Shared<Lanes>
+}
+
+/// What calls need while the handle is not claimed: which table to open, and how many more calls may
+/// start in each lane.
+priv struct Lanes { db: artery.engine.Database, name: str, read: std.sync.Semaphore, write: std.sync.Semaphore, build: std.sync.Semaphore }
+
+priv fn Lanes.of(l: Lanes, lane: Lane) -> view std.sync.Semaphore {
+    match lane { .Read => l.read, .Write => l.write, .Build => l.build }
+}
+
+priv fn this_process() -> u32 { if ONE_THREAD { 0 } else { std.os.current_pid() } }
+
+priv fn new_pool(db: artery.engine.Database, name: str, move t: artery.engine.Table) -> u64 needs { std.sys.Fs, std.tasks.Tasks } fails { artery.core.Error } {
+    let idle: Vec<artery.engine.Table> = Vec.new_linear()
+    // Room for all there can be: running out of memory with the handle claimed would lose it.
+    let most = if ONE_THREAD { 1 } else { std.num.max(std.tasks.Tasks.width(), 2) }
+    idle.reserve(most + 2)
+    idle.push_linear(move t)
+    let lanes = std.sync.Shared.new(Lanes {
+        db: db.clone()
+        name: name.clone()
+        // At least two, or one slow search would hold up all the others.
+        read: std.sync.Semaphore.new(most)
+        write: std.sync.Semaphore.new(1)
+        build: std.sync.Semaphore.new(1)
+    })
+    match move std.hot.try_box_new_shared_with_key(Pool { process: this_process(), idle, shared: lanes }, TABLE) {
+        .Ok(h) => h
+        .Err(back) => {
+            end_pool(move back)?
+            fail full()
+        }
+    }
+}
+
+/// Closes the tables that are not in use. The others are closed when their calls end.
+priv fn end_pool(move p: Pool) needs { std.sys.Fs } fails { artery.core.Error } {
+    let Pool { process, idle, shared } = move p
+    std.sync.Shared.release(move shared)
+    let failed: Option<artery.core.Error> = .None
+    idle.drain_with { move t =>
+        if process != this_process() { t.abandon() } else if (try t.close()) is .Err(e) { failed = .Some(e.clone()) }
+    }
+    if failed is .Some(e) { fail e.clone() }
+}
+
+/// How often to look for a handle another thread has claimed. Claims last well under a microsecond
+/// unless that thread is interrupted, so running out means it is gone: a fork copies only one thread.
+priv const CLAIM_SPINS: u32 = 1000
+priv const CLAIM_TRIES: u32 = 40_000
+
+/// Claims a handle, waiting for other threads to let go of it.
+priv fn claim<T: std.Storable + ?Discard>(h: u64, key: std.hot.BoxKey<T>) -> (std.hot.BoxLease<T>, T) needs { std.tasks.Tasks } fails { BadHandle } {
+    for tried in 0..CLAIM_TRIES {
+        match move std.hot.try_box_lease(h, key) {
+            .Claimed(held) => return move held
+            .Invalid => fail BadHandle {}
+            .Busy => { if !ONE_THREAD && tried >= CLAIM_SPINS { let _ = try std.tasks.sleep(std.time.nanos(50_000)) } }
+        }
+    }
+    fail BadHandle {}
+}
+
+/// Closes a handle.
+priv fn close_pool(h: u64) needs { std.sys.Fs, std.tasks.Tasks } fails { artery.core.Error, BadHandle } {
+    let (lease, p) = claim(h, TABLE)?
+    std.hot.box_retire(move lease)
+    end_pool(move p)?
+}
+
+/// WebAssembly has one thread, so one table is enough and nothing ever waits.
+priv const ONE_THREAD: bool = std.os.target() is .Wasm
+
+/// Runs `call` on a table of handle `h`.
+priv fn with_table(h: u64, lane: Lane, move call: TableCall) -> u64 needs { std.sys.Fs, std.tasks.Tasks, Shim } fails { artery.core.Error, BadHandle } {
+    let (lease, p) = claim(h, TABLE)?
+    if p.process != this_process() {
+        std.hot.box_restore(move lease, move p)
+        fail .Invalid { what: "the table was opened before this process was forked: open it again here" }
+    }
+    let lanes = p.shared.share()
+    let at_once = ONE_THREAD || std.sync.Shared.with(lanes, { l => l.of(lane).try_acquire_one() })
+    let found: Option<artery.engine.Table> = if at_once { last(mut p.idle) } else { .None }
+    std.hot.box_restore(move lease, move p)
+    defer std.sync.Shared.release(move lanes)
+    if !ONE_THREAD && !at_once { std.sync.Shared.with(lanes, { l => l.of(lane).acquire(1) }) }
+    if !ONE_THREAD { Shim.note_lane(lane_number(lane)) }
+    defer {
+        if !ONE_THREAD {
+            let _ = Shim.take_lane()
+            std.sync.Shared.with(lanes, { l => l.of(lane).release(1) })
+        }
+    }
+
+    let t = match move found {
+        .Some(t) => move t
+        .None => {
+            let waited: Option<artery.engine.Table> = if ONE_THREAD || at_once { .None } else { take_idle(h)? }
+            match move waited { .Some(t) => move t, .None => open_another(lanes)? }
+        }
+    }
+    let done = try { run_on(mut t, move call)? }
+    // A table whose last write failed part way refuses everything until it is opened again.
+    if done is .Err(.Poisoned) { let _ = try t.close() } else { give_back(h, move t) }
+    done?
+}
+
+priv fn open_another(lanes: std.sync.Shared<Lanes>) -> artery.engine.Table needs { std.sys.Fs } fails { artery.core.Error } {
+    let (db, name) = std.sync.Shared.with(lanes, { l => (l.db.clone(), l.name.clone()) })
+    db.open_table(name)?
+}
+
+/// Ends a call's use of its lane, if the call was stopped before it could.
+priv fn free_lane(h: u64, lane: Lane) needs { std.tasks.Tasks } {
+    let .Ok(held) = move (try claim(h, TABLE)) else { return }
+    let (lease, p) = move held
+    std.sync.Shared.with(p.shared, { l => l.of(lane).release(1) })
+    std.hot.box_restore(move lease, move p)
+}
+
+priv fn last(mut idle: Vec<artery.engine.Table>) -> Option<artery.engine.Table> {
+    match move (try idle.pop_linear()) { .Ok(t) => .Some(move t), .Err(_) => .None }
+}
+
+priv fn take_idle(h: u64) -> Option<artery.engine.Table> needs { std.tasks.Tasks } fails { BadHandle } {
+    let (lease, p) = claim(h, TABLE)?
+    let found = last(mut p.idle)
+    std.hot.box_restore(move lease, move p)
+    found
+}
+
+/// Puts a table back, and closes the ones that still have segments open which it has seen replaced:
+/// their files take up space until nobody has them open.
+priv fn give_back(h: u64, move t: artery.engine.Table) needs { std.sys.Fs, std.tasks.Tasks } {
+    match move (try claim(h, TABLE)) {
+        .Ok(held) => {
+            let (lease, p) = move held
+            let now = t.generation()
+            p.idle.push_linear(move t)
+            std.hot.box_restore(move lease, move p)
+            if !ONE_THREAD { while take_older(h, now) is .Some(old) { let _ = try old.close() } }
+        }
+        // The handle was closed meanwhile.
+        .Err(_) => { let _ = try t.close() }
+    }
+}
+
+/// Takes out a table that does not show state `now`.
+priv fn take_older(h: u64, now: u64) -> Option<artery.engine.Table> needs { std.tasks.Tasks } {
+    let .Ok(held) = move (try claim(h, TABLE)) else { return .None }
+    let (lease, p) = move held
+    let at = p.idle.view_linear().find_index({ t => t.generation() != now })
+    if at is .Some(i) { p.idle.swap(i, p.idle.len() - 1) }
+    let found: Option<artery.engine.Table> = if at is .Some(_) { last(mut p.idle) } else { .None }
+    std.hot.box_restore(move lease, move p)
+    found
+}

@@ -4,15 +4,20 @@ The contract `artery.capi` exports and every binding calls.
 `tools/build.sh` writes the real header to `target/artery.h`.
 
 - Functions return `0` or an `artery.core.Error` code (`Error.code`), and never unwind. `100` means a
-  bad handle. A library trap returns 0 with outputs untouched, so callers that get `0` with a zero
+  bad handle. `101` means the call ran out of memory or hit a bug in the library: it changed nothing or
+  finished its change, its locks are free, and the table can still be used, but what it had allocated
+  is not freed. Other traps return 0 with outputs untouched, so callers that get `0` with a zero
   handle or length check `blood_last_trap_code()`.
 - Strings are UTF-8 pointer and length. Handles are nonzero `uint64_t`.
 - Rows cross as Arrow IPC streams, in both directions, which Python, Node and browsers all read
   without extra code. The library copies incoming rows; results are read in place until freed.
-- Handles work from any thread, but one must not be used from two at once: the second call gets `100`.
-  `artery_last_error` belongs to the calling thread.
-- An open table holds its file lock, so opening it again fails `9`, in the same process too. Bindings
-  that allow it keep one handle per table and share it.
+- Handles work from any thread, and from several at once. On one table, searches run side by side, as
+  many as there are cores, together with one write and one `artery_table_optimize` or
+  `artery_table_create_index`; more wait. `artery_last_error` belongs to the calling thread.
+- Any number of handles and processes can have a table open and write to it. Every call sees what was
+  written before it began. Writers take turns through a lock on the table's `LOCK` file, which works on
+  local disks, not on every network file system. Browsers have one page at a time: there a second open
+  fails `9`.
 - After `fork`, a table the parent opened fails `1` in the child, for everything but
   `artery_table_close`, which frees it there and leaves the parent's table and lock alone.
 - An empty filter counts every row in `artery_table_count`, and an empty query or options string means

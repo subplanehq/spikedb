@@ -103,26 +103,64 @@ priv fn write_file_at(fd: std.os.Fd, at: u64, bytes: [u8], path: str) needs { st
     try { let _ = std.sys.Fs.write_at(fd, at, bytes)? } catch { e => fail io_error(e, path) }
 }
 
-/// Takes the writer's lock on a table directory. [[release_lock]] gives it back.
-priv fn take_lock(dir: str) -> std.os.Fd needs { std.sys.Fs } fails { artery.core.Error } {
+/// Everything from byte `from` of an open file to its end. A file that is cut short meanwhile gives
+/// fewer bytes and not an error.
+priv fn read_from(fd: std.os.Fd, from: u64, mut bytes: std.bytes.Bytes, path: str) needs { std.sys.Fs } fails { artery.core.Error } {
+    try {
+        let size = std.sys.Fs.size(fd)?
+        while from + bytes.len() < size {
+            let at = from + bytes.len()
+            if std.sys.Fs.read_at(fd, at, size - at, mut bytes)? == 0 { break }
+        }
+    } catch { e => fail io_error(e, path) }
+}
+
+priv fn read_open(fd: std.os.Fd, path: str) -> std.bytes.Bytes needs { std.sys.Fs } fails { artery.core.Error } {
+    let bytes = std.bytes.Bytes.new()
+    read_from(fd, 0, mut bytes, path)?
+    bytes
+}
+
+priv fn file_size(fd: std.os.Fd, path: str) -> u64 needs { std.sys.Fs } fails { artery.core.Error } {
+    try { std.sys.Fs.size(fd)? } catch { e => fail io_error(e, path) }
+}
+
+/// Whether `path` still leads to the file open as `fd`.
+priv fn same_file(fd: std.os.Fd, path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let (mine, there) = (std.sys.Fs.stat_fd(fd)?, std.sys.Fs.stat(path)?)
+    mine.inode == there.inode && mine.inode_hi == there.inode_hi && mine.dev == there.dev
+}
+
+/// Takes the writer's lock on a table directory, which [[release_lock]] gives back. If another has it,
+/// fails `Locked`, or with `wait` waits.
+priv fn take_lock(dir: str, wait: bool) -> std.os.Fd needs { std.sys.Fs } fails { artery.core.Error } {
     let path = lock_path(dir)
-    let fd = open_file(path, .ReadWriteCreateNoFollow)?
-    let held = try {
+    loop {
+        let fd = open_file(path, .ReadWriteCreateNoFollow)?
+        let held = try { if wait && !(std.os.target() is .Wasm) { wait_for(fd, path)? } else { try_for(fd, path)? } }
+        if held is .Ok(true) { return fd }
+        release_lock(move fd)
+        if held is .Err(e) { fail e.clone() }
+        if !wait { fail .Locked { path } }
+    }
+}
+
+priv fn try_for(fd: std.os.Fd, path: str) -> bool needs { std.sys.Fs } fails { artery.core.Error } {
+    try {
         std.sys.Fs.lock(fd, .ExclusiveNonBlocking)?
-        // Dropping a table removes its lock file: a lock on a removed one keeps nobody out.
-        let (mine, there) = (std.sys.Fs.stat_fd(fd)?, std.sys.Fs.stat(path)?)
-        mine.inode == there.inode && mine.inode_hi == there.inode_hi && mine.dev == there.dev
+        same_file(fd, path)?
+    } catch {
+        e => if e.kind is .WouldBlock { fail .Locked { path: path.clone() } } else { fail io_error(e, path) }
     }
-    let error: Option<artery.core.Error> = match held {
-        .Ok(true) => .None
-        .Ok(false) => .Some(.Locked { path })
-        .Err(e) => .Some(if e.kind is .WouldBlock { .Locked { path } } else { io_error(e, path) })
-    }
-    if error is .Some(e) {
-        std.sys.Fs.close_quiet(move fd)
-        fail e.clone()
-    }
-    fd
+}
+
+/// Waits for the lock on an open lock file. False if `path` is another file by then: dropping a table
+/// removes its lock file, and a lock on a removed one keeps nobody out.
+priv fn wait_for(fd: std.os.Fd, path: str) -> bool needs { std.sys.Fs } fails { artery.core.Error } {
+    try {
+        std.sys.Fs.lock(fd, .Exclusive)?
+        same_file(fd, path)?
+    } catch { e => if e.kind is .NotFound { false } else { fail io_error(e, path) } }
 }
 
 /// Gives the writer's lock back. Closing the descriptor alone would not: a process forked while the

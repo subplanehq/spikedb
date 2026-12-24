@@ -94,6 +94,22 @@ whose codes are too large to store. A query for another metric than the graph wa
 query takes the best `max(limit, ef)` of each side into fusion. From 400,000 rows on, the two sides
 are searched on two threads.
 
+## Several at once
+
+`Table`s of one directory, in one process or many, share it through its files (`Options.shared`).
+`Table.refresh` looks whether `CURRENT` is another file or the log has grown, applies new operations,
+and starts over after a publish. A write takes the lock, refreshes, appends and lets go
+(`Table.begin`, `Table.end`), and repairs what a writer that died left behind.
+
+`optimize` builds its segment without the lock and takes it to publish. Operations logged meanwhile
+stay in the log, where deletes of rows that moved get their new ids (`publish_moved`). If someone else
+published first the work is thrown away and done again, the third time under the lock.
+
+An engine `Table` does one thing at a time, so behind each handle `artery.capi` keeps a few
+(`pool.blood`): one a core for searches, one for writes and one for builds. Each holds its own copy of
+the logged rows, so a large log takes that much more memory while many search it. WebAssembly has one
+table a handle and none of this.
+
 ## The C library
 
 Large scans, index builds and `optimize` use every core through `std.tasks`. The exports provide the

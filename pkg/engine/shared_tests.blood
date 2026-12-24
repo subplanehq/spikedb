@@ -1,0 +1,111 @@
+/// One table open several times over, as by several processes.
+namespace artery.engine
+
+/// The ids a table holds, by the way a search reads them.
+priv fn all_ids(mut t: Table) -> Vec<i64> needs { std.sys.Fs, std.tasks.Tasks } fails { artery.core.Error } {
+    t.refresh()?
+    let out = ids(t.search(artery.core.Query { limit: 100_000, select: .Some(["id"]) })?)
+    out.sort()
+    out
+}
+
+priv fn span(from: i64, to: i64) -> Vec<i64> { [i for i in from..to] }
+
+test "every open table sees what the others wrote, whatever was optimized" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("artery")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let db = connect(dir.join("db"))?
+        let a = db.create_table("docs", sample(0, 60))?
+        defer a.close()?
+        let b = db.open_table("docs")?
+        defer b.close()?
+        b.add(sample(60, 100))?
+        a.refresh()?
+        check_answers(mut a, 100)?
+        a.optimize()?
+        // `b` has not looked since, and deletes a row that was in the log when it did.
+        assert b.delete("id = 99")? == 1 && b.delete("id = 99")? == 0
+        b.add(sample(99, 120))?
+        a.refresh()?
+        check_answers(mut a, 120)?
+        b.optimize()?
+        a.refresh()?
+        check_answers(mut a, 120)?
+        a.create_index(.None, .Some(.Cosine), .Some(.F16))?
+        assert all_ids(mut b)? == span(0, 120)
+        assert b.schema().fields[3].kind is .Vector { encoding: .F16, metric: .Cosine, .. }
+    }
+}
+
+test "rows added and deleted while a segment is built are neither lost nor doubled" (seed: u64) {
+    let rng = std.tape.fresh(seed)
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("artery")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let db = connect(dir.join("db"))?
+        let a = db.create_table("docs", sample(0, 40))?
+        defer a.close()?
+        let b = db.open_table("docs")?
+        defer b.close()?
+        let (want, next) = (span(0, 40), 40u32)
+        for round in 0..12u32 {
+            let n = rng.pick(30).to_u32() + 1
+            a.add(sample(next, next + n))?
+            for i in next..next + n { want.push(i.to_i64()) }
+            next += n
+            // What `optimize` does, stopped between building and publishing.
+            let mine = round % 3 != 2
+            let merge = [i for i in 0..a.live.len() if rng.pick(2) == 0]
+            let schema = a.schema.clone()
+            let plan = plan_rewrite(a, merge, schema)?
+            for _ in 0..rng.pick(4) {
+                if rng.pick(2) == 0 {
+                    b.add(sample(next, next + 5))?
+                    for i in next..next + 5 { want.push(i.to_i64()) }
+                    next += 5
+                } else {
+                    // Rows from segments that move, from ones that stay, and from both logs.
+                    let m = rng.pick(7) + 2
+                    let r = rng.pick(m)
+                    let hit = [i for i in want if i % m.to_i64() == r.to_i64()]
+                    let gone = b.delete(either(hit))?
+                    assert gone == hit.len()
+                    want = [i for i in want if !hit.contains(i)]
+                }
+            }
+            if !mine { b.optimize()? }
+            let logged = b.logged.rows.len
+            let published = try { publish_rewrite(mut a, move plan)? }
+            a.store.end()
+            assert published? || (!mine && logged == 0)
+            assert all_ids(mut a)? == want && all_ids(mut b)? == want
+            let c = db.open_table("docs")?
+            defer c.close()?
+            assert all_ids(mut c)? == want && c.count_rows(.None)? == want.len()
+        }
+    }
+}
+
+/// A filter that keeps exactly `ids`.
+priv fn either(ids: [i64]) -> str {
+    let out = "id < 0"
+    for i in ids { out.push(" OR id = $i") }
+    out
+}
+
+test "a dropped table is not found, and a new one of its name is used" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("artery")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let db = connect(dir.join("db"))?
+        let a = db.create_table("docs", sample(0, 10))?
+        defer a.close()?
+        db.drop_table("docs")?
+        assert (try a.refresh()) is .Err(.NotFound { .. }) && (try a.add(sample(0, 1))) is .Err(.NotFound { .. })
+        assert (try a.optimize()) is .Err(.NotFound { .. })
+        let b = db.create_table("docs", points(0, 5, .F32))?
+        defer b.close()?
+        assert all_ids(mut a)? == span(0, 5) && a.schema().fields.len() == 2
+    }
+}

@@ -11,12 +11,12 @@ Pre-alpha: this may still change without a migration. All integers and floats ar
   MANIFEST-<n>        schema, live segments, deleted-row bitmaps, first live log sequence
   wal-<n>.log         log frames
   seg-<id>.art        segments, immutable
-  LOCK                held by the writer
+  LOCK                locked with flock by whoever is writing
 ```
 
 Files are written and flushed before anything names them, so renaming `CURRENT` is the only step that
 changes the table. Numbers and segment ids are never used again, and segment `0xffffffff` never
-exists: row ids of logged rows use it. A writer that finds files no manifest names removes them.
+exists: row ids of logged rows use it. Whoever holds the lock removes files no manifest names.
 
 `CURRENT` holds `MANIFEST-<n>` and nothing else.
 

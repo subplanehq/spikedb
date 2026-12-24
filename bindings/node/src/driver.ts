@@ -32,11 +32,25 @@ function findLibrary(): string {
 
 const utf8 = (text: string): Uint8Array => new TextEncoder().encode(text);
 
-/** Calls the engine on Node's worker threads, one call at a time for each handle. */
+/** What waits for the calls made before it on the same handle, and what later calls wait for. */
+interface Queue {
+  /** The last call that changed something. */
+  change: Promise<void>;
+  /** Every call so far. */
+  all: Promise<void>;
+}
+
+/** Ops that change nothing a later call could see, so nothing waits for them. */
+const FREE: ReadonlySet<number> = new Set([Op.schema, Op.count, Op.search, Op.searchVector, Op.optimize]);
+
+/**
+ * Calls the engine on Node's worker threads. A call sees every change made before it, awaited or not,
+ * and closing waits for everything. Otherwise calls run side by side, also with `optimize`.
+ */
 export class NativeDriver implements Driver {
   private readonly addon: Addon;
-  /** The last call queued for each handle that has one. */
-  private readonly busy = new Map<bigint, Promise<unknown>>();
+  /** For each handle with calls that have not ended. */
+  private readonly busy = new Map<bigint, Queue>();
 
   constructor() {
     this.addon = createRequire(import.meta.url)(here("../lib/arterydb.node")) as Addon;
@@ -48,14 +62,20 @@ export class NativeDriver implements Driver {
   private run(op: number, handle: bigint, a: Uint8Array | null = null, b: Uint8Array | null = null) {
     const start = () => this.addon.run(op, handle, a, b);
     const before = this.busy.get(handle);
-    const result = (before ? before.then(start) : start()).catch((why: unknown) => {
+    const waitFor = op === Op.closeTable || op === Op.disconnect ? before?.all : before?.change;
+    const result = (waitFor ? waitFor.then(start) : start()).catch((why: unknown) => {
       throw Array.isArray(why) ? errorOf(why[0], why[1]) : why;
     });
     if (handle !== 0n) {
-      const settled: Promise<void> = result.then(() => {}, () => {}).then(() => {
-        if (this.busy.get(handle) === settled) this.busy.delete(handle);
+      const ended = result.then(() => {}, () => {});
+      const queue: Queue = {
+        change: FREE.has(op) ? before?.change ?? Promise.resolve() : ended,
+        all: before ? Promise.all([before.all, ended]).then(() => {}) : ended,
+      };
+      this.busy.set(handle, queue);
+      void queue.all.then(() => {
+        if (this.busy.get(handle) === queue) this.busy.delete(handle);
       });
-      this.busy.set(handle, settled);
     }
     return result;
   }

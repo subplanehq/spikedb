@@ -67,6 +67,9 @@ priv enum Act {
     Fail
     /// The process dies; the kernel still has its writes.
     Kill
+    /// Another process that had the shared table open all along takes the lock of one that died. It
+    /// flushes names, as recovery does, but not the log: its next write flushes that.
+    TakeOver
     /// The power goes. Each flag says whether something unflushed survived.
     PowerLoss { tail: bool, current: bool, files: bool, names: bool }
 }
@@ -82,6 +85,7 @@ priv enum Mistake {
     RemoveOldBeforeFlush
     RecoverWithoutNameFlush
     RecoverWithoutLogFlush
+    TakeOverWithoutNameFlush
 }
 
 @derive(Copy)
@@ -112,7 +116,7 @@ impl verify.Model<Disk, Act> for Protocol {
             }
             _ => out.push(.Next)
         }
-        if s.phase != .Closed { out.push(.Kill) }
+        out.push(if s.phase is .Closed { .TakeOver } else { .Kill })
         for tail in [false, true] {
             for current in [false, true] {
                 for files in [false, true] {
@@ -132,6 +136,11 @@ impl verify.Model<Disk, Act> for Protocol {
                 _ => .None
             }
             .Kill => if s.phase is .Closed { .None } else { .Some(Disk { phase: .Closed, ..s }) }
+            .TakeOver => if !(s.phase is .Closed) { .None } else if m.mistake == .TakeOverWithoutNameFlush {
+                .Some(Disk { phase: .Idle, ..s })
+            } else {
+                .Some(Disk { phase: .Idle, current: true, names: true, old: false, ..s })
+            }
             .Next => m.advance(s)
             .PowerLoss { tail, current, files, names } => .Some(power_loss(s, tail, current, files, names))
         }
@@ -215,6 +224,7 @@ test "verify: the model catches each flush left out" {
         (Mistake.RemoveOldBeforeFlush, Broken.TableLost)
         (Mistake.RecoverWithoutNameFlush, Broken.OperationLost)
         (Mistake.RecoverWithoutLogFlush, Broken.OperationLost)
+        (Mistake.TakeOverWithoutNameFlush, Broken.OperationLost)
     ] {
         let found = verify.spec<Protocol, Disk, Act>(Protocol { mistake, max: 4 })
             .try_explore(.{ name: "commit_protocol", deadlock: false })
