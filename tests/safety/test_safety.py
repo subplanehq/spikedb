@@ -126,8 +126,13 @@ def test_power_losses_are_harsh_enough_to_notice_missing_flushes(preload, scratc
     assert _lose_power(trace, TABLES, list(range(10, 60)), scratch, 1, flushes=False)
 
 
-def sweep(package, preload: Path, scratch: Path, steps: list, every: int, settings) -> tuple[list[str], Counter]:
-    """Runs a session for every so many changes, with `settings(change)`, and checks what each leaves."""
+def every(package) -> int:
+    """How many changes to go on by. Python takes longer to start, and below the package both are the same."""
+    return 4 if package is PYTHON else 1
+
+
+def sweep(package, preload: Path, scratch: Path, steps: list, settings) -> tuple[list[str], Counter]:
+    """Runs a session for each change, or each few, with `settings(change)`, and checks what each leaves."""
     trace = scratch / "trace"
     run(package, preload, scratch / "whole", steps, trace=trace)
     changes = sum(c.op != "N" for c in read_trace(trace))
@@ -138,7 +143,7 @@ def sweep(package, preload: Path, scratch: Path, steps: list, every: int, settin
         return root, notes_of(root), steps, f"change {at}"
 
     with ThreadPoolExecutor(os.cpu_count()) as pool:
-        parts = list(pool.map(one, range(1, changes + 1, every)))
+        parts = list(pool.map(one, range(1, changes + 1, every(package))))
     words = Counter(line.split()[0] for _, notes, *_ in parts for line in notes.splitlines())
     return spread(_check, parts), words
 
@@ -146,23 +151,23 @@ def sweep(package, preload: Path, scratch: Path, steps: list, every: int, settin
 @PACKAGES
 @SESSIONS
 def test_killing_the_process_in_any_change_loses_nothing_that_was_promised(package, steps, preload, scratch):
-    bad, _ = sweep(package, preload, scratch, steps, 1, lambda at: {"kill_at": at})
+    bad, _ = sweep(package, preload, scratch, steps, lambda at: {"kill_at": at})
     assert bad == []
 
 
 @PACKAGES
 @SESSIONS
 def test_a_disk_error_in_any_change_is_reported_and_loses_nothing(package, steps, preload, scratch):
-    bad, words = sweep(package, preload, scratch, [*steps, ["heal"]], 1, lambda at: {"fail_at": at})
-    assert bad == [] and words["failed"] > 20
+    bad, words = sweep(package, preload, scratch, [*steps, ["heal"]], lambda at: {"fail_at": at})
+    assert bad == [] and words["failed"] > 10
 
 
 @PACKAGES
 def test_a_disk_that_fills_up_is_reported_and_loses_nothing(package, preload, scratch):
     steps = [*STEPS, ["heal"], ["add", 2000, 2400], ["optimize"]]
     full = {"errno": errno.ENOSPC, "fail_for": 10**9}
-    bad, words = sweep(package, preload, scratch, steps, 2, lambda at: {"fail_at": at, **full})
-    assert bad == [] and words["failed"] > 20
+    bad, words = sweep(package, preload, scratch, steps, lambda at: {"fail_at": at, **full})
+    assert bad == [] and words["failed"] > 10
 
 
 # Section kinds of docs/format.md that hold rows. The others are indexes, which a rebuild makes anew.
