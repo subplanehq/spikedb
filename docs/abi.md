@@ -50,6 +50,11 @@ int32_t artery_table_close(uint64_t table);
 int32_t artery_table_schema(uint64_t table, uint64_t *result);        /* Arrow, no batches */
 int32_t artery_table_add(uint64_t table, const uint8_t *arrow, size_t arrow_len);
 int32_t artery_table_delete(uint64_t table, const uint8_t *where, size_t where_len, uint64_t *deleted);
+/* `arrow` is one row with a value for each column to set. Results are JSON, as below. */
+int32_t artery_table_update(uint64_t table, const uint8_t *options, size_t options_len,
+                            const uint8_t *arrow, size_t arrow_len, uint64_t *result);
+int32_t artery_table_merge(uint64_t table, const uint8_t *options, size_t options_len,
+                           const uint8_t *arrow, size_t arrow_len, uint64_t *result);
 int32_t artery_table_count(uint64_t table, const uint8_t *where, size_t where_len, uint64_t *rows);
 int32_t artery_table_optimize(uint64_t table);
 int32_t artery_table_verify(uint64_t table);
@@ -98,6 +103,31 @@ field's metadata sets how it is stored, and `artery_table_schema` returns the sa
 
 A search result's `_rowid` is `UInt64` and its score column `Float32`. A `_rowid` holds until the next
 `optimize`, `create_index` or `delete`.
+
+## Changing rows
+
+`artery_table_update` takes `{"where": "id = 3"}`, and changes every row without one. It answers
+`{"updated": 1}`.
+
+`artery_table_merge` compares the rows it is given with those of the table, on the columns `on`:
+
+```json
+{
+  "on": ["id"],
+  "update": true,
+  "insert": true,
+  "delete": true,
+  "delete_where": "tag = 'draft'"
+}
+```
+
+`update` replaces the rows of the table that match a new one, except in columns the new rows lack.
+Several new rows that match one row fail `1` then. `insert` adds the new rows that match nothing, with
+nulls in columns they lack. `delete` deletes the rows of the table that match no new one, or those of
+them that `delete_where` keeps. All three are off when left out, and one has to be on. Nulls match nothing.
+It answers `{"updated": 2, "inserted": 1, "deleted": 0}`.
+
+Each call happens completely or not at all, also in a crash. A changed row gets another `_rowid`.
 
 ## Index options
 

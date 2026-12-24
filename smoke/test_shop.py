@@ -159,13 +159,11 @@ def test_a_nightly_feed_loaded_in_parts(db, catalog):
     assert table.search(catalog["vector"][4321]).limit(1).to_list()[0]["sku"] == 4321
 
 
-@pytest.mark.gap("update does not exist")
 def test_a_price_change(small):
     small.update(where="sku = 3", values={"price": 9.99})
     assert [row["price"] for row in small.search().where("sku = 3").to_list()] == [9.99]
 
 
-@pytest.mark.gap("merge_insert does not exist")
 def test_a_feed_that_updates_and_adds(small, catalog):
     feed = arrow(catalog, slice(490, 510))
     small.merge_insert("sku").when_matched_update_all().when_not_matched_insert_all().execute(feed)

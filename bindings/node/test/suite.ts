@@ -153,6 +153,39 @@ export function suite({ Index, rerankers, Vector }: Package, connect: (name: str
     assert.deepEqual((await table.search([1, 0]).toArray()).map((row) => row.id), [2, 4]);
   });
 
+  test("updates rows", async () => {
+    const { table } = await withDocs();
+    assert.deepEqual(await table.update({ values: { tag: "new" }, where: "id = 2" }), { rowsUpdated: 1 });
+    assert.deepEqual(await table.update({ values: new Map([["tag", "none"]]), where: "id > 100" }), { rowsUpdated: 0 });
+    const [row] = await table.query().where("tag = 'new'").toArray();
+    assert.equal(row.id, 2);
+    assert.deepEqual(await table.update({ values: { vector: [9, 9], text: null } }), { rowsUpdated: 3 });
+    assert.deepEqual((await table.query().toArray()).map((r) => [r.text, ...r.vector]), Array(3).fill([null, 9, 9]));
+    await assert.rejects(table.update({ values: {} }), { kind: "Invalid" });
+    await assert.rejects(table.update({ values: { nope: 1 } }), /nope/);
+    await assert.rejects(table.update({ valuesSql: { id: "id + 1" } } as never), { kind: "Unsupported" });
+  });
+
+  test("merges rows by key", async () => {
+    const { table } = await withDocs();
+    const upsert = table.mergeInsert("id").whenMatchedUpdateAll().whenNotMatchedInsertAll();
+    assert.deepEqual(await upsert.execute([{ id: 2, tag: "new" }, { id: 7, tag: "added", vector: [7, 7] }]), {
+      numUpdatedRows: 1, numInsertedRows: 1, numDeletedRows: 0,
+    });
+    const rows = await table.query().toArray();
+    assert.equal(rows.length, 4);
+    // Columns the new rows lack stay as they were.
+    assert.notEqual(rows.find((r) => r.id === 2).text, null);
+    assert.equal(rows.find((r) => r.id === 7).text, null);
+    const sync = table.mergeInsert(["id"]).whenNotMatchedBySourceDelete({ where: "id < 7" });
+    assert.deepEqual(await sync.execute([{ id: 2 }]), { numUpdatedRows: 0, numInsertedRows: 0, numDeletedRows: 2 });
+    assert.deepEqual((await table.query().toArray()).map((r) => r.id).sort(), [2, 7]);
+    await assert.rejects(upsert.execute([{ id: 2 }, { id: 2 }]), /ambiguous/i);
+    await assert.rejects(table.mergeInsert("id").execute([{ id: 2 }]), { kind: "Invalid" });
+    await assert.rejects(table.mergeInsert([]).whenMatchedUpdateAll().execute([{ id: 2 }]), { kind: "Invalid" });
+    assert.equal(await table.countRows(), 2);
+  });
+
   test("keeps answers the same once indexed", async () => {
     const db = await fresh();
     let seed = 7;
