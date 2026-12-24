@@ -57,8 +57,8 @@ int32_t artery_result_free(uint64_t result);
 | `Utf8`, `LargeUtf8` | `Utf8` |
 | `FixedSizeList<Float32>` | `FixedSizeList<Float32>`, child field `item` |
 
-Anything else fails `Unsupported`. A vector field's metadata sets how it is stored, and
-`artery_table_schema` returns the same keys:
+Anything else fails `Unsupported`, and so do compressed and dictionary-encoded streams. A vector
+field's metadata sets how it is stored, and `artery_table_schema` returns the same keys:
 
 - `artery.encoding`: `f32` (default), `f16`, `i8` or `bit`
 - `artery.metric`: `l2` (default), `cosine` or `dot`
