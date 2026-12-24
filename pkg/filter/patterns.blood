@@ -1,7 +1,6 @@
 /// Patterns, kept from row to row because preparing one takes much longer than matching it.
 namespace artery.filter
 
-/// Not in WebAssembly, where the parser refuses the functions that need `matchers`.
 struct Patterns {
     /// The last `LIKE` pattern, and it prepared.
     like_text: Vec<u8> = []
@@ -22,7 +21,7 @@ fn Patterns.like(mut p: Patterns, pattern: [u8]) -> view Pattern {
 }
 
 /// Where the regular expression is in `matchers`.
-fn Patterns.prepare(mut p: Patterns, pattern: [u8], flags: [u8]) -> u64 fails { artery.core.Error } {
+@inline(never) fn Patterns.prepare(mut p: Patterns, pattern: [u8], flags: [u8]) -> u64 fails { artery.core.Error } {
     let text: Vec<u8> = []
     if flags.len() > 0 {
         text.push_str("(?")
@@ -31,7 +30,6 @@ fn Patterns.prepare(mut p: Patterns, pattern: [u8], flags: [u8]) -> u64 fails { 
     }
     append(mut text, pattern)
     for i in 0..p.texts.len() { if p.texts[i] == text { return i } }
-    if SMALL { fail .Unsupported { what: "regular expressions" } }
     if p.texts.len() == MOST_KEPT {
         p.texts.clear()
         p.matchers.clear()
@@ -45,17 +43,15 @@ fn Patterns.prepare(mut p: Patterns, pattern: [u8], flags: [u8]) -> u64 fails { 
     p.texts.len() - 1
 }
 
-fn Patterns.matches(mut p: Patterns, text: [u8], pattern: [u8], flags: [u8]) -> bool fails { artery.core.Error } {
+@inline(never) fn Patterns.matches(mut p: Patterns, text: [u8], pattern: [u8], flags: [u8]) -> bool fails { artery.core.Error } {
     if std.bytes.find_byte_opt(flags, 'g') is .Some(_) { fail failed("only regexp_replace takes the flag 'g'") }
     let i = p.prepare(pattern, flags)?
-    if SMALL { return false }
     regex.is_match_bytes(p.matchers[i], text)
 }
 
 /// Where every match in `text` starts, none overlapping the one before.
-fn Patterns.find_all(mut p: Patterns, text: [u8], pattern: [u8], flags: [u8]) -> Vec<u64> fails { artery.core.Error } {
+@inline(never) fn Patterns.find_all(mut p: Patterns, text: [u8], pattern: [u8], flags: [u8]) -> Vec<u64> fails { artery.core.Error } {
     let i = p.prepare(pattern, flags)?
-    if SMALL { return [] }
     let out: Vec<u64> = []
     for found in p.matchers[i].captures_all(std.text.from_utf8_lossy(text)) { if found.get(0) is .Some(span) { out.push(span.lo) } }
     out
@@ -63,10 +59,9 @@ fn Patterns.find_all(mut p: Patterns, text: [u8], pattern: [u8], flags: [u8]) ->
 
 /// Adds to the list in `out` the groups of the first match that took part in it, or the whole match if the pattern
 /// has none. False if nothing matches.
-fn Patterns.groups(mut p: Patterns, text: [u8], pattern: [u8], flags: [u8], mut out: Block) -> bool fails { artery.core.Error } {
+@inline(never) fn Patterns.groups(mut p: Patterns, text: [u8], pattern: [u8], flags: [u8], mut out: Block) -> bool fails { artery.core.Error } {
     if std.bytes.find_byte_opt(flags, 'g') is .Some(_) { fail failed("only regexp_replace takes the flag 'g'") }
     let i = p.prepare(pattern, flags)?
-    if SMALL { return false }
     let whole = std.text.from_utf8_lossy(text)
     let hay: [u8] = whole
     let .Some(found) = p.matchers[i].captures_at(whole, 0) else { return false }
@@ -80,9 +75,8 @@ fn Patterns.groups(mut p: Patterns, text: [u8], pattern: [u8], flags: [u8], mut 
 
 /// Replaces the first match, or with the flag `g` every one. In `to`, `$1`, `${1}` and `\1` stand for the
 /// first group, `${name}` for the one of that name and `$$` for a dollar.
-fn Patterns.replace(mut p: Patterns, text: [u8], pattern: [u8], to: [u8], flags: [u8], mut out: Vec<u8>) fails { artery.core.Error } {
+@inline(never) fn Patterns.replace(mut p: Patterns, text: [u8], pattern: [u8], to: [u8], flags: [u8], mut out: Vec<u8>) fails { artery.core.Error } {
     let i = p.prepare(pattern, [b for b in flags if b != 'g'])?
-    if SMALL { return }
     let whole = std.text.from_utf8_lossy(text)
     let hay: [u8] = whole
     let template = ""

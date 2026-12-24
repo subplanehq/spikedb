@@ -70,7 +70,6 @@ priv fn Labels.grow(mut d: Labels) {
 /// Builds the `ListIndex` section of column `at`, which holds `field`. `.None` if it is not a list of something that
 /// can be looked up, or has too many items: filters then read the lists.
 pub fn build_list_index<C: artery.core.Columns>(columns: C, at: u32, field: artery.core.Field) -> Option<std.bytes.Bytes> fails { artery.core.Error } {
-    if SMALL { return .None }
     let .Some(.List { size, items }) = field.meaning else { return .None }
     if !is_label(items[0]) { return .None }
     let width = artery.core.cell_width(items[0])
@@ -166,7 +165,6 @@ pub fn Index.open_list(section: [u8], field: u32, docs: u32) -> Index fails { ar
 
 /// The index that answers `value`: a search of a column's lists for what is the same in every row.
 priv fn label_index(value: Value, indexes: [Index]) -> Option<Index> {
-    if SMALL { return .None }
     let .Call { f: .ArrayHas | .ArrayAny | .ArrayAll, args } = value.node else { return .None }
     let .Column(field) = args[0].node else { return .None }
     let .Some(index) = find_index(indexes, field) else { return .None }
@@ -209,7 +207,7 @@ priv fn Index.join(x: Index, i: u32, mut words: Vec<u64>) fails { artery.core.Er
 
 /// [[narrow_test]] with the index that [[label_index]] found for `value`. Rows that the index only takes to
 /// a shared bin are worked out one by one.
-priv fn narrow_by_labels<C: artery.core.Columns>(x: Index, value: Value, want: bool, columns: C, mut rows: Vec<u64>) fails { artery.core.Error } {
+@inline(never) priv fn narrow_by_labels<C: artery.core.Columns>(x: Index, value: Value, want: bool, columns: C, mut rows: Vec<u64>) fails { artery.core.Error } {
     let .Call { f, args } = value.node else { return }
     let .Some(.List { items, .. }) = args[0].meaning else { return }
     // The same for every row, so any will do.

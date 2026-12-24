@@ -3,7 +3,7 @@
 # JavaScript supplies. Anything else left undefined still fails the build. It adds wasm-small.c, and
 # optimizes the whole module (see wasm-cc), without two things that save no time here and make it
 # larger: strength reduction, which turns one index into a pointer for each array, and inlining past
-# break-even.
+# break-even. It notes which function uses which constant, for bindings/wasm/scripts/data.mjs.
 set -eu
 here="$(dirname "$0")"
 small="$(mktemp)"
@@ -11,4 +11,4 @@ trap 'rm -f "$small"' EXIT
 "${WASM_CC:-clang}" --target=wasm32-unknown-unknown -msimd128 -mbulk-memory -msign-ext -mnontrapping-fptoint \
   -Wall -Oz -flto=full -c "$here/wasm-small.c" -o "$small"
 "${WASM_LD:-wasm-ld}" --allow-undefined-file="$here/../pkg/webfs/imports.txt" \
-  --mllvm=-disable-lsr --mllvm=-inline-threshold=0 "$@" "$small"
+  --emit-relocs --mllvm=-disable-lsr --mllvm=-inline-threshold=0 "$@" "$small"

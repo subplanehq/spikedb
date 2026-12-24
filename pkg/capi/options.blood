@@ -178,7 +178,7 @@ priv fn Json.flag(mut j: Json) -> bool fails { artery.core.Error } {
 priv const MAX_WORDS_DEPTH: u32 = 32
 
 /// What to look for in text: a string, which is a phrase if it is in quotes, or an object.
-priv fn Json.words(mut j: Json, depth: u32) -> artery.core.Words fails { artery.core.Error } {
+@inline(never) priv fn Json.words(mut j: Json, depth: u32) -> artery.core.Words fails { artery.core.Error } {
     if j.peek() == '"' {
         let text = j.text()?
         if text.len() < 2 || text.byte(0) != '"' || text.byte(text.len() - 1) != '"' { return artery.core.Words.any(text) }
@@ -297,7 +297,9 @@ priv fn read_query(json: [u8], move vector: Option<Vec<f32>>) -> artery.core.Que
             if q.vector is .Some(_) { fail .Invalid { what: "the query has two vectors" } }
             q.vector = .Some(j.numbers()?)
         } else if key == "vector_column" { j.text_to(mut q.vector_column)?
-        } else if key == "text" { q.text = .Some(j.words(0)?)
+        } else if key == "text" {
+            artery.core.need_text()?
+            q.text = .Some(j.words(0)?)
         } else if key == "text_column" { j.text_to(mut q.text_column)?
         } else if key == "filter" { j.text_to(mut q.filter)?
         } else if key == "limit" { q.limit = j.whole()?
