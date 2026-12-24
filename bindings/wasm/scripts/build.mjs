@@ -25,8 +25,9 @@ execFileSync(process.execPath, [
   at("../node_modules/binaryen/bin/wasm-opt"),
   ...["simd", "bulk-memory", "nontrapping-float-to-int", "sign-ext", "mutable-globals"].map((name) => `--enable-${name}`),
   // Nothing lives in the first kilobyte, the far end of the stack, so an address plus a small constant
-  // never wraps around and can go into the load itself.
-  "--low-memory-unused", "--ignore-implicit-traps", "--one-caller-inline-max-function-size=0",
+  // never wraps around and can go into the load itself. Do not add --ignore-implicit-traps or
+  // --traps-never-happen: they move loads ahead of the checks that keep them in bounds.
+  "--low-memory-unused", "--one-caller-inline-max-function-size=0",
   at("../../../target/arterydb.wasm"), "-Oz", "--flatten", "--rereloop", "-Oz", "-Oz", "--reorder-functions-by-name", "-o", at("../dist/arterydb.wasm"),
 ], { stdio: "inherit" });
 

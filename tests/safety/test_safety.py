@@ -242,3 +242,29 @@ def test_damage_to_any_file_is_reported_before_it_spreads(preload, scratch):
             size = len(raw) - 24 if name.startswith("wal") else len(raw)
             trials += [(name, flipped(raw, 0, size), {"refused to open"}, name) for _ in range(40)]
     assert spread(_damage_all, [(whole, scratch, trials[k::8]) for k in range(8)]) == []
+
+
+def test_node_verify_finds_damage_that_searches_do_not(preload, scratch):
+    whole = scratch / "whole"
+    run(NODE, preload, whole, [["create", 0, 1100], ["optimize"]])
+    segment = whole / "t.artery" / "seg-0.art"
+    sound = segment.read_bytes()
+    script = """
+        import { connect } from "%s";
+        const table = await (await connect(process.argv[1])).openTable("t");
+        await table.search(new Array(8).fill(0.1)).toArray();
+        console.log(await table.verify().then(() => "sound", (e) => e.kind));
+    """ % (HERE.parents[1] / "bindings/node/dist/index.js")
+
+    def verify() -> str:
+        done = subprocess.run(["node", "--input-type=module", "-e", script, str(whole)], capture_output=True, text=True)
+        return done.stdout.strip() or done.stderr
+
+    assert verify() == "sound"
+    for kind in ROWS.keys() | {4, 6}:
+        for found, offset, size in sections(sound):
+            if found == kind:
+                bad = bytearray(sound)
+                bad[offset + size // 2] ^= 1
+                segment.write_bytes(bad)
+                assert verify() == "Corrupt", f"section {kind}"

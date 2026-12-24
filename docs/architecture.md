@@ -114,7 +114,7 @@ the files a power loss might leave.
 
 The log, manifest and segment headers are checked on opening. The sections of a segment are not, because
 that means reading all of it: `optimize` and `create_index` check those that hold rows before they copy
-them, and `Table.verify` checks everything.
+them, and `Table.verify` checks everything. Until one of them runs, a search can return damaged rows.
 
 ## The C library
 
