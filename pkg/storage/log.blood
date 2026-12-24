@@ -36,27 +36,49 @@ priv fn log_header(base: u64, sealed: u64) -> std.bytes.Bytes {
     out
 }
 
-/// One operation as a frame. `durable` is the last sequence known to be on stable storage.
-priv fn encode_op(seq: u64, durable: u64, op: Op) -> std.bytes.Bytes fails { artery.core.Error } {
-    let payload = std.bytes.Bytes.new()
-    payload.push_u64_le(durable)
+/// Makes `out` one operation as a frame. `durable` is the last sequence known to be on stable storage.
+priv fn encode_op(mut out: std.bytes.Bytes, seq: u64, durable: u64, op: Op) fails { artery.core.Error } {
+    out.clear()
+    out.reserve(op_size(op))
+    let at = artery.format.begin_frame(mut out)
+    out.push_u64_le(durable)
     let kind = match op {
         .Insert(batch) => {
-            push_batch(mut payload, batch)
+            push_batch(mut out, batch)
             OP_INSERT
         }
         .Delete(rows) => {
-            payload.push_u64_le(rows.len())
-            for row in rows { payload.push_u64_le(row.to_u64()) }
+            out.push_u64_le(rows.len())
+            for row in rows { out.push_u64_le(row.to_u64()) }
             OP_DELETE
         }
     }
-    payload.resize(artery.format.align_up(payload.len(), 8), 0)
-    payload.push_bytes(FRAME_MARK)
-    if payload.len() > 0xffff_ffff { fail .Invalid { what: "one write is over 4 GiB: split the batch" } }
-    let frame = std.bytes.Bytes.with_capacity(artery.format.FRAME_HEADER + payload.len())
-    artery.format.push_frame(mut frame, seq, kind, payload)
-    frame
+    // The header is a multiple of 8 long, so this pads the payload as well.
+    out.resize(artery.format.align_up(out.len(), 8), 0)
+    out.push_bytes(FRAME_MARK)
+    if out.len() - artery.format.FRAME_HEADER > 0xffff_ffff { fail .Invalid { what: "one write is over 4 GiB: split the batch" } }
+    artery.format.finish_frame(mut out, at, seq, kind)
+}
+
+/// At least the bytes [[encode_op]] needs, so that it allocates once.
+priv fn op_size(op: Op) -> u64 {
+    let extra = artery.format.FRAME_HEADER + FRAME_EXTRA + 16
+    match op {
+        .Insert(batch) => {
+            let size = extra
+            for c in batch.columns {
+                size += 16 + bits_len(batch.rows) + (match c.data {
+                    .Bool(v) => v.len()
+                    .I64(v) => v.len() * 8
+                    .F64(v) => v.len() * 8
+                    .Str { ends, bytes } => ends.len() * 4 + bytes.len()
+                    .Vector { values, .. } => values.len() * 4
+                })
+            }
+            size
+        }
+        .Delete(rows) => extra + rows.len() * 8
+    }
 }
 
 priv fn decode_op(log: [u8], f: artery.format.Frame, schema: artery.core.Schema) -> Op fails { artery.core.Error } {
@@ -134,4 +156,43 @@ priv fn is_unfinished(log: [u8], at: u64, seq: u64) -> bool {
         end += SECTOR
     }
     false
+}
+
+/// The operations of a log, oldest first, decoded one at a time so that they need not all be in memory
+/// at once. From [[Table.read_log]].
+pub struct LogReader {
+    priv log: std.bytes.Bytes
+    priv at: u64
+    priv schema: artery.core.Schema
+    /// Whether [[scan_log]] has been over these very bytes, so that checksums need not be taken again.
+    priv scanned: bool
+}
+
+/// The next operation, or `.None` after the last. Fails `Corrupt` if it is damaged.
+pub fn LogReader.next(mut r: LogReader) -> Option<Op> fails { artery.core.Error } {
+    if r.at >= r.log.len() { return .None }
+    let f = if r.scanned { scanned_frame(r.log, r.at) } else { logged_frame(r.log, r.at)? }
+    let op = decode_op(r.log, f, r.schema)?
+    r.at = f.next
+    .Some(move op)
+}
+
+/// The frame at `at` in a part of the log that was already found whole.
+priv fn logged_frame(log: [u8], at: u64) -> artery.format.Frame fails { artery.core.Error } {
+    let .Frame(f) = artery.format.read_frame(log, at) else { fail .Corrupt { what: "damaged log record", at } }
+    if !is_whole(log, f) { fail .Corrupt { what: "damaged log record", at } }
+    f
+}
+
+/// [[logged_frame]] without the checks, for bytes in memory that passed them.
+priv fn scanned_frame(log: [u8], at: u64) -> artery.format.Frame {
+    let start = at + artery.format.FRAME_HEADER
+    let end = start + std.bytes.load_u32_le(log, at).to_u64()
+    artery.format.Frame {
+        seq: std.bytes.load_u64_le(log, at + 8)
+        kind: std.bytes.load_u32_le(log, at + 4)
+        start
+        end
+        next: artery.format.align_up(end, 8)
+    }
 }

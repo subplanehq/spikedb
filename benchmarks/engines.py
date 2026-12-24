@@ -152,9 +152,9 @@ class QdrantEdge:
     module = "qdrant_edge"
     index = "HNSW, int8, re-scored if needed"
     kinds = ("vector", "filtered", "hybrid")
-    # (ef, whether to score the candidates again with the original vectors). Its int8 scores alone
-    # stop short of 95% recall on some data, whatever the ef.
-    efforts = ((16, False), (64, False), (16, True), (32, True), (64, True), (128, True), (256, True))
+    # (ef, how many times `k` candidates to score again with the original vectors, or 0). Its int8
+    # scores alone stop short of 95% recall on some data, whatever the ef.
+    efforts = ((16, 0), (64, 0), (16, 2), (32, 2), (64, 2), (64, 4), (128, 4), (256, 4))
 
     def build(self, path: Path, data: Data) -> None:
         import qdrant_edge as q
@@ -200,7 +200,8 @@ class QdrantEdge:
             keep = q.Filter(must=[q.FieldCondition(key="tag", match=q.MatchValue(where))])
         dense = q.Query.Nearest(vector.tolist(), using="dense")
         ef, rescore = effort
-        params = q.SearchParams(hnsw_ef=ef, quantization=q.QuantizationSearchParams(rescore=rescore))
+        quantization = q.QuantizationSearchParams(rescore=rescore > 0, oversampling=float(rescore) or None)
+        params = q.SearchParams(hnsw_ef=ef, quantization=quantization)
         if text is None:
             request = q.QueryRequest(query=dense, limit=k, filter=keep, params=params)
         else:

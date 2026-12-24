@@ -55,7 +55,7 @@ priv fn floats(b: artery.core.Batch) -> Vec<f32> {
 }
 
 /// The first `id` of each logged insert, and minus the number of rows of each logged delete.
-priv fn log_of(t: artery.storage.Table) -> Vec<i64> needs { std.sys.Fs } fails { artery.core.Error } {
+priv fn log_of(mut t: artery.storage.Table) -> Vec<i64> needs { std.sys.Fs } fails { artery.core.Error } {
     let out: Vec<i64> = []
     for op in t.replay()? {
         match op {
@@ -110,14 +110,14 @@ test "publishing swaps segments and trims the log" {
             defer t.close()?
             for i in 0..4i64 { let _ = t.append(.Insert(rows(i * 100, 2)))? }
             t.publish([segment(0, 5)?, segment(50, 70)?], [], [], 3)?
-            assert log_of(t)? == [300] && t.last_seq() == 4 && t.published_seq() == 3
+            assert log_of(mut t)? == [300] && t.last_seq() == 4 && t.published_seq() == 3
             assert t.append(.Insert(rows(400, 1)))? == 5
             let gone = artery.core.DocBits.none(70)
             gone.insert(69)
             let new_gone = artery.core.DocBits.none(3)
             new_gone.insert(0)
             t.publish([segment(7, 3)?], [0], [(1, gone.clone()), (2, new_gone.clone())], 3)?
-            assert log_of(t)? == [300, 400] && t.next_segment_id() == 3
+            assert log_of(mut t)? == [300, 400] && t.next_segment_id() == 3
         }
         let t = artery.storage.Table.open(DIR, .{})?
         defer t.close()?
@@ -127,7 +127,7 @@ test "publishing swaps segments and trims the log" {
         assert same(live[0].columns()?, rows(50, 70)) && same(live[1].columns()?, rows(7, 3))
         let .Some(gone) = live[0].deleted else { fail std.NotFound {} }
         assert gone.count() == 1 && gone.contains(69)
-        assert log_of(t)? == [300, 400]
+        assert log_of(mut t)? == [300, 400]
         // The directory holds the live files and nothing else.
         let names = [e.name.clone() for e in std.sys.Fs.list(DIR)?]
         names.sort()
@@ -180,7 +180,7 @@ test "one writer at a time, and readers keep the state they opened" {
         let r = artery.storage.Table.open(DIR, .{ read_only: true })?
         defer r.close()?
         t.publish([segment(9, 2)?], [0], [], 1)?
-        assert r.segments().len() == 1 && same(r.segments()[0].columns()?, rows(0, 5)) && log_of(r)? == [1]
+        assert r.segments().len() == 1 && same(r.segments()[0].columns()?, rows(0, 5)) && log_of(mut r)? == [1]
         assert (try r.append(.Delete([]))) is .Err(.Invalid { .. })
         assert (try r.publish([], [], [], 0)) is .Err(.Invalid { .. })
     }
@@ -225,6 +225,112 @@ test "tables work on the real file system" {
         let t = artery.storage.Table.open(dir, .{})?
         defer t.close()?
         t.verify()?
-        assert same(t.segments()[0].columns()?, rows(5, 100)) && log_of(t)? == [6]
+        assert same(t.segments()[0].columns()?, rows(5, 100)) && log_of(mut t)? == [6]
+    }
+}
+
+test "numbers come back whatever the length of the batch" {
+    // Around the 256 and 512 values that are copied together, with bit patterns that arithmetic would change.
+    let odd = std.f64.from_bits(0xfff0_dead_beef_0001)
+    for n in [0u64, 1, 85, 170, 171, 255, 256, 257, 511, 512, 513, 1100] {
+        let b = rows(-5, n.to_u32())
+        if n > 0 {
+            b.columns[0].data = .I64([(i * 0x9e37_79b9_7f4a % 0xffff_ffff_ffff).to_i64() - 77 for i in 0..n])
+            b.columns[2].data = .F64([(if i % 9 == 0 { odd } else { i.to_f64() / 3.0 }) for i in 0..n])
+        }
+        provide { std.sys.MemFs } {
+            {
+                let t = artery.storage.Table.create(DIR, schema(), .{})?
+                defer t.close()?
+                let _ = t.append(.Insert(b.clone()))?
+                let file = artery.format.encode_segment(n.to_u32(), artery.storage.encode_columns(b)?)
+                t.publish([file], [], [], 0)?
+                if n > 0 { assert bits_of(t.segments()[0].columns()?) == bits_of(b) }
+            }
+            let t = artery.storage.Table.open(DIR, .{})?
+            defer t.close()?
+            let ops = t.replay()?
+            let .Insert(back) = ops[0] else { fail std.NotFound {} }
+            assert bits_of(back) == bits_of(b) && floats(back) == floats(b)
+        }
+    }
+}
+
+/// The two number columns, bit for bit, read one by one and as a block.
+priv fn bits_of<C: artery.core.Columns>(c: C) -> Vec<u64> {
+    let n = c.len()
+    let (ints, doubles) = (Vec.filled(n.to_u64(), 0i64), Vec.filled(n.to_u64(), 0.0f64))
+    c.read_ints(0, 0, mut ints)
+    c.read_floats(2, 0, mut doubles)
+    let out: Vec<u64> = []
+    for doc in 0..n {
+        let i = doc.to_u64()
+        assert c.int_at(0, doc) == ints[i] && c.float_at(2, doc).to_bits() == doubles[i].to_bits()
+        out.push(ints[i].to_u64())
+        out.push(doubles[i].to_bits())
+    }
+    out
+}
+
+test "a segment's columns read back a block at a time" {
+    for n in [0u32, 1, 63, 64, 65, 200] {
+        let (b, file) = (rows(9, n), segment(9, n)?)
+        let c = artery.storage.SegmentColumns.open(artery.format.Segment.open(file)?, file)?
+        for i in 0..5u32 {
+            for field in 0..4u32 { assert c.null_word(field, i) == b.null_word(field, i) }
+            assert c.true_word(3, i) == b.true_word(3, i)
+        }
+        assert bits_of(c) == bits_of(b)
+    }
+}
+
+test "vector columns may leave out their values when columns are encoded" {
+    let (whole, without) = (rows(3, 20), rows(3, 20))
+    without.columns[4].data = .Vector { dim: 3, values: [] }
+    let (a, b) = (artery.storage.encode_columns(whole)?, artery.storage.encode_columns(without)?)
+    assert artery.format.encode_segment(20, a).view_of() == artery.format.encode_segment(20, b).view_of()
+    without.columns[4].valid = .Some(artery.core.DocBits.all(19))
+    assert (try artery.storage.encode_columns(without)) is .Err(.Invalid { .. })
+    // Any other column must still have a value for every row.
+    whole.columns[0].data = .I64([])
+    assert (try artery.storage.encode_columns(whole)) is .Err(.Invalid { .. })
+}
+
+test "the log is handed over one operation at a time, and again from the file" {
+    provide { std.sys.MemFs } {
+        {
+            let t = artery.storage.Table.create(DIR, schema(), .{})?
+            defer t.close()?
+            for i in 1..=3i64 { let _ = t.append(.Insert(rows(i, 4)))? }
+        }
+        let t = artery.storage.Table.open(DIR, .{})?
+        defer t.close()?
+        for _ in 0..2u64 {
+            let r = t.read_log()?
+            for want in 1..=3i64 {
+                let .Some(.Insert(b)) = r.next()? else { fail std.NotFound {} }
+                assert same(b, rows(want, 4))
+            }
+            assert r.next()? is .None && r.next()? is .None
+        }
+        // What opening read is out of date once something is written.
+        let u = artery.storage.Table.open(DIR, .{ read_only: true })?
+        u.close()?
+        let _ = t.append(.Insert(rows(4, 4)))?
+        assert log_of(mut t)? == [1, 2, 3, 4]
+    }
+    provide { std.sys.MemFs } {
+        {
+            let t = artery.storage.Table.create(DIR, schema(), .{})?
+            defer t.close()?
+            let _ = t.append(.Insert(rows(1, 4)))?
+        }
+        // Written to before the first replay.
+        let t = artery.storage.Table.open(DIR, .{})?
+        defer t.close()?
+        let _ = t.append(.Insert(rows(2, 4)))?
+        assert log_of(mut t)? == [1, 2]
+        t.publish([], [], [], 1)?
+        assert log_of(mut t)? == [2]
     }
 }

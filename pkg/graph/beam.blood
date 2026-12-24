@@ -5,8 +5,10 @@ pub struct Scratch {
     /// A bit per slot met. Only those of the slots in `queued` and `passed` are set, so clearing
     /// costs what the search did.
     priv visited: Vec<u64>
-    /// Slots scored, in order. The batch being scored is at the end.
+    /// Slots scored, in order. The batch being scored is at the end. Only the first `n` count: the
+    /// rest is room to write a slot before knowing whether to keep it.
     priv queued: Vec<u32>
+    priv n: u64
     /// Slots outside the filter that were looked past.
     priv passed: Vec<u32>
     /// The batch's documents, in layers where a slot is not its document, and its distances.
@@ -23,7 +25,7 @@ pub struct Scratch {
 }
 
 pub fn Scratch.new() -> Scratch {
-    Scratch { visited: [], queued: [], passed: [], docs: [], dists: [], frontier: std.BinaryHeap.new(), best: std.BinaryHeap.new(), trail: [], hidden: [] }
+    Scratch { visited: [], queued: [], n: 0, passed: [], docs: [], dists: [], frontier: std.BinaryHeap.new(), best: std.BinaryHeap.new(), trail: [], hidden: [] }
 }
 
 /// A distance and a slot in one integer that sorts as `artery.core.Near` does: by distance, NaN
@@ -46,26 +48,36 @@ pub fn Scratch.new() -> Scratch {
 }
 
 priv fn Scratch.reset(mut t: Scratch, slots: u32, batch: u64) {
-    for slot in t.queued { t.visited[(slot / 64).to_u64()] = 0 }
+    for slot in t.queued.view_of()[0..t.n] { t.visited[(slot / 64).to_u64()] = 0 }
     for slot in t.passed { t.visited[(slot / 64).to_u64()] = 0 }
     let words = (slots.to_u64() + 63) / 64
     if t.visited.len() < words { t.visited = Vec.filled(words, 0) }
     if t.dists.len() < batch { t.dists = Vec.filled(batch, 0.0) }
-    t.queued.clear()
+    t.n = 0
     t.passed.clear()
     t.frontier.clear()
     t.best.clear()
     t.trail.clear()
 }
 
-/// Marks `slot`, and says whether it was new. A new one goes into `queued` or `passed`.
-@inline(always) priv fn Scratch.visit(mut t: Scratch, slot: u32) -> bool {
+/// Marks `slot`. 1 if it was new, 0 if not: about half are, in no order a processor could guess, so
+/// callers add this up instead of branching on it.
+@inline(always) priv fn Scratch.visit(mut t: Scratch, slot: u32) -> u64 {
     let w = (slot / 64).to_u64()
-    let bit = 1u64 << (slot % 64)
+    let at = (slot % 64).to_u64()
     let word = t.visited[w]
-    if word & bit != 0 { return false }
-    t.visited[w] = word | bit
-    true
+    t.visited[w] = word | (1u64 << at)
+    ((word >> at) & 1) ^ 1
+}
+
+@inline(never) priv fn grow(mut v: Vec<u32>, len: u64) {
+    v.reserve(len - v.len())
+    while v.len() < len { v.push(0) }
+}
+
+/// Makes sure `queued` has room for `more` slots after the first `n`.
+@inline(always) priv fn Scratch.make_room(mut t: Scratch, more: u64) {
+    if t.queued.len() < t.n + more { grow(mut t.queued, (t.n + more) * 2) }
 }
 
 @inline priv fn Scratch.worst(t: Scratch) -> u64 {
@@ -93,15 +105,17 @@ priv enum Walk {
 /// is the document every other can be reached from. Traps unless both are below `links.count()`.
 priv fn beam<S: artery.core.Scorer, L: Links, D: artery.core.DocSet>(scorer: S, links: L, docs: D, start: u32, root: u32, ef: u64, walk: Walk, mut t: Scratch) -> bool fails { artery.core.Error } {
     t.reset(links.count(), links.width() * 2)
+    t.make_room(3)
     for slot in [start, root] {
-        if t.visit(slot) { t.queued.push(slot) }
+        t.queued[t.n] = slot
+        t.n += t.visit(slot)
     }
     let past = walk is .Past
     // Where the batch starts in `queued`.
     let from: u64 = 0
     loop {
         t.score(scorer, links, from)?
-        for i in from..t.queued.len() {
+        for i in from..t.n {
             let slot = t.queued[i]
             let key = pack(t.dists[i - from], slot)
             let full = t.best.len() >= ef
@@ -112,10 +126,10 @@ priv fn beam<S: artery.core.Scorer, L: Links, D: artery.core.DocSet>(scorer: S, 
             }
         }
         if walk is .Through { limit } {
-            if t.queued.len() > limit { return false }
+            if t.n > limit { return false }
         }
-        from = t.queued.len()
-        while t.queued.len() == from {
+        from = t.n
+        while t.n == from {
             let .Some(flipped) = t.frontier.pop() else { return true }
             let key = ~flipped
             if t.best.len() >= ef && key > t.worst() { return true }
@@ -130,11 +144,11 @@ priv fn beam<S: artery.core.Scorer, L: Links, D: artery.core.DocSet>(scorer: S, 
     // The best slot waiting is usually expanded next, so its row is fetched along with this batch.
     if t.frontier.peek_view() is .Some(next) { links.warm(key_slot(~next.to_owned())) }
     if links.is_bottom() {
-        scorer.dist_many(t.queued[from..t.queued.len()], mut t.dists)
+        scorer.dist_many(t.queued[from..t.n], mut t.dists)
         return
     }
     t.docs.clear()
-    for i in from..t.queued.len() {
+    for i in from..t.n {
         let doc = links.doc(t.queued[i])
         if doc >= scorer.len() { fail .Corrupt { what: "graph document $doc of ${scorer.len()}", at: 0 } }
         t.docs.push(doc)
@@ -189,10 +203,12 @@ priv fn rescore<S: artery.core.Scorer>(exact: S, mut t: Scratch) {
 
 /// Queues the unseen neighbors of `slot`.
 @inline(always) priv fn Scratch.expand<L: Links>(mut t: Scratch, links: L, slot: u32) fails { artery.core.Error } {
+    t.make_room(links.width() + 1)
     for i in 0..links.width() {
         let next = checked_neighbor(links, slot, i)?
         if next == NONE { break }
-        if t.visit(next) { t.queued.push(next) }
+        t.queued[t.n] = next
+        t.n += t.visit(next)
     }
 }
 
@@ -201,27 +217,34 @@ priv fn rescore<S: artery.core.Scorer>(exact: S, mut t: Scratch) {
 /// none, and then reads a bounded number of rows.
 priv fn Scratch.expand_past<L: Links, D: artery.core.DocSet>(mut t: Scratch, links: L, docs: D, slot: u32) fails { artery.core.Error } {
     let width = links.width()
-    let from = t.queued.len()
-    t.hidden.clear()
-    t.hidden.push(slot)
+    let from = t.n
+    // How many of `hidden` are in use. Like `queued`, it has room for one row more than it needs.
+    let hidden: u64 = 1
+    t.make_room(width * 2)
+    if t.hidden.len() < width + 2 { grow(mut t.hidden, width + 2) }
+    t.hidden[0] = slot
     let (at, near): (u64, u64) = (0, 1)
-    while at < t.hidden.len() && t.queued.len() - from < width && (at < near || (t.queued.len() - from < PAST_ENOUGH && at < width * PAST_ROWS)) {
+    while at < hidden && t.n - from < width && (at < near || (t.n - from < PAST_ENOUGH && at < width * PAST_ROWS)) {
         let row = t.hidden[at]
         at += 1
+        if t.hidden.len() < hidden + width + 1 { grow(mut t.hidden, (hidden + width) * 2) }
         for i in 0..width {
             let next = checked_neighbor(links, row, i)?
             if next == NONE { break }
-            if !t.visit(next) { continue }
-            if docs.contains(links.doc(next)) { t.queued.push(next) } else { t.hidden.push(next) }
+            let new = t.visit(next)
+            let passes: u64 = if docs.contains(links.doc(next)) { new } else { 0 }
+            t.queued[t.n] = next
+            t.n += passes
+            t.hidden[hidden] = next
+            hidden += new - passes
         }
         if at == 1 {
-            near = t.hidden.len()
+            near = hidden
             for i in 1..near { links.warm(t.hidden[i]) }
-        }
-        if at > 1 { t.passed.push(row) }
+        } else { t.passed.push(row) }
     }
     // Those not looked past yet may still lead somewhere from another slot.
-    while at < t.hidden.len() {
+    while at < hidden {
         let skipped = t.hidden[at]
         t.visited[(skipped / 64).to_u64()] &= ~(1u64 << (skipped % 64))
         at += 1

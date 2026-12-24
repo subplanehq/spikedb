@@ -10,6 +10,8 @@ python3 benchmarks/run.py --data wiki-1m     # 999,000 rows, the README's target
 python3 benchmarks/run.py --engines arterydb,lancedb --out benchmarks/results/mine
 ```
 
+While working on search speed, `--engines arterydb --reuse` builds the index once and then only searches it. Leave `--reuse` out after changing how an index is built or stored.
+
 `--out` writes a `.json` with every number and a `.md` with the tables. Published runs are in [results](results).
 
 ## The data
@@ -19,7 +21,7 @@ Passages of English Wikipedia with their 768-dimensional Cohere embeddings, from
 ## What is measured
 
 - **Vector**: nearest 10 rows. **Filtered**: the same among the tenth of the rows with one tag. **Hybrid**: the same filter, with a BM25 query on the title, fused by reciprocal rank.
-- **Latency** is the time of one call from Python, one query at a time, including turning the result into a list of ids. 1,000 different queries, after 100 to warm up.
+- **Latency** is the time of one call from Python, one query at a time, including turning the result into a list of ids. There are 1,000 different queries, asked 5 times over, and each counts with its median, so the p99 is about slow queries and not about a busy machine.
 - **Recall** is the share of the exact 10 nearest rows, found by brute force, that the engine returned. Each engine starts at its cheapest setting and moves up until it reaches 95%, and its latency is reported there, so no engine looks fast by being wrong. Hybrid rankings have no exact answer, so hybrid search runs at the setting filtered search needed.
 - **Open and first result** starts with the index files dropped from the page cache and Python's imports done, in a new process. Median of 5.
 - **Resident** is the growth of the process's memory from before opening the index to after the last query. It counts mapped file pages that were touched, which the system can take back.
