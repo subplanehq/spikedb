@@ -34,15 +34,24 @@ This writes a `<name>.artery` beside each `<name>.lance`, keeps the metric of ea
 
 ## What is the same
 
-`connect`, `create_table`, `open_table`, `drop_table`, `table_names`, `add`, `delete`, `count_rows`, `search`, `create_index`, `create_fts_index`, `optimize`, `to_arrow` and `to_pandas`. On a search: `where`, `limit`, `offset`, `select`, `metric`, `ef`, `with_row_id`, `rerank`, and `to_list`, `to_arrow`, `to_pandas`, `to_polars` and `to_pydantic`. `tests/test_lancedb_parity.py` runs the same tests against both packages.
+- **Tables:** `connect`, `create_table`, `open_table`, `drop_table`, `table_names`, `add`, `delete`, `count_rows`, `optimize`, `to_arrow` and `to_pandas`, with `on_bad_vectors` where rows come in.
+- **Indexes:** `create_index` in its older and its newer (`config=`) form, `create_scalar_index`, `create_fts_index` and `list_indices`.
+- **Searches:** `search` with one vector, several vectors or text, then `where`, `limit`, `offset`, `select`, `metric`, `distance_range`, `ef`, `with_row_id`, `rerank`, and `to_list`, `to_arrow`, `to_batches`, `to_pandas`, `to_polars` or `to_pydantic`.
+- **Models:** `arterydb.pydantic` has `LanceModel` and `Vector`.
+- **Async:** `connect_async`, and tables with `query()`, `vector_search()` and `search()`. Each call runs in a worker thread.
+
+`tests/test_lancedb_parity.py` runs the same tests against both packages.
 
 ## What is different
 
 - Columns hold booleans, integers, floats, strings and vectors. Integers are stored as 64-bit and floats as 64-bit. Timestamps, binary, lists and structs are refused by name.
 - There are no embedding functions: pass vectors, not strings, to a vector or hybrid search.
-- Every string column has a text index, so `create_fts_index` only indexes the newest rows.
+- Every column is indexed, so `create_fts_index` and `create_scalar_index` only index the newest rows, and `list_indices` lists every column.
+- There is one tokenizer. It lower-cases and does not stem; asking `create_fts_index` for another one warns.
+- `select` picks and renames columns. It does not compute new ones.
 - Rows added since the last `optimize()` are found by scanning, so call it after a large `add`.
-- `nprobes`, `refine_factor`, `num_partitions` and `num_sub_vectors` are accepted and do nothing. They tune index types ArteryDB does not have; `ef` is the setting that trades speed for recall.
+- `nprobes`, `refine_factor`, and the settings of LanceDB's index types, such as `num_partitions`, are accepted and do nothing. ArteryDB does not have those index types; `ef` is the setting that trades speed for recall.
 - Filters always run before ranking.
-- Not here yet: `update`, `merge_insert`, versions and `checkout`, schema changes, the async API, and remote databases.
+- Not here yet: `update`, `merge_insert`, versions and `checkout`, schema changes, and remote databases. `add` returns nothing, because there is no version number to report, and there are no `index_stats`.
 - `add(mode="overwrite")` and `create_table(mode="overwrite")` drop the old table and then write the new one. A crash in between loses the old rows.
+- When the disk is completely full, `delete` and `optimize` fail too, because both write before they free anything.

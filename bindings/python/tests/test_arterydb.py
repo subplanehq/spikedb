@@ -74,8 +74,20 @@ def test_hybrid_needs_both_halves(table):
 def test_refuses_what_it_would_get_wrong(table):
     with pytest.raises(NotImplementedError):
         table.search([1.0, 1.0]).where("id = 1", prefilter=False)
-    with pytest.raises(NotImplementedError, match="one at a time"):
-        table.search([[1.0, 1.0], [2.0, 1.0]])
+    with pytest.raises(NotImplementedError, match="one vector"):
+        table.search([[1.0, 1.0], [2.0, 1.0]], query_type="hybrid")
+    with pytest.raises(ValueError, match="one dimension"):
+        table.search(pytest.importorskip("numpy").zeros((1, 1, 2)))
+    with pytest.raises(NotImplementedError, match="expressions"):
+        table.search().select({"double": "id * 2"})
+    with pytest.raises(ValueError, match="_distance"):
+        table.search([1.0, 1.0]).select({"_distance": "id"})
+    with pytest.raises(ValueError, match="neither a column nor a metric"):
+        table.create_index("nope")
+    with pytest.raises(NotImplementedError, match="relevance score"):
+        RRFReranker(return_score="all")
+    with pytest.warns(UserWarning, match="one tokenizer"):
+        table.create_fts_index("text", stem=True)
     with pytest.raises(InvalidInputError, match="'at' has type"):
         table._db.create_table("u", data=pa.table({"at": pa.array([0], pa.timestamp("us"))}))
 

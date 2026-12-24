@@ -1,9 +1,18 @@
 """Embedded vector and hybrid search with the LanceDB API: `import arterydb as lancedb`."""
 
+import os as _os
+
 from .db import DBConnection, connect
 from .query import QueryBuilder
 from .table import DeleteResult, Table
 
 __version__ = "0.0.1"
 
-__all__ = ["DBConnection", "DeleteResult", "QueryBuilder", "Table", "connect"]
+__all__ = ["DBConnection", "DeleteResult", "QueryBuilder", "Table", "connect", "connect_async"]
+
+
+async def connect_async(uri: "str | _os.PathLike") -> "aio.AsyncConnection":  # noqa: F821
+    """Opens the database directory at `uri` for async code, creating it if needed."""
+    from .aio import connect_async  # here, so that `import arterydb` does not load asyncio
+
+    return await connect_async(uri)
