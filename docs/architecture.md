@@ -58,6 +58,8 @@ Indexes see `u32` document numbers inside one segment. Only the engine and fusio
 into one immutable segment with its indexes and publishes it, which atomically replaces the manifest
 and trims the log. Deletes are a bitmap per segment.
 
-`Table.search` runs the filter to a `DocBits` for each segment and removes deleted rows. It then
+`Table.search` runs the filter to a `DocBits` for each segment and removes deleted rows. In a segment
+`artery.filter.eval_indexed` reads the `ColumnIndex` sections that `build_index` made at `optimize`; rows
+not yet in one are scanned with `eval`. It then
 searches the graph, or scans when few rows are left, runs BM25 with table-wide statistics, scans rows
 not yet in a segment, and merges by `RowId`.
