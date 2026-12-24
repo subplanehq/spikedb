@@ -69,6 +69,18 @@ test "frames read back in order" (seed: u64) {
     assert artery.format.read_frame(log, at) is .End
 }
 
+test "a frame built in place is the frame that was pushed" {
+    let (pushed, built) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
+    for seq in 0..20u64 {
+        let body: Vec<u8> = Vec.filled(seq, 0x41)
+        artery.format.push_frame(mut pushed, seq, 7, body)
+        let at = artery.format.begin_frame(mut built)
+        built.push_bytes(body)
+        artery.format.finish_frame(mut built, at, seq, 7)
+    }
+    assert pushed.view_of() == built.view_of()
+}
+
 test "a cut or damaged frame is bad, never a trap" {
     let log = std.bytes.Bytes.new()
     artery.format.push_frame(mut log, 1, 2, b"hello")

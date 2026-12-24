@@ -20,14 +20,28 @@ pub enum FrameRead {
 
 /// Appends a frame, padded to eight bytes. The log must start on an eight-byte boundary.
 pub fn push_frame(mut out: std.bytes.Bytes, seq: u64, kind: u32, payload: [u8]) {
-    assert payload.len() <= 0xffff_ffff
-    let at = out.len()
-    out.push_u32_le(payload.len().to_u32())
-    out.push_u32_le(kind)
-    out.push_u64_le(seq)
-    out.push_u64_le(0)
+    let at = begin_frame(mut out)
     out.push_bytes(payload)
-    let sum = frame_checksum(out.view_of()[at..], payload.len())
+    finish_frame(mut out, at, seq, kind)
+}
+
+/// Starts a frame whose payload the caller appends to `out` itself, which saves copying a large one.
+/// Give what this answers to [[finish_frame]].
+pub fn begin_frame(mut out: std.bytes.Bytes) -> u64 {
+    let at = out.len()
+    out.resize(at + FRAME_HEADER, 0)
+    at
+}
+
+/// Makes everything appended since [[begin_frame]] answered `at` the payload of a frame. Traps if that
+/// is over 4 GiB.
+pub fn finish_frame(mut out: std.bytes.Bytes, at: u64, seq: u64, kind: u32) {
+    let len = out.len() - at - FRAME_HEADER
+    assert len <= 0xffff_ffff
+    out.put_u32_le(at, len.to_u32())
+    out.put_u32_le(at + 4, kind)
+    out.put_u64_le(at + 8, seq)
+    let sum = frame_checksum(out.view_of()[at..], len)
     out.put_u64_le(at + 16, sum)
     out.resize(align_up(out.len(), 8), 0)
 }
