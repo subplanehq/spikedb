@@ -1,0 +1,45 @@
+namespace artery.core
+
+test "the small sort agrees with the standard one" (seed: u64) {
+    let rng = std.tape.fresh(seed)
+    for n in 0..70u64 {
+        let small = [rng.pick(40) for _ in 0..n]
+        let want = small.clone()
+        want.sort()
+        heap_sort(mut small, { (a: u64, b: u64) -> Ordering => a.cmp(b) })
+        assert small == want
+    }
+}
+
+priv fn same_f64(text: str) -> bool {
+    let want: Option<f64> = try std.num.parse_f64(text)
+    match (exact_f64(text), want) {
+        (.Some(a), .Some(b)) => a.to_bits() == b.to_bits()
+        (.None, .None) => true
+        _ => false
+    }
+}
+
+test "the small number parser agrees with the standard one" (seed: u64) {
+    let hard = [
+        "0", "-0", ".5", "5.", "1e", "1e+", ".", "", "+", "1.2.3", "1x", "0e999999999999999999999", "1e400", "-1e400", "1e-400"
+        "17976931348623157e292", "1.7976931348623158079e308", "1.7976931348623159e308", "2e308", "9e309", "9007199254740993", "9007199254740993.0000000000000001"
+        "2.2250738585072014e-308", "2.2250738585072011e-308", "4.9406564584124654e-324", "2.4703282292062327e-324", "2.4703282292062328e-324"
+        "123456789012345678901234567890", "1e22", "1e23", "0.000001", "00000000000000000000000000000001.50"
+    ]
+    for text in hard { assert same_f64(text) }
+    // A tie that only a digit past `MAX_DIGITS` breaks.
+    let long = "9007199254740993."
+    for _ in 0..900 { long.push("0") }
+    assert same_f64(long)
+    long.push("1")
+    assert same_f64(long)
+    let rng = std.tape.fresh(seed)
+    for _ in 0..200 {
+        let any = std.f64.from_bits(rng.draw<u64>())
+        if any.is_finite() { assert same_f64("$any") }
+        let digits = ""
+        for _ in 0..rng.pick(30) + 1 { digits.push("${rng.pick(10)}") }
+        assert same_f64("$digits.${rng.pick(1_000_000)}e${rng.pick(700).to_i64() - 350}")
+    }
+}
