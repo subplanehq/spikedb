@@ -54,12 +54,16 @@ table = db.create_table("documents", data=[
 
 # Hybrid search (Dense Vector + BM25 + Pre-filter) in a single in-process pass
 results = (
-    table.search("memory mapped vector engine", query_type="hybrid")
+    table.search(query_type="hybrid")
+    .vector([0.10, 0.80, ...])
+    .text("memory mapped vector engine")
     .where("tag = 'systems'")
     .limit(10)
     .to_list()
 )
 ```
+
+Bring your existing tables along first with `tools/migrate ./my_local_db`, which writes a `.artery` table beside each `.lance` one. [bindings/python](bindings/python/README.md) lists what matches LanceDB and what does not.
 
 ### TypeScript / Edge / Browser
 
@@ -100,7 +104,7 @@ Writing ArteryDB in **Blood** instead of Rust or C++ isn't a novelty—it unlock
 | **Memory Overhead** | `< 1.2x` raw quantized data | Compact Vamana/HNSW neighbor lists + binary quantization |
 | **Wasm Bundle Size (gzipped)** | `< 150 KB` | Zero-bloat Blood core, no heavy runtime dependencies |
 
-*(Note: ArteryDB is in active early development. Reproducible benchmark suites against LanceDB, Qdrant Edge, and USearch will be published in `/benchmarks` as each milestone lands.)*
+*(Note: ArteryDB is in active early development. [benchmarks](benchmarks/README.md) measures it against LanceDB, Qdrant Edge and USearch, reproducibly.)*
 
 ---
 
@@ -137,7 +141,7 @@ export PATH="$HOME/.blood/bin:$PATH"
 tools/check.sh                         # check, lint, test, and build the C library and Wasm module
 ```
 
-You also need Clang 16+, `wasm-ld`, Python 3.10+ with pytest, and Node 22.18+. The TypeScript packages are in [bindings/node](bindings/node/README.md) and [bindings/wasm](bindings/wasm/README.md). [docs/architecture.md](docs/architecture.md) maps the code, [docs/format.md](docs/format.md) defines the files on disk, and [docs/abi.md](docs/abi.md) the C ABI.
+You also need Clang 16+, `wasm-ld`, Python 3.10+ with pytest, numpy and pyarrow, and Node 22.18+. The TypeScript packages are in [bindings/node](bindings/node/README.md) and [bindings/wasm](bindings/wasm/README.md). [docs/architecture.md](docs/architecture.md) maps the code, [docs/format.md](docs/format.md) defines the files on disk, and [docs/abi.md](docs/abi.md) the C ABI.
 
 ---
 

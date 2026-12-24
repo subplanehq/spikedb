@@ -1,0 +1,105 @@
+import datetime
+
+import pyarrow as pa
+import pytest
+
+import arterydb
+from arterydb import migrate
+
+lancedb = pytest.importorskip("lancedb")
+pytest.importorskip("lance")
+
+ROWS = [
+    {"id": i, "text": f"row {i}", "vector": [float(i), 1.0, -i / 2], "small": i % 7, "ok": i % 2 == 0}
+    for i in range(300)
+]
+
+
+@pytest.fixture
+def source(tmp_path):
+    path = tmp_path / "db"
+    lancedb.connect(path).create_table("docs", data=ROWS)
+    return path
+
+
+def files(path):
+    return {p: p.read_bytes() for p in path.rglob("*") if p.is_file() and ".lance" in str(p)}
+
+
+def test_one_command_then_only_the_import_changes(source, capsys):
+    before = files(source)
+    assert migrate.main([str(source)]) == 0
+    assert "docs.lance: 300 rows" in capsys.readouterr().out
+    assert files(source) == before
+
+    def nearest(module):
+        table = module.connect(source).open_table("docs")
+        return table.search([7.0, 1.0, -3.0]).where("ok").limit(5).to_list()
+
+    assert nearest(arterydb) == nearest(lancedb)
+    assert arterydb.connect(source).open_table("docs").to_arrow().to_pylist() == ROWS
+
+
+def test_deleted_rows_and_nulls(source, tmp_path):
+    table = lancedb.connect(source).open_table("docs")
+    table.delete("id < 100")
+    table.add([{"id": 1000, "vector": [1.0, 2.0, 3.0]}])
+    assert migrate.main([str(source / "docs.lance"), "--to", str(tmp_path / "new")]) == 0
+    copied = arterydb.connect(tmp_path / "new").open_table("docs")
+    assert copied.to_arrow().to_pylist() == table.to_arrow().to_pylist()
+
+
+def test_the_index_metric_carries_over(source):
+    table = lancedb.connect(source).open_table("docs")
+    table.create_index(metric="cosine", num_partitions=1, num_sub_vectors=1)
+    assert migrate.main([str(source)]) == 0
+    copied = arterydb.connect(source).open_table("docs")
+    assert copied.schema.field("vector").metadata[b"artery.metric"] == b"cosine"
+    [nearest] = copied.search([0.0, 1.0, 0.0]).limit(1).to_list()
+    assert nearest["_distance"] == pytest.approx(0.0, abs=1e-6) and nearest["id"] == 0
+
+
+def test_a_smaller_encoding_keeps_the_nearest_row(source):
+    assert migrate.main([str(source), "--encoding", "i8"]) == 0
+    copied = arterydb.connect(source).open_table("docs")
+    assert copied.schema.field("vector").metadata[b"artery.encoding"] == b"i8"
+    assert copied.search([299.0, 1.0, -149.5]).limit(1).to_list()[0]["id"] == 299
+
+
+def test_unsupported_columns_stop_the_table_unless_skipped(tmp_path, capsys):
+    path = tmp_path / "db"
+    lancedb.connect(path).create_table("t", data=[{"id": 1, "at": datetime.datetime(2026, 1, 1), "vector": [1.0, 2.0]}])
+    assert migrate.main([str(path)]) == 1
+    error = capsys.readouterr().err
+    assert "'at' has type timestamp" in error and "--skip-unsupported" in error
+    assert [p.name for p in path.iterdir()] == ["t.lance"]
+
+    assert migrate.main([str(path), "--skip-unsupported"]) == 0
+    assert "without at" in capsys.readouterr().out
+    assert arterydb.connect(path).open_table("t").schema.names == ["id", "vector"]
+
+
+def test_a_failed_run_leaves_nothing_behind(source, monkeypatch, capsys):
+    monkeypatch.setattr(migrate, "_verify", lambda *a: (_ for _ in ()).throw(migrate.MigrationError("checked")))
+    assert migrate.main([str(source)]) == 1
+    assert "checked" in capsys.readouterr().err
+    assert [p.name for p in source.iterdir()] == ["docs.lance"]
+
+
+def test_never_overwrites_an_existing_table(source, capsys):
+    assert migrate.main([str(source)]) == 0
+    assert migrate.main([str(source)]) == 1
+    assert "exists already" in capsys.readouterr().err
+
+
+def test_empty_table(tmp_path):
+    schema = pa.schema([("id", pa.int64()), ("vector", pa.list_(pa.float32(), 4))])
+    lancedb.connect(tmp_path).create_table("empty", schema=schema)
+    assert migrate.main([str(tmp_path)]) == 0
+    assert arterydb.connect(tmp_path).open_table("empty").count_rows() == 0
+
+
+def test_names_what_is_missing(tmp_path, source, capsys):
+    assert migrate.main([str(tmp_path / "nowhere")]) == 1
+    assert migrate.main([str(source), "--table", "other"]) == 1
+    assert "no such table: other" in capsys.readouterr().err
