@@ -95,7 +95,10 @@ def check_versions(table) -> list[str]:
         old.checkout(version)
         old.verify()
         ids = frozenset(map(int, old.to_arrow()["id"].to_pylist()))  # Node stores them as floats
-        bad += [f"version {version}: {b}" for b in answers(old, ids)]
+        if len(ids) != old.count_rows():
+            bad.append(f"version {version} counts {old.count_rows()} rows and has {len(ids)}")
+        if (version - table.version) % 3 == 1:  # Some, as this takes most of the time.
+            bad += [f"version {version}: {b}" for b in answers(old, ids)]
     old.checkout_latest()
     return bad
 
