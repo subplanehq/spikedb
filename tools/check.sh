@@ -11,7 +11,7 @@ blood test
 blood test --release
 tools/build.sh
 node --test tools/wasm-small.test.mjs
-python3 -m pytest -q bindings/python benchmarks smoke
+python3 -m pytest -q tools bindings/python benchmarks smoke
 for package in node wasm; do
   (cd "bindings/$package" && npm ci --silent && npm run --silent build && npm test --silent)
 done

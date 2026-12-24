@@ -182,6 +182,10 @@ Blood writes out common steps, such as appending to a string, wherever they are 
 turns the largest of them into calls. It finds them by the text Blood 0.0.22 writes: after changing the
 compiler version, compare the size.
 
+Every call that can fail gets a place for its result and a way out of its own. `tools/wasm_results.py`
+makes them share, and lets a callee write its error straight to where the caller's goes. It works on
+the program's text, so its test runs random programs before and after.
+
 Some code is smaller there than in the native library, and gives the same results:
 
 - `tools/wasm-small.c` replaces standard functions that are long because they are fast, such as XXH64 and
