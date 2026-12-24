@@ -4,10 +4,16 @@ namespace artery.capi
 /// Bindings refuse to load a library that reports another number.
 pub const ABI_VERSION: u32 = 1
 
-priv extern service Shim {
+priv shareable extern service Shim {
     fn set_error(text: [u8]) = "artery_shim_set_error"
     fn get_error(mut out: [u8]) -> std.ffi.CSize = "artery_shim_get_error"
     fn address(bytes: [u8]) -> std.ffi.Ptr<u8> = "artery_shim_address"
+    fn call(op: u32, handle: u64, a: [u8], b: [u8], vector: [f32], mut out: u64) -> i32 = "artery_shim_call"
+    fn note_lock(fd: i32) = "artery_shim_note_lock"
+    fn forget_lock(fd: i32) = "artery_shim_forget_lock"
+    fn release_locks() = "artery_shim_release_locks"
+    fn note_lane(lane: u32) = "artery_shim_note_lane"
+    fn take_lane() -> u32 = "artery_shim_take_lane"
     fn can_run() -> i32 = "artery_shim_can_run"
 }
 
@@ -18,19 +24,10 @@ priv const UNSUPPORTED: i32 = 11
 @derive(Copy)
 priv struct BadHandle {}
 
-/// A table, and the process that opened it. A fork copies both, file lock included, so a child that
-/// went on using the table would write over its parent's rows: see [[check_process]].
-priv linear struct OpenTable { table: artery.engine.Table, process: u32 }
-
-priv fn this_process() -> u32 { if std.os.target() is .Wasm { 0 } else { std.os.current_pid() } }
-
-/// Whether `process` is another than this one. WebAssembly has no others.
-priv fn is_other(process: u32) -> bool { !(std.os.target() is .Wasm) && process != this_process() }
-
 priv struct ResultBytes { bytes: std.bytes.Bytes }
 
 priv const DATABASE: std.hot.BoxKey<artery.engine.Database> = std.hot.box_key<artery.engine.Database>()
-priv const TABLE: std.hot.BoxKey<OpenTable> = std.hot.box_key<OpenTable>()
+priv const TABLE: std.hot.BoxKey<Pool> = std.hot.box_key<Pool>()
 priv const RESULT: std.hot.BoxKey<ResultBytes> = std.hot.box_key<ResultBytes>()
 
 /// The longest message kept, which `shim.c` sizes its buffer for.
@@ -81,22 +78,11 @@ priv fn new_result(move bytes: std.bytes.Bytes) -> u64 fails { artery.core.Error
     }
 }
 
-priv fn new_table(move t: artery.engine.Table) -> u64 needs { std.sys.Fs } fails { artery.core.Error } {
-    match move std.hot.try_box_new_shared_with_key(OpenTable { table: move t, process: this_process() }, TABLE) {
-        .Ok(h) => h
-        .Err(back) => {
-            let OpenTable { table, .. } = move back
-            table.close()?
-            fail full()
-        }
-    }
-}
-
-priv fn database(h: u64) -> artery.engine.Database fails { BadHandle } {
-    match std.hot.try_with_box<artery.engine.Database, artery.engine.Database>(h, { db => db.clone() }) {
-        .Some(db) => db
-        .None => fail BadHandle {}
-    }
+priv fn database(h: u64) -> artery.engine.Database needs { std.tasks.Tasks } fails { BadHandle } {
+    let (lease, db) = claim(h, DATABASE)?
+    let copy = db.clone()
+    std.hot.box_restore(move lease, move db)
+    copy
 }
 
 @export("artery_abi_version")
@@ -108,26 +94,62 @@ pub fn last_error(mut out: [u8]) -> std.ffi.CSize {
 }
 
 /// A call that uses files. Each answers with one number: a handle, a count, or 0.
-@derive(Copy)
-priv enum Call {
-    Connect { path: [u8] }
-    TableNames { db: u64 }
-    CreateTable { db: u64, name: [u8], arrow: [u8] }
-    OpenTable { db: u64, name: [u8] }
-    DropTable { db: u64, name: [u8] }
-    Close { table: u64 }
-    Add { table: u64, arrow: [u8] }
-    Delete { table: u64, filter: [u8] }
-    Optimize { table: u64 }
-    Verify { table: u64 }
-    CreateIndex { table: u64, options: [u8] }
+@derive(Copy, Eq)
+priv enum Op {
+    Connect, TableNames, CreateTable, OpenTable, DropTable
+    Close, Add, Delete, Optimize, Verify, CreateIndex, Count, Schema, Search, SearchVector
 }
 
+/// An operation crosses `shim.c` as its position here.
+priv const OPS: [Op; 15] = [
+    .Connect, .TableNames, .CreateTable, .OpenTable, .DropTable
+    .Close, .Add, .Delete, .Optimize, .Verify, .CreateIndex, .Count, .Schema, .Search, .SearchVector
+]
+
+/// An operation with its handle and its arguments, those it has.
+@derive(Copy)
+priv struct Call { op: Op, handle: u64, a: [u8], b: [u8], vector: [f32] }
+
 /// Where each target keeps its files: WebAssembly asks JavaScript for them. Only an export may choose
-/// a file system, so each export below that needs one picks between these two. Large work is spread
-/// over the machine's cores, which for WebAssembly is one.
+/// a file system. Large work is spread over the machine's cores, which for WebAssembly is one.
 priv bundle NativeFiles = { std.sys.SystemFs, std.tasks.PoolTasks }
 priv bundle WebFiles = { artery.webfs.Host, artery.webfs.WebFs, std.tasks.PoolTasks }
+
+/// Has the shim remember which file locks this thread holds, for [[guarded]].
+priv layer std.sys.Fs.NotingLocks: std.sys.Fs needs { std.sys.Fs, Shim } {
+    fn lock(fd: std.os.Fd, how: std.os.FlockMode) fails { std.sys.IoError } {
+        if how is .Unlock { Shim.forget_lock(fd.borrow().raw_fd()) } else { Shim.note_lock(fd.borrow().raw_fd()) }
+        std.sys.Fs.lock(fd, how)?
+    }
+    ..
+}
+
+/// What every export that uses files does. The library stops a call that runs out of memory, or hits
+/// a bug, by leaving it where it is: nothing it holds is released. The call is therefore an export of
+/// its own, [[run_call]], and what it left is picked up here.
+priv fn guarded(op: Op, handle: u64, a: [u8], b: [u8], vector: [f32], mut out: u64) -> i32 needs { std.tasks.Tasks, Shim } {
+    let status = Shim.call((OPS.find_index({ o => o == op }) ?? 0).to_u32(), handle, a, b, vector, mut out)
+    // On WebAssembly the whole module stops instead.
+    if !ONE_THREAD && status == STOPPED {
+        Shim.release_locks()
+        if lane_of(Shim.take_lane()) is .Some(lane) { free_lane(handle, lane) }
+    }
+    status
+}
+
+/// The status for a call that the library stopped part way.
+priv const STOPPED: i32 = 101
+
+/// Not part of the C ABI: `shim.c` calls it for [[guarded]].
+@export("artery_internal_run")
+pub fn run_call(op: u32, handle: u64, a: [u8], b: [u8], vector: [f32], mut out: u64) -> i32 {
+    if op.to_u64() >= OPS.len() { return BAD_HANDLE }
+    let op = OPS[op.to_u64()]
+    if std.os.target() is .Wasm { return provide { WebFiles, Shim } { run(Call { op, handle, a, b, vector }, mut out) } }
+    // A table that nobody shares keeps its lock between calls.
+    if !artery.storage.CAN_SHARE { return provide { NativeFiles, Shim } { run(Call { op, handle, a, b, vector }, mut out) } }
+    provide { NativeFiles, Shim } { provide { std.sys.Fs.NotingLocks } { run(Call { op, handle, a, b, vector }, mut out) } }
+}
 
 priv fn run(call: Call, mut out: u64) -> i32 needs { std.sys.Fs, std.tasks.Tasks, Shim } {
     try {
@@ -139,37 +161,42 @@ priv fn run(call: Call, mut out: u64) -> i32 needs { std.sys.Fs, std.tasks.Tasks
     }
 }
 
-priv fn perform(call: Call) -> u64 needs { std.sys.Fs, std.tasks.Tasks } fails { artery.core.Error, BadHandle } {
-    match call {
-        .Connect { path } => {
-            let opened = artery.engine.connect(text(path, "path")?)?
+priv fn perform(call: Call) -> u64 needs { std.sys.Fs, std.tasks.Tasks, Shim } fails { artery.core.Error, BadHandle } {
+    let h = call.handle
+    match call.op {
+        .Connect => {
+            let opened = artery.engine.connect(text(call.a, "path")?)?
             match std.hot.try_box_new_shared_with_key(move opened, DATABASE) {
                 .Ok(h) => h
                 .Err(_) => fail full()
             }
         }
-        .TableNames { db } => {
-            new_result(json_of(database(db)?.table_names()?))?
+        .TableNames => new_result(json_of(database(h)?.table_names()?))?
+        .CreateTable => {
+            let (db, name) = (database(h)?, text(call.a, "table name")?)
+            new_pool(db, name, db.create_table(name, read_arrow(call.b)?)?)?
         }
-        .CreateTable { db, name, arrow } => {
-            new_table(database(db)?.create_table(text(name, "table name")?, read_arrow(arrow)?)?)?
+        .OpenTable => {
+            let (db, name) = (database(h)?, text(call.a, "table name")?)
+            new_pool(db, name, db.open_table(name)?)?
         }
-        .OpenTable { db, name } => new_table(database(db)?.open_table(text(name, "table name")?)?)?
-        .DropTable { db, name } => {
-            database(db)?.drop_table(text(name, "table name")?)?
+        .DropTable => {
+            database(h)?.drop_table(text(call.a, "table name")?)?
             0
         }
-        .Close { table } => {
-            let .Some(t) = std.hot.try_box_into_inner<OpenTable>(table) else { fail BadHandle {} }
-            let OpenTable { table: open, process } = move t
-            if is_other(process) { open.abandon() } else { open.close()? }
+        .Close => {
+            close_pool(h)?
             0
         }
-        .Add { table, arrow } => change(table, .Add(read_arrow(arrow)?))?
-        .Delete { table, filter } => change(table, .Delete(text(filter, "filter")?))?
-        .Optimize { table } => change(table, .Optimize)?
-        .Verify { table } => change(table, .Verify)?
-        .CreateIndex { table, options } => change(table, .Index(read_index_options(options)?))?
+        .Add => with_table(h, .Write, .Add(read_arrow(call.a)?))?
+        .Delete => with_table(h, .Write, .Delete(text(call.a, "filter")?))?
+        .Optimize => with_table(h, .Build, .Optimize)?
+        .Verify => with_table(h, .Build, .Verify)?
+        .CreateIndex => with_table(h, .Build, .Index(read_index_options(call.a)?))?
+        .Count => with_table(h, .Read, .Count(if call.a.len() == 0 { .None } else { .Some(text(call.a, "filter")?) }))?
+        .Schema => with_table(h, .Read, .Schema)?
+        .Search => with_table(h, .Read, .Search(read_query(call.a, .None)?))?
+        .SearchVector => with_table(h, .Read, .Search(read_query(call.a, .Some(call.vector.to_vec()))?))?
     }
 }
 
@@ -177,9 +204,7 @@ priv fn perform(call: Call) -> u64 needs { std.sys.Fs, std.tasks.Tasks } fails {
 pub fn connect(path: [u8], mut db: u64) -> i32 {
     // Every other handle comes from this call, so an unfit processor gets an error and not a crash.
     if provide { Shim } { Shim.can_run() } == 0 { return UNSUPPORTED }
-    let call: Call = .Connect { path }
-    if std.os.target() is .Wasm { return provide { WebFiles, Shim } { run(call, mut db) } }
-    provide { NativeFiles, Shim } { run(call, mut db) }
+    provide { std.tasks.PoolTasks, Shim } { guarded(.Connect, 0, path, [], [], mut db) }
 }
 
 @export("artery_disconnect")
@@ -190,78 +215,64 @@ pub fn disconnect(db: u64) -> i32 {
 }
 
 @export("artery_table_names")
-pub fn table_names(db: u64, mut result: u64) -> i32 {
-    let call: Call = .TableNames { db }
-    if std.os.target() is .Wasm { return provide { WebFiles, Shim } { run(call, mut result) } }
-    provide { NativeFiles, Shim } { run(call, mut result) }
-}
+pub fn table_names(db: u64, mut result: u64) -> i32 { provide { std.tasks.PoolTasks, Shim } { guarded(.TableNames, db, [], [], [], mut result) } }
 
 @export("artery_create_table")
 pub fn create_table(db: u64, name: [u8], arrow: [u8], mut table: u64) -> i32 {
-    let call: Call = .CreateTable { db, name, arrow }
-    if std.os.target() is .Wasm { return provide { WebFiles, Shim } { run(call, mut table) } }
-    provide { NativeFiles, Shim } { run(call, mut table) }
+    provide { std.tasks.PoolTasks, Shim } { guarded(.CreateTable, db, name, arrow, [], mut table) }
 }
 
 @export("artery_open_table")
 pub fn open_table(db: u64, name: [u8], mut table: u64) -> i32 {
-    let call: Call = .OpenTable { db, name }
-    if std.os.target() is .Wasm { return provide { WebFiles, Shim } { run(call, mut table) } }
-    provide { NativeFiles, Shim } { run(call, mut table) }
+    provide { std.tasks.PoolTasks, Shim } { guarded(.OpenTable, db, name, [], [], mut table) }
 }
 
 @export("artery_drop_table")
 pub fn drop_table(db: u64, name: [u8]) -> i32 {
     let none: u64 = 0
-    let call: Call = .DropTable { db, name }
-    if std.os.target() is .Wasm { return provide { WebFiles, Shim } { run(call, mut none) } }
-    provide { NativeFiles, Shim } { run(call, mut none) }
+    provide { std.tasks.PoolTasks, Shim } { guarded(.DropTable, db, name, [], [], mut none) }
 }
 
-priv fn check_process(t: OpenTable) fails { artery.core.Error } {
-    if is_other(t.process) {
-        fail .Invalid { what: "the table was opened before this process was forked: open it again here" }
-    }
-}
-
-priv fn count(t: OpenTable, keep: Option<str>) -> u64 fails { artery.core.Error } {
-    check_process(t)?
-    t.table.count_rows(keep)?
-}
-
-/// What a call does to an open table. Data rather than a closure, which could not use the file system.
-priv enum Action {
+/// What a call does with an open table. Data rather than a closure, which could not use the file
+/// system.
+priv enum TableCall {
     Add(artery.core.Batch)
     Delete(str)
+    Count(Option<str>)
+    Schema
+    Search(artery.core.Query)
     Optimize
     Verify
     Index(IndexOptions)
 }
 
-/// Runs `action` on the table behind `h` and returns how many rows it deleted, if any.
-priv fn change(h: u64, move action: Action) -> u64 needs { std.sys.Fs, std.tasks.Tasks } fails { artery.core.Error, BadHandle } {
-    let .Claimed(held) = move std.hot.try_box_lease(h, TABLE) else { fail BadHandle {} }
-    let (lease, t) = move held
-    let done = try {
-        check_process(t)?
-        apply(mut t.table, move action)?
-    }
-    std.hot.box_restore(move lease, move t)
-    done?
-}
-
-priv fn apply(mut t: artery.engine.Table, move action: Action) -> u64 needs { std.sys.Fs, std.tasks.Tasks } fails { artery.core.Error } {
-    match move action {
+/// Answers a number of rows, or the handle of a result. Whatever reads catches up with other writers
+/// first; whatever writes does so by itself.
+priv fn run_on(mut t: artery.engine.Table, move call: TableCall) -> u64 needs { std.sys.Fs, std.tasks.Tasks } fails { artery.core.Error } {
+    match move call {
         .Add(rows) => {
             t.add(move rows)?
             0
         }
         .Delete(filter) => t.delete(filter)?
+        .Count(filter) => {
+            t.refresh()?
+            t.count_rows(filter)?
+        }
+        .Schema => {
+            t.refresh()?
+            new_result(schema_stream(t.schema()))?
+        }
+        .Search(query) => {
+            t.refresh()?
+            new_result(batch_stream(t.search(query)?)?)?
+        }
         .Optimize => {
             t.optimize()?
             0
         }
         .Verify => {
+            t.refresh()?
             t.verify()?
             0
         }
@@ -275,116 +286,55 @@ priv fn apply(mut t: artery.engine.Table, move action: Action) -> u64 needs { st
 @export("artery_table_close")
 pub fn table_close(table: u64) -> i32 {
     let none: u64 = 0
-    let call: Call = .Close { table }
-    if std.os.target() is .Wasm { return provide { WebFiles, Shim } { run(call, mut none) } }
-    provide { NativeFiles, Shim } { run(call, mut none) }
+    provide { std.tasks.PoolTasks, Shim } { guarded(.Close, table, [], [], [], mut none) }
 }
 
 @export("artery_table_schema")
-pub fn table_schema(table: u64, mut result: u64) -> i32 {
-    provide { Shim } {
-        try {
-            let schema = match std.hot.try_with_box<OpenTable, artery.core.Schema>(table, { t => t.table.schema().to_owned() }) {
-                .Some(s) => s
-                .None => fail BadHandle {}
-            }
-            result = new_result(schema_stream(schema))?
-            0
-        } catch {
-            BadHandle {} => bad_handle()
-            e => failed(e)
-        }
-    }
-}
+pub fn table_schema(table: u64, mut result: u64) -> i32 { provide { std.tasks.PoolTasks, Shim } { guarded(.Schema, table, [], [], [], mut result) } }
 
 @export("artery_table_add")
 pub fn table_add(table: u64, arrow: [u8]) -> i32 {
     let none: u64 = 0
-    let call: Call = .Add { table, arrow }
-    if std.os.target() is .Wasm { return provide { WebFiles, Shim } { run(call, mut none) } }
-    provide { NativeFiles, Shim } { run(call, mut none) }
+    provide { std.tasks.PoolTasks, Shim } { guarded(.Add, table, arrow, [], [], mut none) }
 }
 
 @export("artery_table_delete")
 pub fn table_delete(table: u64, filter: [u8], mut deleted: u64) -> i32 {
-    let call: Call = .Delete { table, filter }
-    if std.os.target() is .Wasm { return provide { WebFiles, Shim } { run(call, mut deleted) } }
-    provide { NativeFiles, Shim } { run(call, mut deleted) }
+    provide { std.tasks.PoolTasks, Shim } { guarded(.Delete, table, filter, [], [], mut deleted) }
 }
 
 /// An empty filter counts every row.
 @export("artery_table_count")
 pub fn table_count(table: u64, filter: [u8], mut rows: u64) -> i32 {
-    provide { Shim } {
-        try {
-            let keep: Option<str> = if filter.len() == 0 { .None } else { .Some(text(filter, "filter")?) }
-            match std.hot.try_with_box<OpenTable, Result<u64, artery.core.Error>>(table, { t => try count(t, keep) }) {
-                .Some(counted) => rows = counted?
-                .None => fail BadHandle {}
-            }
-            0
-        } catch {
-            BadHandle {} => bad_handle()
-            e => failed(e)
-        }
-    }
+    provide { std.tasks.PoolTasks, Shim } { guarded(.Count, table, filter, [], [], mut rows) }
 }
 
 @export("artery_table_optimize")
 pub fn table_optimize(table: u64) -> i32 {
     let none: u64 = 0
-    let call: Call = .Optimize { table }
-    if std.os.target() is .Wasm { return provide { WebFiles, Shim } { run(call, mut none) } }
-    provide { NativeFiles, Shim } { run(call, mut none) }
+    provide { std.tasks.PoolTasks, Shim } { guarded(.Optimize, table, [], [], [], mut none) }
 }
 
 @export("artery_table_verify")
 pub fn table_verify(table: u64) -> i32 {
     let none: u64 = 0
-    let call: Call = .Verify { table }
-    if std.os.target() is .Wasm { return provide { WebFiles, Shim } { run(call, mut none) } }
-    provide { NativeFiles, Shim } { run(call, mut none) }
+    provide { std.tasks.PoolTasks, Shim } { guarded(.Verify, table, [], [], [], mut none) }
 }
 
 @export("artery_table_create_index")
 pub fn table_create_index(table: u64, options: [u8]) -> i32 {
     let none: u64 = 0
-    let call: Call = .CreateIndex { table, options }
-    if std.os.target() is .Wasm { return provide { WebFiles, Shim } { run(call, mut none) } }
-    provide { NativeFiles, Shim } { run(call, mut none) }
-}
-
-priv fn search(table: u64, query: artery.core.Query) -> u64 needs { std.sys.Fs, std.tasks.Tasks } fails { artery.core.Error, BadHandle } {
-    let .Claimed(held) = move std.hot.try_box_lease(table, TABLE) else { fail BadHandle {} }
-    let (lease, t) = move held
-    let found = try {
-        check_process(t)?
-        t.table.search(query)?
-    }
-    std.hot.box_restore(move lease, move t)
-    new_result(batch_stream(found?)?)?
-}
-
-priv fn answer(table: u64, query: [u8], move vector: Option<Vec<f32>>, mut result: u64) -> i32 needs { std.sys.Fs, std.tasks.Tasks, Shim } {
-    try {
-        result = search(table, read_query(query, move vector)?)?
-        0
-    } catch {
-        BadHandle {} => bad_handle()
-        e => failed(e)
-    }
+    provide { std.tasks.PoolTasks, Shim } { guarded(.CreateIndex, table, options, [], [], mut none) }
 }
 
 @export("artery_table_search")
 pub fn table_search(table: u64, query: [u8], mut result: u64) -> i32 {
-    if std.os.target() is .Wasm { return provide { WebFiles, Shim } { answer(table, query, .None, mut result) } }
-    provide { NativeFiles, Shim } { answer(table, query, .None, mut result) }
+    provide { std.tasks.PoolTasks, Shim } { guarded(.Search, table, query, [], [], mut result) }
 }
 
 @export("artery_table_search_vector")
 pub fn table_search_vector(table: u64, query: [u8], vector: [f32], mut result: u64) -> i32 {
-    if std.os.target() is .Wasm { return provide { WebFiles, Shim } { answer(table, query, .Some(vector.to_vec()), mut result) } }
-    provide { NativeFiles, Shim } { answer(table, query, .Some(vector.to_vec()), mut result) }
+    provide { std.tasks.PoolTasks, Shim } { guarded(.SearchVector, table, query, [], vector, mut result) }
 }
 
 /// The result's bytes, valid until it is freed. Null for a bad handle.

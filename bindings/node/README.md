@@ -16,8 +16,10 @@ await table.search("crash recovery").toArray(); // by text
 await table.query().nearestTo([0.1, 0.8]).fullTextSearch("crash recovery").toArray(); // both
 ```
 
-Calls run on Node's worker threads. Calls on one table run in turn, and all `Table`s opened on it in
-one process share it. Only one process at a time can open a table: `await table.close()` hands it over.
+Calls run on Node's worker threads. Searches run side by side, and keep running during `optimize`. A
+call sees every change made before it, by this process or another: any number of processes and worker
+threads can read and write one table. Node has four such threads unless `UV_THREADPOOL_SIZE` says
+otherwise.
 
 A write is on the disk when its promise resolves. Searches do not check stored rows for damage by the
 disk, so they can return damaged ones: `await table.verify()` reads the whole table and rejects with kind
