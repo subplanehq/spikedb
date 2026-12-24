@@ -54,8 +54,23 @@ const PLAIN: Record<string, Step> = {
   "a new table": async (db) => rows(await db.createTable("more", DOCS)),
   "adding rows": on("docs", async (t) => { await t.add([DOCS[0]!]); return rows(t); }),
   "deleting rows": on("docs", async (t) => { await t.delete("id = 2"); return rows(t); }),
+  "adding and deleting until the log is written anew": on("indexed", async (t) => {
+    const many = Array.from({ length: 6000 }, (_, i) => ({ ...DOCS[i % 3]!, id: i }));
+    for (let round = 0; round < 3; round++) {
+      await t.add(many);
+      await t.delete("id >= 4");
+    }
+    return rows(t);
+  }),
   "deleting indexed rows": on("indexed", async (t) => { await t.delete("tag = 'systems'"); return rows(t); }),
   "counting": on("indexed", (t) => t.countRows("tag = 'systems' AND id > 1")),
+  "filters without functions": on("indexed", async (t) => {
+    const wheres = [
+      "id = 2", "id != 2.5", "id > -1 AND NOT id >= 3", "tag LIKE 'sys%'", "tag IS NOT NULL", "text NOT LIKE '%memory%' OR id BETWEEN 1 AND 2",
+      "id NOT IN (1, 5)", "(tag = 'systems' OR tag = 'x') AND `id` < 1e3", "true",
+    ];
+    return Promise.all(wheres.map((where) => t.countRows(where)));
+  }),
   "vector search": on("indexed", async (t) => (await t.search([1, 0]).where("tag IN ('systems')").select(["id"]).toArray()).map((r) => r.id)),
   "text search": on("indexed", async (t) => (await t.search("memories").select(["id"]).toArray()).map((r) => r.id).sort()),
   "hybrid search": on("indexed", async (t) => (await t.query().nearestTo([1, 0]).fullTextSearch("memory").select(["id"]).toArray()).map((r) => r.id)),
@@ -64,6 +79,21 @@ const PLAIN: Record<string, Step> = {
 };
 /** Calls that need the extras. */
 const RARE: Record<string, Step> = {
+  "adding a column": on("indexed", async (t) => { await t.addColumns([{ name: "twice", valueSql: "id * 2" }]); return rows(t); }),
+  "renaming a column": on("docs", async (t) => { await t.alterColumns([{ path: "tag", rename: "label" }]); return rows(t); }),
+  "dropping a column": on("indexed", async (t) => { await t.dropColumns(["tag"]); return rows(t); }),
+  "updating by an expression": on("docs", async (t) => { await t.update({ valuesSql: { id: "id + 1" } }); return rows(t); }),
+  "arithmetic in a filter": on("indexed", (t) => t.countRows("id % 2 = 1")),
+  "a function in a filter": on("indexed", (t) => t.countRows("NOT upper(tag) = 'SYSTEMS'")),
+  "a cast in a filter": on("docs", (t) => t.countRows("id::string IN ('2', '3')")),
+  "ILIKE": on("docs", (t) => t.countRows("tag ILIKE 'SYS%'")),
+  "comparing columns": on("docs", (t) => t.countRows("tag = text OR id = 1")),
+  "IS TRUE": on("docs", (t) => t.countRows("(id > 1) IS NOT TRUE")),
+  "IS DISTINCT FROM": on("docs", (t) => t.countRows("tag IS DISTINCT FROM 'systems'")),
+  "constants": on("docs", (t) => t.countRows("1 = 1 AND id = 2")),
+  "a date in a filter": on("hard", (t) => t.countRows("at > timestamp '1970-01-01 00:00:05'")),
+  "a list in a filter": on("hard", (t) => t.countRows("array_has(tags, 'a')")),
+  "deleting by an expression": on("indexed", async (t) => { await t.delete("id + 1 = 3"); return rows(t); }),
   "optimizing": on("docs", async (t) => { await t.optimize(); return rows(t); }),
   "optimizing again": on("indexed", async (t) => { await t.add(DOCS); await t.optimize(); return rows(t); }),
   "an index": on("docs", async (t) => { await t.createIndex("vector", { config: arterydb.Index.graph() }); return rows(t); }),

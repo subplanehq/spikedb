@@ -36,8 +36,8 @@ const db = await arterydb.connect("my_db", { storage });
 
 The engine comes in two files. `connect` fetches `arterydb.wasm`, which stores, searches, filters and
 deletes rows. `arterydb-extras.wasm` is fetched the first time a call needs it: `optimize`, `createIndex`,
-`update`, `mergeInsert`, replacing a table, computed columns, lists, and storing columns of dates and other
-less common types. That call takes longer once, and calls made after it wait their turn. If the file cannot
+`update`, `mergeInsert`, replacing a table, changing its columns, computed columns, lists, storing columns of
+dates and other less common types, and filters with functions, arithmetic, casts, dates, `ILIKE` or `IS TRUE`. That call takes longer once, and calls made after it wait their turn. If the file cannot
 be loaded, the call fails with `error.kind === "Io"`, having changed nothing, and the next one tries again.
 
 A page that has to work offline gets both at the start, or adds both to what its service worker keeps:
