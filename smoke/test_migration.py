@@ -79,12 +79,14 @@ def test_the_moved_table_keeps_working(moved, code):
     assert new.count_rows() == rows
 
 
-def test_a_table_with_dates_is_refused_and_left_alone(tmp_path, capsys):
-    row = {"id": 1, "at": datetime.datetime(2026, 1, 1), "vector": np.zeros(4, dtype="float32")}
-    lancedb.connect(tmp_path).create_table("events", data=[row])
-    assert migrate.main([str(tmp_path)]) == 1
-    assert "'at' has type timestamp" in capsys.readouterr().err
-    assert arterydb.connect(tmp_path).table_names() == []
-    assert lancedb.connect(tmp_path).open_table("events").count_rows() == 1
-    assert migrate.main([str(tmp_path), "--skip-unsupported"]) == 0
-    assert arterydb.connect(tmp_path).open_table("events").schema.names == ["id", "vector"]
+def test_dates_tags_and_nested_columns_move_too(tmp_path):
+    rows = [
+        {"id": 1, "at": datetime.datetime(2026, 1, 1), "tags": ["a", None], "meta": {"page": 3, "raw": b"\xff"}},
+        {"id": 2, "at": None, "tags": [], "meta": {"page": None, "raw": b""}},
+    ]
+    lancedb.connect(tmp_path).create_table("events", data=[{**row, "vector": np.ones(4, dtype="float32")} for row in rows])
+    assert migrate.main([str(tmp_path)]) == 0
+    old = lancedb.connect(tmp_path).open_table("events")
+    new = arterydb.connect(tmp_path).open_table("events")
+    assert new.schema == old.schema
+    assert new.to_arrow().to_pylist() == old.to_arrow().to_pylist()

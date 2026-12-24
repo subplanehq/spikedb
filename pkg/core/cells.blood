@@ -1,0 +1,113 @@
+/// The bytes of one list, or of anything else held in a `Bytes` column. Stored as they are, so
+/// changing them changes the format.
+///
+/// - A list is its length `u32` (left out when the field gives a fixed one), a byte that is 1 when any
+///   item is null, and the items. When that byte is 1, each item follows a byte that is 0 if it is
+///   null, and then nothing more of it is there.
+/// - Numbers, dates and times take the bytes their [[Meaning]] says, little-endian. A `Bool` is a byte.
+/// - Text and bytes are their length `u32`, then themselves.
+/// - A struct is each of its fields in turn, always after a byte that is 0 if it is null.
+namespace artery.core
+
+/// How many bytes any value of a field takes in a list, or `.None` if that differs by value.
+pub fn cell_width(f: Field) -> Option<u64> {
+    match f.meaning {
+        .Some(.Null) => .Some(0)
+        .Some(.Int { bits, .. } | .Float { bits } | .Date { bits } | .Decimal { bits, .. }) => .Some(bits.to_u64() / 8)
+        .Some(.Time { unit }) => .Some(if unit is .Second | .Milli { 4 } else { 8 })
+        .Some(.Fixed { size }) => .Some(size.to_u64())
+        .Some(.Struct { .. } | .List { .. }) => .None
+        _ => match f.kind { .Bool => .Some(1), .I64 | .F64 => .Some(8), _ => .None }
+    }
+}
+
+/// Whether an item takes no bytes of its own. A list of these always says of each whether it is null.
+pub fn takes_nothing(items: [Field]) -> bool { cell_width(items[0]) == .Some(0) || items[0].meaning is .Some(.Struct { fields: 0 }) }
+
+/// Reads values from a cell. Every read checks its bounds, because cells come from callers and disk.
+@derive(Copy) pub struct CellReader { priv bytes: [u8], priv at: u64 }
+
+pub fn CellReader.new(bytes: [u8]) -> CellReader from { bytes } { CellReader { bytes, at: 0 } }
+
+priv fn bad_cell() -> Error { .Corrupt { what: "a list is damaged", at: 0 } }
+
+pub fn CellReader.take(mut r: CellReader, len: u64) -> [u8] from { r } fails { Error } {
+    if len > r.bytes.len() - r.at { fail bad_cell() }
+    r.at += len
+    r.bytes[r.at - len..r.at]
+}
+
+pub fn CellReader.flag(mut r: CellReader) -> bool fails { Error } {
+    match r.take(1)?[0] { 0 => false, 1 => true, _ => fail bad_cell() }
+}
+
+/// A length, then as many bytes.
+pub fn CellReader.text(mut r: CellReader) -> [u8] from { r } fails { Error } {
+    let len = std.bytes.load_u32_le(r.take(4)?, 0).to_u64()
+    r.take(len)?
+}
+
+/// The start of a list: how many items it has, and whether each follows a byte saying if it is there.
+pub fn CellReader.list(mut r: CellReader, size: u32) -> (u64, bool) fails { Error } {
+    let n = if size != 0 { size.to_u64() } else { std.bytes.load_u32_le(r.take(4)?, 0).to_u64() }
+    (n, r.flag()?)
+}
+
+pub fn CellReader.is_empty(r: CellReader) -> bool { r.at == r.bytes.len() }
+
+/// Passes over a value of the field at `i`, checking it.
+pub fn CellReader.skip(mut r: CellReader, fields: [Field], i: u64) fails { Error } {
+    if cell_width(fields[i]) is .Some(width) {
+        let value = r.take(width)?
+        if fields[i].kind is .Bool && width == 1 && value[0] > 1 { fail bad_cell() }
+        return
+    }
+    match fields[i].meaning {
+        .Some(.Struct { .. }) => {
+            let end = i + field_span(fields, i)
+            let j = i + 1
+            while j < end {
+                if r.flag()? { r.skip(fields, j)? } else if !fields[j].nullable { fail bad_cell() }
+                j += field_span(fields, j)
+            }
+        }
+        .Some(.List { size, items }) => {
+            let (n, optional) = r.list(size)?
+            // Items that take no bytes could otherwise claim to be any number.
+            if !optional && n > 0 && takes_nothing(items) { fail bad_cell() }
+            let width = cell_width(items[0])
+            if !optional && width is .Some(w) && !(items[0].kind is .Bool) {
+                if n > r.bytes.len() / w { fail bad_cell() }
+                let _ = r.take(n * w)?
+                return
+            }
+            for _ in 0..n {
+                if !optional || r.flag()? { r.skip(items, 0)? } else if !items[0].nullable { fail bad_cell() }
+            }
+        }
+        _ => {
+            let text = r.text()?
+            if fields[i].kind is .Str && !std.bytes.is_valid_utf8(text) { fail bad_cell() }
+        }
+    }
+}
+
+/// Checks each value of a `Bytes` column against what the field says it is.
+priv fn check_cells(field: Field, ends: [u32], bytes: [u8], valid: Option<DocBits>) fails { Error } {
+    if field.meaning is .None { return }
+    let fields = [field.clone()]
+    let from: u64 = 0
+    for row in 0..ends.len() {
+        let cell = bytes[from..ends[row].to_u64()]
+        from = ends[row].to_u64()
+        if valid is .Some(v) && !v.contains(row.to_u32()) { continue }
+        let good = match field.meaning {
+            .Some(.List { .. }) => {
+                let r = CellReader.new(cell)
+                (try r.skip(fields, 0)) is .Ok(_) && r.is_empty()
+            }
+            _ => cell_width(field) == .Some(cell.len())
+        }
+        if !good { fail .Invalid { what: "'${field.name}' has a value in row $row that is not what the column holds" } }
+    }
+}

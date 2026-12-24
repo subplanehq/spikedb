@@ -2,6 +2,7 @@
 
 import asyncio
 import datetime
+import decimal
 import importlib
 import threading
 
@@ -368,3 +369,103 @@ def test_async(module, tmp_path):
         assert await db.table_names() == []
 
     asyncio.run(run())
+
+
+def test_columns_keep_their_types(db):
+    day, moment = datetime.date(2026, 3, 1), datetime.datetime(2026, 3, 1, 12, 30)
+    schema = pa.schema(
+        [
+            ("id", pa.int32()),
+            ("half", pa.float32()),
+            ("day", pa.date32()),
+            ("at", pa.timestamp("us")),
+            ("zoned", pa.timestamp("ms", "UTC")),
+            ("took", pa.duration("us")),
+            ("price", pa.decimal128(10, 2)),
+            ("blob", pa.binary()),
+            ("hash", pa.binary(2)),
+            ("tags", pa.list_(pa.string())),
+            ("box", pa.list_(pa.field("item", pa.bool_()), 2)),
+            ("meta", pa.struct([("page", pa.int64()), ("where", pa.struct([("file", pa.string())]))])),
+            ("parts", pa.list_(pa.struct([("name", pa.string()), ("at", pa.date32())]))),
+        ]
+    )
+    full = {
+        "id": 1,
+        "half": 0.5,
+        "day": day,
+        "at": moment,
+        "zoned": moment.replace(tzinfo=datetime.timezone.utc),
+        "took": datetime.timedelta(seconds=3),
+        "price": decimal.Decimal("12.34"),
+        "blob": b"\xff\x00",
+        "hash": b"ab",
+        "tags": ["a", None, ""],
+        "box": [True, False],
+        "meta": {"page": 3, "where": {"file": "a.pdf"}},
+        "parts": [{"name": "x", "at": day}, None],
+    }
+    empty = {name: None for name in schema.names} | {"id": 2}
+    rows = pa.Table.from_pylist([full, empty], schema=schema)
+    table = db.create_table("t", data=rows)
+    for _ in range(2):
+        assert table.schema == schema
+        assert table.to_arrow() == rows
+        assert ids(table.search().where("meta.where.file = 'a.pdf' AND half = 0.5")) == [1]
+        assert ids(table.search().where("meta IS NULL AND tags IS NULL AND at IS NULL")) == [2]
+        table.optimize()
+
+
+def test_a_struct_may_leave_fields_out_but_not_add_any(module, db):
+    table = db.create_table("t", data=[{"id": 1, "meta": {"page": 3, "file": "a"}}])
+    table.add([{"id": 2, "meta": {"file": "b"}}, {"id": 3}])
+    assert [row["meta"] for row in table.to_arrow().to_pylist()] == [
+        {"page": 3, "file": "a"},
+        {"page": None, "file": "b"},
+        None,
+    ]
+    assert ids(table.search().where("meta.page IS NULL")) == [2, 3]
+    with pytest.raises(Exception, match="(?i)extra|does not exist|not"):
+        table.add([{"id": 4, "meta": {"nope": 1}}])
+    assert table.count_rows() == 3
+
+
+def test_parts_of_a_struct_can_be_selected(db):
+    table = db.create_table("t", data=[{"id": 1, "meta": {"page": 3, "where": {"file": "a"}}}])
+    assert table.search().select(["meta"]).to_list()[0]["meta"] == {"page": 3, "where": {"file": "a"}}
+    assert table.search().select(["meta.page"]).to_list()[0]["meta.page"] == 3
+    assert table.search().select(["meta.where"]).to_list()[0]["meta.where"] == {"file": "a"}
+
+
+def test_a_list_of_numbers_is_a_vector_if_its_name_says_so(db):
+    table = db.create_table("t", data=[{"vector": [1.5, 2.0], "sizes": [1, 2]}, {"vector": [3.0, 4.5], "sizes": [3, 4]}])
+    assert table.schema.field("vector").type == pa.list_(pa.float32(), 2)
+    assert table.schema.field("sizes").type == pa.list_(pa.int64())
+
+
+def test_a_model_with_dates_lists_and_another_model(module, db):
+    pytest.importorskip("pydantic")
+    models = importlib.import_module(f"{module.__name__}.pydantic")
+
+    class Author(models.LanceModel):
+        name: str
+        born: datetime.date | None = None
+
+    class Post(models.LanceModel):
+        at: datetime.datetime
+        tags: list[str]
+        author: Author
+        others: list[Author]
+        raw: bytes
+        vector: models.Vector(2)
+
+    ada = Author(name="Ada", born=datetime.date(1815, 12, 10))
+    post = Post(
+        at=datetime.datetime(2026, 1, 1), tags=["a"], author=ada, others=[ada, Author(name="B")], raw=b"\xff", vector=[1, 2]
+    )
+    table = db.create_table("t", schema=Post)
+    assert table.schema.field("author").type == pa.struct(
+        [pa.field("name", pa.string(), False), pa.field("born", pa.date32(), True)]
+    )
+    table.add([post])
+    assert table.search([1.0, 2.0]).limit(1).to_pydantic(Post) == [post]
