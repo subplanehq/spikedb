@@ -1,0 +1,137 @@
+/// The log: a header, then one frame an operation. `docs/format.md` has the layout.
+///
+/// The hard part is the end of the file after a crash. Unflushed bytes may be missing, zero, or
+/// present out of order, and dropping them is right. Flushed bytes that no longer check out are
+/// damage, and dropping those would silently lose rows someone was told are safe. So every frame says
+/// how much of the log was durable when it was written, and ends in a mark no unwritten sector has.
+namespace artery.storage
+
+priv const LOG_MAGIC: [u8; 8] = b"ARTERYW\0"
+priv const LOG_VERSION: u32 = 1
+priv const LOG_HEADER: u64 = 40
+
+/// Frame kinds. Never renumber.
+priv const OP_INSERT: u32 = 1
+priv const OP_DELETE: u32 = 2
+
+/// Ends every payload. No byte of it is zero, so a frame that ends in it was written to its end.
+priv const FRAME_MARK: [u8; 8] = b"ARTERYOP"
+/// Around the operation in a payload: the durable sequence before it, the mark after it.
+priv const FRAME_EXTRA: u64 = 16
+
+/// Disks write whole sectors: a crash keeps or loses each one.
+priv const SECTOR: u64 = 512
+
+/// A new log whose first operation will be `base + 1`. The operations up to `sealed` are copied in
+/// before the file is published, so all of them must be there.
+priv fn log_header(base: u64, sealed: u64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(LOG_MAGIC)
+    out.push_u32_le(LOG_VERSION)
+    out.push_u32_le(0)
+    out.push_u64_le(base)
+    out.push_u64_le(sealed)
+    let sum = std.hash.xxh64(out, 0)
+    out.push_u64_le(sum)
+    out
+}
+
+/// One operation as a frame. `durable` is the last sequence known to be on stable storage.
+priv fn encode_op(seq: u64, durable: u64, op: Op) -> std.bytes.Bytes fails { artery.core.Error } {
+    let payload = std.bytes.Bytes.new()
+    payload.push_u64_le(durable)
+    let kind = match op {
+        .Insert(batch) => {
+            push_batch(mut payload, batch)
+            OP_INSERT
+        }
+        .Delete(rows) => {
+            payload.push_u64_le(rows.len())
+            for row in rows { payload.push_u64_le(row.to_u64()) }
+            OP_DELETE
+        }
+    }
+    payload.resize(artery.format.align_up(payload.len(), 8), 0)
+    payload.push_bytes(FRAME_MARK)
+    if payload.len() > 0xffff_ffff { fail .Invalid { what: "one write is over 4 GiB: split the batch" } }
+    let frame = std.bytes.Bytes.with_capacity(artery.format.FRAME_HEADER + payload.len())
+    artery.format.push_frame(mut frame, seq, kind, payload)
+    frame
+}
+
+priv fn decode_op(log: [u8], f: artery.format.Frame, schema: artery.core.Schema) -> Op fails { artery.core.Error } {
+    let r = std.bytes.Reader.new(log[f.start + 8..f.end - 8])
+    match f.kind {
+        1 => .Insert(read_batch(mut r, schema)?)
+        2 => {
+            let count = need_u64(mut r, "logged delete")?
+            if count > r.remaining() / 8 { fail corrupt("logged delete is cut short") }
+            let rows: Vec<artery.core.RowId> = Vec.with_capacity(count)
+            for _ in 0..count { rows.push(artery.core.RowId.from_u64(need_u64(mut r, "logged delete")?)) }
+            .Delete(rows)
+        }
+        _ => fail .Corrupt { what: "unknown log record ${f.kind}", at: f.start }
+    }
+}
+
+priv fn is_whole(log: [u8], f: artery.format.Frame) -> bool {
+    f.end - f.start >= FRAME_EXTRA && f.end % 8 == 0 && log[f.end - 8..f.end] == FRAME_MARK[..]
+}
+
+/// What a log file holds: operations `base + 1 ..= last` in bytes `LOG_HEADER..end`.
+@derive(Copy, Eq, Show)
+priv struct LogScan { base: u64, last: u64, end: u64 }
+
+/// Finds the end of the log. Bytes past `end` are an unfinished write; anything else that does not
+/// check out fails `Corrupt`.
+priv fn scan_log(log: [u8]) -> LogScan fails { artery.core.Error } {
+    if log.len() < LOG_HEADER || log[0..8] != LOG_MAGIC[..] { fail .Corrupt { what: "not an ArteryDB log", at: 0 } }
+    let version = std.bytes.load_u32_le(log, 8)
+    if version != LOG_VERSION { fail .Version { found: version, supported: LOG_VERSION } }
+    if std.hash.xxh64(log[0..32], 0) != std.bytes.load_u64_le(log, 32) { fail .Corrupt { what: "log header checksum", at: 32 } }
+    let base = std.bytes.load_u64_le(log, 16)
+    let sealed = std.bytes.load_u64_le(log, 24)
+    let (last, at) = (base, LOG_HEADER)
+    loop {
+        match artery.format.read_frame(log, at) {
+            .Frame(f) => {
+                if f.seq != last + 1 || !is_whole(log, f) { fail .Corrupt { what: "log record out of order", at } }
+                last = f.seq
+                at = f.next
+            }
+            .End => break
+            .Bad => {
+                if !is_unfinished(log, at, last + 1) { fail .Corrupt { what: "damaged log record", at } }
+                break
+            }
+        }
+    }
+    if last < sealed { fail .Corrupt { what: "log ends at operation $last, expected $sealed", at } }
+    LogScan { base, last, end: at }
+}
+
+/// Whether a crash can explain the bad bytes at `at`, where operation `seq` should be.
+priv fn is_unfinished(log: [u8], at: u64, seq: u64) -> bool {
+    // A later operation that was written once this one was durable proves damage.
+    let p = at + 8
+    while p + artery.format.FRAME_HEADER <= log.len() {
+        let kind = std.bytes.load_u32_le(log, p + 4)
+        let found = std.bytes.load_u64_le(log, p + 8)
+        // Cheap tests first: this visits every word, and a checksum reads the whole record.
+        if (kind == OP_INSERT || kind == OP_DELETE) && found > seq && found - seq <= log.len() {
+            if artery.format.read_frame(log, p) is .Frame(f) {
+                if is_whole(log, f) && std.bytes.load_u64_le(log, f.start) >= seq { return false }
+            }
+        }
+        p += 8
+    }
+    // Otherwise some of it must be missing. A sector that never landed reads as zeros or lies past
+    // the end of the file; data that happens to end a sector in zero gets the benefit of the doubt.
+    if log.len() % 8 != 0 || log.len() - at < 8 || log[log.len() - 8..] != FRAME_MARK[..] { return true }
+    let end = artery.format.align_up(at + 1, SECTOR)
+    while end < log.len() {
+        if log[end - 1] == 0 { return true }
+        end += SECTOR
+    }
+    false
+}

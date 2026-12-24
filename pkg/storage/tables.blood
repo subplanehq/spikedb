@@ -1,0 +1,43 @@
+/// A database is a directory of tables. These are the file operations on it.
+namespace artery.storage
+
+priv const TABLE_SUFFIX: str = ".artery"
+
+/// Where the table `name` lives. Fails `Invalid` for a name that is not a safe file name.
+pub fn table_dir(database: str, name: str) -> str fails { artery.core.Error } {
+    let bytes = std.bytes.of_str(name)
+    let safe = !name.is_empty() && name.len() <= 200 && !name.starts_with(".")
+    for b in bytes {
+        let letter = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+        if !letter && b != '_' && b != '-' && b != '.' { safe = false }
+    }
+    if !safe { fail .Invalid { what: "'$name' is not a table name: use letters, digits, '_', '-' and '.'" } }
+    "$database/$name$TABLE_SUFFIX"
+}
+
+/// Table names, sorted.
+pub fn list_tables(database: str) -> Vec<str> needs { std.sys.Fs } fails { artery.core.Error } {
+    let entries = try { std.sys.Fs.list(database)? } catch { e => fail io_error(e, database) }
+    let names: Vec<str> = []
+    for entry in entries {
+        if entry.name.ends_with(TABLE_SUFFIX) && exists(current_path("$database/${entry.name}"))? {
+            names.push(entry.name[..entry.name.len() - TABLE_SUFFIX.len()].clone())
+        }
+    }
+    names.sort()
+    names
+}
+
+/// Removes a table. Fails `Locked` while a writer has it open. After a crash the table is whole or
+/// gone; files that are left over go when a table of that name is created again.
+pub fn drop_table(database: str, name: str) needs { std.sys.Fs } fails { artery.core.Error } {
+    let dir = table_dir(database, name)?
+    if !exists(current_path(dir))? { fail .NotFound { what: "table '$name'" } }
+    let lock = take_lock(dir)?
+    defer std.sys.Fs.close_quiet(move lock)
+    let current = current_path(dir)
+    try { std.sys.Fs.remove(current)? } catch { e => fail io_error(e, current) }
+    sync_dir(dir)?
+    // From here on the table does not exist, whatever happens to the rest.
+    let _ = try std.sys.Fs.remove_tree(dir)
+}
