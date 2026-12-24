@@ -61,6 +61,23 @@ fn Patterns.find_all(mut p: Patterns, text: [u8], pattern: [u8], flags: [u8]) ->
     out
 }
 
+/// Adds to the list in `out` the groups of the first match that took part in it, or the whole match if the pattern
+/// has none. False if nothing matches.
+fn Patterns.groups(mut p: Patterns, text: [u8], pattern: [u8], flags: [u8], mut out: Block) -> bool fails { artery.core.Error } {
+    if std.bytes.find_byte_opt(flags, 'g') is .Some(_) { fail failed("only regexp_replace takes the flag 'g'") }
+    let i = p.prepare(pattern, flags)?
+    if SMALL { return false }
+    let whole = std.text.from_utf8_lossy(text)
+    let hay: [u8] = whole
+    let .Some(found) = p.matchers[i].captures_at(whole, 0) else { return false }
+    for g in (if found.len() > 1 { 1u64 } else { 0 })..found.len() {
+        let .Some(span) = found.get(g) else { continue }
+        append(mut out.items[0].bytes, hay[span.lo..span.hi])
+        out.items[0].end_text()?
+    }
+    true
+}
+
 /// Replaces the first match, or with the flag `g` every one. In `to`, `$1`, `${1}` and `\1` stand for the
 /// first group, `${name}` for the one of that name and `$$` for a dollar.
 fn Patterns.replace(mut p: Patterns, text: [u8], pattern: [u8], to: [u8], flags: [u8], mut out: Vec<u8>) fails { artery.core.Error } {

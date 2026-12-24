@@ -315,6 +315,9 @@ export function suite({ Index, rerankers, Vector }: Package, connect: (name: str
       await table.optimize();
     }
     assert.deepEqual((await table.query().where("meta.page = 3").select(["meta.where", "id"]).toArray()), [{ "meta.where": { file: "x" }, id: 1 }]);
+    const since = "at > timestamp '2026-01-01' AND at < date '2026-01-02' AND array_has(tags, 'b') AND NOT array_has(tags, 'c')";
+    const said = await table.query().where(since).select({ day: "cast(at as date) = date '2026-01-01'", two: "array_has(sizes, 2)", n: "array_length(sizes)" }).toArray();
+    assert.deepEqual(said, [{ day: true, two: true, n: 2n }]);
     const [found] = await table.query().limit(1).toArray();
     assert.ok(found.raw instanceof Uint8Array && found.tags.get(1) === null && found.tags.toArray().length === 3);
     await assert.rejects(table.add([{ meta: { nope: 1 } }]), /Found field not in schema: meta\.nope at row 0/);

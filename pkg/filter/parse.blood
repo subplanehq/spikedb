@@ -1,6 +1,6 @@
 namespace artery.filter
 
-@derive(Copy, Eq) priv enum Sign { Open, Close, Comma, Dot, Minus, Plus, Star, Slash, Percent, ShiftLeft, ShiftRight, Join, Cast }
+@derive(Copy, Eq) priv enum Sign { Open, Close, Comma, Dot, Minus, Plus, Star, Slash, Percent, ShiftLeft, ShiftRight, Join, Cast, OpenList, CloseList }
 
 @derive(Eq)
 priv enum Token {
@@ -35,7 +35,8 @@ priv struct Parser { tokens: Vec<Spanned>, pos: u64, depth: u32, quotes: Quotes,
 
 /// Parses the SQL that LanceDB's `where` takes: comparisons, `AND`, `OR`, `NOT`, `IN`, `BETWEEN`, `LIKE`,
 /// `ILIKE`, `IS [NOT] NULL`, `TRUE`, `FALSE` or `DISTINCT FROM`, arithmetic, `||`, `~` for regular
-/// expressions, `CAST`, and the functions in [[RULES]]. A boolean column stands for itself, and `true`
+/// expressions, `CAST`, `date '...'`, `timestamp '...'`, `[...]` for a list and its items, and the functions
+/// in [[RULES]], [[time_call]] and [[list_call]]. A boolean column stands for itself, and `true`
 /// keeps every row.
 ///
 /// Text takes single quotes, doubled to escape one. Column names that are keywords, or hold anything but
@@ -43,6 +44,7 @@ priv struct Parser { tokens: Vec<Spanned>, pos: u64, depth: u32, quotes: Quotes,
 /// may match the one that differs only in case.
 pub fn parse(text: str, schema: artery.core.Schema) -> Expr fails { artery.core.Error } {
     let v = parse_all(text, schema, .Name)?
+    let v = as_matches(move v)?
     if !(v.holds is .Bool | .Null) { fail bad("expected a condition, and this is ${describe(v)}; names that are not plain words go in backticks or double quotes", v.at) }
     to_expr(v)
 }
@@ -51,8 +53,8 @@ pub fn parse(text: str, schema: artery.core.Schema) -> Expr fails { artery.core.
 /// [[parse]], but double quotes hold a text.
 pub fn parse_value(text: str, schema: artery.core.Schema) -> Value fails { artery.core.Error } {
     let v = parse_all(text, schema, .Text)?
-    plain(v)?
-    v
+    if !(v.holds is .List) { plain(v)? }
+    if v.column() is .Some(f) { retyped(move v, Value.of_column(schema, f))? } else { v }
 }
 
 priv fn parse_all(text: str, schema: artery.core.Schema, quotes: Quotes) -> Value fails { artery.core.Error } {
@@ -121,6 +123,8 @@ priv fn tokenize(text: str) -> Vec<Spanned> fails { artery.core.Error } {
                 '>' => (.Op(.Gt), 1)
                 '(' => (.Sign(.Open), 1)
                 ')' => (.Sign(.Close), 1)
+                '[' => (.Sign(.OpenList), 1)
+                ']' => (.Sign(.CloseList), 1)
                 ',' => (.Sign(.Comma), 1)
                 '.' => (.Sign(.Dot), 1)
                 '*' => (.Sign(.Star), 1)
@@ -225,6 +229,7 @@ priv const SHIFT: u32 = 22
 priv const SUM: u32 = 30
 priv const PRODUCT: u32 = 40
 priv const CAST: u32 = 50
+priv const ITEM: u32 = 60
 
 /// How tightly the next token binds what is before it, 0 if it does not.
 priv fn Parser.binding(p: Parser) -> u32 {
@@ -235,6 +240,7 @@ priv fn Parser.binding(p: Parser) -> u32 {
             .Star | .Slash | .Percent | .Join => PRODUCT
             .ShiftLeft | .ShiftRight => SHIFT
             .Cast => CAST
+            .OpenList => ITEM
             _ => 0
         }
         .Word(w) => {
@@ -273,6 +279,10 @@ priv fn Parser.expression(mut p: Parser, floor: u32) -> Value fails { artery.cor
                 if not { left = negate(move left)? }
             }
             .Sign(.Cast) => { left = cast_to(move left, p.target()?, false)? }
+            .Sign(.OpenList) => {
+                left = item_at(move left, p.expression(0)?, at)?
+                if !p.eat_sign(.CloseList) { fail p.unexpected("']'") }
+            }
             .Sign(.Join) => { left = join(move left, p.expression(PRODUCT)?, at)? }
             .Sign(s) => {
                 let f: Func = match s {
@@ -301,7 +311,7 @@ priv fn Parser.predicate(mut p: Parser, move left: Value) -> Value fails { arter
     let at = left.at
     let out = if p.eat_word("IN") {
         if !p.eat_sign(.Open) { fail p.unexpected("'('") }
-        let items = p.list()?
+        let items = p.list(.Close)?
         if items.is_empty() {
             p.pos -= 1
             fail p.unexpected("a value")
@@ -346,15 +356,15 @@ priv fn Parser.is(mut p: Parser, move left: Value) -> Value fails { artery.core.
     if not { negate(move same)? } else { same }
 }
 
-/// What follows an open parenthesis, up to and with the one that closes it.
-priv fn Parser.list(mut p: Parser) -> Vec<Value> fails { artery.core.Error } {
+/// What follows an open parenthesis or bracket, up to and with the one that closes it.
+priv fn Parser.list(mut p: Parser, close: Sign) -> Vec<Value> fails { artery.core.Error } {
     let out: Vec<Value> = []
-    if p.eat_sign(.Close) { return out }
+    if p.eat_sign(close) { return out }
     loop {
         out.push(p.expression(0)?)
-        if p.eat_sign(.Close) { return out }
+        if p.eat_sign(close) { return out }
         // `substring(s FROM 2 FOR 3)`
-        if !p.eat_sign(.Comma) && !p.eat_word("FROM") && !p.eat_word("FOR") { fail p.unexpected("',' or ')'") }
+        if !p.eat_sign(.Comma) && !p.eat_word("FROM") && !p.eat_word("FOR") { fail p.unexpected(if close is .CloseList { "',' or ']'" } else { "',' or ')'" }) }
     }
 }
 
@@ -378,6 +388,12 @@ priv fn Parser.operand(mut p: Parser) -> Value fails { artery.core.Error } {
             p.enter(at)?
             let v = p.expression(0)?
             if !p.eat_sign(.Close) { fail p.unexpected("')'") }
+            p.depth -= 1
+            v
+        }
+        .Sign(.OpenList) => {
+            p.enter(at)?
+            let v = make_list(p.list(.CloseList)?, at)?
             p.depth -= 1
             v
         }
@@ -407,6 +423,18 @@ priv fn Parser.operand(mut p: Parser) -> Value fails { artery.core.Error } {
             if same_word(w, "TRUE") { return constant(.Some(.Bool(true)), at) }
             if same_word(w, "FALSE") { return constant(.Some(.Bool(false)), at) }
             if same_word(w, "NULL") { return constant(.None, at) }
+            let moment = same_word(w, "TIMESTAMP") || same_word(w, "DATETIME")
+            if moment || same_word(w, "DATE") {
+                let text: Option<str> = match p.peek() {
+                    .Text(s) => .Some(s.clone())
+                    .Quoted(s) if p.quotes is .Text => .Some(s.clone())
+                    _ => .None
+                }
+                if text is .Some(s) {
+                    p.advance()
+                    return time_literal(s, moment, at)?
+                }
+            }
             if same_word(w, "CASE") { fail bad("CASE is not supported", at) }
             if !is_reserved(w) && p.eat_sign(.Open) {
                 p.enter(at)?
@@ -417,7 +445,7 @@ priv fn Parser.operand(mut p: Parser) -> Value fails { artery.core.Error } {
                     if !p.eat_sign(.Close) { fail p.unexpected("')'") }
                     cast_to(move inner, to, same_word(w, "TRY_CAST"))?
                 } else {
-                    call_named(w, p.list()?, at)?
+                    call_named(w, p.list(.Close)?, at)?
                 }
                 p.depth -= 1
                 return v
@@ -448,8 +476,10 @@ priv fn Parser.target(mut p: Parser) -> Target fails { artery.core.Error } {
         if same_word(w, "FLOAT") { return .F32 }
         if same_word(w, "DOUBLE") { return .F64 }
         if same_word(w, "STRING") { return .Str }
+        if same_word(w, "DATE") { return .Date }
+        if same_word(w, "TIMESTAMP") || same_word(w, "DATETIME") { return .Stamp }
     }
-    fail bad("expected a type: boolean, tinyint, smallint, int, bigint, float, double or string", at)
+    fail bad("expected a type: boolean, tinyint, smallint, int, bigint, float, double, string, date or timestamp", at)
 }
 
 /// The column whose name is at token `start`. A name with dots is one name first.
