@@ -1,0 +1,83 @@
+namespace artery.text
+
+/// Longer words, in bytes once lowercased, are not indexed: they are encoded data, not language.
+pub const MAX_TERM: u64 = 255
+
+/// Splits `text` into the terms the index stores. Indexing and querying must both go through here.
+/// Lowercased Unicode words; no stemming and no stop words.
+///
+/// A word is a run of letters and digits with any marks joined to them. Chinese characters and
+/// hiragana, written without spaces, are each a word of their own.
+pub fn tokenize(text: str) -> Vec<str> fails { artery.core.Error } {
+    let out: Vec<str> = []
+    let words = Words { text, at: 0 }
+    let word = std.bytes.Bytes.new()
+    while words.take_word(mut word) {
+        out.push(try { word.to_str()? } catch { std.Malformed { .. } => fail .Invalid { what: "text is not UTF-8" } })
+    }
+    out
+}
+
+/// Walks the words of a text without allocating for each. `text` must be valid UTF-8.
+@derive(Copy)
+struct Words { text: [u8], at: u64 }
+
+/// Puts the next word in `out`, or returns false at the end.
+fn Words.take_word(mut w: Words, mut out: std.bytes.Bytes) -> bool {
+    let text = w.text
+    let at = w.at
+    out.clear()
+    while at < text.len() {
+        let b = text[at]
+        if b < 0x80 {
+            let low = ascii_term(b)
+            if low != 0 {
+                out.push_byte(low)
+                at += 1
+                continue
+            }
+            at += 1
+            if done(mut out) { break }
+            continue
+        }
+        let .Ok(d) = (try std.bytes.decode_utf8_at(text, at)) else { break }
+        if stands_alone(d.c) {
+            if done(mut out) { break }
+            at += d.len
+            let _ = out.push_scalar(d.c)
+            break
+        }
+        at += d.len
+        // Accents, vowel signs and joiners are not letters, but they do not end a word either.
+        let mark = !out.is_empty() && std.text.char_width(d.c) == 0
+        if mark || std.text.is_alphanumeric(d.c) {
+            // Lowering first catches the letters folding leaves alone; folding makes both sigmas one.
+            let _ = out.push_scalar(std.text.fold_char(std.text.lower_char(d.c)))
+        } else if done(mut out) {
+            break
+        }
+    }
+    w.at = at
+    done(mut out)
+}
+
+/// Whether `out` holds a word to keep. Clears one that is too long.
+@inline
+priv fn done(mut out: std.bytes.Bytes) -> bool {
+    if out.len() > MAX_TERM { out.clear() }
+    !out.is_empty()
+}
+
+/// The lowercase of an ASCII letter or digit, or 0.
+@inline @overflow(wrap)
+priv fn ascii_term(b: u8) -> u8 {
+    let low = b | 32
+    if low - 97 < 26 { low } else if b - 48 < 10 { b } else { 0 }
+}
+
+/// Han and hiragana.
+priv fn stands_alone(c: u32) -> bool {
+    if c < 0x3041 { return false }
+    c <= 0x309f || (c >= 0x3400 && c <= 0x4dbf) || (c >= 0x4e00 && c <= 0x9fff)
+        || (c >= 0xf900 && c <= 0xfaff) || (c >= 0x20000 && c <= 0x3ffff)
+}

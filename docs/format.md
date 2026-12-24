@@ -114,6 +114,22 @@ then `n` rows of `m` neighbors. Neighbors are slots in the same layer, which on 
 document numbers. `0xffffffff` ends a row early. Every document can be reached along the bottom
 layer from the entry's document.
 
+## Text index (*built*)
+
+Terms are lowercased words; `pkg/text/tokenize.blood` defines them, and changing it changes the format.
+
+- **Terms** (5): sorted by bytes, in front-coded blocks of 64, each LZ4 if that is shorter. A table
+  of blocks and their first terms comes first, so a lookup reads one block. A term has the number of
+  documents and the place of its postings. Layout in `pkg/text/terms.blood`.
+- **Postings** (6): for each term, ascending documents with counts, bit-packed in blocks of 128. Lists
+  of 128 or more start with an entry for each block: its last document, where it is, its bit widths,
+  and three pairs of count and length norm that bound every score in it. Layout in
+  `pkg/text/build.blood`.
+- **Norms** (7): the exact number of tokens in the segment as a `u64`, a zero `u64`, then a byte for each
+  document that gives its length to within about 3%. Mapping in `pkg/text/norms.blood`.
+
+No score is stored, so `k1`, `b` and the table-wide statistics can change without rebuilding.
+
 ## Scalar columns
 
 - `Bool`: one byte a row, 0 or 1.
