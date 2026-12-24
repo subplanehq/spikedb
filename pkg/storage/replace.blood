@@ -3,7 +3,32 @@ namespace artery.storage
 /// Durably replaces the file at `path`: after a crash it holds the old bytes or `bytes`, whole.
 /// Publishing a manifest comes down to one of these.
 pub fn replace_file(path: str, bytes: [u8]) needs { std.sys.Fs } fails { artery.core.Error } {
+    if std.os.target() is .Wasm { return small_replace(path, bytes)? }
     try { std.sys.Fs.write_durable(path, bytes, .Stable)? } catch {
         std.sys.IoError { kind, .. } => fail .Io { path: path.clone(), what: "$kind" }
     }
+}
+
+/// The same steps without the standard library's path handling, which is much to download, and with a
+/// fixed name for the new file, since the lock on the table keeps other writers away. [[sweep]] knows
+/// that name.
+fn small_replace(path: str, bytes: [u8]) needs { std.sys.Fs } fails { artery.core.Error } {
+    let leaf = leaf_at(path)
+    let fresh = "${path[0..leaf]}.${path[leaf..path.len()]}.new"
+    write_new(fresh, bytes)?
+    try { std.sys.Fs.rename(fresh, path)? } catch {
+        e => {
+            discard_file(fresh)
+            fail io_error(e, path)
+        }
+    }
+    sync_dir(parent_dir(path))?
+}
+
+/// Where the last name in `path` starts.
+fn leaf_at(path: str) -> u64 {
+    let bytes: [u8] = path
+    let at = bytes.len()
+    while at > 0 && bytes[at - 1] != '/' { at -= 1 }
+    at
 }

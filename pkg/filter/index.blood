@@ -23,20 +23,23 @@ priv fn cuts(bins: u32) -> u32 { if bins == 0 { 0 } else { (bins - 1) / CUT } }
 /// Table entries for `bins` bins: the nulls, each bin, then each cut.
 priv fn entries(bins: u32) -> u64 { 1 + bins.to_u64() + cuts(bins).to_u64() }
 
-priv struct IndexWriter { entries: std.bytes.Bytes, body: std.bytes.Bytes, body_at: u64 }
+priv struct IndexWriter { entries: std.bytes.Bytes, body: std.bytes.Bytes, body_at: u64, sets: RoaringWriter }
 
-/// Adds an entry for `rows` rows. `min` and `max` are its bounds as stored.
-priv fn IndexWriter.push(mut w: IndexWriter, move set: bitmap.Roaring, rows: u64, min: (u64, u32), max: (u64, u32)) {
-    let _ = set.run_optimize()
-    let bytes = set.encode_portable()
-    w.entries.push_u64_le(w.body_at + w.body.len())
-    w.entries.push_u32_le(bytes.len().to_u32())
+/// Adds an entry for `docs`. `min` and `max` are its bounds as stored.
+priv fn IndexWriter.push(mut w: IndexWriter, docs: [u32], min: (u64, u32), max: (u64, u32)) {
+    let len = w.sets.docs(docs, mut w.body)
+    w.entry(len, docs.len(), min, max)
+}
+
+/// Adds the entry whose bitmap is the last `len` bytes of the body.
+priv fn IndexWriter.entry(mut w: IndexWriter, len: u64, rows: u64, min: (u64, u32), max: (u64, u32)) {
+    w.entries.push_u64_le(w.body_at + w.body.len() - len)
+    w.entries.push_u32_le(len.to_u32())
     w.entries.push_u32_le(rows.to_u32())
     w.entries.push_u64_le(min.0)
     w.entries.push_u64_le(max.0)
     w.entries.push_u32_le(min.1)
     w.entries.push_u32_le(max.1)
-    w.body.push_bytes(bytes)
 }
 
 priv fn IndexWriter.bound<C: artery.core.Columns>(mut w: IndexWriter, columns: C, number: Option<NumberKind>, field: u32, doc: u32) -> (u64, u32) {
@@ -90,8 +93,9 @@ pub fn build_index<C: artery.core.Columns>(columns: C, field: u32, kind: artery.
         entries: std.bytes.Bytes.new()
         body: std.bytes.Bytes.new()
         body_at: INDEX_HEADER + entries(count) * INDEX_ENTRY
+        sets: RoaringWriter.new()
     }
-    w.push(bitmap.Roaring.from_sorted(nulls), nulls.len(), (0, 0), (0, 0))
+    w.push(nulls, (0, 0), (0, 0))
     for b in 0..bins.len() {
         let (start, end) = bins[b]
         let min = w.bound(columns, number, field, known[start])
@@ -101,7 +105,7 @@ pub fn build_index<C: artery.core.Columns>(columns: C, field: u32, kind: artery.
             let part = known.slice_mut(start, end)
             artery.core.sort(mut part)
         }
-        w.push(bitmap.Roaring.from_sorted(known.view_of()[start..end]), end - start, min, max)
+        w.push(known.view_of()[start..end], min, max)
     }
     let before: Vec<u64> = Vec.filled(words_for(columns.len()), 0)
     let done: u64 = 0
@@ -109,7 +113,8 @@ pub fn build_index<C: artery.core.Columns>(columns: C, field: u32, kind: artery.
         let end = bins[((c + 1) * CUT).to_u64()].0
         for doc in known.view_of()[done..end] { before[(doc / 64).to_u64()] |= 1u64 << (doc % 64) }
         done = end
-        w.push(roaring_of(before), end, (0, 0), (0, 0))
+        let len = w.sets.words(before, mut w.body)
+        w.entry(len, end, (0, 0), (0, 0))
     }
     let out = std.bytes.Bytes.with_capacity(w.body_at + w.body.len())
     out.push_u32_le(INDEX_VERSION)
@@ -546,15 +551,4 @@ priv fn flip_run(mut words: [u64], from: u64, to: u64) {
     words[a] ^= head
     for w in a + 1..b { words[w] = ~words[w] }
     words[b] ^= tail
-}
-
-/// The set of the bits in `words`.
-priv fn roaring_of(words: [u64]) -> bitmap.Roaring {
-    try { bitmap.Roaring.from_dense(bitmap.Dense.from_words(words)?)? } catch {
-        // Only for more bits than a `u32` can number.
-        _ => {
-            assert false
-            bitmap.Roaring.new()
-        }
-    }
 }

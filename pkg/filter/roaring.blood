@@ -1,0 +1,134 @@
+/// Writes roaring bitmaps in the portable format, straight from the documents.
+namespace artery.filter
+
+/// Documents below 2^32 to encode, one container of 65,536 at a time.
+struct RoaringWriter {
+    /// Key, cardinality less one, whether it holds runs, and where its bytes end in `body`.
+    heads: Vec<(u16, u16, bool, u64)>
+    body: std.bytes.Bytes
+    window: Vec<u64>
+}
+
+fn RoaringWriter.new() -> RoaringWriter {
+    RoaringWriter { heads: [], body: std.bytes.Bytes.new(), window: Vec.filled(bitmap.BITSET_WORDS, 0) }
+}
+
+/// Appends the bitmap of `docs`, which ascend. Answers its length.
+fn RoaringWriter.docs(mut w: RoaringWriter, docs: [u32], mut out: std.bytes.Bytes) -> u64 {
+    let from: u64 = 0
+    while from < docs.len() {
+        let key = docs[from] >> 16
+        let to = from
+        let runs: u64 = 0
+        while to < docs.len() && docs[to] >> 16 == key {
+            if to == from || docs[to] != docs[to - 1] + 1 { runs += 1 }
+            to += 1
+        }
+        let count = to - from
+        if 2 + runs * 4 >= std.num.min(count * 2, bitmap.BITSET_BYTES) && count <= bitmap.ARRAY_MAX_LEN {
+            for doc in docs[from..to] { w.body.push_u16_le((doc & 0xffff).to_u16()) }
+            w.end(key, count, false)
+        } else {
+            for doc in docs[from..to] { w.window[((doc & 0xffff) / 64).to_u64()] |= 1u64 << (doc % 64) }
+            w.whole(key, count, runs)
+        }
+        from = to
+    }
+    w.finish(mut out)
+}
+
+/// Appends the bitmap of the bits set in `words`. Answers its length.
+fn RoaringWriter.words(mut w: RoaringWriter, words: [u64], mut out: std.bytes.Bytes) -> u64 {
+    let from: u64 = 0
+    while from < words.len() {
+        let to = std.num.min(from + bitmap.BITSET_WORDS, words.len())
+        let (count, runs, last) = (0u64, 0u64, 0u64)
+        for i in from..to {
+            let x = words[i]
+            w.window[i - from] = x
+            count += x.popcount()
+            // A run starts at each bit whose lower neighbor is clear.
+            runs += (x & ~((x << 1) | last)).popcount()
+            last = x >> 63
+        }
+        if count > 0 { w.whole((from / bitmap.BITSET_WORDS).to_u32(), count, runs) }
+        from = to
+    }
+    w.finish(mut out)
+}
+
+/// Writes the container in `window`, as whichever kind is smallest, and clears it.
+priv fn RoaringWriter.whole(mut w: RoaringWriter, key: u32, count: u64, runs: u64) {
+    let plain = if count <= bitmap.ARRAY_MAX_LEN { count * 2 } else { bitmap.BITSET_BYTES }
+    let as_runs = 2 + runs * 4 < plain
+    if as_runs {
+        w.body.push_u16_le(runs.to_u16())
+        let at: u64 = 0
+        for _ in 0..runs {
+            let start = w.next(at, 0)
+            at = w.next(start, ~0u64)
+            w.body.push_u16_le(start.to_u16())
+            w.body.push_u16_le((at - start - 1).to_u16())
+        }
+    } else if count > bitmap.ARRAY_MAX_LEN {
+        for x in w.window { w.body.push_u64_le(x) }
+    } else {
+        for i in 0..bitmap.BITSET_WORDS {
+            let left = w.window[i]
+            while left != 0 {
+                w.body.push_u16_le((i * 64 + left.trailing_zeros()).to_u16())
+                left &= left - 1
+            }
+        }
+    }
+    for x in mut w.window { x = 0 }
+    w.end(key, count, as_runs)
+}
+
+/// The first bit from `at` that is set, or clear if `flip` is all ones. 65,536 if there is none.
+priv fn RoaringWriter.next(w: RoaringWriter, at: u64, flip: u64) -> u64 {
+    let i = at / 64
+    let mask = ~0u64 << (at % 64)
+    while i < bitmap.BITSET_WORDS {
+        let x = (w.window[i] ^ flip) & mask
+        if x != 0 { return i * 64 + x.trailing_zeros() }
+        mask = ~0u64
+        i += 1
+    }
+    65_536
+}
+
+priv fn RoaringWriter.end(mut w: RoaringWriter, key: u32, count: u64, runs: bool) {
+    w.heads.push((key.to_u16(), (count - 1).to_u16(), runs, w.body.len()))
+}
+
+/// The header, then the containers written since the last one.
+priv fn RoaringWriter.finish(mut w: RoaringWriter, mut out: std.bytes.Bytes) -> u64 {
+    let start = out.len()
+    let n = w.heads.len()
+    let runs = false
+    for head in w.heads { runs = runs || head.2 }
+    if runs {
+        out.push_u32_le(bitmap.SERIAL_COOKIE | ((n - 1).to_u32() << 16))
+        for i in 0..(n + 7) / 8 {
+            let flags: u8 = 0
+            for j in i * 8..std.num.min(i * 8 + 8, n) { if w.heads[j].2 { flags |= 1u8 << (j % 8).to_u8() } }
+            out.push_byte(flags)
+        }
+    } else {
+        out.push_u32_le(bitmap.SERIAL_COOKIE_NO_RUN)
+        out.push_u32_le(n.to_u32())
+    }
+    for head in w.heads {
+        out.push_u16_le(head.0)
+        out.push_u16_le(head.1)
+    }
+    if !runs || n >= bitmap.NO_OFFSET_THRESHOLD {
+        let body = out.len() - start + n * 4
+        for i in 0..n { out.push_u32_le((body + (if i == 0 { 0 } else { w.heads[i - 1].3 })).to_u32()) }
+    }
+    out.push_bytes(w.body)
+    w.body.clear()
+    w.heads.clear()
+    out.len() - start
+}

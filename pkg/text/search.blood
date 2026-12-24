@@ -401,7 +401,6 @@ pub fn Index.search<D: artery.core.DocSet>(index: Index, terms: [str], stats: St
     // A repeated term counts again: its weight goes up, and only its first place keeps a weight.
     // Terms this segment lacks take part too, since `unit` must be the same in every segment.
     let weights: Vec<f32> = Vec.filled(terms.len(), 0.0)
-    let places: Map<str, u64> = Map.new()
     let sum = 0.0f32
     for i in 0..terms.len() {
         let have = stats.found[i]
@@ -412,13 +411,8 @@ pub fn Index.search<D: artery.core.DocSet>(index: Index, terms: [str], stats: St
         }
         let idf = std.f64.ln(1.0 + (stats.docs.to_f64() - have.to_f64() + 0.5) / (have.to_f64() + 0.5))
         let weight = (idf * (bm25.k1.to_f64() + 1.0)).to_f32()
-        let first = match places.index_of_str_opt(terms[i]) {
-            .Some(at) => places.values_view()[at]
-            .None => {
-                places.insert(terms[i].clone(), i)
-                i
-            }
-        }
+        let first: u64 = 0
+        while terms[first] != terms[i] { first += 1 }
         weights[first] += weight
         sum += weight
     }

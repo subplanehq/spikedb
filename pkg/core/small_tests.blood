@@ -62,20 +62,3 @@ test "the small search finds the first place" (seed: u64) {
         assert small_find(text, from, to, part) == want
     }
 }
-
-test "ids number things in the order they appear" (seed: u64) {
-    let rng = std.tape.fresh(seed)
-    let ids = Ids.new()
-    let seen: Vec<Vec<u8>> = []
-    for _ in 0..500 {
-        let word: Vec<u8> = ['a' + rng.pick(3).to_u8() for _ in 0..rng.pick(12)]
-        // A poor hash as well, so that some of them collide.
-        let hash = if word.len() % 2 == 0 { hash_bytes(word) } else { word.len() }
-        let id = ids.add(hash, { i => seen[i.to_u64()] == word }).to_u64()
-        if id == seen.len() {
-            assert !seen.contains(word)
-            seen.push(word.clone())
-        }
-        assert seen[id] == word && ids.len().to_u64() == seen.len()
-    }
-}

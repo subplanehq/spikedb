@@ -75,7 +75,9 @@ fn TermsWriter.flush(mut w: TermsWriter) fails { artery.core.Error } {
     if w.block.is_empty() { return }
     w.table.push_u32_le(w.block.len().to_u32())
     w.small.clear()
-    let _ = try { lz4.compress_block_into(w.block, mut w.scratch, mut w.small)? } catch { _ => fail .Invalid { what: "term block does not compress" } }
+    if std.os.target() is .Wasm { small_compress(w.block, mut w.small) } else {
+        let _ = try { lz4.compress_block_into(w.block, mut w.scratch, mut w.small)? } catch { _ => fail .Invalid { what: "term block does not compress" } }
+    }
     if w.small.len() < w.block.len() { w.data.push_bytes(w.small) } else { w.data.push_bytes(w.block) }
     w.block.clear()
 }
@@ -137,9 +139,14 @@ fn Index.find(index: Index, term: str) -> Option<Found> fails { artery.core.Erro
     if from > to || to > data.len() || len > MAX_TERM_BLOCK { fail .Corrupt { what: "term block out of place", at } }
     let stored = data[from..to]
     if stored.len() == len { return scan_terms(stored, want, at)? }
-    let raw = try { lz4.decompress_block(stored, len)? } catch { _ => fail .Corrupt { what: "term block does not unpack", at } }
-    if raw.len() != len { fail .Corrupt { what: "term block does not unpack", at } }
-    scan_terms(raw, want, at)?
+    let .Some(block) = unpack(stored, len) else { fail .Corrupt { what: "term block does not unpack", at } }
+    if block.len() != len { fail .Corrupt { what: "term block does not unpack", at } }
+    scan_terms(block, want, at)?
+}
+
+priv fn unpack(stored: [u8], len: u64) -> Option<Vec<u8>> {
+    if std.os.target() is .Wasm { return small_decompress(stored, len) }
+    try lz4.decompress_block(stored, len)
 }
 
 /// Finds `want` in an unpacked block. `at` is the block's table entry, for errors.

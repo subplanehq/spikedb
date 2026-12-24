@@ -1,0 +1,38 @@
+/// `blood bench pkg/text/`: indexing 5,000 rows of 40 words drawn from 20,000, the low numbers most often.
+namespace artery.text.bench
+
+priv const ROWS: u64 = 5_000
+
+pub fn bench_build(mut b: std.perf.Bencher) -> u64 {
+    let ends: Vec<u32> = []
+    let bytes: Vec<u8> = []
+    let x: u64 = 1
+    for _ in 0..ROWS {
+        for _ in 0..40u64 {
+            x = (x * 48_271) % 2_147_483_647
+            bytes.push_str("word${x % (x / 7 % 20_000 + 1)} ")
+        }
+        ends.push(bytes.len().to_u32())
+    }
+    let rows = artery.core.Batch {
+        schema: artery.core.Schema { fields: [artery.core.Field { name: "text", kind: .Str }] }
+        rows: ROWS.to_u32()
+        columns: [artery.core.Column { data: .Str { ends, bytes } }]
+    }
+    while b.step() {
+        let built = try { artery.text.build(rows, 0)? } catch { _ => { assert false; return 0 } }
+        let _ = built.postings.len().black_box()
+    }
+    ROWS
+}
+
+/// Splitting Cyrillic and Korean text, where every letter is looked up in the Unicode table.
+pub fn bench_letters(mut b: std.perf.Bencher) -> u64 {
+    let text: str = ""
+    for _ in 0..500u64 { text.push("Съешь ещё этих мягких французских булок, 다람쥐 헌 쳇바퀴에 타고파. ") }
+    while b.step() {
+        let words = try { artery.text.tokenize(text)? } catch { _ => { assert false; return 0 } }
+        let _ = words.len().black_box()
+    }
+    text.len()
+}

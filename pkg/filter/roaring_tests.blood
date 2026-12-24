@@ -1,0 +1,29 @@
+namespace artery.filter
+
+test "bitmaps are written as the bitmap package writes them" (seed: u64) {
+    let rng = std.tape.fresh(seed)
+    let writer = RoaringWriter.new()
+    for _ in 0..12 {
+        // Stretches of documents, some whole, some sparse, over a few containers or many.
+        let rows = 1 + rng.pick(if rng.pick(4) == 0 { 700_000 } else { 150_000 })
+        let docs: Vec<u32> = []
+        let doc: u64 = 0
+        while doc < rows {
+            let end = std.num.min(rows, doc + 1 + rng.pick(1 << rng.pick(18)))
+            let every = 1 + rng.pick(5) * rng.pick(40)
+            while doc < end {
+                docs.push(doc.to_u32())
+                doc += every
+            }
+            doc += rng.pick(1 << rng.pick(18))
+        }
+        let set = bitmap.Roaring.from_sorted(docs)
+        let _ = set.run_optimize()
+        let want = set.encode_portable()
+        let words: Vec<u64> = Vec.filled((rows + 63) / 64, 0)
+        for d in docs { words[(d / 64).to_u64()] |= 1u64 << (d % 64) }
+        let (a, b) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
+        assert writer.docs(docs, mut a) == want.len() && writer.words(words, mut b) == want.len()
+        assert a.view_of() == want && b.view_of() == want
+    }
+}

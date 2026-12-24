@@ -29,6 +29,8 @@ priv fn sync_file(fd: std.os.Fd, path: str) needs { std.sys.Fs } fails { artery.
 }
 
 priv fn sync_dir(dir: str) needs { std.sys.Fs } fails { artery.core.Error } {
+    // Names are durable there without this: see `artery.webfs`.
+    if std.os.target() is .Wasm { return }
     try { std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir))? } catch { e => fail io_error(e, dir) }
 }
 
@@ -48,6 +50,9 @@ priv fn discard_file(path: str) needs { std.sys.Fs } {
 
 /// Maps a file read-only. Where the platform cannot map (WebAssembly), reads it instead.
 priv fn map_file(path: str) -> std.ReadMap needs { std.sys.Fs } fails { artery.core.Error } {
+    if std.os.target() is .Wasm {
+        return std.ReadMap.from_vec(try { std.sys.Fs.read(path)? } catch { e => fail io_error(e, path) })
+    }
     try { return std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path))? } catch {
         e => if e.kind != std.sys.io_of(std.os.ENOSYS, "").kind { fail io_error(e, path) }
     }
@@ -82,6 +87,10 @@ priv fn make_dirs(dir: str) needs { std.sys.Fs } fails { artery.core.Error } {
 }
 
 priv fn parent_dir(path: str) -> str {
+    if std.os.target() is .Wasm {
+        let leaf = leaf_at(path)
+        return if leaf == 0 { "." } else if leaf == 1 { "/" } else { path[0..leaf - 1].clone() }
+    }
     let up = std.path.parent_in(std.path.host_flavor(), path) ?? "."
     if up.is_empty() { "." } else { up }
 }
