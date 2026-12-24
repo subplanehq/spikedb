@@ -1,5 +1,5 @@
 /*
- * Runs the ArteryDB C ABI on Node's worker threads. One JavaScript function, `run`, covers every
+ * Runs the ArteryDB C ABI on threads of its own. One JavaScript function, `run`, covers every
  * call: an operation, a handle and up to two byte arrays in, a number or bytes out.
  *
  * The library is loaded at run time, so this file needs no ArteryDB header and one build of it serves
@@ -10,8 +10,10 @@
 
 #ifdef _WIN32
 #include <windows.h>
+#include <process.h>
 #else
 #include <dlfcn.h>
+#include <pthread.h>
 #endif
 #include <stdbool.h>
 #include <stdint.h>
@@ -63,7 +65,7 @@ struct bytes {
 };
 
 struct call {
-  napi_async_work work;
+  struct call *next; /* while it waits for a thread */
   napi_deferred deferred;
   enum op op;
   uint64_t handle;
@@ -135,9 +137,7 @@ static bool trapped(struct call *c) {
   return true;
 }
 
-static void execute(napi_env env, void *data) {
-  (void)env;
-  struct call *c = data;
+static void execute(struct call *c) {
   uint64_t out = 0;
   c->status = dispatch(c, &out);
   if (c->status != 0) {
@@ -163,23 +163,22 @@ static void execute(napi_env env, void *data) {
   lib.result_free(out);
 }
 
+/* `env` is NULL once JavaScript has ended, and its references with it. */
 static void release(napi_env env, struct call *c) {
-  if (c->a.ref) napi_delete_reference(env, c->a.ref);
-  if (c->b.ref) napi_delete_reference(env, c->b.ref);
-  if (c->work) napi_delete_async_work(env, c->work);
+  if (env && c->a.ref) napi_delete_reference(env, c->a.ref);
+  if (env && c->b.ref) napi_delete_reference(env, c->b.ref);
   free(c->result);
   free(c->error);
   free(c);
 }
 
-static void complete(napi_env env, napi_status status, void *data) {
-  struct call *c = data;
+/* Settles the call's promise. */
+static void complete(napi_env env, struct call *c) {
   napi_value value = NULL;
-  if (status != napi_ok || c->status != 0) {
+  if (c->status != 0) {
     napi_value code, message;
-    const char *text = c->error ? c->error : status == napi_ok ? "" : "the call was cancelled";
-    napi_create_int32(env, c->status ? c->status : STATUS_TRAP, &code);
-    napi_create_string_utf8(env, text, NAPI_AUTO_LENGTH, &message);
+    napi_create_int32(env, c->status, &code);
+    napi_create_string_utf8(env, c->error ? c->error : "", NAPI_AUTO_LENGTH, &message);
     /* [status, message]: src/driver.ts makes the error, which keeps its class in one place. */
     napi_create_array_with_length(env, 2, &value);
     napi_set_element(env, value, 0, code);
@@ -205,6 +204,204 @@ static void complete(napi_env env, napi_status status, void *data) {
     }
   }
   release(env, c);
+}
+
+/*
+ * The threads. Node's own take turns, so a search would find what the last one left in memory in the
+ * cache of another processor, which doubles its time. Here the thread that worked last works next,
+ * and another one only starts or wakes when calls overlap.
+ */
+#ifdef _WIN32
+typedef SRWLOCK lock_t;
+typedef CONDITION_VARIABLE signal_t;
+typedef HANDLE thread_t;
+#define THREAD_RESULT unsigned __stdcall
+static void lock_init(lock_t *l) { InitializeSRWLock(l); }
+static void lock_free(lock_t *l) { (void)l; }
+static void lock(lock_t *l) { AcquireSRWLockExclusive(l); }
+static void unlock(lock_t *l) { ReleaseSRWLockExclusive(l); }
+static void signal_init(signal_t *s) { InitializeConditionVariable(s); }
+static void signal_free(signal_t *s) { (void)s; }
+static void signal_wait(signal_t *s, lock_t *l) { SleepConditionVariableSRW(s, l, INFINITE, 0); }
+static void signal_send(signal_t *s) { WakeConditionVariable(s); }
+static void thread_join(thread_t t) {
+  WaitForSingleObject(t, INFINITE);
+  CloseHandle(t);
+}
+#else
+typedef pthread_mutex_t lock_t;
+typedef pthread_cond_t signal_t;
+typedef pthread_t thread_t;
+#define THREAD_RESULT void *
+static void lock_init(lock_t *l) { pthread_mutex_init(l, NULL); }
+static void lock_free(lock_t *l) { pthread_mutex_destroy(l); }
+static void lock(lock_t *l) { pthread_mutex_lock(l); }
+static void unlock(lock_t *l) { pthread_mutex_unlock(l); }
+static void signal_init(signal_t *s) { pthread_cond_init(s, NULL); }
+static void signal_free(signal_t *s) { pthread_cond_destroy(s); }
+static void signal_wait(signal_t *s, lock_t *l) { pthread_cond_wait(s, l); }
+static void signal_send(signal_t *s) { pthread_cond_signal(s); }
+static void thread_join(thread_t t) { pthread_join(t, NULL); }
+#endif
+
+/* As much as Node's threads have. macOS would give half a megabyte. */
+#define STACK_SIZE (8u << 20)
+
+struct worker {
+  struct pool *pool;
+  thread_t thread;
+  signal_t wake;
+  struct call *job;
+  struct worker *next_idle, *next;
+};
+
+/* One for each JavaScript environment, of which every `Worker` is one. */
+struct pool {
+  lock_t lock;
+  /* The worker idle for the shortest time comes first. */
+  struct worker *idle;
+  struct worker *all;
+  uint32_t count, most;
+  /* Calls that wait because all `most` threads are busy. */
+  struct call *first, *last;
+  bool stopping;
+  napi_threadsafe_function done;
+  /* Calls not settled yet. Used by JavaScript's thread only. */
+  uint32_t open;
+};
+
+static THREAD_RESULT work(void *data) {
+  struct worker *me = data;
+  struct pool *pool = me->pool;
+  lock(&pool->lock);
+  while (true) {
+    while (!me->job && !pool->stopping) signal_wait(&me->wake, &pool->lock);
+    struct call *c = me->job;
+    if (!c) break;
+    unlock(&pool->lock);
+    execute(c);
+    lock(&pool->lock);
+    /* Being ready again before the answer is out makes sure that the next call comes here. */
+    me->job = pool->first;
+    if (me->job) {
+      pool->first = me->job->next;
+    } else {
+      me->next_idle = pool->idle;
+      pool->idle = me;
+    }
+    unlock(&pool->lock);
+    if (napi_call_threadsafe_function(pool->done, c, napi_tsfn_nonblocking) != napi_ok) release(NULL, c);
+    lock(&pool->lock);
+  }
+  unlock(&pool->lock);
+  return 0;
+}
+
+static bool start(struct worker *w) {
+#ifdef _WIN32
+  w->thread = (HANDLE)_beginthreadex(NULL, STACK_SIZE, work, w, STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
+  return w->thread != NULL;
+#else
+  pthread_attr_t how;
+  pthread_attr_init(&how);
+  pthread_attr_setstacksize(&how, STACK_SIZE);
+  bool started = pthread_create(&w->thread, &how, work, w) == 0;
+  pthread_attr_destroy(&how);
+  return started;
+#endif
+}
+
+/* Gives `c` to a thread. False if there is none and none can be started. */
+static bool submit(struct pool *pool, struct call *c) {
+  lock(&pool->lock);
+  struct worker *w = pool->idle;
+  if (w) {
+    pool->idle = w->next_idle;
+    w->job = c;
+    signal_send(&w->wake);
+  } else if (pool->count < pool->most && (w = calloc(1, sizeof *w))) {
+    w->pool = pool;
+    w->job = c;
+    signal_init(&w->wake);
+    if (start(w)) {
+      w->next = pool->all;
+      pool->all = w;
+      pool->count++;
+    } else {
+      signal_free(&w->wake);
+      free(w);
+      w = NULL;
+    }
+  }
+  bool taken = w || pool->count > 0;
+  if (!w && taken) {
+    if (pool->first) pool->last->next = c;
+    else pool->first = c;
+    pool->last = c;
+  }
+  unlock(&pool->lock);
+  return taken;
+}
+
+/* On JavaScript's thread, for each call that ended. */
+static void settle(napi_env env, napi_value unused, void *context, void *data) {
+  (void)unused;
+  struct pool *pool = context;
+  if (!env) {
+    release(NULL, data);
+    return;
+  }
+  complete(env, data);
+  /* Only calls under way keep the process running. */
+  if (--pool->open == 0) napi_unref_threadsafe_function(env, pool->done);
+}
+
+/* JavaScript ends: waits for the calls under way, which read its memory, and drops the others. */
+static void stop(void *data) {
+  struct pool *pool = data;
+  lock(&pool->lock);
+  pool->stopping = true;
+  while (pool->first) {
+    struct call *c = pool->first;
+    pool->first = c->next;
+    release(NULL, c);
+  }
+  for (struct worker *w = pool->all; w; w = w->next) signal_send(&w->wake);
+  unlock(&pool->lock);
+  while (pool->all) {
+    struct worker *w = pool->all;
+    pool->all = w->next;
+    thread_join(w->thread);
+    signal_free(&w->wake);
+    free(w);
+  }
+  napi_release_threadsafe_function(pool->done, napi_tsfn_abort);
+}
+
+static void free_pool(napi_env env, void *data, void *hint) {
+  (void)env;
+  (void)hint;
+  struct pool *pool = data;
+  lock_free(&pool->lock);
+  free(pool);
+}
+
+static struct pool *new_pool(napi_env env, uint32_t most) {
+  struct pool *pool = calloc(1, sizeof *pool);
+  if (!pool) return NULL;
+  lock_init(&pool->lock);
+  pool->most = most;
+  napi_value name;
+  if (napi_create_string_utf8(env, "arterydb", NAPI_AUTO_LENGTH, &name) != napi_ok ||
+      napi_create_threadsafe_function(env, NULL, NULL, name, 0, 1, pool, free_pool, pool, settle, &pool->done) != napi_ok) {
+    free_pool(env, pool, NULL);
+    return NULL;
+  }
+  napi_unref_threadsafe_function(env, pool->done);
+  /* Runs before Node ends the function above, as the last hook added is the first to run. */
+  napi_add_env_cleanup_hook(env, stop, pool);
+  napi_set_instance_data(env, pool, NULL, NULL);
+  return pool;
 }
 
 static napi_value fail(napi_env env, const char *message) {
@@ -233,14 +430,16 @@ static napi_value run(napi_env env, napi_callback_info info) {
   size_t argc = 4;
   napi_value argv[4];
   napi_get_cb_info(env, info, &argc, argv, NULL, NULL);
-  if (!loaded) return fail(env, "the ArteryDB library is not loaded");
+  struct pool *pool = NULL;
+  napi_get_instance_data(env, (void **)&pool);
+  if (!loaded || !pool) return fail(env, "the ArteryDB library is not loaded");
   if (argc != 4) return fail(env, "run takes four arguments");
 
   struct call *c = calloc(1, sizeof *c);
   if (!c) return fail(env, "out of memory");
   uint32_t op = 0;
   bool lossless = false;
-  napi_value name, promise;
+  napi_value promise;
   if (napi_get_value_uint32(env, argv[0], &op) != napi_ok || op >= OP_COUNT_OF ||
       napi_get_value_bigint_uint64(env, argv[1], &c->handle, &lossless) != napi_ok || !lossless ||
       !take_bytes(env, argv[2], &c->a) || !take_bytes(env, argv[3], &c->b)) {
@@ -248,13 +447,17 @@ static napi_value run(napi_env env, napi_callback_info info) {
     return fail(env, "run was given the wrong arguments");
   }
   c->op = (enum op)op;
-  if (napi_create_string_utf8(env, "arterydb", NAPI_AUTO_LENGTH, &name) != napi_ok ||
-      napi_create_async_work(env, NULL, name, execute, complete, c, &c->work) != napi_ok ||
-      napi_create_promise(env, &c->deferred, &promise) != napi_ok ||
-      napi_queue_async_work(env, c->work) != napi_ok) {
+  if (napi_create_promise(env, &c->deferred, &promise) != napi_ok) {
     release(env, c);
     return fail(env, "could not start the call");
   }
+  if (!submit(pool, c)) {
+    c->status = STATUS_TRAP;
+    c->error = strdup("could not start a thread");
+    complete(env, c);
+    return promise;
+  }
+  if (pool->open++ == 0) napi_ref_threadsafe_function(env, pool->done);
   return promise;
 }
 
@@ -291,13 +494,15 @@ static const char *open_error(void) {
 #endif
 }
 
-/* load(path: string): number, the library's ABI version. */
+/* load(path: string, threads: number): number, the library's ABI version. */
 static napi_value load(napi_env env, napi_callback_info info) {
-  size_t argc = 1, len = 0;
-  napi_value argv[1], version;
+  size_t argc = 2, len = 0;
+  uint32_t threads = 0;
+  napi_value argv[2], version;
   napi_get_cb_info(env, info, &argc, argv, NULL, NULL);
-  if (argc != 1 || napi_get_value_string_utf8(env, argv[0], NULL, 0, &len) != napi_ok) {
-    return fail(env, "load takes a path");
+  if (argc != 2 || napi_get_value_string_utf8(env, argv[0], NULL, 0, &len) != napi_ok ||
+      napi_get_value_uint32(env, argv[1], &threads) != napi_ok || threads == 0) {
+    return fail(env, "load takes a path and a number of threads");
   }
   if (!loaded) {
     char *path = malloc(len + 1);
@@ -342,6 +547,9 @@ static napi_value load(napi_env env, napi_callback_info info) {
 #undef NEED
     loaded = true;
   }
+  struct pool *pool = NULL;
+  napi_get_instance_data(env, (void **)&pool);
+  if (!pool && !new_pool(env, threads)) return fail(env, "could not get ready for calls");
   napi_create_uint32(env, lib.abi_version(), &version);
   return version;
 }
