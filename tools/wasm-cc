@@ -9,6 +9,7 @@ clang write bitcode, so that the linker optimizes the whole module at once:
   place calls them: joined, they need more local variables, whose numbers compress worse.
 - Blood writes out the common steps of appending to text and of growing, copying and freeing a buffer at
   every place that takes them, a few hundred each. Outside hot functions they become calls to one copy.
+- Results of calls that can fail share their places, and the ways out their code: see wasm_results.py.
 - A few functions of the standard library are swapped for the small ones in wasm-small.c.
 - A failed check stops the module without recording where, and nothing unwinds. JavaScript never sees
   that record. To find a trap, build without this script.
@@ -19,6 +20,8 @@ import re
 import subprocess
 import sys
 import tempfile
+
+import wasm_results
 
 # Where searches and index builds spend their time.
 HOT = re.compile(
@@ -63,10 +66,23 @@ DROP = re.compile(
     r"  %sdcp_(\d+) = getelementptr inbounds \{ ptr, i32, i64, i64 \}, ptr (?P<at>\S+), i64 0, i32 3\n(?:.*\n){3}sdfr_\1:\n"
     r"  call void (?P<drop>@\S+?)\(ptr nonnull (?P=at)\)\n  br label %sddn_\1\n"
 )
+DROP_SOME = re.compile(
+    r"  %edtp_(\d+) = getelementptr inbounds %\S+, ptr (?P<at>\S+), i64 0, i32 0\n"
+    r"  %edtg_\1 = load i8, ptr %edtp_\1, align 1\n"
+    r"  %edwn_\1 = icmp eq i8 %edtg_\1, (?P<tag>\d+)\n"
+    r"  br i1 %edwn_\1, label %edrp_\1, label %eddn_\1\nedrp_\1:\n"
+    r"  call void (?P<drop>@\S+?)\(ptr nonnull (?P=at)\)\n  br label %eddn_\1\neddn_\1:\n"
+    r"(?P<clear>  call void @llvm\.memset\.p0\.i64\(ptr nonnull align 8 (?P=at), i8 0, i64 \d+, i1 false\)\n)?"
+)
 FUNCTION = re.compile(r"^define .*?^}$", re.S | re.M)
 # Names a place in the source, for reports that JavaScript never sees.
 SITE = re.compile(r"inttoptr \(i32 \d+ to ptr\)")
 
+# A view of an empty buffer points at a dummy, although nothing is read through it. Leaving its own
+# address there saves a choice at each of 570 places, and in hot loops too.
+EMPTY = re.compile(
+    r"  br i1 %bsl_z_(\d+)(, label %bsl_null_\1, label %bsl_nn_\1\nbsl_null_\1:\n  br label %bsl_done_\1\nbsl_nn_\1:\n  %bslepi_)"
+)
 # Bookkeeping for unwinding: each site tests a flag of the thread's, and skips its part without it.
 UNWIND = re.compile(r"(  %(?:uwb|uwe|css|csr)_ext\w* = )icmp .*")
 # Works out the constant that marks a kind of handle. All its inputs are known, so once inlined it is
@@ -154,12 +170,29 @@ SMALL = {
   ret i64 %sum
 """,
 }
+# These append to a `Bytes` by way of `push_bytes`, whose other name is `wasm_append`.
+SMALL |= {f"bytes.Bytes.push_{name}": f"""
+  %bytes = alloca {kind}, align 8
+  store {kind} %arg_1, ptr %bytes, align 8
+  %done = call fastcc i8 @wasm_append(ptr %arg_0, ptr %bytes, i64 {size})
+  ret i8 0
+""" for name, kind, size in (("byte", "i8", 1), ("u16_le", "i16", 2), ("u32_le", "i32", 4), ("u64_le", "i64", 8))}
+SMALL["bytes.Bytes.push_str"] = """
+  %view = call i64 @wasm_view(ptr %arg_1)
+  %at.32 = trunc i64 %view to i32
+  %at = inttoptr i32 %at.32 to ptr
+  %size = lshr i64 %view, 32
+  %done = call fastcc i8 @wasm_append(ptr %arg_0, ptr %at, i64 %size)
+  ret i8 0
+"""
 # Of the `slice_eq_nonempty`, only the one for bytes.
 SWAPPED = re.compile(
     r"^(define [^@]*@blood\$std\.(" + "|".join(map(re.escape, SMALL)) + r")(?:\$|_[0-9a-f]+\$)(?![^\n]* align 8 %arg_0_ptr)[^\n]*\{\n).*?^\}$",
     re.S | re.M,
 )
+APPEND = re.compile(r"^define hidden [^@]*(@blood\$std\.bytes\.Bytes\.push_bytes\$\w+)\(", re.M)
 SMALL_TYPES = """
+declare i64 @wasm_view(ptr) nounwind
 declare i32 @wasm_differ(ptr, ptr, i32) nounwind
 declare i32 @wasm_equal(ptr, ptr) nounwind
 declare i32 @wasm_order(ptr, ptr) nounwind
@@ -276,11 +309,26 @@ done:
   ret void
 """) + f"  br label %sddn_{m[1]}\n"
 
+    def drop_some(m: re.Match) -> str:
+        clear = (m["clear"] or "").replace(f" {m['at']}, i8", " %at, i8")
+        size = re.search(r"i64 (\d+), i1", clear)
+        name = f"wasm_own.{m['drop'][1:]}.{m['tag']}.{size[1] if size else 0}"
+        return call("", name, "ptr %at", f"ptr {m['at']}", f"""
+  %tag = load i8, ptr %at, align 1
+  %some = icmp eq i8 %tag, {m['tag']}
+  br i1 %some, label %go, label %done
+go:
+  call void {m['drop']}(ptr nonnull %at)
+  br label %done
+done:
+{clear}  ret void
+""") + f"  br label %eddn_{m[1]}\neddn_{m[1]}:\n"
+
     def function(m: re.Match) -> str:
         text = m[0]
         if DEFINE.match(text)[1] in hot:
             return text
-        for step, by in (PUSH, push), (OWN, own), (GROW, grow), (FREE, free), (DROP, drop):
+        for step, by in (PUSH, push), (OWN, own), (GROW, grow), (FREE, free), (DROP, drop), (DROP_SOME, drop_some):
             text = step.sub(by, text)
         return text
 
@@ -290,7 +338,13 @@ done:
 
 def rewrite(ir: str) -> str:
     ir = UNWIND.sub(r"\1or i1 false, false", ir)
+    ir = EMPTY.sub(r"  br i1 false\2", ir)
+    append = APPEND.search(ir)
     ir = SWAPPED.sub(lambda m: m[1] + SMALL[m[2]] + "}", ir) + SMALL_TYPES
+    if append:
+        ir += f"@wasm_append = hidden alias i8 (ptr, ptr, i64), ptr {append[1]}\n"
+    else:
+        ir += "declare hidden fastcc i8 @wasm_append(ptr, ptr, i64) nounwind\n"
     lines = ir.split("\n")
     # What Blood always inlines, and what each function calls.
     always, calls, large, name, start = set(), {}, set(), "", 0
@@ -336,16 +390,19 @@ def rewrite(ir: str) -> str:
         out.append(line)
     if "declare void @llvm.trap()" not in ir:
         out.append("declare void @llvm.trap()")
-    return "\n".join(out) + "\n"
+    return wasm_results.share_results("\n".join(out) + "\n")
 
 
 def main() -> int:
     args = sys.argv[1:]
     clang = os.environ.get("WASM_CC", "clang")
     if args == ["--version"]:
-        # Blood keeps what it compiled under this text, so a change to this file has to change it.
-        with open(__file__, "rb") as me:
-            print("wasm-cc", hashlib.sha256(me.read()).hexdigest(), flush=True)
+        # Blood keeps what it compiled under this text, so a change to this script has to change it.
+        text = hashlib.sha256()
+        for path in __file__, wasm_results.__file__:
+            with open(path, "rb") as part:
+                text.update(part.read())
+        print("wasm-cc", text.hexdigest(), flush=True)
         return subprocess.call([clang, *args])
     if "-c" not in args:
         return subprocess.call([clang, *args])
