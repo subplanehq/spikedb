@@ -137,6 +137,14 @@ export class Table implements AsyncDisposable {
     }
   }
 
+  /**
+   * Reads the columns again.
+   * @internal
+   */
+  async reload(): Promise<Shared> {
+    return this.live().load();
+  }
+
   /** How many rows there are, or how many match a `where` expression. */
   async countRows(filter = ""): Promise<number> {
     return this.driver.count(this.live().handle, filter);
