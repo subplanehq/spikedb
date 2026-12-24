@@ -130,7 +130,10 @@ priv fn check_sample(mut t: Table) needs { std.sys.Fs, std.tasks.Tasks } fails {
         let filters: [Option<str>; 2] = [.None, .Some("flag = true")]
         for by in filters {
             let near = t.search(artery.core.Query { vector: .Some(query.clone()), vector_column: .Some("near"), limit: 5, filter: by.clone() })?
-            assert near.rows == 5 && (by is .Some(_) || artery.core.Columns.int_at(near, 0, 0) == at.to_i64())
+            assert near.rows == 5
+            // Rows 13 apart are closer together than `I8` can tell, so the row itself need not be first.
+            let ids = [artery.core.Columns.int_at(near, 0, row) for row in 0..5u32]
+            assert by is .Some(_) || ids.contains(at.to_i64())
             for row in 0..5u32 {
                 // Logged rows are not encoded yet.
                 if artery.core.Columns.int_at(near, 0, row) >= (SAMPLE_ROWS + 20).to_i64() { continue }
