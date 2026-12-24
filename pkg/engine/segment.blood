@@ -149,17 +149,17 @@ priv fn encode_rows(move rows: Rows, stored: artery.core.Schema, move vectors: V
     for column in move vectors {
         let VectorColumn { field, data, .. } = move column
         if docs >= GRAPH_MIN_DOCS {
-            let rows = artery.vector.Vectors.open(data.rows, data.side, docs)?
-            if codes_speed_builds(rows.header) {
-                let bytes = artery.vector.encode_codes(rows)
-                let codes = artery.vector.Codes.open(bytes, rows.header.dim, docs)?
-                let graph = artery.graph.build_coarse(rows, RowProbes { codes, vectors: rows }, artery.graph.BuildOptions {})?
+            let encoded = artery.vector.Vectors.open(data.rows, data.side, docs)?
+            if codes_speed_builds(encoded.header) {
+                let bytes = artery.vector.encode_codes(encoded)
+                let codes = artery.vector.Codes.open(bytes, encoded.header.dim, docs)?
+                let graph = artery.graph.build_coarse(encoded, RowProbes { codes, vectors: encoded }, artery.graph.BuildOptions {})?
                 parts.push(artery.format.Part { kind: .Graph, field, bytes: graph })
-                if artery.vector.codes_help(rows.header.encoding, rows.header.dim) {
+                if artery.vector.codes_help(encoded.header.encoding, encoded.header.dim) {
                     parts.push(artery.format.Part { kind: .VectorCodes, field, bytes: move bytes })
                 }
             } else {
-                parts.push(artery.format.Part { kind: .Graph, field, bytes: artery.graph.build(rows, artery.graph.BuildOptions {})? })
+                parts.push(artery.format.Part { kind: .Graph, field, bytes: artery.graph.build(encoded, artery.graph.BuildOptions {})? })
             }
         }
         parts.push(artery.format.Part { kind: .Vectors, field, bytes: move data.rows })
