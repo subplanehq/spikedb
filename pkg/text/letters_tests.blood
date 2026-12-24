@@ -1,0 +1,63 @@
+namespace artery.text
+
+/// What the standard library's Unicode tables say about `c`.
+priv fn standard(c: u32) -> Letter {
+    let .Some(k) = std.text.Char.check(c) else { return .Break }
+    // Lowering first catches the letters folding leaves alone; folding makes both sigmas one.
+    if std.text.is_alphanumeric(k) { return .Letter { folded: std.text.fold_char(std.text.lower_char(k)) } }
+    if std.text.char_width(k) == 0 { .Mark } else { .Break }
+}
+
+/// The kind of run `c` belongs in, and how far away its folded letter is.
+priv fn kind_of(c: u32) -> (u32, i64) {
+    match standard(c) {
+        .Break => (NO_LETTER, 0)
+        .Mark => (MARK, 0)
+        .Letter { folded } => if folded == c { (SAME, 0) } else { (SHIFTED, folded.to_i64() - c.to_i64()) }
+    }
+}
+
+priv fn put(mut out: Vec<u8>, number: u64) {
+    let n = number
+    while n >= 128 {
+        out.push((n % 128 + 128).to_u8())
+        n /= 128
+    }
+    out.push(n.to_u8())
+}
+
+test "every character is what the standard library says" {
+    for c in 0u32..0x110100u32 {
+        let run = run_of(c)
+        assert run.has(c) && run.letter(c) == standard(c)
+    }
+    assert run_of(std.u32.MAX).letter(std.u32.MAX) == Letter.Break
+}
+
+test "the table is made from the standard library's" {
+    let table: Vec<u8> = []
+    let starts: Vec<u32> = []
+    let offsets: Vec<u16> = []
+    let runs: u64 = 0
+    let at: u32 = 0
+    while at < 0x110000 {
+        let start = at
+        let (kind, by) = kind_of(at)
+        if by == 1 && kind_of(at + 1) == (SAME, 0) {
+            kind = PAIRS
+            while kind_of(at) == (SHIFTED, 1) && kind_of(at + 1) == (SAME, 0) { at += 2 }
+        } else {
+            while at < 0x110000 && kind_of(at) == (kind, by) { at += 1 }
+        }
+        if runs % 64 == 0 {
+            starts.push(start)
+            offsets.push(table.len().to_u16())
+        }
+        put(mut table, (at - start).to_u64() * 5 + kind.to_u64())
+        if kind == SHIFTED { put(mut table, (if by < 0 { -2 * by - 1 } else { 2 * by }).to_u64()) }
+        runs += 1
+    }
+    assert table[..] == LETTERS[..]
+    assert starts[..] == STARTS[..]
+    assert offsets[..] == OFFSETS[..]
+}

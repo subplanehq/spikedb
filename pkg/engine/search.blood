@@ -291,7 +291,7 @@ priv fn search_text(
         if !terms.contains(term) { terms.push(term.clone()) }
     }
     if terms.is_empty() || k == 0 { return [] }
-    let best: Map<artery.core.RowId, f32> = Map.new()
+    let hits: Vec<artery.core.Scored> = []
     let start: u64 = 0
     while start < parts.len() {
         // A word is as rare as it is in the whole column.
@@ -311,16 +311,17 @@ priv fn search_text(
                 }
                 .None => index.search(terms, stats, artery.text.Bm25 {}, artery.core.AllDocs { n: docs }, k)?
             }
-            for x in found {
-                let row = artery.core.RowId { segment, doc: from + x.doc }
-                let better = match best.get_view(row) { .Some(s) => x.score > s, .None => true }
-                if better { best.insert(row, x.score) }
-            }
+            for x in found { hits.push(artery.core.Scored { row: artery.core.RowId { segment, doc: from + x.doc }, score: x.score }) }
         }
         start = end
     }
     let top: artery.core.TopK<artery.core.Scored> = artery.core.TopK.new(k.to_u64())
-    for (row, score) in best.into_entries() { top.push(artery.core.Scored { row, score }) }
+    if parts.len() > 0 && parts[parts.len() - 1].field != parts[0].field {
+        artery.core.sort_by(mut hits) { a, b => if a.row == b.row { a.cmp(b) } else { a.row.cmp(b.row) } }
+    }
+    for i in 0..hits.len() {
+        if i == 0 || hits[i].row != hits[i - 1].row { top.push(hits[i]) }
+    }
     [(s.row, s.score) for s in top.finish()]
 }
 

@@ -106,6 +106,8 @@ fn Row.split_any(mut row: Row, text: [u8]) {
     let at: u64 = 0
     // Where the word being read starts.
     let from: u64 = 0
+    // The next character is nearly always from the same script.
+    let run = run_of(0)
     while at < text.len() {
         let b = text[at]
         if b < 0x80 {
@@ -122,13 +124,11 @@ fn Row.split_any(mut row: Row, text: [u8]) {
             row.cut(mut from)
             continue
         }
-        // Accents, vowel signs and joiners are not letters, but they do not end a word either.
-        let mark = row.text.len() > from && std.text.char_width(d.c) == 0
-        if mark || std.text.is_alphanumeric(d.c) {
-            // Lowering first catches the letters folding leaves alone; folding makes both sigmas one.
-            let _ = row.text.push_scalar(std.text.fold_char(std.text.lower_char(d.c)))
-        } else {
-            row.cut(mut from)
+        if !run.has(d.c) { run = run_of(d.c) }
+        match run.letter(d.c) {
+            .Letter { folded } => { let _ = row.text.push_scalar(folded) }
+            .Mark if row.text.len() > from => { let _ = row.text.push_scalar(d.c) }
+            _ => row.cut(mut from)
         }
     }
     row.cut(mut from)
