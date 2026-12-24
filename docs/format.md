@@ -13,7 +13,7 @@ to its own. A higher one fails `Version` (status 7) before anything else in the 
 |---|---|---|---|
 | Manifest, log | 1 | the start | |
 | Segment file | 1 | the start | see below |
-| | 2 | upgrade tests | none in the layout: it marks files free of what version 1 may hold |
+| | 2 | PR 56 | none in the layout: it marks files free of what version 1 may hold |
 | Column value index | 1, 2 | the start, PR 23 | cuts in place of a bitmap for every 64 bins |
 | Text postings | 0, 1 | the start, PR 39 | four bits for every document for common words |
 
