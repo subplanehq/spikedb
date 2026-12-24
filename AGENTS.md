@@ -12,6 +12,7 @@ blood pkg fetch                        # dependencies, once per checkout
 blood test pkg/graph/                  # one package, while you work
 python3 -m pytest smoke/               # real use cases on LanceDB and ArteryDB, 30 seconds
 tools/check.sh                         # every check, before you push and merge: there is no CI
+python3 tools/soak.py --dir /tmp/soak  # an hour or more of mixed work, looking for leaks and decay
 python3 tools/platform_check.py        # the same on a Mac or Windows, with a report to send back
 ```
 
