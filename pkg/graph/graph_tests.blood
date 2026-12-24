@@ -225,6 +225,27 @@ test "a thousand copies of one vector are all found" {
     }
 }
 
+test "copies of one vector do not hide the others" {
+    let cloud = clustered(8, 3000, 16, 60)
+    for doc in 0..3000u64 {
+        // One row in five is a copy of row 0, spread over the whole table.
+        if doc % 5 == 0 { for i in 0..16u64 { cloud.rows[doc * 16 + i] = cloud.rows[i] } }
+    }
+    let g = provide { std.tasks.PoolTasks } { artery.graph.build(cloud, artery.graph.BuildOptions {})? }
+    let (scratch, rng) = (artery.graph.Scratch.new(), std.rand.seeded(3))
+    let (close, all): (u64, u64) = (0, 0)
+    for _ in 0..50 {
+        let lent: view Cloud = cloud
+        let scorer = FromPoint { cloud: lent, query: query_near(cloud, mut rng) }
+        let want = artery.core.flat_search(scorer, artery.core.AllDocs { n: 3000 }, 10)
+        let got = artery.graph.search(artery.graph.Graph.open(g, 3000)?, scorer, artery.core.AllDocs { n: 3000 }, 10, 64, mut scratch)?
+        // Any copy is as good as another.
+        for near in got { if near.dist <= want[want.len() - 1].dist { close += 1 } }
+        all += want.len()
+    }
+    assert close * 100 >= all * 95
+}
+
 test "the same points, options and seed give the same bytes on any number of threads" {
     let cloud = clustered(3, 3000, 4, 30)
     for layout in LAYOUTS {
