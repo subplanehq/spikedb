@@ -22,6 +22,12 @@ const DOORS = [
   "artery.engine.plan_computed",
   "artery.engine.rebuild",
   "artery.engine.work_out",
+  "artery.filter.Parser.is_same",
+  "artery.filter.Parser.made",
+  "artery.filter.Parser.worked_out",
+  "artery.filter.narrow_test",
+  "artery.filter.result_of",
+  "artery.filter.times_in_step",
   "artery.storage.replace_table",
 ];
 
