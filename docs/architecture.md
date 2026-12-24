@@ -69,6 +69,10 @@ get codes of one byte an element with a bound on their error, which rule out mos
 changing the answer (`scan.blood`). Text gets small BM25 indexes over runs of rows, merged as they
 grow (`logged.blood`).
 
+The first few vector searches after opening walk the graph twice (`cold.blood`). The first walk
+(`artery.graph.Explorer`) knows which rows and links it needs next and asks the disk for them
+together (`Mapped.read_ahead`), where the search proper would wait for one page after another.
+
 `Table.optimize` turns the logged rows into one immutable segment with its indexes and publishes it,
 which atomically replaces the manifest and trims the log. It folds in segments up to twice the size
 of what it has gathered so far, so sizes grow geometrically and there are only ever a few, and any

@@ -309,7 +309,7 @@ pub fn table_create_index(table: u64, options: [u8]) -> i32 {
     provide { NativeFiles, Shim } { run(call, mut none) }
 }
 
-priv fn search(table: u64, query: artery.core.Query) -> u64 needs { std.tasks.Tasks } fails { artery.core.Error, BadHandle } {
+priv fn search(table: u64, query: artery.core.Query) -> u64 needs { std.sys.Fs, std.tasks.Tasks } fails { artery.core.Error, BadHandle } {
     let .Claimed(held) = move std.hot.try_box_lease(table, TABLE) else { fail BadHandle {} }
     let (lease, t) = move held
     let found = try { t.search(query)? }
@@ -317,30 +317,26 @@ priv fn search(table: u64, query: artery.core.Query) -> u64 needs { std.tasks.Ta
     new_result(batch_stream(found?)?)?
 }
 
+priv fn answer(table: u64, query: [u8], move vector: Option<Vec<f32>>, mut result: u64) -> i32 needs { std.sys.Fs, std.tasks.Tasks, Shim } {
+    try {
+        result = search(table, read_query(query, move vector)?)?
+        0
+    } catch {
+        BadHandle {} => bad_handle()
+        e => failed(e)
+    }
+}
+
 @export("artery_table_search")
 pub fn table_search(table: u64, query: [u8], mut result: u64) -> i32 {
-    provide { Shim, std.tasks.PoolTasks } {
-        try {
-            result = search(table, read_query(query, .None)?)?
-            0
-        } catch {
-            BadHandle {} => bad_handle()
-            e => failed(e)
-        }
-    }
+    if std.os.target() is .Wasm { return provide { WebFiles, Shim } { answer(table, query, .None, mut result) } }
+    provide { NativeFiles, Shim } { answer(table, query, .None, mut result) }
 }
 
 @export("artery_table_search_vector")
 pub fn table_search_vector(table: u64, query: [u8], vector: [f32], mut result: u64) -> i32 {
-    provide { Shim, std.tasks.PoolTasks } {
-        try {
-            result = search(table, read_query(query, .Some(vector.to_vec()))?)?
-            0
-        } catch {
-            BadHandle {} => bad_handle()
-            e => failed(e)
-        }
-    }
+    if std.os.target() is .Wasm { return provide { WebFiles, Shim } { answer(table, query, .Some(vector.to_vec()), mut result) } }
+    provide { NativeFiles, Shim } { answer(table, query, .Some(vector.to_vec()), mut result) }
 }
 
 /// The result's bytes, valid until it is freed. Null for a bad handle.
