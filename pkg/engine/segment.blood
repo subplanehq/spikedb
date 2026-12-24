@@ -94,7 +94,7 @@ priv fn build_segment(t: Table, merge: [u64], schema: artery.core.Schema) -> Opt
     }
     rows.len += docs.len().to_u32()
     if rows.len == 0 { return .None }
-    .Some(encode_rows(move rows, move vectors)?)
+    .Some(encode_rows(move rows, t.store.schema(), move vectors)?)
 }
 
 /// Appends stored vectors. Those already in the right encoding are copied as they are, so merging
@@ -112,10 +112,22 @@ priv fn push_stored(mut to: VectorColumn, from: artery.vector.Vectors, docs: [u3
     }
 }
 
-priv fn encode_rows(move rows: Rows, move vectors: Vec<VectorColumn>) -> std.bytes.Bytes fails { artery.core.Error } {
+/// The segment records `stored`, the schema the table was created with, whatever the vectors are now
+/// encoded as: their own headers say that.
+priv fn encode_rows(move rows: Rows, stored: artery.core.Schema, move vectors: Vec<VectorColumn>) -> std.bytes.Bytes fails { artery.core.Error } {
     let docs = rows.len
     let batch = into_batch(move rows)
+    batch.schema = stored.clone()
+    // Storage writes no vectors but checks that the batch has them, so it gets zeros.
+    for f in 0..batch.columns.len() {
+        if stored.fields[f].kind is .Vector { dim, .. } {
+            batch.columns[f].data = .Vector { dim, values: Vec.filled(docs.to_u64() * dim.to_u64(), 0.0f32) }
+        }
+    }
     let parts = artery.storage.encode_columns(batch)?
+    for f in 0..batch.columns.len() {
+        if stored.fields[f].kind is .Vector { dim, .. } { batch.columns[f].data = .Vector { dim, values: [] } }
+    }
     for f in 0..batch.schema.fields.len() {
         let kind = batch.schema.fields[f].kind
         if kind is .Vector { .. } { continue }

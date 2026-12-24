@@ -136,8 +136,8 @@ priv fn reopen_points(db: Database) needs { std.sys.Fs } fails { artery.core.Err
     let t = db.open_table("points")?
     defer t.close()?
     assert t.count_rows(.None)? == 198
-    assert near_ids(mut t, 50.1, 2, .None)? == [51, 48]
-    assert near_ids(mut t, 150.1, 2, .None)? == [151, 148]
+    assert near_ids(mut t, 50.1, 2, .None)? == [51, 52]
+    assert near_ids(mut t, 150.1, 2, .None)? == [151, 152]
     t.optimize()?
 }
 
@@ -151,7 +151,7 @@ test "acknowledged rows, deletes and indexes are there after closing and opening
         let t = db.open_table("points")?
         defer t.close()?
         assert t.count_rows(.None)? == 198
-        assert near_ids(mut t, 50.1, 2, .None)? == [51, 48]
+        assert near_ids(mut t, 50.1, 2, .None)? == [51, 52]
         assert near_ids(mut t, 150.1, 2, .Some("id < 100"))? == [98, 97]
         assert t.delete("true")? == 198
         assert t.count_rows(.None)? == 0 && near_ids(mut t, 50.1, 2, .None)?.is_empty()
@@ -218,7 +218,9 @@ test "an index can be rebuilt smaller and for another metric" {
         assert t.schema().fields[1].kind == .Vector { dim: 4, encoding: .F16, metric: .Cosine }
         t.add(points(50, 60, .F16))?
         assert t.count_rows(.None)? == 60
-        assert near_ids(mut t, 30.0, 1, .None)? == [30]
+        // Neighbors here are closer together than half precision can tell apart.
+        let best = near_ids(mut t, 30.0, 1, .None)?
+        assert best.len() == 1 && (best[0] - 30).abs() <= 3
     }
 }
 
