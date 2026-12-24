@@ -25,6 +25,7 @@
 | `artery.filter` | `where` parser and evaluator | none |
 | `artery.fusion` | RRF and weighted fusion | none |
 | `artery.storage` | Log, manifest, segment files, mapping, locks, recovery | `std.sys.Fs` |
+| `artery.webfs` | `std.sys.Fs` for WebAssembly, answered by JavaScript | JavaScript imports |
 | `artery.engine` | Joins all of the above | through storage |
 | `artery.capi` | Exported C functions | through engine |
 
