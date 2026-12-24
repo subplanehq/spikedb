@@ -2,30 +2,29 @@
 
 import json
 from array import array
-from dataclasses import dataclass
-from datetime import timedelta
+from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
 import pyarrow as pa
 
 from . import _arrow, _handles, _native
-from .exceptions import InvalidInputError
+from .exceptions import InvalidInputError, NotFoundError
 from .index import FTS, IndexConfig, text_rules
 from .merge import MergeInsertBuilder, MergeResult
 from .query import METRICS, QueryBuilder
+from .versions import (
+    AddColumnsResult,
+    AddResult,
+    AlterColumnsResult,
+    CleanupStats,
+    DeleteResult,
+    DropColumnsResult,
+    Tags,
+    UpdateResult,
+)
 
 if TYPE_CHECKING:
     from .db import DBConnection
-
-
-@dataclass(frozen=True)
-class DeleteResult:
-    num_deleted_rows: int
-
-
-@dataclass(frozen=True)
-class UpdateResult:
-    rows_updated: int
 
 
 class Table:
@@ -33,11 +32,17 @@ class Table:
 
     def __init__(self, db: "DBConnection", shared: _handles.SharedTable):
         self._db = db
-        self._shared = shared
+        self._latest = shared
+        # The version checked out, if any. The library refuses to change it.
+        self._old: _handles.SharedTable | None = None
+
+    @property
+    def _shared(self) -> _handles.SharedTable:
+        return self._old or self._latest
 
     @property
     def name(self) -> str:
-        return self._shared.name
+        return self._latest.name
 
     @property
     def schema(self) -> pa.Schema:
@@ -49,7 +54,7 @@ class Table:
         with self._shared.use() as table:
             return _native.call_out("artery_table_count", table, *_native.text(filter or ""))
 
-    def add(self, data: Any, mode: str = "append", on_bad_vectors: str = "error", fill_value: float = 0.0) -> None:
+    def add(self, data: Any, mode: str = "append", on_bad_vectors: str = "error", fill_value: float = 0.0) -> AddResult:
         """Appends rows, or replaces every row with `mode="overwrite"`.
 
         `on_bad_vectors` and `fill_value` are as in `DBConnection.create_table`.
@@ -58,17 +63,20 @@ class Table:
             raise ValueError(f"mode must be 'append' or 'overwrite', not {mode!r}")
         rows = _arrow.to_table(data, self.schema, on_bad_vectors, fill_value)
         if mode == "overwrite":
-            self._db.create_table(self.name, rows, mode="overwrite")
-            return
+            if self._old:
+                raise InvalidInputError("table cannot be modified when a specific version is checked out")
+            return AddResult(self._db.create_table(self.name, rows, mode="overwrite").version)
         buffer, arguments = _native.rows(rows)
         with self._shared.use() as table:
             _native.call("artery_table_add", table, *arguments)
         del buffer
+        return AddResult(_native.last_version())
 
     def delete(self, where: str) -> DeleteResult:
         """Deletes the rows matching a SQL condition."""
         with self._shared.use() as table:
-            return DeleteResult(_native.call_out("artery_table_delete", table, *_native.text(where)))
+            deleted = _native.call_out("artery_table_delete", table, *_native.text(where))
+        return DeleteResult(deleted, _native.last_version())
 
     def update(
         self, where: str | None = None, values: dict[str, Any] | None = None, *, values_sql: dict[str, str] | None = None
@@ -90,7 +98,8 @@ class Table:
         with self._shared.use() as table:
             result = _native.call_out("artery_table_update", table, options, len(options), *arguments)
         del buffer
-        return UpdateResult(_native.take_json(result)["updated"])
+        version = _native.last_version()
+        return UpdateResult(_native.take_json(result)["updated"], version)
 
     def merge_insert(self, on: str | list[str]) -> MergeInsertBuilder:
         """Updates, adds and deletes rows by comparing new ones to the table on the columns `on`.
@@ -106,10 +115,11 @@ class Table:
         with self._shared.use() as table:
             result = _native.call_out("artery_table_merge", table, options, len(options), *arguments)
         del buffer
+        version = _native.last_version()
         done = _native.take_json(result)
-        return MergeResult(done["updated"], done["inserted"], done["deleted"])
+        return MergeResult(done["updated"], done["inserted"], done["deleted"], version)
 
-    def add_columns(self, transforms: dict[str, str] | pa.Field | list[pa.Field] | pa.Schema) -> None:
+    def add_columns(self, transforms: dict[str, str] | pa.Field | list[pa.Field] | pa.Schema) -> AddColumnsResult:
         """Adds columns, without writing the stored rows again.
 
         `{"total": "price * amount"}` works a column out from the ones there are. Fields or a schema add
@@ -119,13 +129,13 @@ class Table:
             for name, expression in transforms.items():
                 if not isinstance(expression, str):
                     raise TypeError(f"the expression for '{name}' is not a string")
-            self._change_columns({"add": transforms})
-            return
+            return AddColumnsResult(self._change_columns({"add": transforms}))
         fields = [transforms] if isinstance(transforms, pa.Field) else list(transforms)
-        if fields:
-            self._change_columns({}, _arrow.stored_schema(pa.schema(fields)))
+        if not fields:
+            return AddColumnsResult(self.version)
+        return AddColumnsResult(self._change_columns({}, _arrow.stored_schema(pa.schema(fields))))
 
-    def alter_columns(self, *alterations: dict[str, Any]) -> None:
+    def alter_columns(self, *alterations: dict[str, Any]) -> AlterColumnsResult:
         """Changes columns, each given as `{"path": "price", ...}` with one or more of these.
 
         `rename`: the new name. `nullable`: whether it may hold nulls. `data_type`: another Arrow type of
@@ -143,34 +153,102 @@ class Table:
                 change["type"] = field.name
                 types.append(field)
             changes.append(change)
-        if changes:
-            self._change_columns({"alter": changes}, pa.schema(types))
+        return AlterColumnsResult(self._change_columns({"alter": changes}, pa.schema(types)))
 
-    def drop_columns(self, columns: list[str]) -> None:
+    def drop_columns(self, columns: list[str]) -> DropColumnsResult:
         """Drops columns. `struct.field` drops a part of a struct.
 
         Their space is freed by the `optimize` that finds a fifth of a file to be dropped columns.
         """
         if isinstance(columns, str):
             raise TypeError("drop_columns takes a list of names")
-        self._change_columns({"drop": list(columns)})
+        return DropColumnsResult(self._change_columns({"drop": list(columns)}))
 
-    def _change_columns(self, options: dict[str, Any], schema: pa.Schema | None = None) -> None:
+    def _change_columns(self, options: dict[str, Any], schema: pa.Schema | None = None) -> int:
         raw = json.dumps(options).encode() if options else b""
         buffer, arguments = _native.rows(schema.empty_table()) if schema else (None, (None, 0))
         with self._shared.use() as table:
             _native.call("artery_table_change_columns", table, raw, len(raw), *arguments)
         del buffer
+        return _native.last_version()
+
+    @property
+    def version(self) -> int:
+        """The version the table shows. It starts at 1, and every write that changes something makes the next."""
+        with self._shared.use() as table:
+            return _native.call_out("artery_table_version", table)
+
+    @property
+    def tags(self) -> Tags:
+        """Names for versions: `table.tags.create("before-import", table.version)`."""
+        return Tags(self)
+
+    def list_versions(self) -> list[dict[str, Any]]:
+        """Every version there still is, oldest first, with the local time it was made at."""
+        return [
+            {"version": version, "timestamp": datetime.fromtimestamp(time / 1e6), "metadata": {}}
+            for version, time in self._versions()["versions"]
+        ]
+
+    def checkout(self, version: int | str) -> None:
+        """Shows the table as it was at a version, given by number or tag. It cannot be changed meanwhile.
+
+        This is about this `Table` alone. `checkout_latest` goes back to the present.
+        """
+        self._old = self._latest.at(self._resolve(version))
+
+    def checkout_latest(self) -> None:
+        """Shows the newest version again, and each one after it."""
+        self._old = None
+
+    def restore(self, version: int | str | None = None) -> None:
+        """Makes the table what it was at `version`, or at the version checked out, as a new version."""
+        if version is None:
+            if self._old is None:
+                raise InvalidInputError("you must run checkout before running restore")
+            number = self._old.version
+        else:
+            number = self._resolve(version)
+        with self._latest.use() as table:
+            _native.call("artery_table_restore", table, number)
+        self._old = None
+
+    def _resolve(self, version: int | str) -> int:
+        if isinstance(version, str):
+            tags = self._versions()["tags"]
+            if version not in tags:
+                raise NotFoundError(f"version {version} no longer exists. Was it cleaned up?")
+            return tags[version]
+        if not isinstance(version, int) or version < 0:
+            raise TypeError(f"a version is a number or the name of a tag, not {version!r}")
+        return version
+
+    def _versions(self) -> dict[str, Any]:
+        with self._latest.use() as table:
+            return _native.take_json(_native.call_out("artery_table_versions", table))
+
+    def _tag(self, options: dict[str, Any]) -> None:
+        raw = json.dumps(options).encode()
+        with self._latest.use() as table:
+            _native.call("artery_table_tag", table, raw, len(raw))
 
     def optimize(
         self, *, cleanup_older_than: timedelta | None = None, delete_unverified: bool = False, retrain: bool = False
     ) -> None:
         """Indexes the rows added since the last call. Until then searches scan them.
 
-        The arguments are LanceDB's and do nothing: old versions are never kept.
+        Also removes old versions as `cleanup_old_versions` does, by default those older than 7 days. That
+        comes first, so with `cleanup_older_than=timedelta(0)` it frees space before it needs any. The other
+        arguments are LanceDB's and do nothing.
         """
+        if cleanup_older_than is None:
+            with self._shared.use() as table:
+                _native.call("artery_table_optimize", table)
+            return
+        self.cleanup_old_versions(cleanup_older_than)
         with self._shared.use() as table:
-            _native.call("artery_table_optimize", table)
+            _native.call("artery_table_optimize_only", table)
+        self.cleanup_old_versions(cleanup_older_than)
 
     def verify(self) -> None:
         """Reads the whole table and raises `CorruptError` if any stored byte is damaged.
@@ -184,8 +262,19 @@ class Table:
         """The same as `optimize`."""
         self.optimize()
 
-    def cleanup_old_versions(self, older_than: timedelta | None = None, *, delete_unverified: bool = False) -> None:
-        """Does nothing: old versions are never kept."""
+    def cleanup_old_versions(
+        self, older_than: timedelta | None = None, *, delete_unverified: bool = False
+    ) -> CleanupStats:
+        """Removes versions older than `older_than`, by default 7 days, and the files only they use.
+
+        The newest and those with a tag stay. Writes between two calls of `optimize` share a file, and go
+        once the last of them is that old. `delete_unverified` does nothing.
+        """
+        age = timedelta(days=7) if older_than is None else older_than
+        with self._shared.use() as table:
+            result = _native.call_out("artery_table_clean", table, max(age // timedelta(microseconds=1), 0))
+        done = _native.take_json(result)
+        return CleanupStats(done["bytes"], done["versions"])
 
     def create_index(
         self,
@@ -352,7 +441,9 @@ class Table:
 
     def close(self) -> None:
         """Closes the table for every user in this process. Using it again reopens it."""
-        self._shared.close()
+        if self._old:
+            self._old.close()
+        self._latest.close()
 
     def search(
         self,

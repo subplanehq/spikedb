@@ -26,6 +26,7 @@ enum op {
   OP_CONNECT, OP_DISCONNECT, OP_TABLE_NAMES, OP_CREATE_TABLE, OP_OPEN_TABLE, OP_DROP_TABLE,
   OP_CLOSE_TABLE, OP_SCHEMA, OP_ADD, OP_DELETE, OP_COUNT, OP_OPTIMIZE, OP_CREATE_INDEX, OP_SEARCH,
   OP_SEARCH_VECTOR, OP_VERIFY, OP_REPLACE_TABLE, OP_UPDATE, OP_MERGE, OP_CHANGE_COLUMNS,
+  OP_OPTIMIZE_ONLY, OP_CLEAN, OP_VERSION, OP_VERSIONS, OP_OPEN_VERSION, OP_RESTORE, OP_TAG,
   OP_COUNT_OF
 };
 
@@ -48,6 +49,14 @@ static struct {
   int32_t (*table_change_columns)(uint64_t, const uint8_t *, size_t, const uint8_t *, size_t);
   int32_t (*table_count)(uint64_t, const uint8_t *, size_t, uint64_t *);
   int32_t (*table_optimize)(uint64_t);
+  int32_t (*table_optimize_only)(uint64_t);
+  int32_t (*table_clean)(uint64_t, uint64_t, uint64_t *);
+  int32_t (*table_version)(uint64_t, uint64_t *);
+  int32_t (*table_versions)(uint64_t, uint64_t *);
+  int32_t (*table_open_version)(uint64_t, uint64_t, uint64_t *);
+  int32_t (*table_restore)(uint64_t, uint64_t);
+  int32_t (*table_tag)(uint64_t, const uint8_t *, size_t);
+  uint64_t (*last_version)(void);
   int32_t (*table_verify)(uint64_t);
   int32_t (*table_create_index)(uint64_t, const uint8_t *, size_t);
   int32_t (*table_search)(uint64_t, const uint8_t *, size_t, uint64_t *);
@@ -74,7 +83,7 @@ struct call {
   struct bytes a, b;
   /* Filled in by the worker. */
   int32_t status;
-  uint64_t number;
+  uint64_t number, version;
   uint8_t *result;
   size_t result_len;
   char *error;
@@ -85,7 +94,19 @@ struct call {
 
 static bool returns_bytes(enum op op) {
   return op == OP_TABLE_NAMES || op == OP_SCHEMA || op == OP_SEARCH || op == OP_SEARCH_VECTOR ||
-         op == OP_UPDATE || op == OP_MERGE;
+         op == OP_UPDATE || op == OP_MERGE || op == OP_CLEAN || op == OP_VERSIONS;
+}
+
+/* Whether the promise is for [answer, version] rather than the answer alone. */
+static bool returns_version(enum op op) {
+  return op == OP_ADD || op == OP_DELETE || op == OP_UPDATE || op == OP_MERGE || op == OP_CHANGE_COLUMNS;
+}
+
+/* The number that src/driver.ts wrote as eight bytes. */
+static uint64_t eight(const uint8_t *from, size_t len) {
+  uint64_t n = 0;
+  if (len == sizeof n) memcpy(&n, from, sizeof n);
+  return n;
 }
 
 static int32_t dispatch(struct call *c, uint64_t *out) {
@@ -113,6 +134,13 @@ static int32_t dispatch(struct call *c, uint64_t *out) {
     case OP_UPDATE: return lib.table_update(c->handle, a, an, b, bn, out);
     case OP_MERGE: return lib.table_merge(c->handle, a, an, b, bn, out);
     case OP_CHANGE_COLUMNS: return lib.table_change_columns(c->handle, a, an, b, bn);
+    case OP_OPTIMIZE_ONLY: return lib.table_optimize_only(c->handle);
+    case OP_CLEAN: return lib.table_clean(c->handle, eight(a, an), out);
+    case OP_VERSION: return lib.table_version(c->handle, out);
+    case OP_VERSIONS: return lib.table_versions(c->handle, out);
+    case OP_OPEN_VERSION: return lib.table_open_version(c->handle, eight(a, an), out);
+    case OP_RESTORE: return lib.table_restore(c->handle, eight(a, an));
+    case OP_TAG: return lib.table_tag(c->handle, a, an);
     case OP_COUNT_OF: break;
   }
   return 1;
@@ -148,6 +176,7 @@ static void execute(struct call *c) {
     return;
   }
   if (trapped(c)) return;
+  if (returns_version(c->op)) c->version = lib.last_version();
   if (!returns_bytes(c->op)) {
     c->number = out;
     return;
@@ -197,6 +226,13 @@ static void complete(napi_env env, struct call *c) {
       }
     } else {
       napi_create_bigint_uint64(env, c->number, &value);
+    }
+    if (value && returns_version(c->op)) {
+      napi_value answer = value, version;
+      napi_create_bigint_uint64(env, c->version, &version);
+      napi_create_array_with_length(env, 2, &value);
+      napi_set_element(env, value, 0, answer);
+      napi_set_element(env, value, 1, version);
     }
     if (value) {
       napi_resolve_deferred(env, c->deferred, value);
@@ -540,6 +576,14 @@ static napi_value load(napi_env env, napi_callback_info info) {
     NEED(table_change_columns, "artery_table_change_columns");
     NEED(table_count, "artery_table_count");
     NEED(table_optimize, "artery_table_optimize");
+    NEED(table_optimize_only, "artery_table_optimize_only");
+    NEED(table_clean, "artery_table_clean");
+    NEED(table_version, "artery_table_version");
+    NEED(table_versions, "artery_table_versions");
+    NEED(table_open_version, "artery_table_open_version");
+    NEED(table_restore, "artery_table_restore");
+    NEED(table_tag, "artery_table_tag");
+    NEED(last_version, "artery_last_version");
     NEED(table_verify, "artery_table_verify");
     NEED(table_create_index, "artery_table_create_index");
     NEED(table_search, "artery_table_search");

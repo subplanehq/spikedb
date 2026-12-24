@@ -1,4 +1,4 @@
-import type { Changes, Driver } from "../../node/src/api/driver.js";
+import type { Changes, Driver, Versions } from "../../node/src/api/driver.js";
 import { ArteryError, errorOf } from "../../node/src/api/errors.js";
 import { FileSystem, imports, normal, type Store } from "./files.js";
 
@@ -31,6 +31,7 @@ interface Exports {
   artery_table_change_columns(table: Handle, options: Num, optionsLength: Num, arrow: Num, arrowLength: Num): Num;
   artery_table_count(table: Handle, where: Num, whereLength: Num, rows: Num): Num;
   artery_table_optimize(table: Handle): Num;
+  artery_table_version(table: Handle, version: Num): Num;
   artery_table_verify(table: Handle): Num;
   artery_table_create_index(table: Handle, options: Num, optionsLength: Num): Num;
   artery_table_search(table: Handle, query: Num, queryLength: Num, result: Num): Num;
@@ -40,6 +41,8 @@ interface Exports {
   artery_result_data(result: Handle, length: Num): Num;
   artery_result_free(result: Handle): Num;
 }
+
+const noVersions = (): ArteryError => new ArteryError("Unsupported", "In a browser a table has only its newest version");
 
 /** One running copy of the engine, over one store. Calls run to completion, so they never overlap. */
 export class Engine implements Driver {
@@ -164,30 +167,53 @@ export class Engine implements Driver {
   schema(table: bigint): Promise<Uint8Array> {
     return this.bytes([], (_at, _n, out) => this.wasm.artery_table_schema(table, out));
   }
-  async add(table: bigint, arrow: Uint8Array): Promise<void> {
+  async add(table: bigint, arrow: Uint8Array): Promise<number> {
     await this.call([arrow], ([p], [n]) => this.wasm.artery_table_add(table, p!, n!));
+    return this.version(table);
   }
-  async delete(table: bigint, where: string): Promise<number> {
-    return Number(await this.call([where], ([p], [n], out) => this.wasm.artery_table_delete(table, p!, n!, out)));
+  async delete(table: bigint, where: string): Promise<{ deleted: number; version: number }> {
+    const deleted = Number(await this.call([where], ([p], [n], out) => this.wasm.artery_table_delete(table, p!, n!, out)));
+    return { deleted, version: await this.version(table) };
   }
   async update(table: bigint, options: string, arrow: Uint8Array): Promise<Changes> {
     const json = await this.bytes([options, arrow], (at, n, out) =>
       this.wasm.artery_table_update(table, at[0]!, n[0]!, at[1]!, n[1]!, out));
-    return JSON.parse(new TextDecoder().decode(json));
+    return { ...JSON.parse(new TextDecoder().decode(json)), version: await this.version(table) };
   }
   async merge(table: bigint, options: string, arrow: Uint8Array): Promise<Changes> {
     const json = await this.bytes([options, arrow], (at, n, out) =>
       this.wasm.artery_table_merge(table, at[0]!, n[0]!, at[1]!, n[1]!, out));
-    return JSON.parse(new TextDecoder().decode(json));
+    return { ...JSON.parse(new TextDecoder().decode(json)), version: await this.version(table) };
   }
-  async changeColumns(table: bigint, options: string, arrow: Uint8Array): Promise<void> {
+  async changeColumns(table: bigint, options: string, arrow: Uint8Array): Promise<number> {
     await this.call([options, arrow], (at, n) => this.wasm.artery_table_change_columns(table, at[0]!, n[0]!, at[1]!, n[1]!));
+    return this.version(table);
   }
   async count(table: bigint, where: string): Promise<number> {
     return Number(await this.call([where], ([p], [n], out) => this.wasm.artery_table_count(table, p!, n!, out)));
   }
   async optimize(table: bigint): Promise<void> {
     await this.call([], () => this.wasm.artery_table_optimize(table));
+  }
+  /** The module frees the space of old versions at once, so there are none to clean, open or name. */
+  optimizeOnly(table: bigint): Promise<void> {
+    return this.optimize(table);
+  }
+  async clean(): Promise<void> {}
+  async version(table: bigint): Promise<number> {
+    return Number(await this.call([], (_at, _n, out) => this.wasm.artery_table_version(table, out)));
+  }
+  async versions(): Promise<Versions> {
+    throw noVersions();
+  }
+  async openVersion(): Promise<bigint> {
+    throw noVersions();
+  }
+  async restore(): Promise<void> {
+    throw noVersions();
+  }
+  async tag(): Promise<void> {
+    throw noVersions();
   }
   async verify(table: bigint): Promise<void> {
     await this.call([], () => this.wasm.artery_table_verify(table));

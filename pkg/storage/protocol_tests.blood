@@ -39,7 +39,7 @@ priv enum Tail {
 }
 
 @derive(Copy, Eq, Hash, Show)
-priv enum Broken { No, TableLost, NoteWrong, OperationLost, OperationRevived }
+priv enum Broken { No, VersionLost, TableLost, NoteWrong, OperationLost, OperationRevived }
 
 @derive(Copy, Eq, Hash, Show)
 priv struct Disk {
@@ -56,6 +56,13 @@ priv struct Disk {
     old_known: u8
     /// How many operations a note calls durable. It is never flushed, so it may survive or not.
     noted: u8
+    /// Whether `CURRENT` leads to a manifest that lists an old version, whether the manifest before it
+    /// did, and whether that version's files are there.
+    lists: bool
+    old_lists: bool
+    past: bool
+    /// Whether what is there tells recovery of a publish that may have stopped halfway.
+    mark: bool
     broken: Broken
 }
 
@@ -64,7 +71,10 @@ priv enum Act {
     /// Goes one step on in whatever is under way.
     Next
     Append
+    /// Lists the state it replaces as an old version.
     Publish
+    /// Publishes a manifest that lists none.
+    Forget
     /// A write or flush fails.
     Fail
     /// The process dies; the kernel still has its writes.
@@ -89,6 +99,11 @@ priv enum Mistake {
     RecoverWithoutNameFlush
     RecoverWithoutLogFlush
     TakeOverWithoutNameFlush
+    /// Old versions go before the manifest without them is flushed.
+    ForgetBeforeFlush
+    /// Recovery takes the files of old versions for litter.
+    SweepOldVersions
+    PublishWithoutMark
 }
 
 @derive(Copy)
@@ -102,7 +117,7 @@ impl verify.Model<Disk, Act> for Protocol {
     fn init(_m: Self, mut out: Vec<Disk>) {
         out.push(Disk {
             phase: .Idle, known: 0, tail: .Clean, current: true, files: true, names: true
-            old: false, old_known: 0, noted: 0, broken: .No
+            old: false, old_known: 0, noted: 0, lists: false, old_lists: false, past: false, mark: false, broken: .No
         })
     }
 
@@ -112,6 +127,7 @@ impl verify.Model<Disk, Act> for Protocol {
             .Idle => {
                 if s.known < m.max { out.push(.Append) }
                 out.push(.Publish)
+                if s.lists { out.push(.Forget) }
             }
             .Written | .Staged | .FilesFlushed | .NamesFlushed => {
                 out.push(.Next)
@@ -134,7 +150,9 @@ impl verify.Model<Disk, Act> for Protocol {
             .Append => if s.phase is .Idle {
                 .Some(Disk { phase: .Written, tail: .Pending, noted: if m.mistake == .NoteBeforeFlush { s.known + 1 } else { s.noted }, ..s })
             } else { .None }
-            .Publish => if s.phase is .Idle { .Some(Disk { phase: .Staged, ..s }) } else { .None }
+            // Which of the two it is does not matter before the rename, so it is told from there on.
+            .Publish => if s.phase is .Idle { .Some(Disk { phase: .Staged, old_lists: false, ..s }) } else { .None }
+            .Forget => if s.phase is .Idle { .Some(Disk { phase: .Staged, old_lists: true, ..s }) } else { .None }
             .Fail => match s.phase {
                 .Written => .Some(Disk { phase: .CutOff, tail: .CutPending, ..s })
                 .Staged | .FilesFlushed | .NamesFlushed => .Some(Disk { phase: .Idle, ..s })
@@ -144,7 +162,7 @@ impl verify.Model<Disk, Act> for Protocol {
             .TakeOver => if !(s.phase is .Closed) { .None } else if m.mistake == .TakeOverWithoutNameFlush {
                 .Some(Disk { phase: .Idle, ..s })
             } else {
-                .Some(Disk { phase: .Idle, current: true, names: true, old: false, ..s })
+                .Some(m.tidied(Disk { phase: .Idle, current: true, names: true, old: false, ..s }))
             }
             .Next => m.advance(s)
             .PowerLoss { tail, current, files, names } => .Some(power_loss(s, tail, current, files, names))
@@ -172,14 +190,18 @@ priv fn Protocol.advance(m: Protocol, s: Disk) -> Option<Disk> {
             Disk { phase: .NamesFlushed, current: true, files: s.files, names: true, ..s }
         })
         .NamesFlushed => .Some(Disk {
+            // Until here `old_lists` says whether this publish forgets.
+            lists: !s.old_lists, old_lists: s.lists, mark: bug != .PublishWithoutMark
+            past: if s.old_lists { s.past && bug != .ForgetBeforeFlush } else { true }
             phase: .Renamed, tail: .Clean, current: false
             files: bug != .PublishUnflushedFiles, names: bug != .PublishUnflushedNames
             old: bug != .RemoveOldBeforeFlush, old_known: s.known, ..s
         })
         // The rename is flushed, and then the old files go.
-        .Renamed => .Some(Disk { phase: .Idle, current: true, names: true, old: false, ..s })
-        .Closed => .Some(if bug == .RecoverWithoutNameFlush { Disk { phase: .Recovering, ..s } } else {
-            Disk { phase: .Recovering, current: true, names: true, old: false, ..s }
+        .Renamed => .Some(m.tidied(Disk { phase: .Idle, current: true, names: true, old: false, ..s }))
+        // Without a sign of a publish there is nothing to flush.
+        .Closed => .Some(if bug == .RecoverWithoutNameFlush || !s.mark { Disk { phase: .Recovering, ..s } } else {
+            m.tidied(Disk { phase: .Recovering, current: true, names: true, old: false, ..s })
         })
         // Whatever the log shows now is what the table holds from here on.
         .Recovering => {
@@ -194,6 +216,12 @@ priv fn Protocol.advance(m: Protocol, s: Disk) -> Option<Disk> {
     }
 }
 
+/// Without the files that nothing needs once `CURRENT` is flushed.
+priv fn Protocol.tidied(m: Protocol, s: Disk) -> Disk {
+    let after = Disk { past: s.past && s.lists && !(m.mistake == .SweepOldVersions && s.phase is .Recovering), mark: false, old_lists: false, ..s }
+    if after.lists && !after.past { Disk { broken: .VersionLost, ..after } } else { after }
+}
+
 /// What the disk holds when the power comes back.
 priv fn power_loss(s: Disk, tail: bool, current: bool, files: bool, names: bool) -> Disk {
     let after = Disk {
@@ -203,7 +231,8 @@ priv fn power_loss(s: Disk, tail: bool, current: bool, files: bool, names: bool)
         // `CURRENT` is back to what it was.
         if !s.old { return Disk { broken: .TableLost, ..after } }
         if s.old_known < s.known { return Disk { broken: .OperationLost, ..after } }
-        return after
+        if s.old_lists && !s.past { return Disk { broken: .VersionLost, ..after } }
+        return Disk { lists: s.old_lists, old_lists: false, ..after }
     }
     if !(s.files || files) || !(s.names || names) { return Disk { broken: .TableLost, ..after } }
     // A note for more than the log holds makes the table refuse to open.
@@ -233,6 +262,9 @@ test "verify: the model catches each flush left out" {
         (Mistake.RecoverWithoutNameFlush, Broken.OperationLost)
         (Mistake.RecoverWithoutLogFlush, Broken.OperationLost)
         (Mistake.TakeOverWithoutNameFlush, Broken.OperationLost)
+        (Mistake.ForgetBeforeFlush, Broken.VersionLost)
+        (Mistake.SweepOldVersions, Broken.VersionLost)
+        (Mistake.PublishWithoutMark, Broken.OperationLost)
     ] {
         let found = verify.spec<Protocol, Disk, Act>(Protocol { mistake, max: 4 })
             .try_explore(.{ name: "commit_protocol", deadlock: false })

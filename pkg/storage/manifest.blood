@@ -3,10 +3,12 @@
 namespace artery.storage
 
 priv const MANIFEST_MAGIC: [u8; 8] = b"ARTERYM\0"
-/// Version 1 knows five column types and nothing more of a column, version 2 the rest but text rules. See
-/// [[version_for]]. From version 5 on, a segment may be more than one file: see [[Entry]].
-priv const MANIFEST_VERSION: u32 = 5
+/// The version that is written. `docs/format.md` says what each brought.
+priv const MANIFEST_VERSION: u32 = 6
+/// From here on a segment may be more than one file: see [[Entry]].
 priv const PIECES_VERSION: u32 = 5
+/// From here on there is a [[Line]].
+priv const LINE_VERSION: u32 = 6
 priv const MANIFEST_HEADER: u64 = 72
 
 /// One live segment. `head` is the checksum in the segment's own header, so a manifest cannot be
@@ -45,13 +47,13 @@ priv struct Manifest {
     next_segment: u32
     schema: artery.core.Schema
     segments: Vec<Entry>
+    line: Line
 }
 
 priv fn encode_manifest(m: Manifest) -> std.bytes.Bytes {
     let out = std.bytes.Bytes.new()
     out.push_bytes(MANIFEST_MAGIC)
-    let pieces = m.segments.any({ s => !s.places.is_empty() })
-    out.push_u32_le(if pieces { PIECES_VERSION } else { version_for(m.schema) })
+    out.push_u32_le(MANIFEST_VERSION)
     out.push_u32_le(0)
     out.push_u64_le(0)
     out.push_u64_le(0)
@@ -75,17 +77,16 @@ priv fn encode_manifest(m: Manifest) -> std.bytes.Bytes {
             }
             .None => out.push_u32_le(0)
         }
-        if pieces {
-            out.push_u32_le(s.extras.len().to_u32())
-            for x in s.extras {
-                out.push_u32_le(x.id)
-                out.push_u64_le(x.file_len)
-                out.push_u64_le(x.head)
-            }
-            out.push_u32_le(s.places.len().to_u32())
-            for p in s.places { push_numbers(mut out, [p.file, p.field]) }
+        out.push_u32_le(s.extras.len().to_u32())
+        for x in s.extras {
+            out.push_u32_le(x.id)
+            out.push_u64_le(x.file_len)
+            out.push_u64_le(x.head)
         }
+        out.push_u32_le(s.places.len().to_u32())
+        for p in s.places { push_numbers(mut out, [p.file, p.field]) }
     }
+    push_line(mut out, m.line)
     let len = out.len()
     out.put_u64_le(16, len)
     let sum = manifest_checksum(out)
@@ -140,8 +141,11 @@ priv fn decode_manifest(bytes: [u8]) -> Manifest fails { artery.core.Error } {
         }
         segments.push(Entry { id, docs, file_len, head, deleted, places, extras })
     }
+    // Of the versions before, nothing is known: the one that was published counts as the first.
+    let line = if version >= LINE_VERSION { read_line(mut r)? } else { Line { head: published } }
     if !r.is_empty() { fail corrupt("manifest has bytes after its end") }
-    Manifest { number, log, published, next_segment, schema, segments }
+    if line.version == 0 || line.head < published { fail corrupt("manifest has an impossible version") }
+    Manifest { number, log, published, next_segment, schema, segments, line }
 }
 
 priv fn current_path(dir: str) -> str { "$dir/CURRENT" }
@@ -150,6 +154,8 @@ priv fn manifest_path(dir: str, number: u64) -> str { "$dir/MANIFEST-$number" }
 priv fn log_path(dir: str, number: u64) -> str { "$dir/wal-$number.log" }
 /// How many operations the log beside it had when it was closed: see [[Table.seal]].
 priv fn seal_path(dir: str, number: u64) -> str { "$dir/wal-$number.end" }
+/// There from before `CURRENT` is renamed until that is flushed. See [[sweep]].
+priv fn mark_path(dir: str) -> str { "$dir/.CURRENT.mark" }
 priv fn segment_path(dir: str, id: u32) -> str { "$dir/seg-$id.art" }
 
 /// The manifest `CURRENT` names.
@@ -169,31 +175,55 @@ priv fn named_manifest(dir: str, current: std.bytes.Bytes) -> Manifest needs { s
     let number = if text.starts_with("MANIFEST-") { artery.core.parse_u64(text["MANIFEST-".len()..]) ?? 0 } else { 0 }
     // Written back, the number must give the same bytes: no other spelling is accepted.
     if number == 0 || text != "MANIFEST-$number" { fail corrupt("CURRENT does not name a manifest") }
+    manifest_numbered(dir, number)?
+}
+
+priv fn manifest_numbered(dir: str, number: u64) -> Manifest needs { std.sys.Fs } fails { artery.core.Error } {
     let m = decode_manifest(read_file(manifest_path(dir, number))?)?
     if m.number != number { fail corrupt("manifest $number calls itself ${m.number}") }
     m
 }
 
-/// The names of the files a manifest needs, itself included.
+/// The names of the files a manifest needs, itself and those of old versions included. Sorted.
 priv fn live_files(m: Manifest) -> Vec<str> {
     let names: Vec<str> = ["MANIFEST-${m.number}", "wal-${m.log}.log", "wal-${m.log}.end"]
     for s in m.segments {
         names.push("seg-${s.id}.art")
         for x in s.extras { names.push("seg-${x.id}.art") }
     }
+    for o in m.line.old {
+        names.push("MANIFEST-${o.manifest}")
+        names.push("wal-${o.log}.log")
+    }
+    for id in m.line.kept { names.push("seg-$id.art") }
+    artery.core.sort(mut names)
     names
 }
 
-/// Removes files of ours that are not in `live`: what a crash or a failed publish left behind.
+/// Removes files of ours that are not in `live`, which is sorted: what a crash or a failed publish left behind.
 ///
 /// Those files also mean the last publish may have stopped between renaming `CURRENT` and flushing
 /// that name. Writes made on top would vanish with the name in a power loss, so it is flushed first.
 /// Creating a table leaves no such trace, which is why `is_new` flushes regardless.
 priv fn sweep(dir: str, live: Vec<str>, is_new: bool) needs { std.sys.Fs } fails { artery.core.Error } {
     let entries = try { std.sys.Fs.list(dir)? } catch { e => fail io_error(e, dir) }
-    let stale = [e.name.clone() for e in entries if is_table_file(e.name) && !live.contains(e.name)]
+    let stale = [e.name.clone() for e in entries if is_table_file(e.name) && !has(live, e.name)]
     if is_new || !stale.is_empty() { sync_dir(dir)? }
     for name in stale { discard_file("$dir/$name") }
+}
+
+/// Whether `name` is in `names`, which are sorted.
+priv fn has(names: [str], name: str) -> bool {
+    let (from, to) = (0u64, names.len())
+    while from < to {
+        let at = (from + to) / 2
+        match names[at].cmp(name) {
+            .Equal => return true
+            .Less => from = at + 1
+            .Greater => to = at
+        }
+    }
+    false
 }
 
 priv fn is_table_file(name: str) -> bool {

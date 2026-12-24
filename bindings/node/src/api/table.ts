@@ -6,6 +6,7 @@ import type { IndexOptions } from "./indices.js";
 import { type ColumnField, decode, encode } from "./ipc.js";
 import { MergeInsertBuilder } from "./merge.js";
 import { type IntoVector, Query, type VectorQuery } from "./query.js";
+import { MICROS, type OptimizeOptions, Tags, type Version, versionNamed, type WriteResult } from "./versions.js";
 
 /**
  * An open table, shared by every `Table` for it. The engine lets one writer open a table, while
@@ -15,6 +16,8 @@ import { type IntoVector, Query, type VectorQuery } from "./query.js";
 export class Shared {
   private users = 0;
   private closing: Promise<void> | null = null;
+  /** Old versions of this table that are open. They close with it. */
+  private readonly old = new Set<Shared>();
   fields!: ColumnField[];
 
   constructor(
@@ -32,6 +35,14 @@ export class Shared {
     return this.closing === null;
   }
 
+  /** Opens an old version, for the one `Table` that checks it out. */
+  async at(version: number): Promise<Shared> {
+    const handle = await this.driver.openVersion(this.handle, version);
+    const shared: Shared = new Shared(this.driver, handle, () => this.old.delete(shared));
+    this.old.add(shared);
+    return shared.load();
+  }
+
   use(): void {
     this.users++;
   }
@@ -43,7 +54,8 @@ export class Shared {
 
   close(): Promise<void> {
     if (!this.closing) {
-      this.closing = this.driver.closeTable(this.handle);
+      const old = [...this.old].map((version) => version.close());
+      this.closing = Promise.all([...old, this.driver.closeTable(this.handle)]).then(() => {});
       const done = (): void => this.forget();
       this.closing.then(done, done);
     }
@@ -60,7 +72,7 @@ export type UpdateOptions = { where?: string } & (
   | { valuesSql: Map<string, string> | Record<string, string>; values?: undefined }
 );
 
-export interface UpdateResult {
+export interface UpdateResult extends WriteResult {
   rowsUpdated: number;
 }
 
@@ -84,6 +96,12 @@ const dropped = new FinalizationRegistry<Shared>((shared) => {
   shared.release().catch(() => {});
 });
 
+/** Closes an old version that its table no longer shows. */
+function letGo(old: Shared): Promise<void> {
+  dropped.unregister(old);
+  return old.release();
+}
+
 function sameFields(a: ColumnField[], b: ColumnField[]): boolean {
   const text = (fields: ColumnField[]): string => JSON.stringify(fields.map((f) => [f.name, f.kind, f.nullable, ...f.metadata]));
   return text(a) === text(b);
@@ -91,6 +109,8 @@ function sameFields(a: ColumnField[], b: ColumnField[]): boolean {
 
 export class Table implements AsyncDisposable {
   private isClosed = false;
+  /** The version checked out, if any. */
+  private old: Shared | null = null;
 
   /** @internal */
   constructor(
@@ -111,7 +131,7 @@ export class Table implements AsyncDisposable {
     if (this.isClosed) return;
     this.isClosed = true;
     dropped.unregister(this);
-    await this.shared.release();
+    await Promise.all([this.checkoutLatest(), this.shared.release()]);
   }
 
   [Symbol.asyncDispose](): Promise<void> {
@@ -129,7 +149,7 @@ export class Table implements AsyncDisposable {
   }
 
   /** Adds rows. They are on disk, and searchable, when this resolves. */
-  async add(data: Data, options?: { mode?: "append" }): Promise<{ numRows: number }> {
+  async add(data: Data, options?: { mode?: "append" }): Promise<WriteResult & { numRows: number }> {
     const { handle } = this.live();
     if (options?.mode && options.mode !== "append") {
       throw new ArteryError("Unsupported", 'To replace every row, use createTable with mode "overwrite"');
@@ -137,14 +157,14 @@ export class Table implements AsyncDisposable {
     return this.withFields(async (fields) => {
       const rows = moreRows(data, fields);
       if (rows.batches.length === 0) throw new ArteryError("Invalid", "There are no rows to add");
-      await this.driver.add(handle, encode(rows));
-      return { numRows: rows.batches[0]!.rows };
+      const version = await this.driver.add(handle, encode(rows));
+      return { version, numRows: rows.batches[0]!.rows };
     });
   }
 
   /** Sends rows made for the table's columns, and again if those turn out to have changed. */
   private async withFields<T>(send: (fields: ColumnField[]) => Promise<T>): Promise<T> {
-    const { fields } = this.shared;
+    const { fields } = this.live();
     try {
       return await send(fields);
     } catch (error) {
@@ -169,10 +189,11 @@ export class Table implements AsyncDisposable {
   }
 
   /** Deletes the rows matching a `where` expression. */
-  async delete(predicate: string): Promise<{ numDeletedRows: number }> {
+  async delete(predicate: string): Promise<WriteResult & { numDeletedRows: number }> {
     const { handle } = this.live();
     if (typeof predicate !== "string" || predicate.trim() === "") throw new ArteryError("Invalid", "delete needs an expression; \"true\" matches every row");
-    return { numDeletedRows: await this.driver.delete(handle, predicate) };
+    const { deleted, version } = await this.driver.delete(handle, predicate);
+    return { version, numDeletedRows: deleted };
   }
 
   /**
@@ -191,10 +212,10 @@ export class Table implements AsyncDisposable {
     const given = values ?? valuesSql;
     const sets = given instanceof Map ? Object.fromEntries(given) : { ...(given as object) };
     if (Object.keys(sets).length === 0) throw new ArteryError("Invalid", "update needs at least one column to set");
-    const { updated } = values
+    const { updated, version } = values
       ? await this.withFields((fields) => this.driver.update(handle, JSON.stringify({ where }), encode(someRows([sets], fields))))
       : await this.driver.update(handle, JSON.stringify({ where, set: sets }), new Uint8Array(0));
-    return { rowsUpdated: updated };
+    return { version, rowsUpdated: updated };
   }
 
   /**
@@ -213,7 +234,7 @@ export class Table implements AsyncDisposable {
    * Adds columns: made by expressions from the ones there are, or as Arrow fields, which start out null in
    * every row. Stored rows are not written again.
    */
-  async addColumns(columns: AddColumnsSql[] | Field | Field[] | Schema): Promise<void> {
+  async addColumns(columns: AddColumnsSql[] | Field | Field[] | Schema): Promise<WriteResult> {
     const given = Array.isArray(columns) ? columns : "fields" in columns ? columns.fields : [columns];
     const sql = given.filter((c): c is AddColumnsSql => "valueSql" in c);
     if (sql.length === 0) return this.changeColumns("", { fields: given } as Schema);
@@ -224,7 +245,7 @@ export class Table implements AsyncDisposable {
   }
 
   /** Renames columns, changes their type to another of the same kind, or whether they may hold nulls. */
-  async alterColumns(alterations: ColumnAlteration[]): Promise<void> {
+  async alterColumns(alterations: ColumnAlteration[]): Promise<WriteResult> {
     const types: { name: string; type: DataType; nullable: boolean; metadata: Map<string, string> }[] = [];
     const alter = alterations.map(({ path, rename, nullable, dataType }, i) => {
       if (!dataType) return { path, rename, nullable };
@@ -238,15 +259,65 @@ export class Table implements AsyncDisposable {
   }
 
   /** Drops columns. `struct.field` drops a part of a struct. `optimize` frees their space once it is worth it. */
-  async dropColumns(columnNames: string[]): Promise<void> {
+  async dropColumns(columnNames: string[]): Promise<WriteResult> {
     return this.changeColumns({ drop: columnNames });
   }
 
-  private async changeColumns(options: object | "", schema?: Schema): Promise<void> {
+  private async changeColumns(options: object | "", schema?: Schema): Promise<WriteResult> {
     const { handle } = this.live();
     const arrow = schema ? encode(noRows(schema)) : new Uint8Array(0);
-    await this.driver.changeColumns(handle, options && JSON.stringify(options), arrow);
+    const version = await this.driver.changeColumns(handle, options && JSON.stringify(options), arrow);
     await this.reload();
+    return { version };
+  }
+
+  /** The version that the table shows. */
+  async version(): Promise<number> {
+    return this.driver.version(this.live().handle);
+  }
+
+  /** Every version there still is, oldest first. */
+  async listVersions(): Promise<Version[]> {
+    this.live();
+    const { versions } = await this.driver.versions(this.shared.handle);
+    return versions.map(([version, time]) => ({ version, timestamp: Math.floor(time / MICROS), metadata: {} }));
+  }
+
+  /**
+   * Shows the table as it was at a version, given by number or tag. It cannot be changed meanwhile. This is
+   * about this `Table` alone, and `checkoutLatest` goes back to the present.
+   */
+  async checkout(version: number | string): Promise<void> {
+    this.live();
+    const old = await this.shared.at(await versionNamed(this.driver, this.shared.handle, version));
+    if (this.isClosed) return old.close();
+    const before = this.old;
+    this.old = old;
+    old.use();
+    dropped.register(this, old, old);
+    if (before) await letGo(before);
+  }
+
+  /** Shows the newest version again, and each one after it. */
+  async checkoutLatest(): Promise<void> {
+    const { old } = this;
+    this.old = null;
+    if (old) await letGo(old);
+  }
+
+  /** Makes the table what it was at `version`, or at the version checked out, as a new version. */
+  async restore(version?: number | string): Promise<void> {
+    this.live();
+    if (version === undefined && !this.old) throw new ArteryError("Invalid", "Check out a version before restore, or name one");
+    const number = version === undefined ? await this.version() : await versionNamed(this.driver, this.shared.handle, version);
+    await this.driver.restore(this.shared.handle, number);
+    await this.checkoutLatest();
+    await this.reload();
+  }
+
+  /** Names for versions: `await (await table.tags()).create("before-import")`. */
+  async tags(): Promise<Tags> {
+    return new Tags(this.driver, () => ({ shown: this.live().handle, latest: this.shared.handle }));
   }
 
   /** Every row, until you narrow it. */
@@ -292,9 +363,20 @@ export class Table implements AsyncDisposable {
     }
   }
 
-  /** Indexes rows added since the last time and drops deleted ones. */
-  async optimize(): Promise<void> {
-    await this.driver.optimize(this.live().handle);
+  /**
+   * Indexes rows added since the last time and drops deleted ones. Also removes the versions older than 7
+   * days, or made before `cleanupOlderThan`, and the files only they use. The newest and those with a tag stay.
+   */
+  async optimize(options: Partial<OptimizeOptions> = {}): Promise<void> {
+    const { handle } = this.live();
+    const { cleanupOlderThan } = options;
+    if (!cleanupOlderThan) return this.driver.optimize(handle);
+    const clean = () => this.driver.clean(handle, Math.max(Date.now() - cleanupOlderThan.getTime(), 0) * MICROS);
+    if (Number.isNaN(cleanupOlderThan.getTime())) throw new ArteryError("Invalid", "cleanupOlderThan is not a valid date");
+    // First, so that it frees space before the rest needs any.
+    await clean();
+    await this.driver.optimizeOnly(handle);
+    await clean();
   }
 
   /**
@@ -313,6 +395,6 @@ export class Table implements AsyncDisposable {
 
   private live(): Shared {
     if (!this.isOpen()) throw new ArteryError("Closed", `Table ${this.name} is closed`);
-    return this.shared;
+    return this.old ?? this.shared;
   }
 }

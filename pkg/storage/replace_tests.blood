@@ -26,19 +26,14 @@ test "what an unfinished small replacement leaves is swept up" {
     assert is_table_file(".CURRENT.new") && leaf_at("/db/CURRENT") == 4 && leaf_at("CURRENT") == 0
 }
 
-test "a manifest has the lowest version that holds its schema" {
+test "a schema reads back as it was" {
     let plain = artery.core.TextRules.plain()
     let text = artery.core.Field { name: "s", kind: .Str, text: plain }
     let bytes = artery.core.Field { name: "b", kind: .Bytes }
     // What is in a list has no text rules.
     let list = artery.core.Field { name: "l", kind: .Bytes, meaning: .Some(.List { size: 0, items: [artery.core.Field { name: "item", kind: .Str }] }) }
-    assert version_for(artery.core.Schema { fields: [text.clone()] }) == 1
-    assert version_for(artery.core.Schema { fields: [text.clone(), bytes.clone(), list.clone()] }) == 2
-    assert version_for(artery.core.Schema { fields: [bytes.clone(), artery.core.Field { name: "t", kind: .Str }] }) == 3
     let french = artery.core.Field { name: "f", kind: .Str, text: artery.core.TextRules { language: .French } }
     let grams = artery.core.Field { name: "g", kind: .Str, text: artery.core.TextRules { words: .Grams { min: 3, max: 3, prefix: false }, ..plain } }
-    assert version_for(artery.core.Schema { fields: [french.clone(), bytes.clone()] }) == 4
-    assert version_for(artery.core.Schema { fields: [bytes.clone(), grams.clone()] }) == 4
     let all = artery.core.Schema { fields: [text, bytes, list, artery.core.Field { name: "t", kind: .Str }, french, grams] }
     assert decode_schema(encode_schema(all).view_of())? == all
 }

@@ -187,7 +187,6 @@ def test_a_new_column_for_every_product(small):
     assert small.schema.names[-1] == "rating"
 
 
-@pytest.mark.gap("there are no versions to go back to")
 def test_undoing_a_bad_import(small):
     before = small.version
     small.delete("true")

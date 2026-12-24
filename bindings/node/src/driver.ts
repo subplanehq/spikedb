@@ -3,17 +3,20 @@ import { createRequire } from "node:module";
 import { availableParallelism } from "node:os";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import type { Changes, Driver } from "./api/driver.js";
+import type { Changes, Driver, Versions } from "./api/driver.js";
 import { ArteryError, errorOf } from "./api/errors.js";
 
 const ABI_VERSION = 1;
 /** So that a few slow calls, such as `optimize`, leave room for searches on a small machine. */
 const LEAST_THREADS = 4;
 
+/** What a call answers. Calls that change rows or columns answer the version that they made, too. */
+type Answer = bigint | Uint8Array;
+
 /** `native/addon.c`. A failed `run` rejects with `[status, message]`. */
 interface Addon {
   load(path: string, threads: number): number;
-  run(op: number, handle: bigint, a: Uint8Array | null, b: Uint8Array | null): Promise<bigint | Uint8Array>;
+  run(op: number, handle: bigint, a: Uint8Array | null, b: Uint8Array | null): Promise<Answer | [Answer, bigint]>;
 }
 
 /** The numbers are shared with `native/addon.c`. */
@@ -21,6 +24,7 @@ const Op = {
   connect: 0, disconnect: 1, tableNames: 2, createTable: 3, openTable: 4, dropTable: 5, closeTable: 6,
   schema: 7, add: 8, delete: 9, count: 10, optimize: 11, createIndex: 12, search: 13, searchVector: 14,
   verify: 15, replaceTable: 16, update: 17, merge: 18, changeColumns: 19,
+  optimizeOnly: 20, clean: 21, version: 22, versions: 23, openVersion: 24, restore: 25, tag: 26,
 } as const;
 
 const here = (path: string): string => fileURLToPath(new URL(path, import.meta.url));
@@ -37,6 +41,9 @@ function findLibrary(): string {
 
 const encoder = new TextEncoder();
 const utf8 = (text: string): Uint8Array => encoder.encode(text);
+const json = (bytes: Answer) => JSON.parse(new TextDecoder().decode(bytes as Uint8Array));
+/** A number as the addon takes one: eight bytes in this machine's order. */
+const eight = (n: number): Uint8Array => new Uint8Array(new BigUint64Array([BigInt(n)]).buffer);
 
 /** What waits for the calls made before it on the same handle, and what later calls wait for. */
 interface Queue {
@@ -47,7 +54,9 @@ interface Queue {
 }
 
 /** Ops that change nothing a later call could see, so nothing waits for them. */
-const FREE: ReadonlySet<number> = new Set([Op.schema, Op.count, Op.search, Op.searchVector, Op.optimize, Op.verify]);
+const FREE: ReadonlySet<number> = new Set([
+  Op.schema, Op.count, Op.search, Op.searchVector, Op.optimize, Op.optimizeOnly, Op.verify, Op.version, Op.versions, Op.openVersion,
+]);
 
 /**
  * Calls the engine on the threads of `native/addon.c`. A call sees every change made before it, awaited or not,
@@ -94,6 +103,11 @@ export class NativeDriver implements Driver {
     return (await this.run(op, handle, a, b)) as Uint8Array;
   }
 
+  private async change(op: number, table: bigint, a: Uint8Array, b?: Uint8Array): Promise<{ answer: Answer; version: number }> {
+    const [answer, version] = (await this.run(op, table, a, b)) as [Answer, bigint];
+    return { answer, version: Number(version) };
+  }
+
   resolve(uri: string): string {
     if (uri.startsWith("file://")) return fileURLToPath(uri);
     if (/^[a-z][a-z0-9+.-]+:\/\//i.test(uri)) {
@@ -109,7 +123,7 @@ export class NativeDriver implements Driver {
     await this.run(Op.disconnect, db);
   }
   async tableNames(db: bigint): Promise<string[]> {
-    return JSON.parse(new TextDecoder().decode(await this.bytes(Op.tableNames, db)));
+    return json(await this.bytes(Op.tableNames, db));
   }
   createTable(db: bigint, name: string, arrow: Uint8Array): Promise<bigint> {
     return this.number(Op.createTable, db, utf8(name), arrow);
@@ -129,20 +143,23 @@ export class NativeDriver implements Driver {
   schema(table: bigint): Promise<Uint8Array> {
     return this.bytes(Op.schema, table);
   }
-  async add(table: bigint, arrow: Uint8Array): Promise<void> {
-    await this.run(Op.add, table, arrow);
+  async add(table: bigint, arrow: Uint8Array): Promise<number> {
+    return (await this.change(Op.add, table, arrow)).version;
   }
-  async delete(table: bigint, where: string): Promise<number> {
-    return Number(await this.number(Op.delete, table, utf8(where)));
+  async delete(table: bigint, where: string): Promise<{ deleted: number; version: number }> {
+    const { answer, version } = await this.change(Op.delete, table, utf8(where));
+    return { deleted: Number(answer), version };
   }
   async update(table: bigint, options: string, arrow: Uint8Array): Promise<Changes> {
-    return JSON.parse(new TextDecoder().decode(await this.bytes(Op.update, table, utf8(options), arrow)));
+    const { answer, version } = await this.change(Op.update, table, utf8(options), arrow);
+    return { ...json(answer), version };
   }
   async merge(table: bigint, options: string, arrow: Uint8Array): Promise<Changes> {
-    return JSON.parse(new TextDecoder().decode(await this.bytes(Op.merge, table, utf8(options), arrow)));
+    const { answer, version } = await this.change(Op.merge, table, utf8(options), arrow);
+    return { ...json(answer), version };
   }
-  async changeColumns(table: bigint, options: string, arrow: Uint8Array): Promise<void> {
-    await this.run(Op.changeColumns, table, utf8(options), arrow);
+  async changeColumns(table: bigint, options: string, arrow: Uint8Array): Promise<number> {
+    return (await this.change(Op.changeColumns, table, utf8(options), arrow)).version;
   }
   async count(table: bigint, where: string): Promise<number> {
     return Number(await this.number(Op.count, table, utf8(where)));
@@ -152,6 +169,27 @@ export class NativeDriver implements Driver {
   }
   async optimize(table: bigint): Promise<void> {
     await this.run(Op.optimize, table);
+  }
+  async optimizeOnly(table: bigint): Promise<void> {
+    await this.run(Op.optimizeOnly, table);
+  }
+  async clean(table: bigint, age: number): Promise<void> {
+    await this.run(Op.clean, table, eight(age));
+  }
+  async version(table: bigint): Promise<number> {
+    return Number(await this.number(Op.version, table));
+  }
+  async versions(table: bigint): Promise<Versions> {
+    return json(await this.bytes(Op.versions, table));
+  }
+  openVersion(table: bigint, version: number): Promise<bigint> {
+    return this.number(Op.openVersion, table, eight(version));
+  }
+  async restore(table: bigint, version: number): Promise<void> {
+    await this.run(Op.restore, table, eight(version));
+  }
+  async tag(table: bigint, options: string): Promise<void> {
+    await this.run(Op.tag, table, utf8(options));
   }
   async createIndex(table: bigint, options: string): Promise<void> {
     await this.run(Op.createIndex, table, utf8(options));

@@ -29,17 +29,6 @@ priv const TYPE_BYTES: u32 = 5
 /// Added to a type when [[push_details]] follows the field's name.
 priv const DETAILED: u32 = 256
 
-/// The lowest version of a manifest that can hold a schema, so that earlier builds can read what they know.
-priv fn version_for(schema: artery.core.Schema) -> u32 {
-    let out: u32 = 1
-    for field in schema.fields {
-        if field.kind is .Str && (field.text.tag() & 0xff80 != 0 || field.text.details() != 0) { return 4 }
-        if field.kind is .Str && field.text.tag() != 0 { out = 3 }
-        if field.kind is .Bytes | .Vector { encoding: .U8, .. } || !(field.meaning is .None) || !field.notes.is_empty() { out = std.num.max(out, 2) }
-    }
-    out
-}
-
 /// Field count, then for each field: type, nullable, dimension, encoding, metric and name length as
 /// `u32`, the name, and [[push_details]] if there are any. For text, the dimension is the tag of its rules
 /// and the encoding their details.
