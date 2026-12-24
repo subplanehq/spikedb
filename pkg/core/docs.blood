@@ -52,10 +52,17 @@ pub fn DocBits.from_words(move words: Vec<u64>, n: u32) -> DocBits {
     assert words.len() == (n.to_u64() + 63) / 64
     let b = DocBits { words, n, ones: 0 }
     b.clear_tail()
-    let ones: u32 = 0
-    for w in b.words { ones += w.popcount().to_u32() }
-    b.ones = ones
+    b.ones = count_ones(b.words)
     b
+}
+
+/// A pass of its own, without overflow checks, so that it compiles to vector code. The sum fits: a set
+/// has fewer than 2^32 documents.
+@overflow(wrap)
+priv fn count_ones(words: [u64]) -> u32 {
+    let ones: u64 = 0
+    for w in words { ones += w.popcount() }
+    ones.to_u32()
 }
 
 /// The number of documents covered, set or not.
@@ -97,23 +104,15 @@ priv fn DocBits.clear_tail(mut b: DocBits) {
 /// Keeps documents in both. Traps unless the lengths match.
 pub fn DocBits.intersect(mut b: DocBits, other: DocBits) {
     assert b.n == other.n
-    let ones: u32 = 0
-    for i in 0..b.words.len() {
-        b.words[i] &= other.words[i]
-        ones += b.words[i].popcount().to_u32()
-    }
-    b.ones = ones
+    for i in 0..b.words.len() { b.words[i] &= other.words[i] }
+    b.ones = count_ones(b.words)
 }
 
 /// Keeps documents in either. Traps unless the lengths match.
 pub fn DocBits.union(mut b: DocBits, other: DocBits) {
     assert b.n == other.n
-    let ones: u32 = 0
-    for i in 0..b.words.len() {
-        b.words[i] |= other.words[i]
-        ones += b.words[i].popcount().to_u32()
-    }
-    b.ones = ones
+    for i in 0..b.words.len() { b.words[i] |= other.words[i] }
+    b.ones = count_ones(b.words)
 }
 
 /// The raw words, low bit first: document `d` is bit `d % 64` of word `d / 64`.

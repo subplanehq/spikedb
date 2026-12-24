@@ -225,6 +225,20 @@ priv fn bit_dot(differ: u32, dim: u32, a: Side, b: Side) -> f32 {
     cos * (a.norm2.to_f64() * b.norm2.to_f64()).sqrt().to_f32()
 }
 
+/// How many rows to warm at a time.
+@inline
+priv fn Vectors.batch(v: Vectors) -> u64 { std.num.clamp(WARM_BYTES / v.header.stride.to_u64(), 1, 32) }
+
+/// Brings the rows and side data of `docs` into cache together.
+@inline
+priv fn Vectors.warm(v: Vectors, docs: [u32]) {
+    for doc in docs {
+        artery.kernel.warm(v.row(doc))
+        let side = doc.to_u64() * SIDE_BYTES
+        artery.kernel.warm(v.side[side..side + SIDE_BYTES])
+    }
+}
+
 /// How many bytes of rows `dist_many` warms before scoring them: well inside a 32 KB L1 cache.
 priv const WARM_BYTES: u64 = 16_384
 
@@ -256,16 +270,11 @@ impl artery.core.Scorer for QueryScorer {
 
     /// Scattered rows are mostly cache misses, so this overlaps the misses of several rows.
     fn dist_many(s: Self, docs: [u32], mut out: [f32]) {
-        let v = s.vectors
-        let batch = std.num.clamp(WARM_BYTES / v.header.stride.to_u64(), 1, 32)
+        let batch = s.vectors.batch()
         let at: u64 = 0
         while at < docs.len() {
             let end = std.num.min(at + batch, docs.len())
-            for doc in docs[at..end] {
-                artery.kernel.warm(v.row(doc))
-                let side = doc.to_u64() * SIDE_BYTES
-                artery.kernel.warm(v.side[side..side + SIDE_BYTES])
-            }
+            s.vectors.warm(docs[at..end])
             for i in at..end { out[i] = s.dist(docs[i]) }
             at = end
         }
@@ -289,6 +298,17 @@ impl artery.core.Points for Vectors {
             }
             .I8 => from_dot(h.metric, i8_dot(x, y, p.scale, q.scale), p, q)
             .Bit => from_dot(h.metric, bit_dot(artery.kernel.hamming(x, y), h.dim, p, q), p, q)
+        }
+    }
+
+    fn dist_from(s: Self, a: u32, docs: [u32], mut out: [f32]) {
+        let batch = s.batch()
+        let at: u64 = 0
+        while at < docs.len() {
+            let end = std.num.min(at + batch, docs.len())
+            s.warm(docs[at..end])
+            for i in at..end { out[i] = s.dist_between(a, docs[i]) }
+            at = end
         }
     }
 }

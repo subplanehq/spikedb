@@ -1,0 +1,124 @@
+"""Behavior that is ArteryDB's own, or where it differs from LanceDB on purpose."""
+
+import gc
+
+import pyarrow as pa
+import pytest
+
+import arterydb
+from arterydb.exceptions import DimensionError, FilterError, InvalidInputError, NotFoundError
+from arterydb.rerankers import LinearCombinationReranker, RRFReranker
+
+ROWS = [{"id": i, "text": f"word{i} shared", "vector": [float(i), 1.0]} for i in range(20)]
+
+
+@pytest.fixture
+def db(tmp_path):
+    return arterydb.connect(tmp_path)
+
+
+@pytest.fixture
+def table(db):
+    return db.create_table("t", data=ROWS)
+
+
+def test_refuses_remote_databases():
+    with pytest.raises(ValueError, match="local directories"):
+        arterydb.connect("s3://bucket/db")
+
+
+def test_errors_carry_the_librarys_message_and_type(db, table):
+    with pytest.raises(DimensionError, match="2"):
+        table.search([1.0, 2.0, 3.0]).to_list()
+    with pytest.raises(FilterError):
+        table.search().where("id = = 1").to_list()
+    with pytest.raises(NotFoundError):
+        db.open_table("missing")
+
+
+@pytest.mark.parametrize("encoding", ["f32", "f16", "i8", "bit"])
+@pytest.mark.parametrize("metric", ["l2", "cosine", "dot"])
+def test_encoding_and_metric_from_the_schema(db, encoding, metric):
+    metadata = {"artery.encoding": encoding, "artery.metric": metric}
+    schema = pa.schema(
+        [pa.field("id", pa.int64()), pa.field("vector", pa.list_(pa.float32(), 8), metadata=metadata)]
+    )
+    rows = [{"id": i, "vector": [1.0 if j == i else -1.0 for j in range(8)]} for i in range(8)]
+    table = db.create_table("t", data=rows, schema=schema)
+    table.optimize()
+    assert table.schema.field("vector").metadata == {k.encode(): v.encode() for k, v in metadata.items()}
+    assert table.search(rows[3]["vector"]).limit(1).to_list()[0]["id"] == 3
+
+
+def test_create_index_changes_the_metric_searches_use(table):
+    table.create_index(metric="cosine", encoding="i8")
+    metadata = table.schema.field("vector").metadata
+    assert (metadata[b"artery.metric"], metadata[b"artery.encoding"]) == (b"cosine", b"i8")
+    [row] = table.search([0.0, 5.0]).limit(1).to_list()
+    assert row["id"] == 0 and row["_distance"] == pytest.approx(0.0, abs=1e-4)
+
+
+@pytest.mark.parametrize("reranker", [RRFReranker(K=10), LinearCombinationReranker(weight=0.5)])
+def test_rerankers_put_a_row_found_both_ways_first(table, reranker):
+    query = table.search(query_type="hybrid").vector([4.0, 1.0]).text("word4").rerank(reranker)
+    assert query.limit(3).to_list()[0]["id"] == 4
+
+
+def test_hybrid_needs_both_halves(table):
+    with pytest.raises(ValueError, match="needs a vector"):
+        table.search("words", query_type="hybrid").to_list()
+    with pytest.raises(ValueError, match="needs text"):
+        table.search(query_type="hybrid").vector([1.0, 1.0]).to_list()
+
+
+def test_refuses_what_it_would_get_wrong(table):
+    with pytest.raises(NotImplementedError):
+        table.search([1.0, 1.0]).where("id = 1", prefilter=False)
+    with pytest.raises(NotImplementedError, match="one at a time"):
+        table.search([[1.0, 1.0], [2.0, 1.0]])
+    with pytest.raises(InvalidInputError, match="'at' has type"):
+        table._db.create_table("u", data=pa.table({"at": pa.array([0], pa.timestamp("us"))}))
+
+
+def test_widens_narrow_types(db):
+    rows = pa.table(
+        {
+            "small": pa.array([1], pa.int8()),
+            "half": pa.array([0.5], pa.float32()),
+            "tag": pa.array(["a"]).dictionary_encode(),
+            "vector": pa.array([[1, 2]], pa.list_(pa.float64())),
+        }
+    )
+    table = db.create_table("w", data=rows)
+    assert table.schema.types == [pa.int64(), pa.float64(), pa.string(), pa.list_(pa.float32(), 2)]
+    assert table.to_arrow().to_pylist() == [{"small": 1, "half": 0.5, "tag": "a", "vector": [1.0, 2.0]}]
+
+
+def test_a_dropped_and_recreated_table_is_reopened(db, table):
+    db.drop_table("t")
+    with pytest.raises(NotFoundError):
+        table.count_rows()
+    db.create_table("t", data=ROWS[:3])
+    assert table.count_rows() == 3
+
+
+def test_a_forgotten_table_releases_its_lock(db, tmp_path):
+    for _ in range(3):
+        db.create_table("t", data=ROWS, mode="overwrite")
+        gc.collect()
+        assert arterydb.connect(tmp_path).open_table("t").count_rows() == 20
+
+
+def test_close_then_use_reopens(table):
+    table.close()
+    assert table.count_rows() == 20
+
+
+def test_to_pydantic(table):
+    pydantic = pytest.importorskip("pydantic")
+
+    class Row(pydantic.BaseModel):
+        id: int
+        text: str
+
+    assert table.search([3.0, 1.0]).limit(1).to_pydantic(Row) == [Row(id=3, text="word3 shared")]

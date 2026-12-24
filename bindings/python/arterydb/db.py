@@ -1,0 +1,99 @@
+"""Databases: a directory of tables."""
+
+import json
+import os
+from collections.abc import Iterator
+from pathlib import Path
+from typing import Any
+
+import pyarrow as pa
+
+from . import _arrow, _handles, _native
+from .exceptions import AlreadyExistsError, NotFoundError
+from .table import Table
+
+
+def connect(uri: str | os.PathLike) -> "DBConnection":
+    """Opens the database directory at `uri`, creating it if needed."""
+    text = os.fspath(uri)
+    if "://" in text:
+        raise ValueError(f"ArteryDB is embedded and opens local directories only, not {text!r}")
+    return DBConnection(text)
+
+
+class DBConnection:
+    def __init__(self, uri: str):
+        self.uri = uri
+        self._db = _handles.Database(str(Path(uri).expanduser().resolve()))
+
+    def table_names(self) -> list[str]:
+        """All table names, sorted."""
+        with self._db.lock:
+            result = _native.call_handle("artery_table_names", self._db.raw)
+        return json.loads(_native.take_result(result))
+
+    def list_tables(self) -> list[str]:
+        return self.table_names()
+
+    def create_table(
+        self,
+        name: str,
+        data: Any = None,
+        schema: pa.Schema | None = None,
+        mode: str = "create",
+        exist_ok: bool = False,
+    ) -> Table:
+        """Creates a table from rows, a schema, or both.
+
+        `data` is a list of dictionaries, a pandas or polars frame, or Arrow data. With
+        `mode="overwrite"` an existing table is dropped first; the new rows are checked before that.
+
+        A vector field's metadata may set `artery.encoding` (`f32`, `f16`, `i8`, `bit`) and
+        `artery.metric` (`l2`, `cosine`, `dot`).
+        """
+        if mode not in ("create", "overwrite"):
+            raise ValueError(f"mode must be 'create' or 'overwrite', not {mode!r}")
+        if data is None and schema is None:
+            raise ValueError("Either data or schema must be provided")
+        if exist_ok and mode == "create" and name in self:
+            return self.open_table(name)
+        rows = _arrow.stored_schema(schema).empty_table() if data is None else _arrow.to_table(data, schema)
+        buffer, arguments = _native.rows(rows)
+        try:
+            handle = _handles.create(self._db, name, arguments)
+        except AlreadyExistsError:
+            if mode != "overwrite":
+                raise
+            _handles.drop(self._db, name)
+            handle = _handles.create(self._db, name, arguments)
+        del buffer
+        return Table(self, _handles.SharedTable(self._db, name, handle))
+
+    def open_table(self, name: str) -> Table:
+        return Table(self, _handles.SharedTable(self._db, name, _handles.open_table(self._db, name)))
+
+    def drop_table(self, name: str, ignore_missing: bool = False) -> None:
+        try:
+            _handles.drop(self._db, name)
+        except NotFoundError:
+            if not ignore_missing:
+                raise
+
+    def drop_all_tables(self) -> None:
+        for name in self.table_names():
+            self.drop_table(name)
+
+    def __getitem__(self, name: str) -> Table:
+        return self.open_table(name)
+
+    def __contains__(self, name: str) -> bool:
+        return name in self.table_names()
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self.table_names())
+
+    def __len__(self) -> int:
+        return len(self.table_names())
+
+    def __repr__(self) -> str:
+        return f"DBConnection(uri={self.uri!r})"

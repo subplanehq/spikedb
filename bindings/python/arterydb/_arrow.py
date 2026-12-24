@@ -1,0 +1,194 @@
+"""Turns what callers pass as rows into the Arrow types the library stores.
+
+The library stores bool, int64, float64, utf8 and fixed-size float32 vectors. Narrower numbers are
+widened. Anything that would lose information is refused, by column name.
+"""
+
+from array import array
+from collections.abc import Iterable, Mapping
+from math import isfinite
+from typing import Any
+
+import pyarrow as pa
+import pyarrow.compute as pc
+
+from .exceptions import DimensionError, InvalidInputError
+
+
+def is_vector(kind: pa.DataType) -> bool:
+    return pa.types.is_fixed_size_list(kind)
+
+
+def _is_list(kind: pa.DataType) -> bool:
+    return pa.types.is_list(kind) or pa.types.is_large_list(kind) or pa.types.is_fixed_size_list(kind)
+
+
+def _is_number(kind: pa.DataType) -> bool:
+    return pa.types.is_floating(kind) or pa.types.is_integer(kind)
+
+
+def stored_type(field: pa.Field) -> pa.DataType | None:
+    """The type a column is stored as. `None` if it is a list of numbers of unknown length."""
+    kind = field.type
+    if pa.types.is_dictionary(kind):
+        kind = kind.value_type
+    if pa.types.is_boolean(kind):
+        return pa.bool_()
+    if pa.types.is_integer(kind):
+        return pa.int64()
+    if pa.types.is_floating(kind):
+        return pa.float64()
+    if pa.types.is_string(kind) or pa.types.is_large_string(kind) or pa.types.is_string_view(kind):
+        return pa.string()
+    if _is_list(kind) and _is_number(kind.value_type):
+        return pa.list_(pa.float32(), kind.list_size) if is_vector(kind) else None
+    raise InvalidInputError(
+        f"column '{field.name}' has type {field.type}, which ArteryDB does not store; "
+        "it stores booleans, integers, floats, strings and vectors"
+    )
+
+
+def stored_schema(schema: pa.Schema) -> pa.Schema:
+    """`schema` in stored types, keeping nullability and per-field metadata."""
+    fields = []
+    for field in schema:
+        kind = stored_type(field)
+        if kind is None:
+            raise InvalidInputError(
+                f"column '{field.name}' needs a fixed vector length; declare it as "
+                "pa.list_(pa.float32(), dim)"
+            )
+        fields.append(field.with_type(kind))
+    return pa.schema(fields)
+
+
+def to_table(data: Any, schema: pa.Schema | None = None) -> pa.Table:
+    """Rows in any form LanceDB accepts, as one Arrow table in stored types.
+
+    With `schema`, the result has exactly its columns; missing nullable ones become null.
+    """
+    table = _read(data, schema)
+    if schema is None:
+        return _infer(table)
+    target = stored_schema(schema)
+    for name in table.column_names:
+        if target.get_field_index(name) < 0:
+            raise InvalidInputError(f"field '{name}' does not exist in table schema")
+    columns = []
+    for field in target:
+        if table.schema.get_field_index(field.name) < 0:
+            if not field.nullable:
+                raise InvalidInputError(f"column '{field.name}' is missing and not nullable")
+            columns.append(pa.nulls(table.num_rows, field.type))
+        else:
+            columns.append(_convert(table.column(field.name), field))
+    return pa.table(columns, schema=target)
+
+
+def _read(data: Any, schema: pa.Schema | None) -> pa.Table:
+    if isinstance(data, pa.Table):
+        return data
+    if isinstance(data, pa.RecordBatch):
+        return pa.Table.from_batches([data])
+    if isinstance(data, pa.RecordBatchReader):
+        return data.read_all()
+    if hasattr(data, "to_arrow"):  # polars, and result builders
+        table = data.to_arrow()
+        return table.read_all() if isinstance(table, pa.RecordBatchReader) else table
+    if type(data).__module__.partition(".")[0] == "pandas":
+        return pa.Table.from_pandas(data, preserve_index=False)
+    if isinstance(data, Mapping):
+        raise InvalidInputError("rows must be a list of dictionaries, not one dictionary")
+    if not isinstance(data, Iterable) or isinstance(data, (str, bytes)):
+        raise TypeError(f"cannot read rows from {type(data).__name__}")
+    items = list(data)
+    if not items:
+        if schema is None:
+            raise InvalidInputError("Cannot create table from empty list without a schema")
+        return stored_schema(schema).empty_table()
+    if isinstance(items[0], (pa.RecordBatch, pa.Table)):
+        return pa.concat_tables([_read(item, schema) for item in items])
+    return _from_dicts(items)
+
+
+def _from_dicts(items: list) -> pa.Table:
+    items = [item.model_dump() if hasattr(item, "model_dump") else item for item in items]
+    names: dict[str, None] = {}
+    for item in items:
+        if not isinstance(item, Mapping):
+            raise TypeError(f"rows must be dictionaries, not {type(item).__name__}")
+        names.update(dict.fromkeys(item))
+    columns = {}
+    for name in names:
+        values = [item.get(name) for item in items]
+        try:
+            columns[name] = pa.array(values)
+        except (pa.ArrowInvalid, pa.ArrowTypeError) as error:
+            raise InvalidInputError(f"column '{name}': {error}") from error
+    return pa.table(columns)
+
+
+def _infer(table: pa.Table) -> pa.Table:
+    fields, columns = [], []
+    for field, column in zip(table.schema, table.columns):
+        if pa.types.is_null(field.type):
+            raise InvalidInputError(f"column '{field.name}' has only nulls; pass a schema to give it a type")
+        kind = stored_type(field)
+        if kind is None:
+            lengths = pc.unique(pc.drop_null(pc.list_value_length(column))).to_pylist()
+            if len(lengths) != 1:
+                raise DimensionError(
+                    f"Vector column '{field.name}' has variable length vectors: "
+                    f"found lengths {sorted(lengths)}"
+                )
+            kind = pa.list_(pa.float32(), lengths[0])
+        field = field.with_type(kind)
+        fields.append(field)
+        columns.append(_convert(column, field))
+    return pa.table(columns, schema=pa.schema(fields))
+
+
+def _convert(column: pa.ChunkedArray, field: pa.Field) -> pa.ChunkedArray:
+    if is_vector(field.type) and _is_list(column.type):
+        _check_vectors(column, field)
+    try:
+        column = column.cast(field.type)
+    except (pa.ArrowInvalid, pa.ArrowNotImplementedError) as error:
+        raise InvalidInputError(f"column '{field.name}' does not fit {field.type}: {error}") from error
+    if not field.nullable and column.null_count:
+        raise InvalidInputError(f"column '{field.name}' is not nullable but has nulls")
+    return column
+
+
+def _check_vectors(column: pa.ChunkedArray, field: pa.Field) -> None:
+    lengths = pc.list_value_length(column)
+    longest = pc.min_max(lengths)
+    for length in (longest["min"].as_py(), longest["max"].as_py()):
+        if length is not None and length != field.type.list_size:
+            raise DimensionError(
+                f"Vector column '{field.name}' has {field.type.list_size} dimensions, "
+                f"but a row has {length}"
+            )
+    values = pc.list_flatten(column)
+    if values.null_count or (
+        pa.types.is_floating(values.type) and not pc.all(pc.is_finite(values)).as_py() and len(values)
+    ):
+        raise InvalidInputError(f"Vector column '{field.name}' has null, NaN or infinite values")
+
+
+def query_vector(value: Any) -> array:
+    """One query vector as 32-bit floats, from a list, tuple, NumPy or Arrow array."""
+    if isinstance(value, (pa.Array, pa.ChunkedArray)):
+        value = value.to_pylist()
+    elif hasattr(value, "tolist"):
+        value = value.tolist()
+    try:
+        vector = array("f", value)
+    except TypeError as error:
+        if value and all(isinstance(x, (list, tuple)) or hasattr(x, "tolist") for x in value):
+            raise NotImplementedError("searching several vectors at once is not supported; search one at a time") from error
+        raise TypeError(f"Unsupported query type: {type(value)}") from error
+    # NaN and infinity both survive a sum, so this checks every element at C speed.
+    if not isfinite(sum(vector)):
+        raise InvalidInputError("the query vector has NaN or infinite values")
+    return vector

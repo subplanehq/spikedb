@@ -55,11 +55,12 @@ pub fn Batch.validate(b: Batch) fails { Error } {
         if b.schema.index_of(field.name) != .Some(i.to_u32()) {
             fail .Invalid { what: "duplicate field '${field.name}'" }
         }
-        validate_column(b.columns[i], field, b.rows)?
+        b.columns[i].validate(field, b.rows)?
     }
 }
 
-priv fn validate_column(c: Column, field: Field, rows: u32) fails { Error } {
+/// [[Batch.validate]] for one column that is to hold `rows` rows of `field`.
+pub fn Column.validate(c: Column, field: Field, rows: u32) fails { Error } {
     let n = rows.to_u64()
     let len = match c.data {
         .Bool(v) if field.kind is .Bool => v.len()
@@ -103,6 +104,33 @@ pub trait Columns {
     fn int_at(s: Self, field: u32, doc: u32) -> i64;
     fn float_at(s: Self, field: u32, doc: u32) -> f64;
     fn bytes_at(s: Self, field: u32, doc: u32) -> [u8] from { s };
+    /// Which of documents `64 * i..64 * i + 64` are null, the first in the low bit. Those past the last
+    /// document are not. Scans read whole blocks through this and the three below, so override
+    /// them where the values already lie next to each other.
+    fn null_word(s: Self, field: u32, i: u32) -> u64 {
+        let out: u64 = 0
+        let from = i.to_u64() * 64
+        for doc in from..std.num.min(from + 64, Self.len(s).to_u64()) {
+            if Self.is_null(s, field, doc.to_u32()) { out |= 1u64 << (doc - from) }
+        }
+        out
+    }
+    /// Which of the same documents hold `true`. A null's bit is unspecified, as its value is.
+    fn true_word(s: Self, field: u32, i: u32) -> u64 {
+        let out: u64 = 0
+        let from = i.to_u64() * 64
+        for doc in from..std.num.min(from + 64, Self.len(s).to_u64()) {
+            if Self.bool_at(s, field, doc.to_u32()) { out |= 1u64 << (doc - from) }
+        }
+        out
+    }
+    /// Fills `out` with the values of the documents from `from` on.
+    fn read_ints(s: Self, field: u32, from: u32, mut out: [i64]) {
+        for i in 0..out.len() { out[i] = Self.int_at(s, field, from + i.to_u32()) }
+    }
+    fn read_floats(s: Self, field: u32, from: u32, mut out: [f64]) {
+        for i in 0..out.len() { out[i] = Self.float_at(s, field, from + i.to_u32()) }
+    }
 }
 
 impl Columns for Batch {
@@ -143,5 +171,26 @@ impl Columns for Batch {
         let i = doc.to_u64()
         let start = if i == 0 { 0 } else { ends[i - 1].to_u64() }
         bytes.view_of()[start..ends[i].to_u64()]
+    }
+    fn null_word(s: Self, field: u32, i: u32) -> u64 {
+        match s.columns[field.to_u64()].valid {
+            // `word` is 0 past the end, where nothing is null.
+            .Some(valid) => AllDocs { n: s.rows }.word(i) & ~valid.word(i)
+            .None => 0
+        }
+    }
+    fn read_ints(s: Self, field: u32, from: u32, mut out: [i64]) {
+        let .I64(v) = s.columns[field.to_u64()].data else {
+            assert false
+            return
+        }
+        let _ = out.copy_from(v.view_of()[from.to_u64()..from.to_u64() + out.len()])
+    }
+    fn read_floats(s: Self, field: u32, from: u32, mut out: [f64]) {
+        let .F64(v) = s.columns[field.to_u64()].data else {
+            assert false
+            return
+        }
+        let _ = out.copy_from(v.view_of()[from.to_u64()..from.to_u64() + out.len()])
     }
 }
