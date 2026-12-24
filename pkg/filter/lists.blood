@@ -2,13 +2,13 @@
 /// while an expression runs, a list is a run of items in a block of its own, not the bytes that a column holds.
 namespace artery.filter
 
-/// What the items of a list are, `.Other` if nothing but their number can be used, and which kind of time.
+/// What the items of a list are, `.Other` if nothing but their number can be used, as of lists, and which kind of time.
 priv fn item_of(v: Value) -> (Kind, Option<artery.core.Meaning>) {
     let .Some(.List { items, .. }) = v.meaning else { return (.Null, .None) }
     if items[0].meaning is .Some(.Null) { return (.Null, .None) }
     let kind = kind_of(items[0])
     // Only a column's own 16-bit floats come widened.
-    if items[0].meaning is .Some(.Float { bits: 16 }) { (.Other, .None) } else { (kind, if kind is .Time { items[0].meaning.clone() } else { .None }) }
+    if kind is .List || items[0].meaning is .Some(.Float { bits: 16 }) { (.Other, .None) } else { (kind, if kind is .Time { items[0].meaning.clone() } else { .None }) }
 }
 
 priv fn list_type(kind: Kind, meaning: Option<artery.core.Meaning>) -> artery.core.Meaning {
@@ -87,11 +87,7 @@ priv fn load_list<C: artery.core.Columns>(columns: C, v: Value, field: u32, docs
                         inside.keep()
                         continue
                     }
-                    let bits: u64 = 0
-                    for b in 0..raw.len() { bits |= raw[b].to_u64() << (8 * b) }
-                    let unsigned = items[0].meaning is .Some(.Int { signed: false, .. })
-                    let empty = if unsigned || raw.is_empty() { 0 } else { 64 - 8 * raw.len() }
-                    inside.ints.push((bits << empty).to_i64() >> empty.to_i64())
+                    inside.ints.push(whole_number(raw, items[0]))
                 }
                 inside.keep()
             }
@@ -103,6 +99,15 @@ priv fn load_list<C: artery.core.Columns>(columns: C, v: Value, field: u32, docs
     out.item = kind
     out.items = [move inside]
     out
+}
+
+/// An item that is a whole number, a date, a time or a `Bool`.
+priv fn whole_number(raw: [u8], item: artery.core.Field) -> i64 {
+    let bits: u64 = 0
+    for b in 0..raw.len() { bits |= raw[b].to_u64() << (8 * b) }
+    let unsigned = item.meaning is .Some(.Int { signed: false, .. })
+    let empty = if unsigned || raw.is_empty() { 0 } else { 64 - 8 * raw.len() }
+    (bits << empty).to_i64() >> empty.to_i64()
 }
 
 /// A float of 4 or 8 bytes.
@@ -223,20 +228,40 @@ priv fn need_list(v: Value) fails { artery.core.Error } {
 /// A list and a value, or two lists, made to have items of one type.
 priv fn like_items(move list: Value, move other: Value) -> (Value, Value) fails { artery.core.Error } {
     let (kind, meaning) = item_of(list)
-    if kind is .Other | .List { fail only_counted(list.at) }
+    if kind is .Other { fail only_counted(list.at) }
     if SMALL { return (list, if meaning is .Some(m) { to_time(move other, m, false)? } else { widen(move other, kind)? }) }
     let (theirs, their_meaning) = if other.holds is .List { item_of(other) } else { (other.holds, other.meaning.clone()) }
-    if theirs is .Other | .List { fail only_counted(other.at) }
+    if theirs is .Other { fail only_counted(other.at) }
     let shared = common(kind, theirs)
     if shared is .Some(.F64) && kind is .F32 && is_const(other) { shared = .Some(.F32) }
     if shared is .Some(.Time) && both_times(meaning ?? their_meaning.clone() ?? .Null, their_meaning ?? meaning.clone() ?? .Null) is .None { shared = .None }
     let .Some(k) = shared else { fail bad("${describe(other)} cannot be in this list", other.at) }
     if other.holds is .List {
-        if k is .Time && meaning != their_meaning && !(kind is .Null || theirs is .Null) { fail bad("the two lists hold different kinds of time", other.at) }
+        if k is .Time && meaning != their_meaning && !(kind is .Null || theirs is .Null) { other = times_as(move other, meaning ?? .Null)? }
         return (as_fractions(move list, kind, k)?, as_fractions(move other, theirs, k)?)
     }
     let value = if meaning is .Some(m) { to_time(move other, m, false)? } else { widen(move other, k)? }
     (as_fractions(move list, kind, k)?, value)
+}
+
+/// A list of constant times as times of another kind, which has to have them all: a list with others would need
+/// each item of the column turned into something finer.
+priv fn times_as(move list: Value, meaning: artery.core.Meaning) -> Value fails { artery.core.Error } {
+    let at = list.at
+    let out: Vec<Value> = []
+    if list.node is .Call { f: .MakeList, args } {
+        for arg in args {
+            let same = to_time(arg.clone(), meaning, false)?
+            if !is_const(arg) || arg.meaning is .Some(was) && to_time(same.clone(), was, false)?.node != arg.node { break }
+            out.push(move same)
+        }
+        if out.len() == args.len() {
+            let v = call(.MakeList, move out, .List, at)?
+            v.meaning = .Some(list_type(.Time, .Some(meaning.clone())))
+            return v
+        }
+    }
+    fail bad("the two lists hold different kinds of time", at)
 }
 
 priv fn only_counted(at: u64) -> artery.core.Error { bad("the items of this list can only be counted", at) }
@@ -277,7 +302,7 @@ priv fn list_call(name: str, mut args: Vec<Value>, at: u64) -> Option<Value> fai
     if single { return .Some(call(f, std.mem.replace(mut args, []), if f is .ArrayLength { .I64 } else { .Bool }, at)?) }
     if !SMALL && f is .ArrayJoin {
         let (kind, _) = item_of(args[0])
-        if kind is .Other | .List | .Time { fail only_counted(args[0].at) }
+        if kind is .Other | .Time { fail only_counted(args[0].at) }
         for i in 1..n { args[i] = widen(args[i].clone(), .Str)? }
         return .Some(call(f, std.mem.replace(mut args, []), .Str, at)?)
     }
@@ -296,7 +321,7 @@ priv fn item_at(move list: Value, move i: Value, at: u64) -> Value fails { arter
     need_list(list)?
     plain(i)?
     let (kind, meaning) = item_of(list)
-    if kind is .Other | .List { fail only_counted(list.at) }
+    if kind is .Other { fail only_counted(list.at) }
     let v = call(.ArrayAt, [move list, widen(move i, .I64)?], kind, at)?
     v.meaning = if kind is .Time { meaning } else { .None }
     v

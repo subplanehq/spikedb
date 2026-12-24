@@ -23,10 +23,10 @@ priv fn cuts(bins: u32) -> u32 { if bins == 0 { 0 } else { (bins - 1) / CUT } }
 /// Table entries for `bins` bins: the nulls, each bin, then each cut.
 priv fn entries(bins: u32) -> u64 { 1 + bins.to_u64() + cuts(bins).to_u64() }
 
-priv struct IndexWriter { entries: std.bytes.Bytes, body: std.bytes.Bytes, body_at: u64, sets: RoaringWriter }
+struct IndexWriter { entries: std.bytes.Bytes, body: std.bytes.Bytes, body_at: u64, sets: RoaringWriter }
 
 /// Adds an entry for `docs`. `min` and `max` are its bounds as stored.
-priv fn IndexWriter.push(mut w: IndexWriter, docs: [u32], min: (u64, u32), max: (u64, u32)) {
+fn IndexWriter.push(mut w: IndexWriter, docs: [u32], min: (u64, u32), max: (u64, u32)) {
     let len = w.sets.docs(docs, mut w.body)
     w.entry(len, docs.len(), min, max)
 }
@@ -44,10 +44,26 @@ priv fn IndexWriter.entry(mut w: IndexWriter, len: u64, rows: u64, min: (u64, u3
 
 priv fn IndexWriter.bound<C: artery.core.Columns>(mut w: IndexWriter, columns: C, number: Option<NumberKind>, field: u32, doc: u32) -> (u64, u32) {
     if number is .Some(kind) { return (key_at(columns, kind, field, doc).to_u64(), 0) }
-    let text = columns.bytes_at(field, doc)
+    w.text(columns.bytes_at(field, doc))
+}
+
+/// Puts `text` in the body. Answers what a table entry has for it.
+fn IndexWriter.text(mut w: IndexWriter, text: [u8]) -> (u64, u32) {
     let at = w.body_at + w.body.len()
     w.body.push_bytes(text)
     (at, text.len().to_u32())
+}
+
+/// The section: the header, the table and the body.
+fn IndexWriter.finish(w: IndexWriter, version: u32, tag: u32, docs: u32, bins: u32) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(w.body_at + w.body.len())
+    out.push_u32_le(version)
+    out.push_u32_le(tag)
+    out.push_u32_le(docs)
+    out.push_u32_le(bins)
+    out.push_bytes(w.entries)
+    out.push_bytes(w.body)
+    out
 }
 
 /// Builds the `ColumnIndex` section for one column: a roaring bitmap for each value, or for each run
@@ -71,23 +87,7 @@ pub fn build_index<C: artery.core.Columns>(columns: C, field: u32, kind: artery.
     }
     let values = starts.len()
     starts.push(known.len())
-
-    // One bin a value while they fit. Past that, a bin closes once it has its share of the rows, so
-    // a common value still gets one to itself or nearly so.
-    let share = if values <= BINS { 1 } else { known.len() / BINS + 1 }
-    let bins: Vec<(u64, u64)> = []
-    let single: Vec<bool> = []
-    let (from, first) = (0u64, 0u64)
-    for v in 0..values {
-        let heavy_next = v + 1 < values && starts[v + 2] - starts[v + 1] >= share
-        if v + 1 == values || starts[v + 1] - from >= share || heavy_next {
-            bins.push((from, starts[v + 1]))
-            single.push(first == v)
-            from = starts[v + 1]
-            first = v + 1
-        }
-    }
-
+    let bins = make_bins(starts, if values <= BINS { 1 } else { known.len() / BINS + 1 })
     let count = bins.len().to_u32()
     let w = IndexWriter {
         entries: std.bytes.Bytes.new()
@@ -96,12 +96,12 @@ pub fn build_index<C: artery.core.Columns>(columns: C, field: u32, kind: artery.
         sets: RoaringWriter.new()
     }
     w.push(nulls, (0, 0), (0, 0))
-    for b in 0..bins.len() {
-        let (start, end) = bins[b]
+    for b in bins {
+        let (start, end) = (starts[b.first], starts[b.last + 1])
         let min = w.bound(columns, number, field, known[start])
-        let max = if single[b] { min } else { w.bound(columns, number, field, known[end - 1]) }
+        let max = if b.first == b.last { min } else { w.bound(columns, number, field, known[end - 1]) }
         // The rows of one value are in document order already.
-        if !single[b] {
+        if b.first != b.last {
             let part = known.slice_mut(start, end)
             artery.core.sort(mut part)
         }
@@ -110,20 +110,33 @@ pub fn build_index<C: artery.core.Columns>(columns: C, field: u32, kind: artery.
     let before: Vec<u64> = Vec.filled(words_for(columns.len()), 0)
     let done: u64 = 0
     for c in 0..cuts(count) {
-        let end = bins[((c + 1) * CUT).to_u64()].0
+        let end = starts[bins[((c + 1) * CUT).to_u64()].first]
         for doc in known.view_of()[done..end] { before[(doc / 64).to_u64()] |= 1u64 << (doc % 64) }
         done = end
         let len = w.sets.words(before, mut w.body)
         w.entry(len, end, (0, 0), (0, 0))
     }
-    let out = std.bytes.Bytes.with_capacity(w.body_at + w.body.len())
-    out.push_u32_le(INDEX_VERSION)
-    out.push_u32_le(tag)
-    out.push_u32_le(columns.len())
-    out.push_u32_le(count)
-    out.push_bytes(w.entries)
-    out.push_bytes(w.body)
-    out
+    w.finish(INDEX_VERSION, tag, columns.len(), count)
+}
+
+/// Neighboring values `first..=last`.
+@derive(Copy)
+priv struct Bin { first: u64, last: u64 }
+
+/// Divides values into bins, given where the rows of each start and then the end. A bin closes once it has
+/// `share` rows, so a common value still gets one to itself or nearly so.
+priv fn make_bins(starts: [u64], share: u64) -> Vec<Bin> {
+    let bins: Vec<Bin> = []
+    let first: u64 = 0
+    let values = starts.len() - 1
+    for v in 0..values {
+        let heavy_next = v + 1 < values && starts[v + 2] - starts[v + 1] >= share
+        if v + 1 == values || starts[v + 1] - starts[first] >= share || heavy_next {
+            bins.push(Bin { first, last: v })
+            first = v + 1
+        }
+    }
+    bins
 }
 
 /// A column index borrowed from its section. Opening copies nothing.
@@ -132,25 +145,29 @@ pub struct Index { pub field: u32, priv docs: u32, priv tag: u32, priv bins: u32
 
 /// Checks the header and that the table fits. What the table points at is checked as it is read.
 pub fn Index.open(section: [u8], field: u32, docs: u32) -> Index fails { artery.core.Error } {
-    if section.len() < INDEX_HEADER { fail .Corrupt { what: "column index shorter than its header", at: section.len() } }
-    let version = std.bytes.load_u32_le(section, 0)
-    if version == 0 || version > INDEX_VERSION { fail .Version { found: version, supported: INDEX_VERSION } }
-    let tag = std.bytes.load_u32_le(section, 4)
+    let (version, tag, bins) = index_header(section, docs, INDEX_VERSION)?
     if tag > 3 { fail .Corrupt { what: "column index of unknown type $tag", at: 4 } }
-    let covers = std.bytes.load_u32_le(section, 8)
-    if covers != docs { fail .Corrupt { what: "column index covers $covers rows, expected $docs", at: 8 } }
-    let bins = std.bytes.load_u32_le(section, 12)
     if INDEX_HEADER + entries(bins) * INDEX_ENTRY > section.len() {
         fail .Corrupt { what: "column index table past the end", at: 12 }
     }
     Index { field, docs, tag, bins, cuts: if version == 1 { 0 } else { cuts(bins) }, bytes: section }
 }
 
+/// The version, type and number of bins of an index, which must be of `docs` rows.
+priv fn index_header(section: [u8], docs: u32, newest: u32) -> (u32, u32, u32) fails { artery.core.Error } {
+    if section.len() < INDEX_HEADER { fail .Corrupt { what: "column index shorter than its header", at: section.len() } }
+    let version = std.bytes.load_u32_le(section, 0)
+    if version == 0 || version > newest { fail .Version { found: version, supported: newest } }
+    let covers = std.bytes.load_u32_le(section, 8)
+    if covers != docs { fail .Corrupt { what: "column index covers $covers rows, expected $docs", at: 8 } }
+    (version, std.bytes.load_u32_le(section, 4), std.bytes.load_u32_le(section, 12))
+}
+
 /// Where table entry `i` is. Entry 0 is the nulls, bin `b` is `b + 1`, and the cuts follow the last bin.
 @inline priv fn entry_at(i: u32) -> u64 { INDEX_HEADER + i.to_u64() * INDEX_ENTRY }
 
 /// `len` bytes at `at`, for the table entry at `entry`.
-priv fn Index.part(x: Index, entry: u64, at: u64, len: u32) -> [u8] fails { artery.core.Error } {
+fn Index.part(x: Index, entry: u64, at: u64, len: u32) -> [u8] fails { artery.core.Error } {
     if at > x.bytes.len() || len.to_u64() > x.bytes.len() - at {
         fail .Corrupt { what: "column index entry past the end", at: entry }
     }
@@ -158,12 +175,12 @@ priv fn Index.part(x: Index, entry: u64, at: u64, len: u32) -> [u8] fails { arte
 }
 
 /// The bitmap of table entry `i`.
-priv fn Index.set(x: Index, i: u32) -> [u8] fails { artery.core.Error } {
+fn Index.set(x: Index, i: u32) -> [u8] fails { artery.core.Error } {
     let entry = entry_at(i)
     x.part(entry, std.bytes.load_u64_le(x.bytes, entry), std.bytes.load_u32_le(x.bytes, entry + 8))?
 }
 
-priv fn Index.rows(x: Index, i: u32) -> u64 { std.bytes.load_u32_le(x.bytes, entry_at(i) + 12).to_u64() }
+fn Index.rows(x: Index, i: u32) -> u64 { std.bytes.load_u32_le(x.bytes, entry_at(i) + 12).to_u64() }
 
 /// Flips the documents of table entry `i` in `words`, which are whole containers.
 fn Index.flip(x: Index, i: u32, mut words: Vec<u64>) fails { artery.core.Error } {
@@ -207,6 +224,16 @@ priv fn Index.texts_below(x: Index, end: End, text: [u8], inclusive: bool, prefi
         if order is .Less || (inclusive && order is .Equal) { lo = mid + 1 } else { hi = mid }
     }
     lo
+}
+
+/// The table entry of the only bin that rows with `item` in their list can be in, and whether it has no others.
+fn Index.bin_of(x: Index, item: Option<Vec<u8>>) -> Option<(u32, bool)> fails { artery.core.Error } {
+    let .Some(text) = item else { return .None }
+    let b = x.texts_below(.Max, text, false, false)?
+    if b == x.bins { return .None }
+    let min = x.text(b, .Min)?
+    if std.bytes.cmp(min, text) is .Greater { return .None }
+    .Some((b + 1, min == x.text(b, .Max)?))
 }
 
 priv fn head_of(text: [u8], len: u64) -> [u8] from { text } { text[0..std.num.min(len, text.len())] }

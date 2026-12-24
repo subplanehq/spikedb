@@ -22,6 +22,7 @@ to its own. A higher one fails `Version` (status 7) before anything else in the 
 | Segment file | 1 | the start | see below |
 | | 2 | PR 56 | none in the layout: it marks files free of what version 1 may hold |
 | Column value index | 1, 2 | the start, PR 23 | cuts in place of a bitmap for every 64 bins |
+| List index | 1 | the start | sections of kind 12, which older builds skip: they read the lists |
 | Graph | 0, 1 | the start, PR 55 | room for links within groups; 0 also stands for the unpacked layout below |
 | Text postings | 0, 1 | the start, PR 39 | four bits for every document for common words |
 
@@ -53,7 +54,7 @@ change to the bytes of a file or to what they mean, including how words are spli
    `ARTERY_SAMPLE=$PWD/pkg/engine/samples/<name> blood test pkg/engine/ -k "a new table passes"`.
    Name it by the segment version, and by the commit if that has several. If the change is to
    something the sample table lacks, add that to a new table of its own in `sample_tests.blood`, as
-   those with links by tag (`samples/links-*`), of every type (`samples/types-*`), with text rules
+   those with links by tag (`samples/links-*`), of every type (`samples/types-*`, of which `types-2-lists` has a list index), with text rules
    (`samples/texts-*`), with vectors of bytes (`samples/bytes-*`), with changed rows
    (`samples/changes-*`), with other languages and tokenizers (`samples/words-*`) and with changed
    columns (`samples/columns-*`) are.
@@ -315,6 +316,18 @@ Bitmaps are in the portable [Roaring format](https://github.com/RoaringBitmap/Ro
 `Str` value is the offset of its text in the section. A number is an `i64` key that sorts as the value
 does: `Bool` is 0 or 1; `F64` is 0 for either zero, the largest `i64` for NaN, and otherwise the bits
 without the sign, negated if the value is negative.
+
+## List index (*built*)
+
+Which rows have an item in their list, for `array_has`, `array_has_any` and `array_has_all`. Lists of `Bool`, whole
+numbers, dates, times and texts have one when the segment has at most 134 million items, counting a repeated item
+once a row. Without it the lists are read.
+
+The layout is that of a column value index, with version 1, key type 4, and the bytes of an item as its value, as
+`pkg/core/cells.blood` has them, without the length of a text. Their order is that of the bytes. The entries are the null rows, the bins,
+and the rows with a null in their list; there are no cuts. A row is in the bin of each of its items, once. A
+bin whose lowest and highest value are the same has only that. Past 1,024 distinct items, neighboring ones share
+a bin until it has 128 rows, and a filter reads the lists of those rows.
 
 ## Log frame (*built*)
 

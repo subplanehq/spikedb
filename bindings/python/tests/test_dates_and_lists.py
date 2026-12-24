@@ -32,6 +32,8 @@ ROWS = pa.table({
     "lf": pa.array([[1.5, 2], [], None, [3, None]], pa.list_(pa.float32())),
     "l8": pa.array([[1, -2], [], None, [3, None]], pa.list_(pa.int8())),
     "ld": pa.array([DAYS[:2], [], None, [DAYS[3], None]], pa.list_(pa.date32())),
+    "lt": pa.array([TIMES[:1], [], None, [TIMES[3], None]], pa.list_(pa.timestamp("ms"))),
+    "ll": pa.array([[["a"], []], [], None, [["b", None], None, []]], pa.list_(pa.list_(pa.string()))),
     "ls": pa.array([[{"a": 1}], [], None, [None, {"a": 2}]], pa.list_(pa.struct({"a": pa.int64()}))),
 })
 
@@ -143,6 +145,14 @@ utc = east
 array_has(l8, -2)
 array_has(ld, date '2024-01-01')
 array_length(ls) = 2
+array_length(ll) = 2
+array_length(ll) = 3
+empty(ll)
+array_has(lt, timestamp '2024-01-01')
+array_has_any(lt, [timestamp '2024-01-01'])
+array_has_any(lt, [date '2024-01-01', timestamp '1969-12-31 23:59:59.999'])
+array_has_all(ld, [timestamp '2024-01-01'])
+array_has_all(ld, [date '2024-01-01', date '2024-02-29'])
 """.strip().splitlines()
 
 VALUES = """
