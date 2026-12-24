@@ -20,7 +20,7 @@ Passages of English Wikipedia with their 768-dimensional Cohere embeddings, from
 
 ## What is measured
 
-- **Vector**: nearest 10 rows. **Filtered**: the same among the tenth of the rows with one tag. **Hybrid**: the same filter, with a BM25 query on the title, fused by reciprocal rank.
+- **Vector**: nearest 10 rows. **Filtered**: the same among the tenth of the rows with one tag. **Hybrid**: the same filter, with a BM25 query on the title, fused by reciprocal rank. Every engine merges the best 64 rows of each ranking.
 - **Latency** is the time of one call from Python, one query at a time, including turning the result into a list of ids. There are 1,000 different queries, asked 5 times over, and each counts with its median, so the p99 is about slow queries and not about a busy machine.
 - **Recall** is the share of the exact 10 nearest rows, found by brute force, that the engine returned. Each engine starts at its cheapest setting and moves up until it reaches 95%, and its latency is reported there, so no engine looks fast by being wrong. Hybrid rankings have no exact answer, so hybrid search runs at the setting filtered search needed.
 - **Open and first result** starts with the index files dropped from the page cache and Python's imports done, in a new process. Median of 5.

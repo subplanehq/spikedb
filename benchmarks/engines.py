@@ -14,6 +14,11 @@ import numpy as np
 from data import Data
 
 
+# How many rows of each ranking a hybrid search merges, the same for every engine: deeper lists cost
+# more and find rows that are middling in both. ArteryDB merges as many as its `ef`, so at least this.
+FUSED = 64
+
+
 class ArteryDB:
     package = "arterydb"
     module = "arterydb"
@@ -44,6 +49,7 @@ class ArteryDB:
             query = self.table.search(vector)
         else:
             query = self.table.search(query_type="hybrid").vector(vector).text(text)
+            effort = max(effort, FUSED)
         if where is not None:
             query = query.where(f"tag = '{where}'")
         return query.ef(effort).select(["id"]).limit(k).to_arrow().column("id").to_pylist()
@@ -86,9 +92,10 @@ class LanceDB:
 
         self.table = lancedb.connect(path).open_table("bench")
 
-    def _tune(self, query, effort):
+    def _tune(self, query, effort, k, limit):
         nprobes, refine = effort
-        return query.nprobes(nprobes).refine_factor(refine)
+        # It scores `refine` times `limit` candidates again. Keep that many the same when `limit` grows.
+        return query.nprobes(nprobes).refine_factor(-(-refine * k // limit))
 
     def search(self, k, effort, vector, where=None, text=None) -> list[int]:
         if text is None:
@@ -97,7 +104,9 @@ class LanceDB:
             query = self.table.search(query_type="hybrid").vector(vector).text(text)
         if where is not None:
             query = query.where(f"tag = '{where}'")
-        return self._tune(query, effort).select(["id"]).limit(k).to_arrow().column("id").to_pylist()
+        # LanceDB merges as many rows of each ranking as it is asked to return.
+        limit = k if text is None else FUSED
+        return self._tune(query, effort, k, limit).select(["id"]).limit(limit).to_arrow().column("id").to_pylist()[:k]
 
 
 class LanceDBHnsw(LanceDB):
@@ -114,9 +123,9 @@ class LanceDBHnsw(LanceDB):
             index_type="IVF_HNSW_SQ",
         )
 
-    def _tune(self, query, effort):
+    def _tune(self, query, effort, k, limit):
         nprobes, ef = effort
-        return query.nprobes(nprobes).ef(ef)
+        return query.nprobes(nprobes).ef(max(ef, limit))
 
 
 class USearch:
@@ -207,8 +216,8 @@ class QdrantEdge:
         else:
             words = q.Query.Nearest(self.bm25.embed_query(text), using="text")
             parts = [
-                q.Prefetch(query=dense, limit=k, filter=keep, params=params),
-                q.Prefetch(query=words, limit=k, filter=keep),
+                q.Prefetch(query=dense, limit=FUSED, filter=keep, params=params),
+                q.Prefetch(query=words, limit=FUSED, filter=keep),
             ]
             request = q.QueryRequest(query=q.Fusion.Rrf(k=60), prefetches=parts, limit=k)
         return [point.id for point in self.table.query(request)]
