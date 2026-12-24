@@ -41,7 +41,8 @@ priv enum Layout {
     Text { width: u64 }
     /// Bytes, as many in every value.
     Fixed { width: u64 }
-    Vector { dim: u64 }
+    /// Floats, or bytes that stand for eight bits each.
+    Vector { dim: u64, bytes: bool }
     Struct { inside: Vec<Layout> }
     List { width: u64, item: Box<Layout> }
     FixedList { size: u64, item: Box<Layout> }
@@ -130,13 +131,15 @@ priv fn read_field(meta: [u8], f: u64, parent: str, in_list: bool, mut to: Vec<a
         let item = follow(meta, start)?
         let size = if tag == FIXED_SIZE_LIST { number(meta, kind, 0, 4)? } else { 0 }
         if tag == FIXED_SIZE_LIST && !in_list {
-            let single = number(meta, item, 2, 1)? == FLOAT && number(meta, subtable(meta, item, 3)?, 0, 2)? == SINGLE
-            if single {
+            let of = number(meta, item, 2, 1)?
+            let single = of == FLOAT && number(meta, subtable(meta, item, 3)?, 0, 2)? == SINGLE
+            let bytes = of == INT && number(meta, subtable(meta, item, 3)?, 0, 4)? == 8 && number(meta, subtable(meta, item, 3)?, 1, 1)? == 0
+            if single || bytes {
                 if size == 0 || size > artery.core.MAX_DIM.to_u64() {
                     fail .Invalid { what: "'$name' has ${size.to_u32().to_i32()} dimensions" }
                 }
-                to[at].kind = read_vector_type(meta, f, size.to_u32())?
-                return .Vector { dim: size }
+                to[at].kind = read_vector_type(meta, f, size.to_u32(), bytes)?
+                return .Vector { dim: size, bytes }
             }
         }
         if tag == FIXED_SIZE_LIST && (size == 0 || size > std.i32.MAX.to_u64()) { fail .Unsupported { what: "lists of length ${size.to_u32().to_i32()} in '$name'" } }
@@ -237,9 +240,9 @@ priv fn type_name(tag: u64) -> str {
     }
 }
 
-priv fn read_vector_type(meta: [u8], f: u64, dim: u32) -> artery.core.ColumnType fails { artery.core.Error } {
-    let encoding: artery.core.Encoding = .F32
-    let metric: artery.core.Metric = .L2
+priv fn read_vector_type(meta: [u8], f: u64, dim: u32, bytes: bool) -> artery.core.ColumnType fails { artery.core.Error } {
+    let encoding: artery.core.Encoding = if bytes { .U8 } else { .F32 }
+    let metric: artery.core.Metric = if bytes { .Hamming } else { .L2 }
     let (start, n) = vector_in(meta, f, 6, 4)?
     for i in 0..n {
         let entry = follow(meta, start + i * 4)?
@@ -247,6 +250,8 @@ priv fn read_vector_type(meta: [u8], f: u64, dim: u32) -> artery.core.ColumnType
         if key == std.bytes.of_str(ENCODING_KEY) { encoding = encoding_named(text(string_in(meta, entry, 1)?, "encoding")?)? }
         if key == std.bytes.of_str(METRIC_KEY) { metric = metric_named(text(string_in(meta, entry, 1)?, "metric")?)? }
     }
+    if (encoding is .U8) != bytes { fail .Invalid { what: "the encoding u8 is for vectors of bytes, and those have no other" } }
+    artery.core.check_metric(encoding, metric)?
     .Vector { dim, encoding, metric }
 }
 
@@ -255,22 +260,24 @@ priv fn encoding_named(name: str) -> artery.core.Encoding fails { artery.core.Er
     if name == "f16" { return .F16 }
     if name == "i8" { return .I8 }
     if name == "bit" { return .Bit }
+    if name == "u8" { return .U8 }
     fail .Invalid { what: "'$name' is not an encoding: use f32, f16, i8 or bit" }
 }
 
 priv fn encoding_name(e: artery.core.Encoding) -> str {
-    match e { .F32 => "f32", .F16 => "f16", .I8 => "i8", .Bit => "bit" }
+    match e { .F32 => "f32", .F16 => "f16", .I8 => "i8", .Bit => "bit", .U8 => "u8" }
 }
 
 priv fn metric_named(name: str) -> artery.core.Metric fails { artery.core.Error } {
     if name == "l2" { return .L2 }
     if name == "cosine" { return .Cosine }
     if name == "dot" { return .Dot }
-    fail .Invalid { what: "'$name' is not a metric: use l2, cosine or dot" }
+    if name == "hamming" { return .Hamming }
+    fail .Invalid { what: "'$name' is not a metric: use l2, cosine, dot or hamming" }
 }
 
 priv fn metric_name(m: artery.core.Metric) -> str {
-    match m { .L2 => "l2", .Cosine => "cosine", .Dot => "dot" }
+    match m { .L2 => "l2", .Cosine => "cosine", .Dot => "dot", .Hamming => "hamming" }
 }
 
 /// One column being read. Only the vectors its type uses are filled.
@@ -428,10 +435,10 @@ priv fn read_values(meta: [u8], mut c: Cursor, body: [u8], name: str, layout: La
             }
         }
         .Null | .Struct { .. } => ()
-        .Vector { dim } => {
+        .Vector { dim, bytes } => {
             let present = next_valid(meta, mut c, body, rows * dim)?
-            let data = part(next_buffer(meta, mut c, body)?, 0, rows * dim * 4)?
-            let values = floats(data)
+            let data = part(next_buffer(meta, mut c, body)?, 0, rows * dim * (if bytes { 1 } else { 4 }))?
+            let values = if bytes { [x.to_f32() for x in data] } else { floats(data) }
             if !valid.is_empty() || !present.is_empty() {
                 for i in 0..rows {
                     let kept = has(valid, i)

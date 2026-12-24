@@ -59,7 +59,7 @@ class DBConnection:
         `drop` the row, `fill` the gaps with `fill_value`, or store `null`.
 
         A vector field's metadata may set `artery.encoding` (`f32`, `f16`, `i8`, `bit`) and
-        `artery.metric` (`l2`, `cosine`, `dot`).
+        `artery.metric` (`l2`, `cosine`, `dot`). A uint8 vector has neither: it is compared by `hamming`.
         """
         if mode not in ("create", "overwrite"):
             raise ValueError(f"mode must be 'create' or 'overwrite', not {mode!r}")

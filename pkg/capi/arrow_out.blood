@@ -141,7 +141,10 @@ priv fn put_field(mut out: std.bytes.Bytes, from: u64, fields: [artery.core.Fiel
         .Some(.List { items, .. }) => put_fields(mut out, slots[5], items, 0, items.len(), 0)
         _ => {
             if f.kind is .Vector { .. } {
-                put_fields(mut out, slots[5], [artery.core.Field { name: "item", kind: .F64, nullable: true, meaning: .Some(.Float { bits: 32 }) }], 0, 1, 0)
+                let item = if f.kind is .Vector { encoding: .U8, .. } { artery.core.Field { name: "item", kind: .I64, nullable: true, meaning: .Some(.Int { bits: 8, signed: false }) } } else {
+                    artery.core.Field { name: "item", kind: .F64, nullable: true, meaning: .Some(.Float { bits: 32 }) }
+                }
+                put_fields(mut out, slots[5], [item], 0, 1, 0)
             } else {
                 let _ = put_vector(mut out, slots[5], 0, 4)
             }
@@ -273,8 +276,13 @@ priv fn put_column(mut out: std.bytes.Bytes, mut b: Body, f: artery.core.Field, 
         .Vector { values, .. } => {
             // Elements are never null, so their bitmap is left empty.
             end_buffer(mut out, mut b, from)
-            out.reserve(values.len() * 4)
-            for x in values { out.push_u32_le(x.to_bits()) }
+            if f.kind is .Vector { encoding: .U8, .. } {
+                out.reserve(values.len())
+                for x in values { out.push_byte(x.to_u8()) }
+            } else {
+                out.reserve(values.len() * 4)
+                for x in values { out.push_u32_le(x.to_bits()) }
+            }
         }
     }
     end_buffer(mut out, mut b, from)

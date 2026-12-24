@@ -3,8 +3,8 @@ import { type Pick, queryVector, toArrow, toObjects } from "./data.js";
 import { ArteryError } from "./errors.js";
 import { decode, type Rows } from "./ipc.js";
 
-export type IntoVector = Float32Array | Float64Array | number[] | Promise<Float32Array | Float64Array | number[]>;
-export type DistanceType = "l2" | "cosine" | "dot";
+export type IntoVector = Float32Array | Float64Array | Uint8Array | number[] | Promise<Float32Array | Float64Array | Uint8Array | number[]>;
+export type DistanceType = "l2" | "cosine" | "dot" | "hamming";
 
 /** Merges the two halves of a hybrid search. Make one with `rerankers`. */
 export interface Reranker {
@@ -196,7 +196,8 @@ export class VectorQuery extends Query {
     return this;
   }
 
-  /** How to compare vectors: by default as the column's index does, which is `l2` unless you chose. */
+  /** How to compare vectors: by default as the column's index does, which is `l2` unless you chose, or
+   * `hamming` for vectors of bytes, which have no other. */
   distanceType(distanceType: DistanceType): this {
     this.params.metric = distanceType;
     return this;
