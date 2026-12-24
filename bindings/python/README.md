@@ -57,6 +57,7 @@ This writes a `<name>.artery` beside each `<name>.lance`, keeps the metric of ea
 - `arterydb.query` has `MatchQuery`, `PhraseQuery`, `BoostQuery`, `MultiMatchQuery` and `BooleanQuery`, with the results and scores of LanceDB 0.42.1. That includes what its documentation does not say: `fuzziness=None` allows no differences, and with any other number the words of the query are not turned into stems. A phrase that names no column searches all indexed ones, where LanceDB fails, and `fts_columns` also holds for the parts of such a query that name no column. There is no `CombinedFieldsQuery`.
 - In English, accents are removed before stemming, so "resume" also finds "résumé", which it does not in LanceDB.
 - Accents and vowel signs written as characters of their own belong to the word they are in, which matters most in Tamil and Hindi: LanceDB splits words there. Chinese characters and hiragana are a word each, unless you choose `icu`, which knows the words of Chinese, Japanese, Thai, Lao, Khmer and Burmese.
+- A table made before manifest version 6 leaves out the word "won", by mistake, until you call `create_fts_index`.
 - A table made by a version of ArteryDB without these rules keeps matching exact words until you call `create_fts_index`.
 - Rows added since the last `optimize()` are found by scanning, so call it after a large `add`.
 - `create_index(filter_column="tag")` makes vector searches that filter on `tag = '...'` faster, for about 60 bytes a row and a slower `optimize`. It is off by default.

@@ -169,6 +169,23 @@ def test_text_settings_that_make_no_sense(module, db, options):
         table.create_index("text", config=index.FTS(**options))
 
 
+STOP_WORDS = (
+    "a about above after again against all am an and any are as at be because been before being below between both "
+    "but by can did do does doing down during each few for from further had has have having he her here hers "
+    "herself him himself his how i if in into is it its itself just me more most my myself now of off on once only "
+    "or other our ours ourselves out over own re same she should so some such than that the their theirs them "
+    "themselves then there these they this those through to too under until up very was we were what when where "
+    "which while who whom why will with you your yours yourself yourselves "
+).split()
+
+
+def test_leaves_out_english_stop_words_and_no_others(db):
+    others = ["won", "don", "shan", "isn", "ain", "ll", "ve", "t", "us", "may", "might", "must", "shall", "upon", "yes", "also"]
+    table = db.create_table("t", data=[{"id": i, "text": word} for i, word in enumerate(STOP_WORDS + others)])
+    table.create_fts_index("text", stem=False)
+    assert [w for w in STOP_WORDS + others if table.search(w, query_type="fts").to_list()] == others
+
+
 STORIES = [
     ("The quick brown fox jumps over the lazy dog", "animals"), ("quick, then the brown one", "quick quick"),
     ("a brown quick fix", "fox"), ("puppy love", "kittens"), ("poppy fields and a puppet", "puppy"),

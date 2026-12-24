@@ -71,6 +71,8 @@ pub struct TextRules {
     pub max_len: u32 = 40
     /// Whether to store where in the text each word is, which finding phrases takes.
     pub positions: bool = false
+    /// Whether "won" is one of the English words left out, as it was by mistake until manifest version 6.
+    pub stops_won: bool = false
 }
 
 /// The same rules, but for the words that they leave out.
@@ -108,7 +110,7 @@ pub fn TextRules.validate(r: TextRules) fails { Error } {
 pub fn TextRules.tag(r: TextRules) -> u32 {
     flag(r.picked, 0) | flag(!r.lower_case, 1) | flag(r.stem, 2) | flag(r.drop_stop_words, 3) | flag(r.fold_accents, 4)
         | match r.words { .Letters => 0, .Spaces => 1 << 5, .Whole => 2 << 5, .Grams { .. } => 3 << 5, .Code { .. } => 1 << 12, .Icu { .. } => (1 << 12) | (1 << 5) }
-        | (r.language.tag() << 7) | flag(r.positions, 15)
+        | (r.language.tag() << 7) | flag(r.positions, 15) | flag(!r.stops_won && r.has_english_list(), 13)
         | (std.num.min(r.max_len, 0xffff) << 16)
 }
 
@@ -122,10 +124,13 @@ pub fn TextRules.details(r: TextRules) -> u32 {
     }
 }
 
+/// Whether the words left out are those of English, unless the column has its own.
+priv fn TextRules.has_english_list(r: TextRules) -> bool { r.drop_stop_words && r.language == .English && !(r.words is .Icu { .. }) }
+
 pub fn TextRules.from_tag(tag: u32, details: u32) -> Option<TextRules> {
-    let most = match ((tag >> 5) & 3) | ((tag >> 10) & 0x1c) { 3 => 0x1_ffff, 4 => 15, 5 => 1, _ => 0 }
+    let most = match ((tag >> 5) & 3) | ((tag >> 10) & 0x14) { 3 => 0x1_ffff, 4 => 15, 5 => 1, _ => 0 }
     if details > most { return .None }
-    let words: WordRule = match ((tag >> 5) & 3) | ((tag >> 10) & 0x1c) {
+    let words: WordRule = match ((tag >> 5) & 3) | ((tag >> 10) & 0x14) {
         0 => .Letters
         1 => .Spaces
         2 => .Whole
@@ -140,7 +145,7 @@ pub fn TextRules.from_tag(tag: u32, details: u32) -> Option<TextRules> {
         _ => return .None
     }
     let language = Language.from_tag((tag >> 7) & 31)?
-    .Some(TextRules {
+    let r = TextRules {
         picked: tag & 1 != 0
         words
         language
@@ -150,7 +155,10 @@ pub fn TextRules.from_tag(tag: u32, details: u32) -> Option<TextRules> {
         fold_accents: tag & 16 != 0
         max_len: tag >> 16
         positions: tag & 0x8000 != 0
-    })
+    }
+    if tag & 0x2000 != 0 && !r.has_english_list() { return .None }
+    r.stops_won = tag & 0x2000 == 0 && r.has_english_list()
+    .Some(r)
 }
 
 /// What a caller sees of a column, where that is more than its [[ColumnType]] says.
