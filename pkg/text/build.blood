@@ -111,97 +111,224 @@ priv fn Bounds.push(b: Bounds, mut out: std.bytes.Bytes) {
     }
 }
 
+/// The distinct words of a column, numbered as they come. A hash table made for this, since nearly all
+/// the time of a build goes to waiting for memory while looking words up.
+priv struct Dictionary {
+    /// The upper half of a word's hash, and its number plus one below. Zero is a free slot, and a word is
+    /// in the first slot from its hash on that was free. At most half are taken.
+    slots: Vec<u64>
+    terms: Vec<Term>
+    /// The words one after another.
+    bytes: std.bytes.Bytes
+}
+
+/// A word, with how many documents have it, and the last one seen with which of that document's
+/// pairs is this word's.
+@derive(Copy)
+priv struct Term { start: u64, tail: u64, len: u32, docs: u32 = 0, last_doc: u32 = 0, last_at: u32 = 0 }
+
+/// What looking a word up takes. `tail` is all of a word of up to eight bytes, and the end of a longer.
+@derive(Copy)
+priv struct Key { hash: u64, tail: u64 }
+
+priv const NO_WORD: u64 = 0xffff_ffff
+
+priv fn Dictionary.new() -> Dictionary {
+    Dictionary { slots: Vec.filled(1024, 0), terms: [], bytes: std.bytes.Bytes.new() }
+}
+
+/// Fills `ids` with the numbers of a row's words, adding those that are new.
+///
+/// Going through the row once for each thing to read, and not once for each word, lets the processor
+/// wait for many reads at the same time.
+@overflow(wrap)
+priv fn Dictionary.ids_of(mut d: Dictionary, row: Row, mut keys: Vec<Key>, mut ids: Vec<u64>) fails { artery.core.Error } {
+    keys.clear()
+    ids.clear()
+    let mask = d.slots.len() - 1
+    for i in 0..row.len() {
+        let key = key_of(row.word(i))
+        keys.push(key)
+        ids.push(d.slots[(key.hash >> 32) & mask])
+    }
+    for i in 0..ids.len() {
+        // Nearly always this is the word.
+        let id = (ids[i] & 0xffff_ffff) - 1
+        ids[i] = if (ids[i] ^ keys[i].hash) >> 32 == 0 && ids[i] != 0 && d.is_at(id, keys[i], row.word(i)) { id } else { NO_WORD }
+    }
+    for i in 0..ids.len() { if ids[i] == NO_WORD { ids[i] = d.id_of(keys[i], row.word(i))? } }
+}
+
+/// Whether `word`, whose key is `key`, is number `id`.
+@inline
+priv fn Dictionary.is_at(d: Dictionary, id: u64, key: Key, word: [u8]) -> bool {
+    let term = d.terms[id]
+    term.tail == key.tail && term.len.to_u64() == word.len() && (word.len() <= 8 || std.bytes.eq(d.word(id), word))
+}
+
+/// The number of `word`, which is added if it is new.
+@overflow(wrap)
+priv fn Dictionary.id_of(mut d: Dictionary, key: Key, word: [u8]) -> u64 fails { artery.core.Error } {
+    let mask = d.slots.len() - 1
+    let at = (key.hash >> 32) & mask
+    while d.slots[at] != 0 {
+        let id = (d.slots[at] & 0xffff_ffff) - 1
+        if (d.slots[at] ^ key.hash) >> 32 == 0 && d.is_at(id, key, word) { return id }
+        at = (at + 1) & mask
+    }
+    let id = d.terms.len()
+    if id + 1 >= NO_WORD { fail .Invalid { what: "too many distinct words for one segment" } }
+    d.slots[at] = (key.hash >> 32 << 32) | (id + 1)
+    d.terms.push(Term { start: d.bytes.len(), tail: key.tail, len: word.len().to_u32() })
+    d.bytes.push_bytes(word)
+    if d.terms.len() * 2 > d.slots.len() { d.grow() }
+    id
+}
+
+priv fn Dictionary.word(d: Dictionary, id: u64) -> [u8] from { d } {
+    let term = d.terms[id]
+    d.bytes.view_of()[term.start..term.start + term.len.to_u64()]
+}
+
+/// Doubles the slots. Those there are hold all of the hash that placing them takes.
+priv fn Dictionary.grow(mut d: Dictionary) {
+    let slots: Vec<u64> = Vec.filled(d.slots.len() * 2, 0)
+    let mask = slots.len() - 1
+    for slot in d.slots {
+        if slot == 0 { continue }
+        let at = (slot >> 32) & mask
+        while slots[at] != 0 { at = (at + 1) & mask }
+        slots[at] = slot
+    }
+    d.slots = move slots
+}
+
+/// The numbers of the words, in the order of their bytes.
+priv fn Dictionary.sorted(d: Dictionary) -> Vec<u64> {
+    // Nearly every comparison is settled by the first eight bytes.
+    let keys: Vec<(u64, u64)> = Vec.with_capacity(d.terms.len())
+    for id in 0..d.terms.len() {
+        let word = d.word(id)
+        let key: u64 = 0
+        for i in 0..8u64 { key = (key << 8) | if i < word.len() { word[i].to_u64() } else { 0 } }
+        keys.push((key, id))
+    }
+    artery.core.sort_by(mut keys, { (a: (u64, u64), b: (u64, u64)) -> Ordering =>
+        if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { std.bytes.cmp(d.word(a.1), d.word(b.1)) }
+    })
+    [key.1 for key in keys]
+}
+
+/// The key of a word, which is not empty.
+@inline @overflow(wrap)
+priv fn key_of(word: [u8]) -> Key {
+    let n = word.len()
+    let hash = n
+    let at: u64 = 0
+    while at + 8 < n {
+        hash = mix(hash ^ std.bytes.load_u64_le(word, at))
+        at += 8
+    }
+    // The loads overlap, but take in each byte at least once.
+    let tail = if n >= 8 {
+        std.bytes.load_u64_le(word, n - 8)
+    } else if n >= 4 {
+        (std.bytes.load_u32_le(word, 0).to_u64() << 32) | std.bytes.load_u32_le(word, n - 4).to_u64()
+    } else {
+        (word[0].to_u64() << 16) | (word[n / 2].to_u64() << 8) | word[n - 1].to_u64()
+    }
+    Key { hash: mix(hash ^ tail), tail }
+}
+
+@inline @overflow(wrap)
+priv fn mix(x: u64) -> u64 {
+    let y = x * 0x9e37_79b9_7f4a_7c15
+    (y ^ (y >> 32)) * 0xd6e8_feb8_6659_fd93
+}
+
+/// A document and its count, as one number.
+@inline
+priv fn posting(doc: u32, tf: u32) -> u64 { (doc.to_u64() << 32) | tf.to_u64() }
+@inline
+priv fn doc_of(posting: u64) -> u32 { (posting >> 32).to_u32() }
+@inline @overflow(wrap)
+priv fn tf_of(posting: u64) -> u32 { (posting & 0xffff_ffff).to_u32() }
+
 /// Indexes a column. `text.bytes_at(field, doc)` must be UTF-8; nulls index as empty.
 pub fn build<C: artery.core.Columns>(text: C, field: u32) -> Encoded fails { artery.core.Error } {
     let docs = text.len()
-    let ids: Map<Vec<u8>, u32> = Map.new()
-    // For each term, how many documents have it, and the last one seen with where its count is.
-    let found: Vec<u32> = []
-    let last_doc: Vec<u32> = []
-    let last_at: Vec<u64> = []
-    // Every (document, term) pair in document order.
-    let pair_term: Vec<u32> = []
-    let pair_tf: Vec<u32> = []
+    let words = Dictionary.new()
+    // A `Posting` for each document and term, in document order, with the term in place of the document.
+    let pairs: Vec<u64> = []
     let ends: Vec<u64> = Vec.with_capacity(docs.to_u64())
     let norms = std.bytes.Bytes.with_capacity(NORMS_HEADER + docs.to_u64())
     norms.resize(NORMS_HEADER, 0)
     let tokens: u64 = 0
-    let word = std.bytes.Bytes.new()
+    let row = Row.new()
+    let keys: Vec<Key> = []
+    let ids: Vec<u64> = []
     for doc in 0..docs {
         let len: u64 = 0
         if !text.is_null(field, doc) {
-            let bytes = text.bytes_at(field, doc)
-            if !std.bytes.is_valid_utf8(bytes) { fail .Invalid { what: "row $doc is not UTF-8" } }
-            let words = Words { text: bytes, at: 0 }
-            while words.take_word(mut word) {
-                len += 1
-                let id = match ids.index_of_slice_opt(word) {
-                    .Some(at) => ids.values_view()[at]
-                    .None => {
-                        let id = found.len().to_u32()
-                        ids.insert(word.view_of().to_vec(), id)
-                        found.push(0)
-                        last_doc.push(0)
-                        last_at.push(0)
-                        id
-                    }
-                }.to_u64()
-                if found[id] > 0 && last_doc[id] == doc {
-                    pair_tf[last_at[id]] += 1
+            if !row.split(text.bytes_at(field, doc)) { fail .Invalid { what: "row $doc is not UTF-8 or too long" } }
+            words.ids_of(row, mut keys, mut ids)?
+            len = ids.len()
+            let start = pairs.len()
+            for id in ids {
+                let term = words.terms[id]
+                if term.docs > 0 && term.last_doc == doc {
+                    pairs[start + term.last_at.to_u64()] += 1
                 } else {
-                    found[id] += 1
-                    last_doc[id] = doc
-                    last_at[id] = pair_term.len()
-                    pair_term.push(id.to_u32())
-                    pair_tf.push(1)
+                    words.terms[id].docs = term.docs + 1
+                    words.terms[id].last_doc = doc
+                    words.terms[id].last_at = (pairs.len() - start).to_u32()
+                    pairs.push(posting(id.to_u32(), 1))
                 }
             }
         }
         tokens += len
-        ends.push(pair_term.len())
+        ends.push(pairs.len())
         norms.push_byte(norm_of(std.num.min(len, 0xffff_ffff).to_u32()))
     }
     norms.put_u64_le(0, tokens)
 
     // Regroup the pairs by term. Going through them in order keeps each term's documents ascending.
-    let next: Vec<u64> = Vec.with_capacity(found.len())
+    let next: Vec<u64> = Vec.with_capacity(words.terms.len())
     let total: u64 = 0
-    for n in found {
+    for term in words.terms {
         next.push(total)
-        total += n.to_u64()
+        total += term.docs.to_u64()
     }
-    let list_docs: Vec<u32> = Vec.filled(total, 0)
-    let list_tfs: Vec<u32> = Vec.filled(total, 0)
+    let lists: Vec<u64> = Vec.filled(total, 0)
     let pair: u64 = 0
     for doc in 0..docs {
         while pair < ends[doc.to_u64()] {
-            let term = pair_term[pair].to_u64()
-            list_docs[next[term]] = doc
-            list_tfs[next[term]] = pair_tf[pair]
+            let term = doc_of(pairs[pair]).to_u64()
+            lists[next[term]] = posting(doc, tf_of(pairs[pair]))
             next[term] += 1
             pair += 1
         }
     }
+    // Frees them.
+    pairs = []
 
-    let entries = ids.into_entries()
-    entries.sort_by({ (a: (Vec<u8>, u32), b: (Vec<u8>, u32)) -> Ordering => std.bytes.cmp(a.0, b.0) })
     let terms = TermsWriter.new()
     let postings = std.bytes.Bytes.new()
-    for entry in entries {
+    for id in words.sorted() {
         // `next` is now where each term's documents end.
-        let id = entry.1.to_u64()
         let to = next[id]
-        let from = to - found[id].to_u64()
+        let n = words.terms[id].docs
+        let from = to - n.to_u64()
         let at = postings.len()
-        push_list(list_docs.view_of()[from..to], list_tfs.view_of()[from..to], norms.view_of(), mut postings)?
-        terms.add(entry.0, Found { docs: found[id], at, len: postings.len() - at })?
+        push_list(lists.view_of()[from..to], norms.view_of(), mut postings)?
+        terms.add(words.word(id), Found { docs: n, at, len: postings.len() - at })?
     }
     postings.push_u64_le(0)
     Encoded { terms: terms.finish()?, postings, norms }
 }
 
 /// Appends the postings of a dense term.
-priv fn push_dense(docs: [u32], tfs: [u32], norms: [u8], mut out: std.bytes.Bytes) {
+priv fn push_dense(list: [u64], norms: [u8], mut out: std.bytes.Bytes) {
     let total = norms.len() - NORMS_HEADER
     let blocks = (total + CODED - 1) / CODED
     let entries = out.len() + bounds_bytes(total)
@@ -209,9 +336,9 @@ priv fn push_dense(docs: [u32], tfs: [u32], norms: [u8], mut out: std.bytes.Byte
     let i: u64 = 0
     for w in 0..bounds_bytes(total) / 8 {
         let best: [u32; 256] = [0; 256]
-        while i < docs.len() && docs[i].to_u64() / WINDOW == w {
-            let norm = norms[NORMS_HEADER + docs[i].to_u64()].to_u64()
-            best[norm] = std.num.max(best[norm], tfs[i])
+        while i < list.len() && doc_of(list[i]).to_u64() / WINDOW == w {
+            let norm = norms[NORMS_HEADER + doc_of(list[i]).to_u64()].to_u64()
+            best[norm] = std.num.max(best[norm], tf_of(list[i]))
             i += 1
         }
         Bounds.of(best).push(mut out)
@@ -224,12 +351,12 @@ priv fn push_dense(docs: [u32], tfs: [u32], norms: [u8], mut out: std.bytes.Byte
         let more: [u32; 256] = [0; 256]
         let line: [u8; 128] = [0; 128]
         let any: u32 = 0
-        while i < docs.len() && docs[i].to_u64() / CODED == block {
-            let (byte, bit) = code_place(docs[i].to_u64())
-            line[byte] |= (std.num.min(tfs[i], MANY) << bit).to_u8()
-            if tfs[i] > MANY {
-                more[byte * 2 + (bit / 4).to_u64()] = tfs[i] - MANY
-                any |= tfs[i] - MANY
+        while i < list.len() && doc_of(list[i]).to_u64() / CODED == block {
+            let (byte, bit) = code_place(doc_of(list[i]).to_u64())
+            line[byte] |= (std.num.min(tf_of(list[i]), MANY) << bit).to_u8()
+            if tf_of(list[i]) > MANY {
+                more[byte * 2 + (bit / 4).to_u64()] = tf_of(list[i]) - MANY
+                any |= tf_of(list[i]) - MANY
             }
             i += 1
         }
@@ -247,16 +374,16 @@ priv fn push_dense(docs: [u32], tfs: [u32], norms: [u8], mut out: std.bytes.Byte
 }
 
 /// Appends one term's postings.
-priv fn push_list(docs: [u32], tfs: [u32], norms: [u8], mut out: std.bytes.Bytes) fails { artery.core.Error } {
-    let n = docs.len()
+priv fn push_list(list: [u64], norms: [u8], mut out: std.bytes.Bytes) fails { artery.core.Error } {
+    let n = list.len()
     let gaps: [u32; 128] = [0; 128]
     let counts: [u32; 128] = [0; 128]
     if is_dense(n, norms.len() - NORMS_HEADER) {
-        push_dense(docs, tfs, norms, mut out)
+        push_dense(list, norms, mut out)
         return
     }
     if n < BLOCK {
-        let widths = gaps_of(docs, tfs, 0, 0, mut gaps, mut counts)
+        let widths = gaps_of(list, 0, 0, mut gaps, mut counts)
         out.push_byte(widths.0.to_u8())
         out.push_byte(widths.1.to_u8())
         pack_stream(gaps[0..n], widths.0, mut out)
@@ -274,11 +401,11 @@ priv fn push_list(docs: [u32], tfs: [u32], norms: [u8], mut out: std.bytes.Bytes
         let to = std.num.min(from + BLOCK, n)
         let best: [u32; 256] = [0; 256]
         for i in from..to {
-            let norm = norms[NORMS_HEADER + docs[i].to_u64()].to_u64()
-            best[norm] = std.num.max(best[norm], tfs[i])
+            let norm = norms[NORMS_HEADER + doc_of(list[i]).to_u64()].to_u64()
+            best[norm] = std.num.max(best[norm], tf_of(list[i]))
         }
-        let widths = gaps_of(docs[from..to], tfs[from..to], after, block, mut gaps, mut counts)
-        after = docs[to - 1]
+        let widths = gaps_of(list[from..to], after, block, mut gaps, mut counts)
+        after = doc_of(list[to - 1])
         entries.push_u32_le(after)
         let unit = (out.len() - data) / 16
         if unit > 0xffff_ffff { fail .Invalid { what: "too many postings for one segment" } }
@@ -299,16 +426,16 @@ priv fn push_list(docs: [u32], tfs: [u32], norms: [u8], mut out: std.bytes.Bytes
 
 /// Fills `gaps` and `counts` for one block and returns their widths. `after` is the last document
 /// of the block before, if `block` is not the first.
-priv fn gaps_of(docs: [u32], tfs: [u32], after: u32, block: u64, mut gaps: [u32; 128], mut counts: [u32; 128]) -> (u32, u32) {
+priv fn gaps_of(list: [u64], after: u32, block: u64, mut gaps: [u32; 128], mut counts: [u32; 128]) -> (u32, u32) {
     let next = if block == 0 { 0 } else { after + 1 }
     let any_gap: u32 = 0
     let any_count: u32 = 0
-    for i in 0..docs.len() {
-        gaps[i] = docs[i] - next
-        counts[i] = tfs[i] - 1
+    for i in 0..list.len() {
+        gaps[i] = doc_of(list[i]) - next
+        counts[i] = tf_of(list[i]) - 1
         any_gap |= gaps[i]
         any_count |= counts[i]
-        if i + 1 < docs.len() { next = docs[i] + 1 }
+        if i + 1 < list.len() { next = doc_of(list[i]) + 1 }
     }
     (bits_for(any_gap), bits_for(any_count))
 }

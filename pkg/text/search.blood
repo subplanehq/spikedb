@@ -439,10 +439,10 @@ pub fn Index.search<D: artery.core.DocSet>(index: Index, terms: [str], stats: St
         cursors.push(Cursor.open(index, found, weights[i], scale)?)
     }
     if cursors.is_empty() { return [] }
-    let search = Search { norms: index.norms, docs: index.docs.to_u64(), scale, cursors, order: [], left: [], pending: [], rest: [], k: k.to_u64(), top: artery.core.TopK.new<artery.core.Match>(k.to_u64()) }
+    let search = Search { norms: index.norms, docs: index.docs.to_u64(), scale, cursors, order: [], left: [], pending: [], rest: [], k: k.to_u64(), top: artery.core.TopK.new<u64>(k.to_u64()) }
     search.run(average, docs)?
     let Search { top, .. } = move search
-    top.finish()
+    [artery.core.Match { doc: (key & 0xffff_ffff).to_u32(), score: std.f32.from_bits(~(key >> 32).to_u32()) } for key in top.finish()]
 }
 
 /// What is worked out for each document of the window. Apart from `Search`, since the compiler copies a
@@ -481,7 +481,9 @@ priv struct Search {
     pending: Vec<u64>
     rest: Vec<f32>
     k: u64
-    top: artery.core.TopK<artery.core.Match>
+    /// The best documents so far, each its score's bits turned over, then its number: scores are never
+    /// below 0, so the best has the least.
+    top: artery.core.TopK<u64>
     /// The score to beat. Documents come in ascending order and ties go to the lower one, so equal is
     /// not enough, unless `slack` is a unit because documents of this window come in another order.
     floor: f32 = -1.0
@@ -585,7 +587,7 @@ priv fn Search.run<D: artery.core.DocSet>(mut s: Search, average: f64, docs: D) 
             page.recheck(s.least(aside), s.step)
             s.settle_open(from, 0, cut, page)?
             s.slack = 0.0
-            if s.top.is_full() { if s.top.worst() is .Some(worst) { s.floor = worst.score } }
+            if s.top.is_full() { s.raise() }
         } else {
             s.settle_open(from, 0, 256, page)?
         }
@@ -1007,7 +1009,11 @@ priv fn Search.settle(mut s: Search, doc: u32, sum: f32, hit: bool) fails { arte
     }
     if !any || score <= s.floor { return }
     if score < s.scale.unit { score = 0.0 }
-    if s.top.push(artery.core.Match { doc, score }) && s.top.is_full() {
-        if s.top.worst() is .Some(worst) { s.floor = worst.score - s.slack }
-    }
+    if s.top.push(((~score.to_bits()).to_u64() << 32) | doc.to_u64()) && s.top.is_full() { s.raise() }
+}
+
+/// Sets the floor to the `k`th best score.
+@inline
+priv fn Search.raise(mut s: Search) {
+    if s.top.worst() is .Some(key) { s.floor = std.f32.from_bits(~(key >> 32).to_u32()) - s.slack }
 }
