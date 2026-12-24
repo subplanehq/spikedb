@@ -9,17 +9,22 @@
 namespace artery.storage
 
 priv const LOG_MAGIC: [u8; 8] = b"ARTERYW\0"
-priv const LOG_VERSION: u32 = 1
+/// Version 1 had no times and no `OP_CHANGE`. It is read, and written anew before anything is added.
+priv const LOG_VERSION: u32 = 2
 priv const LOG_HEADER: u64 = 40
 
 /// Frame kinds. Never renumber.
 priv const OP_INSERT: u32 = 1
 priv const OP_DELETE: u32 = 2
+priv const OP_CHANGE: u32 = 3
 
 /// Ends every payload. No byte of it is zero, so a frame that ends in it was written to its end.
 priv const FRAME_MARK: [u8; 8] = b"ARTERYOP"
-/// Around the operation in a payload: the durable sequence before it, the mark after it.
-priv const FRAME_EXTRA: u64 = 16
+/// Around the operation in a payload: the durable sequence and the time before it, the mark after it.
+priv const FRAME_EXTRA: u64 = 24
+
+/// Where the operation starts in a payload.
+priv fn body_at(version: u32) -> u64 { if version == 1 { 8 } else { 16 } }
 
 /// Starts a note: these bytes, a sequence known to be durable, and XXH64 of both. After a log's end it is
 /// not a frame, so whoever looks for one there finds an unfinished write.
@@ -59,21 +64,27 @@ priv fn read_note(log: [u8], at: u64) -> u64 {
     std.bytes.load_u64_le(log, at + 8)
 }
 
-/// Makes `out` one operation as a frame. `durable` is the last sequence known to be on stable storage.
-priv fn encode_op(mut out: std.bytes.Bytes, seq: u64, durable: u64, op: Op) fails { artery.core.Error } {
+/// Makes `out` one operation as a frame. `durable` is the last sequence known to be on stable storage,
+/// `time` when it was made.
+priv fn encode_op(mut out: std.bytes.Bytes, seq: u64, durable: u64, time: u64, op: Op) fails { artery.core.Error } {
     out.clear()
     out.reserve(op_size(op))
     let at = artery.format.begin_frame(mut out)
     out.push_u64_le(durable)
+    out.push_u64_le(time)
     let kind = match op {
         .Insert(batch) => {
             push_batch(mut out, batch)
             OP_INSERT
         }
         .Delete(rows) => {
-            out.push_u64_le(rows.len())
-            for row in rows { out.push_u64_le(row.to_u64()) }
+            push_ids(mut out, rows)
             OP_DELETE
+        }
+        .Change { gone, rows } => {
+            push_ids(mut out, gone)
+            push_batch(mut out, rows)
+            OP_CHANGE
         }
     }
     // The header is a multiple of 8 long, so this pads the payload as well.
@@ -83,57 +94,72 @@ priv fn encode_op(mut out: std.bytes.Bytes, seq: u64, durable: u64, op: Op) fail
     artery.format.finish_frame(mut out, at, seq, kind)
 }
 
+priv fn push_ids(mut out: std.bytes.Bytes, ids: [artery.core.RowId]) {
+    out.push_u64_le(ids.len())
+    for id in ids { out.push_u64_le(id.to_u64()) }
+}
+
 /// At least the bytes [[encode_op]] needs, so that it allocates once.
 priv fn op_size(op: Op) -> u64 {
     let extra = artery.format.FRAME_HEADER + FRAME_EXTRA + 16
     match op {
-        .Insert(batch) => {
-            let size = extra
-            for c in batch.columns {
-                size += 16 + bits_len(batch.rows) + (match c.data {
-                    .Bool(v) => v.len()
-                    .I64(v) => v.len() * 8
-                    .F64(v) => v.len() * 8
-                    .Str { ends, bytes } => ends.len() * 4 + bytes.len()
-                    .Vector { values, .. } => values.len() * 4
-                })
-            }
-            size
-        }
+        .Insert(batch) => extra + batch_size(batch)
         .Delete(rows) => extra + rows.len() * 8
+        .Change { gone, rows } => extra + gone.len() * 8 + batch_size(rows)
     }
 }
 
-priv fn decode_op(log: [u8], f: artery.format.Frame, schema: artery.core.Schema) -> Op fails { artery.core.Error } {
-    let r = std.bytes.Reader.new(log[f.start + 8..f.end - 8])
+priv fn batch_size(batch: artery.core.Batch) -> u64 {
+    let size: u64 = 0
+    for c in batch.columns {
+        size += 16 + bits_len(batch.rows) + (match c.data {
+            .Bool(v) => v.len()
+            .I64(v) => v.len() * 8
+            .F64(v) => v.len() * 8
+            .Str { ends, bytes } => ends.len() * 4 + bytes.len()
+            .Vector { values, .. } => values.len() * 4
+        })
+    }
+    size
+}
+
+/// `version` is that of the log.
+priv fn decode_op(log: [u8], f: artery.format.Frame, version: u32, schema: artery.core.Schema) -> Op fails { artery.core.Error } {
+    let r = std.bytes.Reader.new(log[f.start + body_at(version)..f.end - 8])
     match f.kind {
         1 => .Insert(read_batch(mut r, schema)?)
-        2 => {
-            let count = need_u64(mut r, "logged delete")?
-            if count > r.remaining() / 8 { fail corrupt("logged delete is cut short") }
-            let rows: Vec<artery.core.RowId> = Vec.with_capacity(count)
-            for _ in 0..count { rows.push(artery.core.RowId.from_u64(need_u64(mut r, "logged delete")?)) }
-            .Delete(rows)
+        2 => .Delete(read_ids(mut r)?)
+        3 => {
+            let gone = read_ids(mut r)?
+            .Change { gone, rows: read_batch(mut r, schema)? }
         }
         _ => fail .Corrupt { what: "unknown log record ${f.kind}", at: f.start }
     }
 }
 
-priv fn is_whole(log: [u8], f: artery.format.Frame) -> bool {
-    f.end - f.start >= FRAME_EXTRA && f.end % 8 == 0 && log[f.end - 8..f.end] == FRAME_MARK[..]
+priv fn read_ids(mut r: std.bytes.Reader) -> Vec<artery.core.RowId> fails { artery.core.Error } {
+    let count = need_u64(mut r, "logged delete")?
+    if count > r.remaining() / 8 { fail corrupt("logged delete is cut short") }
+    let ids: Vec<artery.core.RowId> = Vec.with_capacity(count)
+    for _ in 0..count { ids.push(artery.core.RowId.from_u64(need_u64(mut r, "logged delete")?)) }
+    ids
+}
+
+priv fn is_whole(log: [u8], f: artery.format.Frame, version: u32) -> bool {
+    f.end - f.start >= body_at(version) + 8 && f.end % 8 == 0 && log[f.end - 8..f.end] == FRAME_MARK[..]
 }
 
 /// What a log file holds: operations `base + 1 ..= last` in bytes `LOG_HEADER..end`, the last
 /// of them at `tail`.
 @derive(Copy, Eq, Show)
-priv struct LogScan { base: u64, last: u64, tail: u64, end: u64 }
+priv struct LogScan { version: u32, base: u64, last: u64, tail: u64, end: u64 }
 
 /// Finds the end of the log. Bytes past `end` are an unfinished write; anything else that does not
 /// check out fails `Corrupt`.
 priv fn scan_log(log: [u8]) -> LogScan fails { artery.core.Error } {
     if log.len() < LOG_HEADER || log[0..8] != LOG_MAGIC[..] { fail .Corrupt { what: "not an ArteryDB log", at: 0 } }
     let version = std.bytes.load_u32_le(log, 8)
-    if version != LOG_VERSION { fail .Version { found: version, supported: LOG_VERSION } }
+    if version == 0 || version > LOG_VERSION { fail .Version { found: version, supported: LOG_VERSION } }
     if std.hash.xxh64(log[0..32], 0) != std.bytes.load_u64_le(log, 32) { fail .Corrupt { what: "log header checksum", at: 32 } }
     let base = std.bytes.load_u64_le(log, 16)
     let sealed = std.bytes.load_u64_le(log, 24)
@@ -141,24 +167,24 @@ priv fn scan_log(log: [u8]) -> LogScan fails { artery.core.Error } {
     loop {
         match artery.format.read_frame(log, at) {
             .Frame(f) => {
-                if f.seq != last + 1 || !is_whole(log, f) { fail .Corrupt { what: "log record out of order", at } }
+                if f.seq != last + 1 || !is_whole(log, f, version) { fail .Corrupt { what: "log record out of order", at } }
                 last = f.seq
                 tail = at
                 at = f.next
             }
             .End => break
             .Bad => {
-                if !is_unfinished(log, at, last + 1) { fail .Corrupt { what: "damaged log record", at } }
+                if !is_unfinished(log, at, last + 1, version) { fail .Corrupt { what: "damaged log record", at } }
                 break
             }
         }
     }
     if last < sealed { fail .Corrupt { what: "log ends at operation $last, expected $sealed", at } }
-    LogScan { base, last, tail, end: at }
+    LogScan { version, base, last, tail, end: at }
 }
 
 /// Whether a crash can explain the bad bytes at `at`, where operation `seq` should be.
-priv fn is_unfinished(log: [u8], at: u64, seq: u64) -> bool {
+priv fn is_unfinished(log: [u8], at: u64, seq: u64, version: u32) -> bool {
     // A later operation, or a note, that was written once this one was durable proves damage.
     let p = at
     while p + NOTE_SIZE <= log.len() {
@@ -170,9 +196,9 @@ priv fn is_unfinished(log: [u8], at: u64, seq: u64) -> bool {
         let kind = std.bytes.load_u32_le(log, p + 4)
         let found = std.bytes.load_u64_le(log, p + 8)
         // Cheap tests first: this visits every word, and a checksum reads the whole record.
-        if (kind == OP_INSERT || kind == OP_DELETE) && found > seq && found - seq <= log.len() {
+        if kind >= OP_INSERT && kind <= OP_CHANGE && found > seq && found - seq <= log.len() {
             if artery.format.read_frame(log, p) is .Frame(f) {
-                if is_whole(log, f) && std.bytes.load_u64_le(log, f.start) >= seq { return false }
+                if is_whole(log, f, version) && std.bytes.load_u64_le(log, f.start) >= seq { return false }
             }
         }
         p += 8
@@ -193,6 +219,7 @@ priv fn is_unfinished(log: [u8], at: u64, seq: u64) -> bool {
 pub struct LogReader {
     priv log: std.bytes.Bytes
     priv at: u64
+    priv version: u32
     priv schema: artery.core.Schema
     /// Whether [[scan_log]] has been over these very bytes, so that checksums need not be taken again.
     priv scanned: bool
@@ -201,16 +228,16 @@ pub struct LogReader {
 /// The next operation, or `.None` after the last. Fails `Corrupt` if it is damaged.
 pub fn LogReader.next(mut r: LogReader) -> Option<Op> fails { artery.core.Error } {
     if r.at >= r.log.len() { return .None }
-    let f = if r.scanned { scanned_frame(r.log, r.at) } else { logged_frame(r.log, r.at)? }
-    let op = decode_op(r.log, f, r.schema)?
+    let f = if r.scanned { scanned_frame(r.log, r.at) } else { logged_frame(r.log, r.at, r.version)? }
+    let op = decode_op(r.log, f, r.version, r.schema)?
     r.at = f.next
     .Some(move op)
 }
 
 /// The frame at `at` in a part of the log that was already found whole.
-priv fn logged_frame(log: [u8], at: u64) -> artery.format.Frame fails { artery.core.Error } {
+priv fn logged_frame(log: [u8], at: u64, version: u32) -> artery.format.Frame fails { artery.core.Error } {
     let .Frame(f) = artery.format.read_frame(log, at) else { fail .Corrupt { what: "damaged log record", at } }
-    if !is_whole(log, f) { fail .Corrupt { what: "damaged log record", at } }
+    if !is_whole(log, f, version) { fail .Corrupt { what: "damaged log record", at } }
     f
 }
 

@@ -161,3 +161,46 @@ test "what an unfinished write left does not mix with later writes" {
         assert logged()? == [1, 4]
     }
 }
+
+/// `log` as version 1 had it: without the time of each operation.
+priv fn as_version_1(log: [u8]) -> std.bytes.Bytes fails { artery.core.Error } {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(log[0..8])
+    out.push_u32_le(1)
+    out.push_bytes(log[12..32])
+    let sum = std.hash.xxh64(out, 0)
+    out.push_u64_le(sum)
+    let at: u64 = 40
+    while artery.format.read_frame(log, at) is .Frame(f) {
+        let frame = std.bytes.Bytes.new()
+        let start = artery.format.begin_frame(mut frame)
+        frame.push_bytes(log[f.start..f.start + 8])
+        frame.push_bytes(log[f.start + 16..f.end])
+        artery.format.finish_frame(mut frame, start, f.seq, f.kind)
+        out.push_bytes(frame)
+        at = f.next
+    }
+    out
+}
+
+test "a log of version 1 is read, and written anew before anything is added" {
+    provide { std.sys.MemFs } {
+        for shared in [false, true] {
+            let whole = three_inserts()?
+            leave(as_version_1(whole)?, [])?
+            assert logged()? == [1, 2, 3]
+            leave(as_version_1(whole)?, [])?
+            let t = artery.storage.Table.open(DIR, .{ shared })?
+            defer t.close()?
+            t.set_time(5)
+            let _ = t.begin()?
+            assert t.append(.Change { gone: [artery.core.RowId { segment: artery.storage.LOG_SEGMENT, doc: 0 }], rows: rows(4, 2) })? == 4
+            t.end()
+            assert t.generation() == 2 && log_of(mut t)? == [1, 2, 3, MANY + 4]
+            t.verify()?
+            let log = std.sys.Fs.read("$DIR/wal-2.log")?
+            assert std.bytes.load_u32_le(log, 8) == 2 && std.bytes.load_u64_le(log, 40 + artery.format.FRAME_HEADER + 8) == 5
+            std.sys.Fs.remove_tree(DIR)?
+        }
+    }
+}
