@@ -105,6 +105,7 @@ impl artery.core.Scorer for Rough {
     }
 }
 
+@derive(Copy)
 priv struct RoughProbes { cloud: view Cloud }
 
 impl artery.graph.Probes<Rough> for RoughProbes {
@@ -148,9 +149,21 @@ test "rough distances find the candidates and exact ones rank them" {
     }
 }
 
+/// Neighbor `i` of the row at byte `at`, read bit by bit, or `.None` at its end.
+priv fn packed(section: [u8], at: u64, i: u64) -> Option<u32> {
+    let bits = std.bytes.load_u32_le(section, 20).to_u64()
+    let id: u64 = 0
+    for b in 0..bits {
+        let bit = i * bits + b
+        id |= ((section[at + bit / 8] >> (bit % 8).to_u8()) & 1).to_u64() << b
+    }
+    if id == (1u64 << bits) - 1 { .None } else { .Some(id.to_u32()) }
+}
+
 /// Follows the bottom layer's links as `docs/format.md` lays them out, counting the documents met.
 priv fn reached(section: [u8], entry: u32) -> u64 {
     let (docs, width) = (std.bytes.load_u32_le(section, 4), std.bytes.load_u32_le(section, 8).to_u64() * 2)
+    let row = (width * std.bytes.load_u32_le(section, 20).to_u64() + 7) / 8
     let met: Vec<bool> = Vec.filled(docs.to_u64(), false)
     let queue: Vec<u32> = [entry]
     met[entry.to_u64()] = true
@@ -158,8 +171,7 @@ priv fn reached(section: [u8], entry: u32) -> u64 {
     while queue.try_pop() is .Some(doc) {
         n += 1
         for i in 0..width {
-            let next = std.bytes.load_u32_le(section, 64 + (doc.to_u64() * width + i) * 4)
-            if next == 0xffff_ffff { break }
+            let .Some(next) = packed(section, 64 + doc.to_u64() * row, i) else { break }
             assert next != doc
             if !met[next.to_u64()] {
                 met[next.to_u64()] = true
@@ -199,8 +211,9 @@ priv fn entry(section: [u8]) -> u32 {
     let (m, upper) = (std.bytes.load_u32_le(section, 8).to_u64(), std.bytes.load_u32_le(section, 16).to_u64())
     let slot = std.bytes.load_u32_le(section, 12)
     if upper == 0 { return slot }
-    let at = 64 + std.bytes.load_u32_le(section, 4).to_u64() * m * 8
-    for i in 0..upper - 1 { at += std.bytes.load_u32_le(section, 24 + i * 4).to_u64() * (8 + m * 4) }
+    let bits = std.bytes.load_u32_le(section, 20).to_u64()
+    let at = 64 + std.bytes.load_u32_le(section, 4).to_u64() * ((m * 2 * bits + 7) / 8)
+    for i in 0..upper - 1 { at += std.bytes.load_u32_le(section, 24 + i * 4).to_u64() * (8 + (m * bits + 7) / 8) }
     std.bytes.load_u32_le(section, at + slot.to_u64() * 4)
 }
 
