@@ -53,7 +53,8 @@ Blood is new and pre-alpha, so check rather than guess: `blood guide list`, `blo
 - The browser package has to stay under 150 KB: `npm run build` in `bindings/wasm` prints its size. One
   `f32` or `f64` printed in a message adds 16 KB of tables, so say what is wrong with it instead, and
   the first use of std's `sort` or `sort_by` adds 5 KB: `artery.core.sort` does not.
-- That package keeps rarely used code in a second file: `DOORS` in `bindings/wasm/scripts/split.mjs` names the
-  functions that begin it. Call `artery.core.need_extras()?` before anything that reaches one, while the call
-  has changed nothing yet, and add the call to `bindings/wasm/test/extras.test.ts`.
+- That package keeps text search and rarely used code in files of their own: `DOORS` in
+  `bindings/wasm/scripts/split.mjs` names the functions that begin each. Call `artery.core.need_text()?`,
+  `need_extras()?` or `need_regex()?` before anything that reaches one, while the call has changed nothing yet, and
+  add the call to `bindings/wasm/test/extras.test.ts`.
 - `blood build` is what finds link errors like that one. `blood check` and native tests do not.

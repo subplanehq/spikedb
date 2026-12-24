@@ -142,6 +142,45 @@ export function suite({
     assert.equal((await many.search([0, 0]).limit(-1).toArray()).length, 30);
   });
 
+  test("works out functions of every kind", async () => {
+    const table = await (await connect("functions")).createTable("t", [
+      { id: 1, s: "Hello World", x: 2.5, tags: ["a", "b"], at: new Date("2024-02-29T13:45:10.123Z") },
+    ]);
+    const simple = (value: unknown): unknown => (typeof value === "bigint" ? Number(value) : Array.isArray(value) ? value.map(simple) : value);
+    const want: [sql: string, value: unknown][] = [
+      ["regexp_match(s, '(l+)o (W)')", ["ll", "W"]],
+      ["regexp_like(s, '^h', 'i')", true],
+      ["regexp_replace(s, '[aeiou]', '<$0>', 'g')", "H<e>ll<o> W<o>rld"],
+      ["regexp_count(s, 'o')", 2],
+      ["regexp_instr(s, 'o', 6)", 8],
+      ["s ~ '\\bW'", true],
+      ["s !~* 'WORLD$'", false],
+      ["power(2, 10)", 1024],
+      ["exp(0) + cos(0)", 2],
+      ["round(ln(x), 3)", 0.916],
+      ["initcap('éTÉ and more')", "Été And More"],
+      ["lpad(s, 13, '*')", "**Hello World"],
+      ["reverse(s)", "dlroW olleH"],
+      ["translate(s, 'lo', '01')", "He001 W1r0d"],
+      ["to_hex(255)", "ff"],
+      ["levenshtein(s, 'Hallo World')", 1],
+      ["chr(ascii('é'))", "é"],
+      ["gcd(12, 18)", 6],
+      ["array_to_string(tags, '-')", "a-b"],
+      ["array_position(tags, 'b')", 2],
+      ["tags[-1]", "b"],
+      ["make_array(id, 7)", [1, 7]],
+      ["date_part('week', at)", 9],
+      ["date_trunc('month', at)", Date.UTC(2024, 1, 1)],
+      ["cast(date '2024-02-29' as string)", "2024-02-29"],
+      ["cast(cast(at as date) - date '2024-01-01' as string)", "59"],
+    ];
+    const [row] = await table.query().select(Object.fromEntries(want.map(([sql], i) => [`v${i}`, sql]))).toArray();
+    assert.deepEqual(want.map(([sql], i) => [sql, simple(row![`v${i}`])]), want);
+    assert.equal(await table.countRows("regexp_match(s, 'l+') AND tags[1] = 'a' AND sin(x) > 0.5"), 1);
+    await assert.rejects(table.countRows("s ~ '('"), /not valid/);
+  });
+
   test("adds, counts and deletes", async () => {
     const { table } = await withDocs();
     assert.deepEqual(await table.add([{ id: 4, vector: [2, 2] }]), { numRows: 1 });

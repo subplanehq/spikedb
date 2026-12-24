@@ -39,29 +39,36 @@ interface Exports {
   ): Num;
   artery_result_data(result: Handle, length: Num): Num;
   artery_result_free(result: Handle): Num;
-  /** Says whether the extras are there, and returns whether a call has missed them since the last time. */
-  artery_extras(there: Num): Num;
+  /** Says which files are there now, and returns which a call has missed since the last time. Bits, as in `FILES`. */
+  artery_parts(there: Num): Num;
 }
+
+/** The files that are loaded when needed, each by a bit of its own. Each uses those before it. */
+const FILES = ["text", "extras", "regex"] as const;
+
+/** Loads the files that `connect` does not. */
+export type Files = Record<(typeof FILES)[number], () => Promise<WebAssembly.Module>>;
 
 /** One running copy of the engine, over one store. Calls run to completion, so they never overlap. */
 export class Engine implements Driver {
   private readonly fs: FileSystem;
   private readonly wasm: Exports;
-  private readonly env: WebAssembly.ModuleImports;
+  /** What a file can import: the files there are, and `env`, what JavaScript supplies. */
+  private readonly parts: WebAssembly.Imports = {};
   private stopped: ArteryError | null = null;
-  /** The extras on their way, which later calls wait for so that calls keep their order. */
+  /** Files on their way, which later calls wait for so that calls keep their order. */
   private coming: Promise<void> | null = null;
 
-  /** `extras` loads the module's other file, which has what most pages never use. */
   constructor(
     module: WebAssembly.Module,
     private readonly store: Store,
-    private readonly extras: () => Promise<WebAssembly.Module>,
+    private readonly files: Files,
   ) {
     this.fs = new FileSystem(store);
     let memory: WebAssembly.Memory;
-    this.env = imports(this.fs, () => memory);
-    this.wasm = new WebAssembly.Instance(module, { env: this.env }).exports as unknown as Exports;
+    this.parts.env = imports(this.fs, () => memory);
+    this.parts.core = new WebAssembly.Instance(module, this.parts).exports as WebAssembly.ModuleImports;
+    this.wasm = this.parts.core as unknown as Exports;
     memory = this.wasm.memory;
     this.wasm.__wasm_call_ctors?.();
     const version = this.wasm.artery_abi_version();
@@ -101,9 +108,9 @@ export class Engine implements Driver {
       bytes.forEach((part, i) => memory.set(part, at[i]));
       const lengths = bytes.map((part) => part.length);
       let status = run(at, lengths, out);
-      // A call that misses the extras has done nothing yet, so it can be made again.
-      if (status !== 0 && this.wasm.artery_extras(0)) {
-        this.coming = this.addExtras().finally(() => (this.coming = null));
+      // A call that misses a file has done nothing yet, so it can be made again. Then it may miss another.
+      for (let missed; status !== 0 && (missed = this.wasm.artery_parts(0)); ) {
+        this.coming = this.addFiles(missed).finally(() => (this.coming = null));
         await this.coming;
         status = run(at, lengths, out);
       }
@@ -120,20 +127,28 @@ export class Engine implements Driver {
     }
   }
 
-  private async addExtras(): Promise<void> {
-    try {
-      const module = await this.extras();
-      if (!WebAssembly.Module.imports(module).some((wanted) => wanted.module === "core")) throw new Error("this is another file");
-      await WebAssembly.instantiate(module, { env: this.env, core: this.wasm as unknown as WebAssembly.ModuleImports });
-    } catch (error) {
-      // Not being there and being of another version than the core both end here.
-      throw new ArteryError(
-        "Io",
-        `This call needs arterydb-extras.wasm, which could not be loaded (${String(error)}). ` +
-          "It belongs beside arterydb.wasm, from the same version; pass it to init() if it is elsewhere",
-      );
+  /** Loads the file that the bits in `missed` stand for, after those it uses itself. */
+  private async addFiles(missed: number): Promise<void> {
+    const wanted = FILES.filter((_, bit) => missed >> bit > 0);
+    await Promise.all(wanted.map((name) => this.files[name]().catch(() => {}))); // Fetched together, and used in order.
+    for (const [bit, name] of wanted.entries()) {
+      if (this.parts[name]) continue;
+      try {
+        const module = await this.files[name]();
+        // Each uses the one before it, and none after that.
+        const uses = new Set(WebAssembly.Module.imports(module).map((wanted) => wanted.module));
+        if (!uses.has(FILES[bit - 1] ?? "core") || FILES.some((file, at) => at >= bit && uses.has(file))) throw new Error("this is another file");
+        this.parts[name] = (await WebAssembly.instantiate(module, this.parts)).exports as WebAssembly.ModuleImports;
+      } catch (error) {
+        // Not being there and being of another version than the core both end here.
+        throw new ArteryError(
+          "Io",
+          `This call needs arterydb-${name}.wasm, which could not be loaded (${String(error)}). ` +
+            "It belongs beside arterydb.wasm, from the same version; pass it to init() if it is elsewhere",
+        );
+      }
+      this.wasm.artery_parts(1 << bit);
     }
-    this.wasm.artery_extras(1);
   }
 
   private lastError(reserve: (size: number) => number): string {

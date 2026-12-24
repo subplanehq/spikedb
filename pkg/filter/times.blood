@@ -276,7 +276,6 @@ priv fn loses(v: Value, to: artery.core.Meaning) -> bool fails { artery.core.Err
 }
 
 priv fn time_arithmetic(f: Func, move a: Value, move b: Value, at: u64) -> Value fails { artery.core.Error } {
-    if SMALL { fail bad("dates and times cannot be added or subtracted in the browser", at) }
     let (x, y) = (sort_of(a.meaning ?? .Null), sort_of(b.meaning ?? .Null))
     let adds = f is .Add
     if adds || f is .Sub {
@@ -320,7 +319,6 @@ priv fn time_arithmetic(f: Func, move a: Value, move b: Value, at: u64) -> Value
 /// A time as text.
 priv fn shown_time(move v: Value) -> Value fails { artery.core.Error } {
     let at = v.at
-    if SMALL { fail bad("${describe(v)} cannot be cast to text in the browser", at) }
     let m = v.meaning.clone() ?? .Null
     let zone = zone_of(m)
     if zone is .Named { fail no_zone(m, "", at) }
@@ -382,7 +380,6 @@ priv const OF_NUMBERS: [(str, artery.core.TimeUnit); 5] = [
 /// The functions on times. `.None` if `name` is not one.
 priv fn time_call(name: str, mut args: Vec<Value>, at: u64) -> Option<Value> fails { artery.core.Error } {
     if same_word(name, "to_date") && args.len() == 1 { return .Some(cast_to(last(mut args), .Date, false)?) }
-    if SMALL { return .None }
     if args.len() == 1 {
         let from_number: Option<artery.core.TimeUnit> = .None
         for (n, unit) in OF_NUMBERS {
@@ -506,11 +503,11 @@ priv fn time_row(f: Func, args: [Block], i: u64, mut out: Block) -> Option<bool>
                 fail e
             }
         }
-        .ShowTime { day, zone, clock } => if !SMALL { show_time(args[0].int(i), day, zone, clock, mut out.bytes) }
-        .DatePart { part, day } => if !SMALL {
+        .ShowTime { day, zone, clock } => show_time(args[0].int(i), day, zone, clock, mut out.bytes)
+        .DatePart { part, day } => {
             if part is .Epoch { out.floats.push(if day == 1 { args[0].int(i).to_f64() * 86400.0 } else { args[0].int(i).to_f64() / (day / 86_400).to_f64() }) } else { out.ints.push(date_part(args[0].int(i), part, day)) }
         }
-        .DateTrunc { part, day } => if !SMALL { out.ints.push(date_trunc(args[0].int(i), part, day)?) }
+        .DateTrunc { part, day } => out.ints.push(date_trunc(args[0].int(i), part, day)?)
         _ => return .None
     }
     .Some(true)

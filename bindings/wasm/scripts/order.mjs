@@ -5,8 +5,8 @@
 const RUN = 5;
 const WINDOW = 32_000;
 
-/** Reads the number at `at` in `bytes`, and returns it with the place after it. */
-function number(bytes, at) {
+/** Reads the unsigned number at `at` in `bytes`, and returns it with the place after it. */
+export function number(bytes, at) {
   let value = 0;
   for (let shift = 0; ; shift += 7) {
     const byte = bytes[at++];
@@ -23,7 +23,7 @@ function written(value) {
 }
 
 /** The module's sections, as kind, start of the whole and of the contents, and end. */
-function* sections(module) {
+export function* sections(module) {
   for (let at = 8; at < module.length; ) {
     const [length, start] = number(module, at + 1);
     yield { kind: module[at], at, start, end: start + length };
