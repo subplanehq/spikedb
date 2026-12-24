@@ -16,9 +16,7 @@ priv fn allowed_rows(t: Table, filter: Option<str>) -> Vec<Option<artery.core.Do
     for i in 0..segments.len() {
         match expr {
             .Some(e) => {
-                let bits = filter_segment(segments[i], t.schema, e)?
-                if t.live[i] is .Some(live) { bits.intersect(live) }
-                out.push(.Some(move bits))
+                out.push(.Some(filter_segment(segments[i], t.schema, e, t.live[i])?))
             }
             .None => out.push(t.live[i].clone())
         }
@@ -26,16 +24,15 @@ priv fn allowed_rows(t: Table, filter: Option<str>) -> Vec<Option<artery.core.Do
     let live: Option<artery.core.DocBits> = if t.logged.gone.is_empty() { .None } else { .Some(t.logged.live()) }
     match expr {
         .Some(e) => {
-            let bits = if SINGLE { artery.filter.eval(e, in_memory(t.logged.rows))? } else { artery.filter.eval(e, t.logged.rows)? }
-            if live is .Some(l) { bits.intersect(l) }
-            out.push(.Some(move bits))
+            let none: Vec<artery.filter.Index> = []
+            out.push(.Some(if SINGLE { artery.filter.eval_indexed(e, in_memory(t.logged.rows), none, live)? } else { artery.filter.eval_indexed(e, t.logged.rows, none, live)? }))
         }
         .None => out.push(move live)
     }
     out
 }
 
-priv fn filter_segment(m: artery.storage.Mapped, schema: artery.core.Schema, expr: artery.filter.Expr) -> artery.core.DocBits fails { artery.core.Error } {
+priv fn filter_segment(m: artery.storage.Mapped, schema: artery.core.Schema, expr: artery.filter.Expr, live: Option<artery.core.DocBits>) -> artery.core.DocBits fails { artery.core.Error } {
     let indexes: Vec<artery.filter.Index> = []
     for f in 0..schema.fields.len().to_u32() {
         if m.head.find(.ColumnIndex, f) is .Some(_) {
@@ -43,7 +40,7 @@ priv fn filter_segment(m: artery.storage.Mapped, schema: artery.core.Schema, exp
         }
     }
     let columns = m.columns()?
-    if SINGLE { artery.filter.eval_indexed(expr, AnyColumns.Stored { columns }, indexes)? } else { artery.filter.eval_indexed(expr, columns, indexes)? }
+    if SINGLE { artery.filter.eval_indexed(expr, AnyColumns.Stored { columns }, indexes, live)? } else { artery.filter.eval_indexed(expr, columns, indexes, live)? }
 }
 
 /// The id of source `i`, as [[allowed_rows]] orders them.
@@ -122,13 +119,13 @@ priv fn text_fields(schema: artery.core.Schema, name: Option<str>) -> Vec<u64> f
     out
 }
 
-/// Best first. The result has the selected columns plus `_rowid`, and `_distance` (vector),
+/// Best first. The result has the selected columns, the computed ones, `_rowid`, and `_distance` (vector),
 /// `_score` (text) or `_relevance_score` (hybrid), named as LanceDB names them.
 ///
 /// A vector query for another metric than the index was built with is answered by scanning, which
 /// is exact but slower.
 pub fn Table.search(mut t: Table, query: artery.core.Query) -> artery.core.Batch needs { std.sys.Fs, std.tasks.Tasks } fails { artery.core.Error } {
-    let picked = pick_columns(t.schema, query.select)?
+    let plan = plan(t.schema, query)?
     let allowed = allowed_rows(t, query.filter)?
     // Each side of a hybrid query looks deeper than `limit`, so that a row ranked low by both can
     // still win once they are merged.
@@ -179,14 +176,14 @@ pub fn Table.search(mut t: Table, query: artery.core.Query) -> artery.core.Batch
     t.scratch = move scratch
     if hybrid {
         let merged = artery.fusion.fuse(near, matches, query.fusion, query.limit)?
-        if cold && !(std.os.target() is .Wasm) { warm_values(t, picked, [s.row for s in merged])? }
-        return gather(t, picked, [(s.row, s.score) for s in merged], .Some(RELEVANCE))?
+        if cold && !(std.os.target() is .Wasm) { warm_values(t, plan.read, [s.row for s in merged])? }
+        return gather(t, plan, [(s.row, s.score) for s in merged])?
     }
     if query.vector is .Some(_) {
-        if cold && !(std.os.target() is .Wasm) { warm_values(t, picked, [hit.0 for hit in near])? }
-        return gather(t, picked, near, .Some(DISTANCE))?
+        if cold && !(std.os.target() is .Wasm) { warm_values(t, plan.read, [hit.0 for hit in near])? }
+        return gather(t, plan, near)?
     }
-    if query.text is .Some(_) { return gather(t, picked, matches, .Some(SCORE))? }
+    if query.text is .Some(_) { return gather(t, plan, matches)? }
     let hits: Vec<(artery.core.RowId, f32)> = []
     for i in 0..allowed.len() {
         let segment = source_id(t, i)
@@ -197,7 +194,7 @@ pub fn Table.search(mut t: Table, query: artery.core.Query) -> artery.core.Batch
         }
         for doc in docs { hits.push((artery.core.RowId { segment, doc }, 0.0)) }
     }
-    gather(t, picked, hits, .None)?
+    gather(t, plan, hits)?
 }
 
 priv fn search_vectors(
@@ -419,11 +416,12 @@ priv fn pick_columns(schema: artery.core.Schema, select: Option<Vec<str>>) -> Ve
     out
 }
 
-/// Reads the picked columns of `hits`, in order, and adds `_rowid` and the score column.
-priv fn gather(t: Table, picked: [u64], hits: [(artery.core.RowId, f32)], score: Option<str>) -> artery.core.Batch fails { artery.core.Error } {
+/// Reads the columns of `hits` that `p` asks for, in order, and adds the computed ones, `_rowid` and the score.
+priv fn gather(t: Table, p: Plan, hits: [(artery.core.RowId, f32)]) -> artery.core.Batch fails { artery.core.Error } {
+    let picked = p.read.view_of()
     let fields = [t.schema.fields[i].clone() for i in picked]
     fields.push(artery.core.Field { name: ROW_ID, kind: .I64 })
-    if score is .Some(name) { fields.push(artery.core.Field { name: name.clone(), kind: .F64 }) }
+    if p.score is .Some(name) { fields.push(artery.core.Field { name: name.clone(), kind: .F64 }) }
     let rows = new_rows(artery.core.Schema { fields })
     let segments = t.store.segments()
     let at: u64 = 0
@@ -458,7 +456,7 @@ priv fn gather(t: Table, picked: [u64], hits: [(artery.core.RowId, f32)], score:
     }
     for hit in hits {
         rows.columns[picked.len()].ints.push(hit.0.to_u64().to_i64())
-        if score is .Some(_) { rows.columns[picked.len() + 1].floats.push(hit.1.to_f64()) }
+        if p.score is .Some(_) { rows.columns[picked.len() + 1].floats.push(hit.1.to_f64()) }
     }
-    into_batch(move rows)
+    compute(p, into_batch(move rows))?
 }
