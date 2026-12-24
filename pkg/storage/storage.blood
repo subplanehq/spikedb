@@ -722,7 +722,7 @@ priv fn Table.ends_cleanly(t: Table) -> bool needs { std.sys.Fs } fails { artery
 pub fn Table.refresh(mut t: Table) -> Change needs { std.sys.Fs } fails { artery.core.Error } {
     if !t.options.can_share() { return .None }
     if t.poisoned { fail .Poisoned }
-    if t.superseded()? { return t.reopen()? }
+    if t.superseded()? { return t.take_over()? }
     let path = log_path(t.dir, t.log_number)
     let size = file_size(t.log, path)?
     // A write that failed is cut off again, and may have been read before it was.
@@ -759,6 +759,34 @@ priv fn Table.superseded(t: Table) -> bool needs { std.sys.Fs } fails { artery.c
     try { !same_file(fd, path)? } catch {
         e => if e.kind is .NotFound { fail .NotFound { what: "table ${t.dir}" } } else { fail io_error(e, path) }
     }
+}
+
+/// [[Table.reopen]], but if what was published has the same rows in the same places, only takes in what was
+/// logged since: naming a version and removing old ones publish that.
+priv fn Table.take_over(mut t: Table) -> Change needs { std.sys.Fs } fails { artery.core.Error } {
+    let path = log_path(t.dir, t.log_number)
+    // The log is open, so no other file can pass for it.
+    let same_log = match (try same_file(t.log, path)) { .Ok(same) => same, .Err(_) => false }
+    let segments = t.rows_at()
+    let (schema, published, end, next, tail) = (t.schema.clone(), t.published, t.log_end, t.next_seq, t.tail)
+    let change = t.reopen()?
+    if !same_log || path != log_path(t.dir, t.log_number) || published != t.published || schema != t.schema { return move change }
+    if end > t.log_end || next > t.next_seq || segments != t.rows_at() { return move change }
+    if tail is .Some((at, sum)) {
+        let head = std.bytes.Bytes.new()
+        read_from(t.log, at + 16, mut head, path)?
+        if head.len() < 8 || std.bytes.load_u64_le(head, 0) != sum { return move change }
+    }
+    if next == t.next_seq { return .None }
+    let bytes = std.bytes.Bytes.new()
+    read_from(t.log, end, mut bytes, path)?
+    bytes.truncate(t.log_end - end)
+    .Logged(LogReader { log: move bytes, at: 0, version: t.log_version, schema: t.schema.clone(), scanned: true })
+}
+
+/// The segments and which of their rows are deleted.
+priv fn Table.rows_at(t: Table) -> Vec<(u32, Vec<u64>)> {
+    [(s.id, match s.deleted { .Some(d) => d.words().to_vec(), .None => [] }) for s in t.segments()]
 }
 
 /// Opens the state that is live now in place of the one `t` has.

@@ -18,6 +18,7 @@ answer stops the workload and ends its file with a `failed` line.
 """
 
 import argparse
+import collections
 import dataclasses
 import datetime
 import gc
@@ -43,6 +44,7 @@ TAGS = 20
 RECALL_QUERIES = 40
 # How long old versions stay. By default it is 7 days, and disk use would grow until then.
 KEEP = datetime.timedelta(seconds=30)
+VERSIONS_EVERY = 20  # steps
 
 
 @dataclasses.dataclass(frozen=True)
@@ -117,6 +119,9 @@ class Model:
             self.live[slots[self.ids_of(slots) < value]] = False
         elif kind == "ids":
             self.live[[i % self.pool for i in value]] = False
+        elif kind == "set":
+            self.live[:] = False
+            self.live[[i % self.pool for i in value]] = True
         elif kind == "drop":
             self.clear()
 
@@ -272,6 +277,10 @@ class Soak:
         self.steps = 0
         self.seconds = 0.0  # over all runs
         self.lock = threading.Lock()
+        # Versions of the table with the ids they hold and when that was, newest last.
+        self.versions = collections.deque(maxlen=4)
+        self.tagged: list[int] | None = None  # what the version named "kept" holds
+        self.held = None  # a table that shows an old version for long, and what it holds
 
     # Starting, stopping and starting again
 
@@ -302,6 +311,8 @@ class Soak:
         if ops and self.table_ids() != self.model.ids().tolist():
             self.model.apply(ops[-1])
         self.audit()
+        if "kept" in self.table.tags.list():
+            self.table.tags.delete("kept")
         self.helpers = Helpers(self.w.processes, self.data) if self.w.processes else None
         self.journal = open(self.journal_path, "a")
         self.save()
@@ -388,12 +399,57 @@ class Soak:
             self.mistakes()
         if w.side_tables:
             self.side_table()
+        if self.steps % VERSIONS_EVERY == 0:
+            self.old_versions()
         if w.reopen_every and self.steps % w.reopen_every == 0:
             self.reopen()
         if w.grow and m.live.sum() + 2 * w.batch > w.rows:
             self.audit()
             self.write(["drop", 0], lambda: self.db.drop_table("t"))
             self.table = self.db.create_table("t", schema=m.schema())
+            self.versions.clear()
+            self.tagged = self.held = None
+
+    def old_versions(self) -> None:
+        """Looks at the table as it was, and sometimes makes it that again."""
+        import arterydb
+
+        m, turn = self.model, self.steps // VERSIONS_EVERY
+        recent = [v for v in self.versions if time.time() - v[2] < KEEP.total_seconds() / 2]
+        if recent:
+            version, ids, _ = self.random.choice(recent)
+            self.timed("checkout", lambda: self.table.checkout(version))
+            self.check_version(self.table, version, ids)
+            # The model has no place for rows older than its pool goes back.
+            fits = not ids or ids[0] >= m.next - m.pool + 2 * self.w.batch
+            if turn % 10 == 0 and fits and not self.w.grow:
+                self.write(["set", ids], lambda: self.timed("restore", self.table.restore))
+            else:
+                self.table.checkout_latest()
+        if self.tagged is not None:
+            self.table.checkout("kept")
+            self.check_version(self.table, "kept", self.tagged)
+            self.table.checkout_latest()
+        if self.held:
+            self.check_version(*self.held)
+        now = (self.table.version, m.ids().tolist(), time.time())
+        self.versions.append(now)
+        if turn % 15 == 0:
+            tags = self.table.tags
+            self.timed("tag", lambda: (tags.create if self.tagged is None else tags.update)("kept", now[0]))
+            self.tagged = now[1]
+        if turn % 25 == 0:
+            old = arterydb.connect(self.data).open_table("t")
+            old.checkout(now[0])
+            self.held = (old, *now[:2])
+
+    def check_version(self, table, version, ids: list[int]) -> None:
+        found = sorted(table.search().select(["id"]).to_arrow()["id"].to_pylist())
+        if found != ids or table.count_rows() != len(ids):
+            raise Wrong(f"version {version} holds {len(found)} rows, not {len(ids)}")
+        near = table.search(self.query()).limit(10).to_arrow()["id"].to_pylist()
+        if len(near) != min(10, len(ids)) or not set(near) <= set(ids):
+            raise Wrong(f"version {version} found {near}")
 
     def merge(self, n: int) -> None:
         """Adds `n` rows in one step with writing some others again, by a merge and then by an update.
@@ -638,6 +694,7 @@ class Soak:
             "deleted_maps": sum("(deleted)" in x and str(self.data) in x for x in maps),
             "files": len(files),
             "disk_mb": round(sum(f.st_blocks for f in files) * 512 / 2**20, 2),
+            "versions": len(self.table.list_versions()),
             "segments": len(list(ours.glob("seg-*"))),
             "log_mb": round(sum(f.stat().st_size for f in ours.glob("wal-*")) / 2**20, 2),
             "recall": recall,
@@ -721,8 +778,8 @@ def report(root: Path) -> int:
             if any(means):
                 print(f"  {label:<22}" + "".join(f"{'-' if v is None else f'{v:.3f}':>10}" for v in means))
 
-        for key in ("rows", "anon_mb", "file_mb", "helpers_mb", "helpers_fds", "arrow_mb", "threads", "fds", "maps", "deleted_maps", "files", "segments", "disk_mb", "log_mb"):
-            show(key, lambda x: x[key])
+        for key in ("rows", "anon_mb", "file_mb", "helpers_mb", "helpers_fds", "arrow_mb", "threads", "fds", "maps", "deleted_maps", "files", "versions", "segments", "disk_mb", "log_mb"):
+            show(key, lambda x: x.get(key))
         for kind in ("vector", "filtered"):
             show(f"recall {kind}", lambda x: x["recall"].get(kind))
         for kind in sorted({k for x in samples for k in x["ms"]}):
