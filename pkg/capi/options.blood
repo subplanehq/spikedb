@@ -343,27 +343,57 @@ priv fn read_index_options(json: [u8]) -> IndexOptions fails { artery.core.Error
     o
 }
 
+/// The settings of [[read_text_rules]] that are on or off.
+priv const FLAGS: [str; 9] = [
+    "lower_case", "stem", "drop_stop_words", "fold_accents", "prefix_only", "split_names", "split_digits", "keep_whole", "operators",
+]
+
 /// How to index a string column. Whatever is left out is as in a new table.
 priv fn read_text_rules(mut j: Json) -> artery.core.TextRules fails { artery.core.Error } {
     let r = artery.core.TextRules {}
+    let words = "letters"
+    let (min, max, prefix) = (3u32, 3u32, false)
+    let code = artery.core.CodeRules {}
+    // Whether there were settings that only go with some `words`.
+    let (grams, names) = (false, false)
     let first = true
     while j.key(mut first)? is .Some(key) {
-        if key == "words" { r.words = words_named(j.text()?)?
-        } else if key == "lower_case" { r.lower_case = j.flag()?
-        } else if key == "stem" { r.stem = j.flag()?
-        } else if key == "drop_stop_words" { r.drop_stop_words = j.flag()?
-        } else if key == "fold_accents" { r.fold_accents = j.flag()?
-        } else if key == "max_len" {
-            r.max_len = j.whole()?
-            if r.max_len > 65535 { fail .Invalid { what: "max_len must be at most 65535, or 0 for words of any length" } }
-        } else { fail unknown(j, key) }
+        if key == "words" { words = j.text()?
+        } else if key == "language" {
+            let name = j.text()?
+            r.language = artery.core.Language.named(name) ?? fail .Invalid { what: "no stems or stop words for the language '$name'" }
+        } else if key == "max_len" { r.max_len = j.whole()?
+        } else if key == "min_gram" || key == "max_gram" {
+            let n = j.whole()?
+            // No longer run is a word the index can hold.
+            if key == "min_gram" { min = n } else { max = std.num.min(n, artery.core.MAX_GRAM) }
+            grams = true
+        } else {
+            let which: u64 = 0
+            while which < FLAGS.len() && FLAGS[which] != key { which += 1 }
+            if which == FLAGS.len() { fail unknown(j, key) }
+            let on = j.flag()?
+            match which {
+                0 => { r.lower_case = on }
+                1 => { r.stem = on }
+                2 => { r.drop_stop_words = on }
+                3 => { r.fold_accents = on }
+                4 => { prefix = on }
+                5 => { code.split = on }
+                6 => { code.split_digits = on }
+                7 => { code.keep_whole = on }
+                _ => { code.operators = on }
+            }
+            grams = grams || which == 4
+            names = names || which > 4
+        }
     }
+    if grams && words != "grams" { fail .Invalid { what: "min_gram, max_gram and prefix_only go with the words 'grams'" } }
+    if names && words != "code" { fail .Invalid { what: "split_names, split_digits, keep_whole and operators go with the words 'code'" } }
+    r.words = if words == "letters" { .Letters } else if words == "spaces" { .Spaces } else if words == "whole" { .Whole
+        } else if words == "grams" { .Grams { min, max, prefix } } else if words == "code" { .Code { rules: code }
+        } else if words == "icu" { .Icu { split: false } } else if words == "icu_split" { .Icu { split: true }
+        } else { fail .Invalid { what: "unknown words '$words'; there are letters, spaces, whole, grams, code, icu and icu_split" } }
+    r.validate()?
     r
-}
-
-priv fn words_named(name: str) -> artery.core.WordRule fails { artery.core.Error } {
-    if name == "letters" { return .Letters }
-    if name == "spaces" { return .Spaces }
-    if name == "whole" { return .Whole }
-    fail .Invalid { what: "unknown words '$name'; there are letters, spaces and whole" }
 }

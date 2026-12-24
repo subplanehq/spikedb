@@ -11,13 +11,22 @@ export interface VectorIndexOptions {
 
 /** How to split the text of a column into the words that searches match. */
 export interface FtsOptions {
-  /** `simple` (the default) splits at whatever is not a letter or digit, `whitespace` at spaces, `raw` not at all. */
-  baseTokenizer?: "simple" | "whitespace" | "raw";
-  /** Only English has stems and stop words here. For another language turn `stem` and `removeStopWords` off. */
+  /**
+   * What a word is. `simple` (the default): a run of letters and digits. `whitespace`: what is between spaces.
+   * `raw`: the whole text. `ngram`: every few characters, to find parts of words. `code`: a name in a program.
+   * `icu`: words by Unicode's rules, and by dictionaries for Chinese, Japanese, Thai, Lao, Khmer and Burmese, less
+   * the stop words of every language. `icu/split`: those cut again at all but letters and digits. A browser has neither.
+   */
+  baseTokenizer?: "simple" | "whitespace" | "raw" | "ngram" | "code" | "icu" | "icu/split";
+  /**
+   * What stems and stop words go by: English, Arabic, Danish, Dutch, Finnish, French, German, Greek, Hungarian,
+   * Italian, Norwegian, Portuguese, Romanian, Russian, Spanish, Swedish, Tamil or Turkish. A browser has English
+   * only, and refuses the others unless `stem` and `removeStopWords` are off.
+   */
   language?: string;
   /** Leaves out words of this many bytes or more. 40 unless you say otherwise. */
   maxTokenLength?: number;
-  /** On unless you turn it off, as are the three below. */
+  /** On unless you turn it off, as are the three below. `ngram` and `code` have `stem` and `removeStopWords` off. */
   lowercase?: boolean;
   /** Matches other forms of a word: "refund" finds "refunds". */
   stem?: boolean;
@@ -25,11 +34,24 @@ export interface FtsOptions {
   removeStopWords?: boolean;
   /** Matches with and without accents: "cafe" finds "café". */
   asciiFolding?: boolean;
+  /** For `ngram`: the fewest and most characters in a word, 3 unless you say otherwise. */
+  ngramMinLength?: number;
+  ngramMaxLength?: number;
+  /** For `ngram`: only what the text starts with. */
+  prefixOnly?: boolean;
+  /** For `code`: whether `parseHTTP2` is also `parse`, `HTTP` and `2`. */
+  splitIdentifiers?: boolean;
+  /** For `code`: whether that splits digits from letters. On unless you turn it off. */
+  splitOnNumerics?: boolean;
+  /** For `code`: whether a name that is split is also kept whole. On unless you turn it off. */
+  preserveOriginal?: boolean;
+  /** For `code`: whether operators like `->` are words. */
+  indexOperators?: boolean;
   /** Accepted and unused: there are no phrase queries. */
   withPosition?: boolean;
 }
 
-const WORDS = { simple: "letters", whitespace: "spaces", raw: "whole" };
+const WORDS = { simple: "letters", whitespace: "spaces", raw: "whole", ngram: "grams", code: "code", icu: "icu", "icu/split": "icu_split" };
 
 /**
  * How to index a column. ArteryDB has one vector index, a graph, so LanceDB's kinds choose how
@@ -66,19 +88,27 @@ export class Index {
   }
   /** Picks a text column: searches that name no column search the picked ones, or all while none is. */
   static fts(options: FtsOptions = {}): Index {
-    const { baseTokenizer = "simple", language = "English", maxTokenLength = 40, stem = true, removeStopWords = true } = options;
+    const { baseTokenizer = "simple", language = "English", maxTokenLength = 40 } = options;
     if (!Object.hasOwn(WORDS, baseTokenizer)) throw new ArteryError("Unsupported", `ArteryDB has no '${baseTokenizer}' tokenizer`);
-    if (language.toLowerCase() !== "english" && (stem || removeStopWords)) {
-      throw new ArteryError("Unsupported", `ArteryDB knows no ${language} stems or stop words; turn stem and removeStopWords off`);
-    }
+    const plain = baseTokenizer === "ngram" || baseTokenizer === "code";
+    // The engine refuses those that do not go with the tokenizer. JSON leaves out what is undefined.
+    const { ngramMinLength, ngramMaxLength, prefixOnly, splitIdentifiers, splitOnNumerics, preserveOriginal, indexOperators } = options;
     return new Index(undefined, undefined, undefined, {
       words: WORDS[baseTokenizer],
+      language: language.toLowerCase(),
       lower_case: options.lowercase ?? true,
-      stem,
-      drop_stop_words: removeStopWords,
+      stem: options.stem ?? !plain,
+      drop_stop_words: options.removeStopWords ?? !plain,
       fold_accents: options.asciiFolding ?? true,
       // The engine's 0 means any length.
       max_len: maxTokenLength > 65535 ? 0 : Math.max(maxTokenLength, 1),
+      min_gram: ngramMinLength,
+      max_gram: ngramMaxLength,
+      prefix_only: prefixOnly,
+      split_names: splitIdentifiers,
+      split_digits: splitOnNumerics,
+      keep_whole: preserveOriginal,
+      operators: indexOperators,
     });
   }
   /** Filters need no index. This is accepted, so that code written for LanceDB runs. */

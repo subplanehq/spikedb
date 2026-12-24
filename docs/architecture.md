@@ -97,7 +97,12 @@ whose filter keeps one value of it follows those (`fixed_fields`, `Graph.in_one_
 
 How a string column's text is split into words is part of the schema (`Field.text`), since a query has to
 be split the same way. `Table.create_text_index` changes it: it writes every segment again with new text
-indexes, copies the other sections as they are, and publishes both with one manifest.
+indexes, copies the other sections as they are, and publishes both with one manifest. Stemmers for languages
+other than English are small programs in `pkg/text/languages.blood`, which `tools/snowball.py` makes from
+Snowball's own and `pkg/text/snowball.blood` runs. They take 80 KB, so the browser module leaves them out.
+Words by dictionaries (`WordRule.Icu`, `pkg/text/icu.blood`) need 4 MB of data, which `tools/icu_words.py` makes from
+ICU4X's. The engine maps that file when a table first needs it (`Table.need_data`), from the directory
+`Database.with_data` was given; the C library gives its own.
 
 A query unlike anything stored, such as a caption searched against pictures, misleads the vector codes
 and is about equally far from every row. `artery.graph` sees both in what a search found, and only then
