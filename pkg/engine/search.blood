@@ -153,16 +153,16 @@ priv fn search_vectors(
     for x in query {
         if !(x.abs() <= std.f32.MAX) { fail .Invalid { what: "the query vector has a value that is not a number" } }
     }
-    let metric = metric.unwrap_or(indexed)
+    let by = metric.unwrap_or(indexed)
     let f = field.to_u32()
     let hits: Vec<(artery.core.RowId, f32)> = []
     let segments = t.store.segments()
     let n = segments.len()
     for i in 0..n {
         let vectors = open_vectors(segments[i], f)?
-        let scorer = vectors.query(query, metric)?
+        let scorer = vectors.query(query, by)?
         let graph: Option<artery.graph.Graph> = .None
-        if metric == vectors.header.metric && segments[i].head.find(.Graph, f) is .Some(_) {
+        if by == vectors.header.metric && segments[i].head.find(.Graph, f) is .Some(_) {
             graph = .Some(artery.graph.Graph.open(segments[i].head.bytes(segments[i].bytes(), .Graph, f)?, segments[i].head.docs)?)
         }
         let present = present_rows(segments[i], f)?
@@ -177,7 +177,7 @@ priv fn search_vectors(
             t.fresh_vectors[field] = .Some(artery.vector.encode(t.fresh.columns[field].values, dim, .F32, indexed)?)
         }
         if t.fresh_vectors[field] is .Some(encoded) {
-            let scorer = artery.vector.Vectors.open(encoded.rows, encoded.side, t.fresh.len)?.query(query, metric)?
+            let scorer = artery.vector.Vectors.open(encoded.rows, encoded.side, t.fresh.len)?.query(query, by)?
             let present: Option<artery.core.DocBits> = .None
             if !t.fresh.columns[field].missing.is_empty() {
                 let bits = artery.core.DocBits.all(t.fresh.len)
