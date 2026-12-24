@@ -77,8 +77,8 @@ header and table. Section checksums are checked on request, so readers bounds-ch
 
 ## Vectors (*built*)
 
-A 64-byte header (encoding, metric, dimension and stride as `u32`, then zeros), then one row per
-document. The stride rounds the row up to 64 bytes when that adds at most an eighth, otherwise to 4.
+A 64-byte header (encoding, metric, dimension and stride as `u32`; then the field number, plus one, of
+the column whose equal values the graph links, or 0; then zeros), then one row per document. The stride rounds the row up to 64 bytes when that adds at most an eighth, otherwise to 4.
 Side data is 8 bytes a row: `scale: f32`, `norm2: f32`. `norm2` is the squared length of
 the row as stored: the sum of squares of the `F32` or `F16` values, `scale * scale * dot_i8(row, row)`
 for `I8`, and for `Bit`, which has no length of its own, that of the original vector. Using the original
@@ -134,9 +134,12 @@ A 64-byte header, the layers from the bottom up, and 8 zero bytes. All fields ar
 | 16..20 | number of upper layers, at most 8; Vamana has none |
 | 20..24 | bits a neighbor takes: as many as the number of documents needs |
 | 24..56 | slots in each upper layer, lowest first |
-| 56..64 | zero |
+| 56..60 | version of this layout, 1; graphs from before there was one say 0 and are the same |
+| 60..64 | `a`, cells for links within groups, 0 to 512 |
 
-The bottom layer is one row of `2 * m` neighbors a document. An upper layer of `n` slots is `n`
+The bottom layer is one row of `2 * m + a` neighbors a document: up to `2 * m` of any kind, then an end
+mark, then as many as fit that have the same value in the vector header's filter column. Without groups
+`a` is 0. An upper layer of `n` slots is `n`
 document numbers in ascending order, then `n` slots saying where each document is one layer down,
 then `n` rows of `m` neighbors. Neighbors are slots in the same layer, which on the bottom layer are
 document numbers. They are packed low bits first, each row starting on a whole byte, and all ones

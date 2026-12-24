@@ -16,6 +16,10 @@ priv const EXACT_WALK: WalkCost = WalkCost { each: 64, sparse: 4 }
 /// Coarse distances are cheap, so following links weighs more.
 priv const COARSE_WALK: WalkCost = WalkCost { each: 26, sparse: 14 }
 
+/// Following links within a group, a walk meets nothing it has to look past.
+priv const EXACT_GROUP: WalkCost = WalkCost { each: 18, sparse: 0 }
+priv const COARSE_GROUP: WalkCost = WalkCost { each: 20, sparse: 0 }
+
 /// Whether scoring the `passing` documents beats walking the graph for `keep` of them. A scan also
 /// tests every document, about 64 for the price of one distance. A walk's recall also falls off
 /// where this picks the scan.
@@ -31,7 +35,7 @@ pub fn search<S: artery.core.Scorer, D: artery.core.DocSet>(g: Graph, scorer: S,
     let passing = std.num.min(docs.count(), g.docs)
     let want = std.num.min(k, passing).to_u64()
     if want == 0 { return [] }
-    collect(g, scorer, docs, want, std.num.max(k, ef).to_u64(), EXACT_WALK, mut scratch)?
+    collect(g, scorer, docs, want, std.num.max(k, ef).to_u64(), EXACT_WALK, EXACT_GROUP, mut scratch)?
     take_nearest(mut scratch, want)
 }
 
@@ -46,18 +50,22 @@ pub fn search_coarse<C: artery.core.Scorer, S: artery.core.Scorer, D: artery.cor
     let want = std.num.min(k, passing).to_u64()
     if want == 0 { return [] }
     let keep = std.num.max(k, ef).to_u64() * 3 / 2
-    collect(g, coarse, docs, std.num.min(keep, passing.to_u64()), keep, COARSE_WALK, mut scratch)?
+    collect(g, coarse, docs, std.num.min(keep, passing.to_u64()), keep, COARSE_WALK, COARSE_GROUP, mut scratch)?
     rescore(exact, mut scratch)
     take_nearest(mut scratch, want)
 }
 
 /// Leaves in `t.best` at least the nearest `want` documents of `docs` that a search keeping `keep`
 /// candidates finds. `want` is not zero, nor more than `docs` holds.
-priv fn collect<S: artery.core.Scorer, D: artery.core.DocSet>(g: Graph, scorer: S, docs: D, want: u64, keep: u64, cost: WalkCost, mut t: Scratch) fails { artery.core.Error } {
+priv fn collect<S: artery.core.Scorer, D: artery.core.DocSet>(g: Graph, scorer: S, docs: D, want: u64, keep: u64, spread: WalkCost, grouped: WalkCost, mut t: Scratch) fails { artery.core.Error } {
     if scorer.len() != g.docs {
         fail .Invalid { what: "graph has ${g.docs} documents but the scorer has ${scorer.len()}" }
     }
     let passing = std.num.min(docs.count(), g.docs)
+    let bottom = stored_layer(g, 0)
+    // Few pass a filter that drops much of the group as well, so the links within it are no help.
+    if !most_alike_pass(bottom, docs, mut t) { bottom.alike = 0 }
+    let cost = if bottom.alike > 0 { grouped } else { spread }
     if scan_is_cheaper(passing.to_u64(), g.docs.to_u64(), keep, cost) {
         scan(scorer, docs, want, mut t)
         return
@@ -72,10 +80,33 @@ priv fn collect<S: artery.core.Scorer, D: artery.core.DocSet>(g: Graph, scorer: 
         slot = slot_below(layer, nearest(t, slot))?
         at -= 1
     }
-    let bottom = stored_layer(g, 0)
     if passing < g.docs / PAST_BELOW {
         let _ = beam(scorer, bottom, docs, slot, root, keep, .Past, mut t)?
         if t.best.len() == keep { return }
     }
     if !beam(scorer, bottom, docs, slot, root, keep, .Through { limit: passing.to_u64() }, mut t)? { scan(scorer, docs, want, mut t) }
+}
+
+/// How many documents `most_alike_pass` asks about.
+priv const SAMPLES: u64 = 8
+
+/// Whether most neighbors in the group of documents that pass do so too, judging by a few of them.
+priv fn most_alike_pass<D: artery.core.DocSet>(l: StoredLayer, docs: D, mut t: Scratch) -> bool {
+    if l.alike == 0 { return false }
+    if t.row.len() < l.alike_width() { t.row = Vec.filled(l.alike_width(), 0) }
+    let words = (l.count.to_u64() + 63) / 64
+    let (at, pass, all): (u64, u64, u64) = (0, 0, 0)
+    for i in 0..SAMPLES {
+        at = std.num.max(at, words * i / SAMPLES)
+        while at < words && docs.word(at.to_u32()) == 0 { at += 1 }
+        if at == words { break }
+        let doc = (at * 64 + docs.word(at.to_u32()).trailing_zeros()).to_u32()
+        at += 1
+        if doc >= l.count { break }
+        let own = l.read(doc, mut t.row)
+        let n = l.alike(doc, own, mut t.row)
+        for next in t.row.view_of()[0..n] { if next < l.count && docs.contains(next) { pass += 1 } }
+        all += n
+    }
+    all > 0 && pass * 2 >= all
 }

@@ -7,6 +7,12 @@ priv const HEADER: u64 = 64
 /// Upper layers a graph may have. The header has room for this many counts.
 priv const MAX_UPPER: u32 = 8
 priv const COUNTS_AT: u64 = 24
+/// The only layout there is. Graphs written before there was a version say 0 and are the same.
+priv const VERSION: u32 = 1
+priv const VERSION_AT: u64 = 56
+priv const ALIKE_AT: u64 = 60
+/// Most cells a bottom row may have for links within its group.
+priv const MAX_ALIKE: u32 = 512
 /// Zeros at the end, so that eight bytes can be read from wherever a neighbor starts.
 priv const TAIL: u64 = 8
 
@@ -24,6 +30,10 @@ pub struct Graph {
     /// Layers above the bottom one.
     priv upper: u32
     priv bits: u32
+    /// Cells a bottom row has for links within its group.
+    priv alike: u32
+    /// Whether the filter keeps documents of one group only.
+    priv one_group: bool
 }
 
 /// Checks everything `search` relies on that O(1) work can check; every neighbor id read later
@@ -34,6 +44,10 @@ pub fn Graph.open(section: [u8], docs: u32) -> Graph fails { artery.core.Error }
     if std.bytes.load_u32_le(section, 4) != docs || docs == NONE {
         fail .Corrupt { what: "graph does not hold $docs documents", at: 4 }
     }
+    let version = std.bytes.load_u32_le(section, VERSION_AT)
+    if version > VERSION { fail .Version { found: version, supported: VERSION } }
+    let alike = std.bytes.load_u32_le(section, ALIKE_AT)
+    if alike > MAX_ALIKE { fail .Corrupt { what: "graph with $alike cells for links within groups", at: ALIKE_AT } }
     let m = std.bytes.load_u32_le(section, 8)
     if m < 2 || m > MAX_M { fail .Corrupt { what: "graph m $m", at: 8 } }
     let entry = std.bytes.load_u32_le(section, 12)
@@ -42,24 +56,33 @@ pub fn Graph.open(section: [u8], docs: u32) -> Graph fails { artery.core.Error }
     let bits = std.bytes.load_u32_le(section, 20)
     if bits != id_bits(docs) { fail .Corrupt { what: "graph with neighbors of $bits bits", at: 20 } }
     let top = docs
-    let want = HEADER + docs.to_u64() * row_bytes(m, 0, bits) + TAIL
+    let want = HEADER + docs.to_u64() * row_bytes(row_width(m, 0) + alike.to_u64(), bits) + TAIL
     for i in 0..upper {
         let at = COUNTS_AT + i.to_u64() * 4
         let count = std.bytes.load_u32_le(section, at)
         if count == 0 || count > top { fail .Corrupt { what: "graph layer of $count documents", at } }
-        want += count.to_u64() * (8 + row_bytes(m, i + 1, bits))
+        want += count.to_u64() * (8 + row_bytes(row_width(m, i + 1), bits))
         top = count
     }
     if section.len() != want { fail .Corrupt { what: "graph section is ${section.len()} bytes, expected $want", at: 0 } }
     if docs > 0 && entry >= top { fail .Corrupt { what: "graph entry $entry", at: 12 } }
-    Graph { bytes: section, docs, m, entry, upper, bits }
+    Graph { bytes: section, docs, m, entry, upper, bits, alike, one_group: false }
+}
+
+/// The same graph, for searches whose filter keeps documents of one group only. Those follow the
+/// links that `build_grouped` made within groups, if it was the one to build this graph. Any other
+/// filter would get stuck in the first group it reached.
+pub fn Graph.in_one_group(g: Graph) -> Graph {
+    let out = g
+    out.one_group = true
+    out
 }
 
 /// Neighbors a row has room for: twice as many on the bottom layer, where recall is decided.
 priv fn row_width(m: u32, layer: u32) -> u64 { if layer == 0 { m.to_u64() * 2 } else { m.to_u64() } }
 
 /// Neighbors are packed low bits first, and each row starts on a whole byte.
-priv fn row_bytes(m: u32, layer: u32, bits: u32) -> u64 { (row_width(m, layer) * bits.to_u64() + 7) / 8 }
+priv fn row_bytes(cells: u64, bits: u32) -> u64 { (cells * bits.to_u64() + 7) / 8 }
 
 /// One layer's links. Nodes are numbered by slot, `0..count()`; on the bottom layer a slot is the
 /// document number itself.
@@ -69,6 +92,11 @@ priv trait Links {
     /// Writes the neighbors of `slot` to `out` and returns how many there are. They are unchecked:
     /// see `Scratch.read`. Traps unless `slot < count()` and `out` holds `width()`.
     fn read(s: Self, slot: u32, mut out: [u32]) -> u64;
+    /// Writes the neighbors of `slot` that share its group to `out` and returns how many there are,
+    /// unchecked. `held` is what `read` returned for `slot`. None unless the search is in one group.
+    fn alike(s: Self, slot: u32, held: u64, mut out: [u32]) -> u64;
+    /// Most of those a row holds.
+    fn alike_width(s: Self) -> u64;
     /// The document at `slot`, unchecked. Traps unless `slot < count()`.
     fn doc(s: Self, slot: u32) -> u32;
     /// Whether this is the bottom layer, where `doc(slot)` is `slot`.
@@ -79,7 +107,7 @@ priv trait Links {
 
 /// A layer read in place from the section.
 @derive(Copy)
-priv struct StoredLayer { bytes: [u8], count: u32, width: u64, bits: u64, row_bytes: u64, below: u32, docs_at: u64, down_at: u64, rows_at: u64 }
+priv struct StoredLayer { bytes: [u8], count: u32, width: u64, alike: u64, bits: u64, row_bytes: u64, below: u32, docs_at: u64, down_at: u64, rows_at: u64 }
 
 priv fn stored_layer(g: Graph, layer: u32) -> StoredLayer {
     let count = g.docs
@@ -87,12 +115,14 @@ priv fn stored_layer(g: Graph, layer: u32) -> StoredLayer {
     let rows_at = HEADER
     for i in 0..layer {
         below = count
-        rows_at += count.to_u64() * row_bytes(g.m, i, g.bits)
+        rows_at += count.to_u64() * row_bytes(row_width(g.m, i) + (if i == 0 { g.alike.to_u64() } else { 0 }), g.bits)
         count = std.bytes.load_u32_le(g.bytes, COUNTS_AT + i.to_u64() * 4)
         rows_at += count.to_u64() * 8
     }
     let docs_at = if layer == 0 { 0 } else { rows_at - count.to_u64() * 8 }
-    StoredLayer { bytes: g.bytes, count, width: row_width(g.m, layer), bits: g.bits.to_u64(), row_bytes: row_bytes(g.m, layer, g.bits), below, docs_at, down_at: docs_at + count.to_u64() * 4, rows_at }
+    let width = row_width(g.m, layer)
+    let more = if layer == 0 { g.alike.to_u64() } else { 0 }
+    StoredLayer { bytes: g.bytes, count, width, alike: if g.one_group { more } else { 0 }, bits: g.bits.to_u64(), row_bytes: row_bytes(width + more, g.bits), below, docs_at, down_at: docs_at + count.to_u64() * 4, rows_at }
 }
 
 /// The slot one layer down that holds the same document.
@@ -122,6 +152,24 @@ impl Links for StoredLayer {
         }
         s.width
     }
+    /// They follow the cell that ends the row's own links, and take what room those left.
+    @inline(always) @overflow(wrap)
+    fn alike(s: Self, slot: u32, held: u64, mut out: [u32]) -> u64 {
+        if s.alike == 0 { return 0 }
+        let at = s.rows_at + slot.to_u64() * s.row_bytes
+        let row = s.bytes[at..at + s.row_bytes + TAIL]
+        let none = (1u64 << s.bits) - 1
+        let n: u64 = 0
+        for i in held + 1..s.width + s.alike {
+            let bit = i * s.bits
+            let id = (std.bytes.load_u64_le(row, bit >> 3) >> (bit & 7)) & none
+            if id == none { return n }
+            out[n] = id.to_u32()
+            n += 1
+        }
+        n
+    }
+    @inline fn alike_width(s: Self) -> u64 { if s.alike == 0 { 0 } else { s.width + s.alike } }
     @inline fn doc(s: Self, slot: u32) -> u32 {
         if s.docs_at == 0 { slot } else { std.bytes.load_u32_le(s.bytes, s.docs_at + slot.to_u64() * 4) }
     }
