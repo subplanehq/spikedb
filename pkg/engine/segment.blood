@@ -12,28 +12,45 @@ priv fn stored_vectors(m: artery.storage.Mapped, field: u32) -> artery.vector.Ve
     artery.vector.Vectors.open(rows, side, m.head.docs)?
 }
 
+/// `text` is the most bytes any string column takes.
 @derive(Copy)
-priv struct SegmentSize { docs: u32, live: u32, outdated: bool = false }
+priv struct SegmentSize { docs: u32, live: u32, text: u64 = 0, outdated: bool = false }
 
-/// Which segments to fold into the one `optimize` is about to write for `fresh` new rows.
+priv fn stored_text(m: artery.storage.Mapped, schema: artery.core.Schema) -> u64 {
+    let most: u64 = 0
+    for f in 0..schema.fields.len() {
+        if !(schema.fields[f].kind is .Str) { continue }
+        if m.head.find(.ColumnData, f.to_u32()) is .Some(section) { most = std.num.max(most, section.len) }
+    }
+    most
+}
+
+/// Which segments to fold into the one `optimize` is about to write for `fresh` new rows, whose
+/// largest string column has `fresh_text` bytes.
 ///
 /// A segment joins when it is at most twice what has been gathered so far, smallest first. Segment
 /// sizes then grow geometrically, so there are only ever a few to search and each row is rewritten
 /// a logarithmic number of times. One that is a fifth deleted is always rewritten, since searches
 /// still walk through its deleted rows, and so is one whose indexes an earlier version left unusable.
-priv fn choose_merge(fresh: u64, sizes: [SegmentSize]) -> Vec<u64> {
+///
+/// None joins that could take a string column past the 4 GB one segment can hold.
+priv fn choose_merge(fresh: u64, fresh_text: u64, sizes: [SegmentSize]) -> Vec<u64> {
     // Live rows above, position below: sorting these sorts by size.
     let order = [(sizes[i].live.to_u64() << 32) | i for i in 0..sizes.len()]
     artery.core.sort(mut order)
     let gathered = fresh
+    let text = fresh_text
     let joins = Vec.filled(sizes.len(), false)
     for x in order {
         let i = x & 0xffff_ffff
         let live = x >> 32
         let worn = sizes[i].outdated || (sizes[i].docs - sizes[i].live).to_u64() * 5 >= sizes[i].docs.to_u64()
         let small = live <= gathered * 2
-        if (worn || small) && gathered + live < std.u32.MAX.to_u64() {
+        // By itself a segment always fits, even if its offsets take `text` over the limit.
+        let fits = gathered == 0 || text + sizes[i].text < std.u32.MAX.to_u64()
+        if (worn || small) && fits && gathered + live < std.u32.MAX.to_u64() {
             joins[i] = true
+            text += sizes[i].text
             gathered += live
         }
     }

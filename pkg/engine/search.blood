@@ -188,7 +188,7 @@ priv fn search_vectors(
     let .Vector { dim, metric: indexed, .. } = t.schema.fields[field].kind else { return [] }
     if query.len() != dim.to_u64() { fail .Dimension { want: dim, got: query.len().to_u32() } }
     for x in query {
-        if !(x.abs() <= std.f32.MAX) { fail .Invalid { what: "the query vector has a value that is not a number" } }
+        if !(x.abs() <= std.f32.MAX) { fail .Invalid { what: "the query vector has ${if x.is_nan() { "NaN" } else { "an infinite value" }} in it" } }
     }
     let by = metric.unwrap_or(indexed)
     let f = field.to_u32()
@@ -330,10 +330,9 @@ priv fn search_text(
     allowed: [Option<artery.core.DocBits>],
     k: u32,
 ) -> Vec<(artery.core.RowId, f32)> fails { artery.core.Error } {
-    let terms: Vec<str> = []
-    for term in artery.text.tokenize(text)? {
-        if !terms.contains(term) { terms.push(term.clone()) }
-    }
+    let terms = artery.text.tokenize(text)?
+    artery.core.sort(mut terms)
+    terms.dedup()
     if terms.is_empty() || k == 0 { return [] }
     let hits: Vec<artery.core.Scored> = []
     let start: u64 = 0

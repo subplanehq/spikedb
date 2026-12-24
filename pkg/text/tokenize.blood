@@ -3,6 +3,9 @@ namespace artery.text
 /// Longer words, in bytes once lowercased, are not indexed: they are encoded data, not language.
 pub const MAX_TERM: u64 = 255
 
+/// The longest text, in bytes, that can be indexed or searched for.
+pub const MAX_TEXT: u64 = 0x4000_0000
+
 /// Splits `text` into the terms the index stores. Indexing and querying must both go through here.
 /// Lowercased Unicode words; no stemming and no stop words.
 ///
@@ -34,11 +37,11 @@ fn Row.len(row: Row) -> u64 { row.cuts.len() / 2 }
 @inline
 fn Row.word(row: Row, i: u64) -> [u8] from { row } { row.text.view_of()[row.cuts[2 * i].to_u64()..row.cuts[2 * i + 1].to_u64()] }
 
-/// Finds the words of `text`. Returns false if it is not UTF-8 or over a gigabyte.
+/// Finds the words of `text`. Returns false if it is not UTF-8 or longer than `MAX_TEXT`.
 fn Row.split(mut row: Row, text: [u8]) -> bool {
     row.text.clear()
     row.cuts.clear()
-    if text.len() > 0x4000_0000 { return false }
+    if text.len() > MAX_TEXT { return false }
     if row.split_ascii(text) { return true }
     row.text.clear()
     row.cuts.clear()
