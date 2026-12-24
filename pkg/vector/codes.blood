@@ -82,12 +82,17 @@ priv fn unit(metric: artery.core.Metric, mut xs: [f32]) {
     if size > 0.0 && size.is_finite() { for x in mut xs { x /= size } }
 }
 
-/// Appends row `doc` to `out` as codes see it: turned, and scaled for the metric.
-priv fn turned_row(v: Vectors, doc: u32, mut out: Vec<f32>) {
+/// Leaves in `out` row `doc` as codes see it: turned, and scaled for the metric.
+priv fn turned_row(v: Vectors, doc: u32, metric: artery.core.Metric, mut out: Vec<f32>) {
     out.clear()
+    if v.header.turned {
+        v.decode_turned(doc, mut out)
+        unit(metric, mut out)
+        return
+    }
     v.decode(doc, mut out)
-    // First, because a long enough vector would leave the range of `f32` on the way.
-    unit(v.header.metric, mut out)
+    // First, because the longest vectors would leave the range of `f32` when turned.
+    unit(metric, mut out)
     turn(mut out)
 }
 
@@ -119,7 +124,7 @@ pub fn CodeMaker.new(v: Vectors) -> CodeMaker {
     let rows: u64 = 0
     let ask = std.num.min(v.docs, SAMPLE_ROWS)
     for i in 0..ask {
-        turned_row(v, (i.to_u64() * v.docs.to_u64() / ask.to_u64()).to_u32(), mut row)
+        turned_row(v, (i.to_u64() * v.docs.to_u64() / ask.to_u64()).to_u32(), h.metric, mut row)
         if !artery.kernel.norm2(row).is_finite() { continue }
         sample.resize((rows + 1) * n * 4, 0)
         artery.kernel.store_f32(row, mut sample.slice_mut(rows * n * 4, (rows + 1) * n * 4))
@@ -211,7 +216,7 @@ pub fn CodeMaker.rows(m: CodeMaker, from: u32, to: u32) -> std.bytes.Bytes {
     out.resize((to - from).to_u64() * stride, 0)
     let row: Vec<f32> = []
     for doc in from..to {
-        turned_row(m.vectors, doc, mut row)
+        turned_row(m.vectors, doc, metric, mut row)
         let toward: f32 = 0.0
         for i in 0..n {
             toward += row[i] * m.mean[i]
@@ -372,7 +377,18 @@ pub struct CodeScorer {
 /// Prepares `query` to be scored. NaN and infinities give meaningless distances but do no harm.
 pub fn Codes.query(c: Codes, query: [f32]) -> CodeScorer fails { artery.core.Error } {
     if query.len() != c.dim.to_u64() { fail .Dimension { want: c.dim, got: query.len().to_u32() } }
-    c.prepare(query.to_vec())
+    let xs = query.to_vec()
+    unit(c.metric, mut xs)
+    if c.turned { turn(mut xs) }
+    c.prepare(move xs)
+}
+
+/// `query` for a query that [[turn]] has been applied to already.
+pub fn Codes.query_turned(c: Codes, move xs: Vec<f32>) -> CodeScorer fails { artery.core.Error } {
+    if xs.len() != c.dim.to_u64() { fail .Dimension { want: c.dim, got: xs.len().to_u32() } }
+    if !c.turned { unturn(mut xs) }
+    unit(c.metric, mut xs)
+    c.prepare(move xs)
 }
 
 /// Prepares stored row `doc` of `v`, the column the codes were made from, as a query: what building
@@ -380,13 +396,15 @@ pub fn Codes.query(c: Codes, query: [f32]) -> CodeScorer fails { artery.core.Err
 pub fn Codes.query_row(c: Codes, v: Vectors, doc: u32) -> CodeScorer {
     assert v.header.dim == c.dim
     let row: Vec<f32> = []
-    v.decode(doc, mut row)
+    if c.turned { turned_row(v, doc, c.metric, mut row) } else {
+        v.decode(doc, mut row)
+        unit(c.metric, mut row)
+    }
     c.prepare(move row)
 }
 
+/// `xs` is a query as the codes see rows.
 priv fn Codes.prepare(c: Codes, move xs: Vec<f32>) -> CodeScorer {
-    unit(c.metric, mut xs)
-    if c.turned { turn(mut xs) }
     let toward: f32 = 0.0
     for i in 0..xs.len() {
         let mean = std.f32.from_bits(std.bytes.load_u32_le(c.start, 64 + i * 4))
@@ -447,27 +465,29 @@ priv fn Codes.row(c: Codes, doc: u32) -> [u8] {
 /// gains nothing.
 priv const CODE_BATCH: u64 = 32
 
+@inline(always)
+priv fn CodeScorer.estimate(s: CodeScorer, doc: u32) -> f32 {
+    let c = s.codes
+    let row = c.row(doc)
+    let plane = plane_bytes(c.dim)
+    let dot = artery.kernel.dot_bits(s.planes, row[0..plane])
+    for b in 1..c.bits {
+        let at = b.to_u64() * plane
+        dot += artery.kernel.dot_bits(s.planes, row[at..at + plane]) << b
+    }
+    let at = plane * c.bits.to_u64()
+    let gain = std.f32.from_bits(std.bytes.load_u32_le(row, at))
+    let base = std.f32.from_bits(std.bytes.load_u32_le(row, at + 4))
+    let total = std.f32.from_bits(std.bytes.load_u32_le(row, at + 8))
+    let rest = s.shift + base + gain * (s.step * dot.to_f32() + s.low * total - s.middle)
+    if c.heads == 0 { return rest }
+    rest + s.head_unit * artery.kernel.dot_nibbles(s.head, row[at + CODE_SIDE_BYTES..at + CODE_SIDE_BYTES + HEAD_BYTES]).to_f32()
+}
+
 impl artery.core.Scorer for CodeScorer {
     fn len(s: Self) -> u32 { s.codes.docs }
 
-    @inline
-    fn dist(s: Self, doc: u32) -> f32 {
-        let c = s.codes
-        let row = c.row(doc)
-        let plane = plane_bytes(c.dim)
-        let dot = artery.kernel.dot_bits(s.planes, row[0..plane])
-        for b in 1..c.bits {
-            let at = b.to_u64() * plane
-            dot += artery.kernel.dot_bits(s.planes, row[at..at + plane]) << b
-        }
-        let at = plane * c.bits.to_u64()
-        let gain = std.f32.from_bits(std.bytes.load_u32_le(row, at))
-        let base = std.f32.from_bits(std.bytes.load_u32_le(row, at + 4))
-        let total = std.f32.from_bits(std.bytes.load_u32_le(row, at + 8))
-        let rest = s.shift + base + gain * (s.step * dot.to_f32() + s.low * total - s.middle)
-        if c.heads == 0 { return rest }
-        rest + s.head_unit * artery.kernel.dot_nibbles(s.head, row[at + CODE_SIDE_BYTES..at + CODE_SIDE_BYTES + HEAD_BYTES]).to_f32()
-    }
+    fn dist(s: Self, doc: u32) -> f32 { s.estimate(doc) }
 
     fn dist_many(s: Self, docs: [u32], mut out: [f32]) {
         let at: u64 = 0
@@ -477,7 +497,7 @@ impl artery.core.Scorer for CodeScorer {
             if docs[end - 1].wrapping_sub(docs[at]).to_u64() != end - 1 - at {
                 for doc in docs[at..end] { artery.kernel.warm(s.codes.row(doc)) }
             }
-            for i in at..end { out[i] = s.dist(docs[i]) }
+            for i in at..end { out[i] = s.estimate(docs[i]) }
             at = end
         }
     }

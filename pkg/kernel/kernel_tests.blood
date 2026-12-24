@@ -57,6 +57,28 @@ test "dot_bits agrees with the scalar loop at every length" (seed: u64) {
     }
 }
 
+test "dot_nibbles agrees with the scalar loop, also at its limits" (seed: u64) {
+    let rng = std.tape.fresh(seed)
+    let q: Vec<i16> = [(rng.pick(65_535).to_i32() - 32_767).to_i16() for _ in 0..32u64]
+    let code: Vec<u8> = [rng.pick(256).to_u8() for _ in 0..16u64]
+    assert artery.kernel.dot_nibbles(q, code) == artery.kernel.scalar.dot_nibbles(q, code)
+    let (low, full): (Vec<i16>, Vec<u8>) = (Vec.filled(32, -32_767), Vec.filled(16, 255))
+    assert artery.kernel.dot_nibbles(low, full) == -32 * 15 * 32_767
+}
+
+test "add_f32 adds a multiple of a row at every length" (seed: u64) {
+    let rng = std.tape.fresh(seed)
+    for n in 0..40u64 {
+        let row = std.bytes.Bytes.new()
+        let xs: Vec<f32> = [rng.pick(2001).to_f32() / 1000.0 - 1.0 for _ in 0..n]
+        let ys: Vec<f32> = [rng.pick(2001).to_f32() / 1000.0 - 1.0 for _ in 0..n]
+        for y in ys { row.push_u32_le(y.to_bits()) }
+        let sum = xs.clone()
+        artery.kernel.add_f32(mut sum, -0.75, row)
+        for i in 0..n { assert near(sum[i], xs[i] - 0.75 * ys[i]) }
+    }
+}
+
 test "dot_bits is exact at the widest vector" {
     let (planes, code): (Vec<u8>, Vec<u8>) = (Vec.filled(32_768, 0xff), Vec.filled(8_192, 0xff))
     assert artery.kernel.dot_bits(planes, code) == 65_536 * 15
