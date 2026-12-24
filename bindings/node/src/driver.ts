@@ -17,6 +17,7 @@ interface Addon {
 const Op = {
   connect: 0, disconnect: 1, tableNames: 2, createTable: 3, openTable: 4, dropTable: 5, closeTable: 6,
   schema: 7, add: 8, delete: 9, count: 10, optimize: 11, createIndex: 12, search: 13, searchVector: 14,
+  verify: 15,
 } as const;
 
 const here = (path: string): string => fileURLToPath(new URL(path, import.meta.url));
@@ -108,6 +109,9 @@ export class NativeDriver implements Driver {
   }
   async count(table: bigint, where: string): Promise<number> {
     return Number(await this.number(Op.count, table, utf8(where)));
+  }
+  async verify(table: bigint): Promise<void> {
+    await this.run(Op.verify, table);
   }
   async optimize(table: bigint): Promise<void> {
     await this.run(Op.optimize, table);

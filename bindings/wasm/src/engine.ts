@@ -27,6 +27,7 @@ interface Exports {
   artery_table_delete(table: Handle, where: Num, whereLength: Num, deleted: Num): Num;
   artery_table_count(table: Handle, where: Num, whereLength: Num, rows: Num): Num;
   artery_table_optimize(table: Handle): Num;
+  artery_table_verify(table: Handle): Num;
   artery_table_create_index(table: Handle, options: Num, optionsLength: Num): Num;
   artery_table_search(table: Handle, query: Num, queryLength: Num, result: Num): Num;
   artery_table_search_vector(
@@ -167,6 +168,9 @@ export class Engine implements Driver {
   }
   async optimize(table: bigint): Promise<void> {
     await this.call([], () => this.wasm.artery_table_optimize(table));
+  }
+  async verify(table: bigint): Promise<void> {
+    await this.call([], () => this.wasm.artery_table_verify(table));
   }
   async createIndex(table: bigint, options: string): Promise<void> {
     await this.call([options], ([p], [n]) => this.wasm.artery_table_create_index(table, p!, n!));
