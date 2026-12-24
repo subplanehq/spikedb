@@ -1,5 +1,6 @@
 #!/bin/sh
-# Everything CI runs. Needs blood, clang 16+, wasm-ld and python3 with pytest.
+# Every check there is: run it before you push, because there is no CI. Needs blood, clang 16+,
+# wasm-ld and python3 with pytest.
 set -eu
 cd "$(dirname "$0")/.."
 blood pkg fetch
