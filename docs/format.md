@@ -20,6 +20,7 @@ to its own. A higher one fails `Version` (status 7) before anything else in the 
 | | 5 | changed columns | after each segment, further files and where each column is; still 4 or less when every segment holds its columns itself |
 | | 6 | phrases, own stop words, "won" no longer an English stop word | bits 13 and 15 of that number, and the fifth one of a `Str` field; the lists of version 5 are always there; still 5 or less for a table without these |
 | | 7 | versions | the history after the segments; every manifest is written as this version from now on |
+| | 8 | native `UInt64` and `Map` | detail 1 with 64 bits unsigned, and detail 12 (`Map`); every manifest is written as this version from now on |
 | Log | 2 | `update` and `merge_insert` | operation 3, and a time in every operation |
 | Segment file | 1 | the start | see below |
 | | 2 | PR 56 | none in the layout: it marks files free of what version 1 may hold |
@@ -102,7 +103,7 @@ Dropping a table removes `CURRENT`, then every file but `LOCK`, and moves the di
 | Bytes | Field |
 |---|---|
 | 0..8 | `ARTERYM\0` |
-| 8..12 | version, 1 to 7 |
+| 8..12 | version, 1 to 8 |
 | 12..16 | zero |
 | 16..24 | file length |
 | 24..32 | XXH64 of the file without this field |
@@ -148,7 +149,7 @@ values mean to the caller:
 | Kind | Type | What follows the kind |
 |---|---|---|
 | 0 none | any | |
-| 1 integer | `I64` | bits, signed |
+| 1 integer | `I64` | bits (8, 16, 32, or 64 when unsigned), signed |
 | 2 float | `F64` | bits: 16 or 32 |
 | 3 date | `I64` | bits: 32 for days since 1970, 64 for milliseconds |
 | 4 time of day | `I64` | unit: 0 seconds, 1 milli-, 2 micro-, 3 nanoseconds |
@@ -159,6 +160,7 @@ values mean to the caller:
 | 9 struct | `Bool` | how many of the next fields are in it, at any depth |
 | 10 list | `Bytes` | length of every list, 0 if they differ; the fields of an item, as a schema |
 | 11 null | `Bool` | |
+| 12 map | `Bytes` | sorted (0 or 1); the entry struct and its key and value fields, as a schema |
 
 Then the number of notes the caller left on the field, and for each the length and text of its key and
 of its value.

@@ -368,7 +368,7 @@ test "saved tables of every type still pass" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let seen: u32 = 0
         for writer in std.sys.Fs.list(SAMPLES)? {
-            if !writer.name.starts_with("types-") { continue }
+            if !writer.name.starts_with("types-") || writer.name.starts_with("types-3-extra") { continue }
             seen += 1
             let dir = std.r#test.TempDir.with_prefix("artery")?
             defer std.r#test.TempDir.close_quiet(move dir)
@@ -666,3 +666,153 @@ test "saved tables with vectors of bytes still pass" {
         assert seen >= 1
     }
 }
+
+priv fn extra_dec128(n: i64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled(16, 0)
+    std.bytes.store_u64_le_slice(mut out, 0, n.cast_unsigned())
+    std.bytes.store_u64_le_slice(mut out, 8, if n < 0 { ~0u64 } else { 0 })
+    out
+}
+
+priv fn extra_map_cell(i: u32) -> Vec<u8> {
+    // {"a": i * 2, "b": null}
+    let out: Vec<u8> = [2, 0, 0, 0, 0]
+    out.push(1)
+    out.push_bytes([1, 0, 0, 0, 'a'])
+    out.push(1)
+    let raw = (i.to_i64() * 2).cast_unsigned()
+    for shift in [0u64, 8, 16, 24, 32, 40, 48, 56] { out.push(((raw >> shift) & 0xff).to_u8()) }
+    out.push(1)
+    out.push_bytes([1, 0, 0, 0, 'b'])
+    out.push(0)
+    out
+}
+
+priv const EXTRA_TYPED_ROWS: u32 = 60
+
+priv fn extra_typed_rows(from: u32, to: u32) -> artery.core.Batch {
+    let map_items: Vec<artery.core.Field> = [
+        artery.core.Field { name: "entries", kind: .Bool, nullable: false, meaning: .Some(.Struct { fields: 2 }) }
+        artery.core.Field { name: "entries.key", kind: .Str, nullable: false }
+        artery.core.Field { name: "entries.value", kind: .I64, nullable: true }
+    ]
+    let fields: Vec<artery.core.Field> = [
+        artery.core.Field { name: "id", kind: .I64 }
+        artery.core.Field { name: "u", kind: .I64, nullable: true, meaning: .Some(.Int { bits: 64, signed: false }) }
+        artery.core.Field { name: "m", kind: .Bytes, nullable: true, meaning: .Some(.Map { sorted: false, items: map_items }) }
+        artery.core.Field { name: "price", kind: .Bytes, nullable: true, meaning: .Some(.Decimal { bits: 128, precision: 10, scale: 2 }) }
+        artery.core.Field { name: "raw", kind: .Bytes, nullable: true }
+    ]
+    let valid = artery.core.DocBits.all(to - from)
+    let u_vals: Vec<i64> = []
+    let (m_ends, m_bytes): (Vec<u32>, Vec<u8>) = ([], [])
+    let (p_ends, p_bytes): (Vec<u32>, Vec<u8>) = ([], [])
+    let (r_ends, r_bytes): (Vec<u32>, Vec<u8>) = ([], [])
+    for i in from..to {
+        let is_null = i % 7 == 0 && i != 0
+        if is_null { valid.remove(i - from) }
+        let u: u64 = match i {
+            0 => 0
+            1 => 9223372036854788153
+            2 => 18446744073709551615
+            _ => i.to_u64() * 10
+        }
+        u_vals.push(u.cast_signed())
+        if !is_null {
+            m_bytes.push_bytes(extra_map_cell(i))
+            let cents: i64 = (i.to_i64() - 10) * 25
+            p_bytes.push_bytes(extra_dec128(cents))
+            r_bytes.push_bytes([0x00, 0xff, (i % 256).to_u8()])
+        }
+        m_ends.push(m_bytes.len().to_u32())
+        p_ends.push(p_bytes.len().to_u32())
+        r_ends.push(r_bytes.len().to_u32())
+    }
+    artery.core.Batch {
+        schema: artery.core.Schema { fields }
+        rows: to - from
+        columns: [
+            artery.core.Column { data: .I64([i.to_i64() for i in from..to]) }
+            artery.core.Column { data: .I64(u_vals), valid: .Some(valid.clone()) }
+            artery.core.Column { data: .Str { ends: m_ends, bytes: m_bytes }, valid: .Some(valid.clone()) }
+            artery.core.Column { data: .Str { ends: p_ends, bytes: p_bytes }, valid: .Some(valid.clone()) }
+            artery.core.Column { data: .Str { ends: r_ends, bytes: r_bytes }, valid: .Some(valid) }
+        ]
+    }
+}
+
+priv fn write_extra_typed(db: Database) needs { std.sys.Fs, std.tasks.Tasks } fails { artery.core.Error } {
+    let t = db.create_table("extra", extra_typed_rows(0, EXTRA_TYPED_ROWS - 10))?
+    defer t.close()?
+    t.optimize()?
+    let _ = t.delete("id = 3")?
+    t.add(extra_typed_rows(EXTRA_TYPED_ROWS - 10, EXTRA_TYPED_ROWS))?
+}
+
+priv fn check_extra_typed(mut t: Table) needs { std.sys.Fs, std.tasks.Tasks } fails { artery.core.Error } {
+    let want = extra_typed_rows(0, EXTRA_TYPED_ROWS)
+    assert t.schema() == want.schema
+    let all = t.search(artery.core.Query { limit: 1000 })?
+    assert all.rows == EXTRA_TYPED_ROWS - 1
+    for row in 0..all.rows {
+        let id = artery.core.Columns.int_at(all, 0, row).to_u32()
+        assert id != 3
+        for f in 1..5u32 {
+            assert artery.core.Columns.is_null(all, f, row) == artery.core.Columns.is_null(want, f, id)
+            if artery.core.Columns.is_null(want, f, id) { continue }
+            if f == 1 {
+                assert artery.core.Columns.int_at(all, f, row).cast_unsigned() == artery.core.Columns.int_at(want, f, id).cast_unsigned()
+            } else {
+                assert artery.core.Columns.bytes_at(all, f, row) == artery.core.Columns.bytes_at(want, f, id)
+            }
+        }
+    }
+    assert t.count_rows(.Some("u = 0"))? == 1
+    assert t.count_rows(.Some("u = 9223372036854788153"))? == 1
+    assert t.count_rows(.Some("u = 18446744073709551615"))? == 1
+    assert t.count_rows(.Some("u >= 9223372036854788153"))? == 2
+    assert t.count_rows(.Some("u > -1"))? == 51
+    assert t.count_rows(.Some("price = -2.50"))? == 1
+    assert t.count_rows(.Some("price < 0"))? == 8
+    assert t.count_rows(.Some("raw = X'00ff02'"))? == 1
+    assert t.count_rows(.Some("element_at(m, 'a')[1] = 4"))? == 1
+    assert t.count_rows(.Some("array_element(element_at(m, 'a'), 1) = 100"))? == 1
+    let top = t.search(artery.core.Query { limit: 2, order_by: [artery.core.OrderTerm { sql: "u", ascending: false, nulls_first: false }] })?
+    assert artery.core.Columns.int_at(top, 0, 0) == 2 && artery.core.Columns.int_at(top, 0, 1) == 1
+    assert !t.store.segments()[0].has(.ColumnIndex, 1)
+}
+
+/// Set `ARTERY_SAMPLE` to a new directory to have this leave a `types-3-extra` sample there.
+test "a table of extra v8 types passes the check that saved ones have to" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("artery")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let db = connect(std.sys.Env.var_non_empty("ARTERY_SAMPLE") ?? dir.join("db")?)?
+        write_extra_typed(db)?
+        let t = db.open_table("extra")?
+        defer t.close()?
+        check_extra_typed(mut t)?
+    }
+}
+
+test "saved tables of extra v8 types still pass" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let seen: u32 = 0
+        for writer in std.sys.Fs.list(SAMPLES)? {
+            if !writer.name.starts_with("types-3-extra") { continue }
+            seen += 1
+            let dir = std.r#test.TempDir.with_prefix("artery")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            copy_table("$SAMPLES/${writer.name}/extra.artery", dir.join("extra.artery")?)?
+            let t = connect(dir.path())?.open_table("extra")?
+            defer t.close()?
+            check_extra_typed(mut t)?
+            t.optimize()?
+            check_extra_typed(mut t)?
+            t.create_index(.None, .None, .None, .None)?
+            check_extra_typed(mut t)?
+        }
+        assert seen >= 1
+    }
+}
+

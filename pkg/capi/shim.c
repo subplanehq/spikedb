@@ -461,7 +461,7 @@ static struct array *build(struct building *b, const uint8_t *field) {
     /* By the type's number in Arrow's Schema.fbs. */
     static const uint8_t buffers[] = {
         [1] = 0, [2] = 2, [3] = 2, [4] = 3, [5] = 3, [6] = 2, [7] = 2, [8] = 2, [9] = 2, [10] = 2,
-        [12] = 2, [13] = 1, [15] = 2, [16] = 1, [18] = 2};
+        [12] = 2, [13] = 1, [15] = 2, [16] = 1, [17] = 2, [18] = 2};
     const uint8_t *type = slot(field, 2), *inner = slot(field, 5);
     struct array *a = b->arrays++;
     a->length = (long long)u64(b->node);

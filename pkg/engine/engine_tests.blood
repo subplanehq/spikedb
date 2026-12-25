@@ -982,3 +982,74 @@ test "combined text query matches LanceDB BM25F scores across boosts, AND, nulls
         assert (try t.search(artery.core.Query { text: .Some(.Combined { text: "a", columns: ["title", "body"], boosts: [], all: false }) })) is .Err(.Invalid { .. })
     }
 }
+
+test "update with divide-by-zero expression succeeds lazily when 0 rows match and fails when rows match" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("artery")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let db = connect(dir.join("db"))?
+        let batch = artery.core.Batch {
+            schema: artery.core.Schema {
+                fields: [
+                    artery.core.Field { name: "id", kind: .I64 }
+                    artery.core.Field { name: "n", kind: .I64 }
+                ]
+            }
+            rows: 2
+            columns: [
+                artery.core.Column { data: .I64([1, 2]) }
+                artery.core.Column { data: .I64([10, 20]) }
+            ]
+        }
+        let t = db.create_table("lazy", move batch)?
+        defer t.close()?
+        let v_before = t.version()
+        let empty = artery.core.Batch { schema: artery.core.Schema { fields: [] }, rows: 0, columns: [] }
+        let updated = t.update(.Some("id = 999"), move empty, [artery.core.Expression { name: "n", sql: "1 / 0" }])?
+        assert updated == 0 && t.version() == v_before
+        let empty2 = artery.core.Batch { schema: artery.core.Schema { fields: [] }, rows: 0, columns: [] }
+        assert (try t.update(.Some("id = 1"), move empty2, [artery.core.Expression { name: "n", sql: "1 / 0" }])) is .Err(.Invalid { .. })
+        assert t.version() == v_before
+    }
+}
+
+test "UInt64 orders unsigned, skips ColumnIndex, and UInt64/Map have no index_stats" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("artery")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let db = connect(dir.join("db"))?
+        let map_items: Vec<artery.core.Field> = [
+            artery.core.Field { name: "entries", kind: .Bool, nullable: false, meaning: .Some(.Struct { fields: 2 }) }
+            artery.core.Field { name: "entries.key", kind: .Str, nullable: false }
+            artery.core.Field { name: "entries.value", kind: .I64, nullable: true }
+        ]
+        let u_vals: Vec<u64> = [18446744073709551615, 0, 9223372036854788153, 9223372036854775807]
+        let batch = artery.core.Batch {
+            schema: artery.core.Schema {
+                fields: [
+                    artery.core.Field { name: "id", kind: .I64 }
+                    artery.core.Field { name: "u", kind: .I64, meaning: .Some(.Int { bits: 64, signed: false }) }
+                    artery.core.Field { name: "m", kind: .Bytes, nullable: true, meaning: .Some(.Map { sorted: false, items: map_items }) }
+                ]
+            }
+            rows: 4
+            columns: [
+                artery.core.Column { data: .I64([0, 1, 2, 3]) }
+                artery.core.Column { data: .I64([x.cast_signed() for x in u_vals]) }
+                artery.core.Column { data: .Str { ends: [0, 0, 0, 0], bytes: [] }, valid: .Some(artery.core.DocBits.none(4)) }
+            ]
+        }
+        let t = db.create_table("u64_map", move batch)?
+        defer t.close()?
+        t.optimize()?
+        assert !t.store.segments()[0].has(.ColumnIndex, 1)
+        assert t.index_stats("u")?.is_none()
+        assert t.index_stats("m")?.is_none()
+        let asc = t.search(artery.core.Query { limit: 10, order_by: [artery.core.OrderTerm { sql: "u", ascending: true }] })?
+        assert ids(asc) == [1, 3, 2, 0]
+        let desc = t.search(artery.core.Query { limit: 10, order_by: [artery.core.OrderTerm { sql: "u", ascending: false }] })?
+        assert ids(desc) == [0, 2, 3, 1]
+        assert (try t.search(artery.core.Query { limit: 10, order_by: [artery.core.OrderTerm { sql: "m" }] })) is .Err(.Invalid { .. })
+    }
+}
+

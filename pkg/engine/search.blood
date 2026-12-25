@@ -35,7 +35,7 @@ priv fn allowed_rows(t: Table, filter: Option<str>) -> Vec<Option<artery.core.Do
 priv fn filter_segment(m: artery.storage.Mapped, schema: artery.core.Schema, expr: artery.filter.Expr, live: Option<artery.core.DocBits>) -> artery.core.DocBits fails { artery.core.Error } {
     let indexes: Vec<artery.filter.Index> = []
     for f in 0..schema.fields.len().to_u32() {
-        if m.has(.ColumnIndex, f) {
+        if m.has(.ColumnIndex, f) && !is_uint64(schema.fields[f.to_u64()]) {
             indexes.push(artery.filter.Index.open(m.part(.ColumnIndex, f)?, f, m.head.docs)?)
         } else if m.has(.ListIndex, f) {
             indexes.push(artery.filter.Index.open_list(m.part(.ListIndex, f)?, f, m.head.docs)?)
@@ -524,7 +524,7 @@ priv fn cmp_key_row(
             if ascending { ord } else { flip_ord(ord) }
         }
         .I64(v) => {
-            let ord = v[ai].cmp(v[bi])
+            let ord = if is_uint64(field) { v[ai].cast_unsigned().cmp(v[bi].cast_unsigned()) } else { v[ai].cmp(v[bi]) }
             if ascending { ord } else { flip_ord(ord) }
         }
         .F64(v) => {
@@ -551,7 +551,7 @@ priv fn check_orderable(field: artery.core.Field, label: str) fails { artery.cor
     if field.kind is .Vector { .. } {
         fail .Invalid { what: "cannot order by vector expression '$label'" }
     }
-    if field.meaning is .Some(.Struct { .. } | .List { .. }) {
+    if field.meaning is .Some(.Struct { .. } | .List { .. } | .Map { .. }) {
         fail .Invalid { what: "cannot order by nested expression '$label'" }
     }
 }

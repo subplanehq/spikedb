@@ -125,7 +125,7 @@ In the WebAssembly module, `artery_end_turn` does nothing and the others fail `1
 | In | Stored and returned as |
 |---|---|
 | `Bool` | `Bool` |
-| `Int8` to `Int64`, `UInt8` to `UInt32` | the same |
+| `Int8` to `Int64`, `UInt8` to `UInt64` | the same |
 | `Float16`, `Float32`, `Float64` | the same |
 | `Date`, `Time`, `Timestamp`, `Duration` | the same |
 | `Decimal` of 128 or 256 bits, `FixedSizeBinary`, `Null` | the same |
@@ -135,11 +135,14 @@ In the WebAssembly module, `artery_end_turn` does nothing and the others fail `1
 | `Struct` | the same; its fields are nullable if it is |
 | `List`, `LargeList` of any of these | `List` |
 | `FixedSizeList` of any other of these | the same |
+| `Map` | the same (`keysSorted` preserved) |
 
 `artery_table_add` also takes integers and floats of another width than the column's, if the values fit,
 and `Null` for any nullable column. A struct may leave out nullable fields. Filters and `select` name a
-field of a struct by its path, `address.city`. Filters can compare numbers, text, booleans,
-dates and times, and look into lists; on other columns they can only ask `IS NULL`. Either kind of vector inside a list is a list, not a vector.
+field of a struct by its path, `address.city`. Filters can compare numbers (including unsigned 64-bit
+integers and exact 128/256-bit decimals), text, binary bytes (including `X'...'` hex literals), booleans,
+dates and times, and look into lists and maps (`element_at`); on other columns they can only ask `IS NULL`.
+Either kind of vector inside a list is a list, not a vector.
 
 NaN and infinities are refused in vectors, as are values over 65,504 in an `f16` column. One text may
 have up to 1 GB, one call 4 GB, and a string column 4 GB between two calls of `optimize`.
@@ -159,7 +162,9 @@ A search result's `_rowid` is `UInt64` and its score column `Float32`. A `_rowid
 
 `artery_table_update` takes `{"where": "id = 3"}`, and changes every row without one. It answers
 `{"updated": 1}`. In place of the Arrow row, which is then empty, `"set": {"price": "price * 0.9"}` gives SQL
-expressions for the columns to set. They see each row as it was.
+expressions for the columns to set. They see each row as it was. Runtime arithmetic errors such as division
+or modulo by zero in `"set"` expressions are evaluated lazily: if zero rows match, the call returns `0`
+without error and leaves the version unchanged.
 
 `artery_table_merge` compares the rows it is given with those of the table, on the columns `on`:
 
@@ -193,7 +198,10 @@ Each call happens completely or not at all, also in a crash. A changed row gets 
 - `{"alter": [{"path": "id", "rename": "key", "nullable": false, "type": "0"}]}` changes columns. All but `path` may
   be left out, though not all three. `type` is the name of the field in the Arrow schema that has the new type.
 
-A type can change to another width of integer or of float, a vector to another `artery.encoding`, and a time to
+A type can change to another width of integer (checking signed/unsigned bounds for `UInt64`) or of float,
+a decimal to another width, precision or scale (failing `1` if scaling down would leave a remainder or
+overflow precision/width), a list of numeric scalars to another width of the same kind (`Int` to `Int` or
+`Float` to `Float`, rejecting cross-kind changes), a vector to another `artery.encoding`, and a time to
 another unit, or between date and timestamp. Floats are rounded. Anything else that does not fit, such as a
 number too large or a timestamp with a time of day that is to become a date, fails `1` and changes nothing.
 
@@ -271,8 +279,8 @@ words that differ only in case, until this call. It takes empty tables too, and 
 read the old indexes, so it repairs a damaged one.
 
 `artery_table_index_stats` looks up an index by column name or `<column>_idx` and returns JSON:
-`{"found":false}` if no indexed column matches (including bytes, fixed-size binary, decimal, null, struct,
-and unindexed lists), or
+`{"found":false}` if no indexed column matches (including `UInt64`, bytes, fixed-size binary, decimal, null, struct,
+map, and unindexed lists), or
 `{"found":true,"name":"v_idx","column":"v","index_type":"Graph","distance_type":"cosine","encoding":"i8","num_indexed_rows":10,"num_unindexed_rows":2,"num_indices":1}`.
 `index_type` is `"Graph"` (vectors), `"FTS"` (strings), `"LabelList"` (indexed lists), or `"BTree"`
 (other scalars). `distance_type` and `encoding` are set for `"Graph"` and `null` otherwise.
@@ -370,16 +378,21 @@ column to give it another one, and may use what the search adds. With only `comp
 - `+ - * / %`, `<< >>`, `||`, comparisons between any two values, `AND`, `OR`, `NOT`, `[NOT] IN`,
   `[NOT] BETWEEN`, `[NOT] LIKE`, `[NOT] ILIKE`, `IS [NOT] NULL`, `IS [NOT] TRUE`, `IS [NOT] DISTINCT FROM`, and
   `~`, `~*`, `!~`, `!~*` for regular expressions. Whole numbers wrap around, and dividing them by zero fails.
-- `CAST(x AS type)`, `TRY_CAST` and `x::type`, to `boolean`, `tinyint`, `smallint`, `int`, `bigint`, `float`,
-  `double`, `string`, `date` or `timestamp`.
+- `CAST(x AS type)`, `TRY_CAST` and `x::type`, to `boolean`, `tinyint`, `smallint`, `int`, `bigint` (with
+  optional `UNSIGNED`), `float`, `double`, `string`, `binary`, `varbinary`, `decimal(p, s)`, `date` or `timestamp`.
+- Hex byte literals `X'...'` / `x'...'` for `Binary` and `FixedSizeBinary`, and exact comparisons on `UInt64`,
+  `Decimal128`/`Decimal256`, `Binary`, and `FixedSizeBinary` columns (`=`, `!=`, `<`, `<=`, `>`, `>=`, `IN`,
+  `BETWEEN`, `IS [NOT] DISTINCT FROM`).
 - `date '2024-01-31'` and `timestamp '2024-01-31 10:20:30'`, which may end in `Z` or an offset like `+01:00`. Without
   one it is the time in the column's own zone; if that has a name other than UTC, such as `Europe/Paris`, write the
   offset, because the rules of time zones are not built in. A text without the word in front does not compare with
   a date. Dates less dates give days, and timestamps less timestamps a duration.
 - `to_date`, `to_timestamp`, `to_timestamp_seconds`, `_millis`, `_micros` and `_nanos`, `from_unixtime`, `to_unixtime`,
   `date_part` and `date_trunc`.
-- On lists: `array_has`, `array_has_any`, `array_has_all`, `array_length`, `empty`, `array_position`, `array_to_string`,
-  `l[1]` for an item, counted from 1 or, if negative, from the end, and `['a', 'b']` or `make_array` for a new list.
+- On lists and maps: `array_has`, `array_has_any`, `array_has_all`, `array_length`, `empty`, `array_element`,
+  `array_position`, `array_to_string`, `l[1]` for an item, counted from 1 or, if negative, from the end,
+  `['a', 'b']` or `make_array` for a new list, and `element_at(m, key)` returning `List<value_type>` of entries
+  whose key equals `key`.
   Of a list of lists, structs or bytes only the length can be asked. The first three use an index when they look for
   the same in every row of a list column, unless its items are fractions.
 - `lower`, `upper`, `length`, `octet_length`, `btrim`, `trim`, `ltrim`, `rtrim`, `substr`, `left`, `right`,
@@ -393,5 +406,6 @@ column to give it another one, and may use what the search adds. With only `comp
 Text takes single quotes and names that are not plain words take backticks. Double quotes hold a column name in
 `filter` and text in `compute`, as in LanceDB. `CASE` is not supported.
 
-An expression that fails for a row, as a division by zero does, fails the search with `1`, but only for rows
-that are not deleted and that the other conditions joined by `AND` keep.
+An expression that fails for a row, as a division or modulo by zero does, fails with `1` only when evaluated on
+rows that are not deleted and that the other conditions joined by `AND` keep (so constant `1 / 0` is deferred
+until evaluation runs on at least one row).

@@ -8,7 +8,7 @@ priv fn item_of(v: Value) -> (Kind, Option<artery.core.Meaning>) {
     if items[0].meaning is .Some(.Null) { return (.Null, .None) }
     let kind = kind_of(items[0])
     // Only a column's own 16-bit floats come widened.
-    if kind is .List || items[0].meaning is .Some(.Float { bits: 16 }) { (.Other, .None) } else { (kind, if kind is .Time { items[0].meaning.clone() } else { .None }) }
+    if kind is .List | .Map || items[0].meaning is .Some(.Float { bits: 16 }) { (.Other, .None) } else { (kind, if kind is .Time | .U64 | .Decimal | .Bytes { items[0].meaning.clone() } else { .None }) }
 }
 
 priv fn list_type(kind: Kind, meaning: Option<artery.core.Meaning>) -> artery.core.Meaning {
@@ -20,7 +20,7 @@ priv fn list_type(kind: Kind, meaning: Option<artery.core.Meaning>) -> artery.co
 
 /// The number of values, `b` being a block of `kind`.
 fn Block.values(b: Block, kind: Kind) -> u64 {
-    match kind { .F32 | .F64 => b.floats.len(), .Str | .List => b.ends.len(), _ => b.ints.len() }
+    match kind { .F32 | .F64 => b.floats.len(), .Str | .Bytes | .Decimal | .List => b.ends.len(), _ => b.ints.len() }
 }
 
 /// Adds a null.
@@ -67,8 +67,9 @@ priv fn load_list<C: artery.core.Columns>(columns: C, v: Value, field: u32, docs
                 if kind is .Other {
                     r.skip(items, 0)?
                     inside.ints.push(0)
-                } else if kind is .Str {
-                    append(mut inside.bytes, r.text()?)
+                } else if kind is .Str | .Bytes | .Decimal {
+                    let raw = if artery.core.cell_width(items[0]) is .Some(w) { r.take(w)? } else { r.text()? }
+                    append(mut inside.bytes, raw)
                     inside.end_text()?
                 } else {
                     let raw = r.take(artery.core.cell_width(items[0]) ?? 0)?
@@ -97,7 +98,7 @@ priv fn whole_number(raw: [u8], item: artery.core.Field) -> i64 {
     for b in 0..raw.len() { bits |= raw[b].to_u64() << (8 * b) }
     let unsigned = item.meaning is .Some(.Int { signed: false, .. })
     let empty = if unsigned || raw.is_empty() { 0 } else { 64 - 8 * raw.len() }
-    (bits << empty).to_i64() >> empty.to_i64()
+    (bits << empty).cast_signed() >> empty.to_i64()
 }
 
 /// A float of 4 or 8 bytes.
@@ -165,8 +166,8 @@ priv fn cells(b: Block, meaning: artery.core.Meaning) -> (Vec<u32>, Vec<u8>) fai
                 if optional { bytes.push(if inside.has(j) { 1 } else { 0 }) }
                 if !inside.has(j) { continue }
                 match b.item {
-                    .Str => {
-                        put(mut bytes, inside.text(j).len(), 4)
+                    .Str | .Bytes | .Decimal => {
+                        if width == 0 { put(mut bytes, inside.text(j).len(), 4) }
                         append(mut bytes, inside.text(j))
                     }
                     .F32 => put(mut bytes, inside.float(j).to_f32().to_bits().to_u64(), 4)
@@ -194,6 +195,9 @@ priv fn make_list(move args: Vec<Value>, at: u64) -> Value fails { artery.core.E
 
 /// The values made to be of one type.
 priv fn alike(move args: Vec<Value>) -> (Vec<Value>, Kind, Option<artery.core.Meaning>) fails { artery.core.Error } {
+    for arg in args {
+        if arg.holds is .U64 { return alike_uint(move args)? }
+    }
     let same: Kind = .Null
     let shared: Option<artery.core.Meaning> = .None
     for arg in args {
@@ -220,6 +224,7 @@ priv fn like_items(move list: Value, move other: Value) -> (Value, Value) fails 
     if kind is .Other { fail only_counted(list.at) }
     let (theirs, their_meaning) = if other.holds is .List { item_of(other) } else { (other.holds, other.meaning.clone()) }
     if theirs is .Other { fail only_counted(other.at) }
+    if kind is .U64 || theirs is .U64 { return like_uint_items(move list, move other)? }
     let shared = common(kind, theirs)
     if shared is .Some(.F64) && kind is .F32 && is_const(other) { shared = .Some(.F32) }
     if shared is .Some(.Time) && both_times(meaning ?? their_meaning.clone() ?? .Null, their_meaning ?? meaning.clone() ?? .Null) is .None { shared = .None }
@@ -307,7 +312,7 @@ priv fn item_at(move list: Value, move i: Value, at: u64) -> Value fails { arter
     let (kind, meaning) = item_of(list)
     if kind is .Other { fail only_counted(list.at) }
     let v = call(.ArrayAt, [move list, widen(move i, .I64)?], kind, at)?
-    v.meaning = if kind is .Time { meaning } else { .None }
+    v.meaning = if kind is .Time | .U64 | .Decimal | .Bytes { meaning } else { .None }
     v
 }
 

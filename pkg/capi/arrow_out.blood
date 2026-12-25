@@ -86,6 +86,7 @@ priv fn put_field(mut out: std.bytes.Bytes, from: u64, fields: [artery.core.Fiel
             .Fixed { .. } => (FIXED_SIZE_BINARY, [4])
             .Struct { .. } => (STRUCT, [])
             .List { size, .. } => if size == 0 { (LIST, []) } else { (FIXED_SIZE_LIST, [4]) }
+            .Map { .. } => (MAP, [1])
         }
         .None => match f.kind {
             .Bool => (BOOL, [])
@@ -125,6 +126,7 @@ priv fn put_field(mut out: std.bytes.Bytes, from: u64, fields: [artery.core.Fiel
         }
         .Some(.Fixed { size }) => out.put_u32_le(kind[0], size)
         .Some(.List { size, .. }) => if size != 0 { out.put_u32_le(kind[0], size) }
+        .Some(.Map { sorted, .. }) => out.set(kind[0], if sorted { 1 } else { 0 })
         .Some(.Null | .Struct { .. }) => ()
         .None => match f.kind {
             .I64 => {
@@ -138,7 +140,7 @@ priv fn put_field(mut out: std.bytes.Bytes, from: u64, fields: [artery.core.Fiel
     }
     match f.meaning {
         .Some(.Struct { .. }) => put_fields(mut out, slots[5], fields, i + 1, i + artery.core.field_span(fields, i), f.name.len() + 1)
-        .Some(.List { items, .. }) => put_fields(mut out, slots[5], items, 0, items.len(), 0)
+        .Some(.List { items, .. } | .Map { items, .. }) => put_fields(mut out, slots[5], items, 0, items.len(), 0)
         _ => {
             if f.kind is .Vector { .. } {
                 let item = if f.kind is .Vector { encoding: .U8, .. } { artery.core.Field { name: "item", kind: .I64, nullable: true, meaning: .Some(.Int { bits: 8, signed: false }) } } else {
@@ -189,7 +191,7 @@ priv fn put_batch(mut out: std.bytes.Bytes, b: artery.core.Batch) fails { artery
     for i in 0..b.columns.len() {
         let c = b.columns[i]
         let field = b.schema.fields[i]
-        if field.meaning is .Some(.List { .. }) {
+        if field.meaning is .Some(.List { .. } | .Map { .. }) {
             let list = build_lists(field, c)?
             buffers += count_arrays(list, [field.clone()], 0, mut nodes)
             lists.push(move list)
@@ -214,7 +216,7 @@ priv fn put_batch(mut out: std.bytes.Bytes, b: artery.core.Batch) fails { artery
     let list: u64 = 0
     for i in 0..b.columns.len() {
         let field = b.schema.fields[i]
-        if field.meaning is .Some(.List { .. }) {
+        if field.meaning is .Some(.List { .. } | .Map { .. }) {
             put_arrays(mut out, mut body, lists[list], [field.clone()], 0)
             list += 1
         } else {

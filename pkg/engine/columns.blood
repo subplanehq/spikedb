@@ -10,6 +10,10 @@ priv enum Source {
     Fitted(u32)
     /// Column `field`, whose times count `from` nanoseconds, in steps of `to`.
     Rescaled { field: u32, from: i64, to: i64 }
+    /// Column `field`, a Decimal column rescaled to a new width, precision, or scale.
+    DecimalRescaled { field: u32, from_bits: u32, from_scale: i32 }
+    /// Column `field`, a List column whose numeric scalar item is widened/narrowed.
+    ListWidened { field: u32, from_item: artery.core.Field }
     /// A vector column to store in another encoding.
     Encoded(u32)
     Value(artery.filter.Value)
@@ -190,10 +194,24 @@ priv fn retype(t: Table, f: u64, mut field: artery.core.Field, to: artery.core.F
         field.meaning = to.meaning.clone()
         return if old == new { source } else { .Rescaled { field: f.to_u32(), from: old, to: new } }
     }
+    if from.meaning is .Some(.Decimal { bits: b1, scale: s1, .. }) && to.meaning is .Some(.Decimal { bits: b2, precision: p2, scale: s2 }) {
+        let max_p: u32 = if b2 == 128 { 38 } else { 76 }
+        if p2 == 0 || p2 > max_p { fail .Invalid { what: "'${from.name}' cannot become ${describe(to)}: invalid precision" } }
+        field.meaning = to.meaning.clone()
+        return .DecimalRescaled { field: f.to_u32(), from_bits: b1, from_scale: s1 }
+    }
+    if from.meaning is .Some(.List { size: s1, items: a }) && to.meaning is .Some(.List { size: s2, items: b }) {
+        if s1 == s2 && a.len() == 1 && b.len() == 1 && is_number(a[0]) && is_number(b[0]) && a[0].kind == b[0].kind {
+            if a[0].meaning == b[0].meaning { return source }
+            let target_item = artery.core.Field { name: a[0].name.clone(), kind: b[0].kind, nullable: a[0].nullable, meaning: b[0].meaning.clone() }
+            field.meaning = .Some(.List { size: s1, items: [target_item] })
+            return .ListWidened { field: f.to_u32(), from_item: a[0].clone() }
+        }
+    }
     let same = is_number(from) && is_number(to) && ((from.kind is .I64 && to.kind is .I64) || (from.kind is .F64 && to.kind is .F64))
     if !same { fail .Invalid { what: "'${from.name}' is ${describe(from)}, which cannot become ${describe(to)}" } }
     field.meaning = to.meaning.clone()
-    if to.meaning is .None { source } else { .Fitted(f.to_u32()) }
+    if to.meaning is .None && !is_uint64(from) { source } else { .Fitted(f.to_u32()) }
 }
 
 /// The nanoseconds that one step of a time stands for. None for anything else.
@@ -301,8 +319,10 @@ priv fn logged_rows(t: Table, schema: artery.core.Schema, from: [Source]) -> Vec
         .Value(v) => if SINGLE { v.eval(in_memory(t.logged.rows), docs)? } else { v.eval(t.logged.rows, docs)? }
         .Nulls => null_column(field.kind, docs.len().to_u32())
         .Column(f) | .Encoded(f) => logged_column(t, f, docs)?
-        .Fitted(f) => fit_type(logged_column(t, f, docs)?, field)?
+        .Fitted(f) => fit_type(logged_column(t, f, docs)?, t.store.schema().fields[f.to_u64()], field)?
         .Rescaled { field: f, from: old, to } => rescale(logged_column(t, f, docs)?, field.name, old, to)?
+        .DecimalRescaled { field: f, from_bits, from_scale } => rescale_decimal_col(logged_column(t, f, docs)?, field.name, from_bits, from_scale, field.meaning)?
+        .ListWidened { field: f, from_item } => widen_list_col(logged_column(t, f, docs)?, field.name, from_item, field.meaning)?
     }
 }
 
@@ -316,16 +336,113 @@ priv fn logged_column(t: Table, f: u32, docs: [u32]) -> artery.core.Column fails
     taken(mut batch.columns[0])
 }
 
-/// [[fit]] for a column that changes its type, where a number may not become infinite.
-priv fn fit_type(move c: artery.core.Column, field: artery.core.Field) -> artery.core.Column fails { artery.core.Error } {
+/// [[fit_from]] for a column that changes its type, where a number may not become infinite.
+priv fn fit_type(move c: artery.core.Column, from: artery.core.Field, field: artery.core.Field) -> artery.core.Column fails { artery.core.Error } {
     let before: Vec<f64> = match c.data { .F64(v) => v.clone(), _ => [] }
-    let out = fit(move c, field)?
+    let out = fit_from(move c, from, field)?
     if out.data is .F64(after) {
         for i in 0..after.len() {
             if after[i].abs() > std.f64.MAX && before[i].abs() <= std.f64.MAX { fail .Invalid { what: "'${field.name}' has a value too large for ${describe(field)}" } }
         }
     }
     out
+}
+
+priv fn rescale_decimal_col(move c: artery.core.Column, name: str, from_bits: u32, from_scale: i32, to_meaning: Option<artery.core.Meaning>) -> artery.core.Column fails { artery.core.Error } {
+    let .Some(.Decimal { bits: to_bits, precision: to_precision, scale: to_scale }) = to_meaning else { return c }
+    let .Str { ends, bytes } = c.data else { return c }
+    let (out_ends, out_bytes): (Vec<u32>, Vec<u8>) = ([], [])
+    let start: u64 = 0
+    for row in 0..ends.len() {
+        let end = ends[row].to_u64()
+        let there = match c.valid { .Some(bits) => bits.contains(row.to_u32()), .None => true }
+        if there {
+            let turned = match (try artery.filter.rescale_decimal(bytes[start..end], from_bits, from_scale, to_bits, to_precision, to_scale)) {
+                .Ok(v) => v
+                .Err(.Invalid { what }) => fail .Invalid { what: "'$name': $what" }
+                .Err(e) => fail e
+            }
+            out_bytes.push_bytes(turned)
+        }
+        out_ends.push(out_bytes.len().to_u32())
+        start = end
+    }
+    artery.core.Column { data: .Str { ends: out_ends, bytes: out_bytes }, valid: c.valid.clone() }
+}
+
+priv fn put_le(mut out: Vec<u8>, n: u64, width: u64) {
+    for b in 0..width { out.push(((n >> (8 * b)) & 0xff).to_u8()) }
+}
+
+priv fn read_le_int(raw: [u8], signed: bool) -> i64 {
+    let bits: u64 = 0
+    for b in 0..raw.len() { bits |= raw[b].to_u64() << (8 * b) }
+    let empty = if !signed || raw.is_empty() { 0 } else { 64 - 8 * raw.len() }
+    (bits << empty).cast_signed() >> empty.to_i64()
+}
+
+priv fn widen_list_col(move c: artery.core.Column, name: str, from_item: artery.core.Field, to_meaning: Option<artery.core.Meaning>) -> artery.core.Column fails { artery.core.Error } {
+    let .Some(.List { size, items }) = to_meaning else { return c }
+    let to_item = items[0]
+    let from_w = artery.core.cell_width(from_item) ?? 0
+    let to_w = artery.core.cell_width(to_item) ?? 0
+    let from_signed = match from_item.meaning { .Some(.Int { signed, .. }) => signed, _ => true }
+    let .Str { ends, bytes } = c.data else { return c }
+    let (out_ends, out_bytes): (Vec<u32>, Vec<u8>) = ([], [])
+    let start: u64 = 0
+    for row in 0..ends.len() {
+        let end = ends[row].to_u64()
+        let there = match c.valid { .Some(bits) => bits.contains(row.to_u32()), .None => true }
+        if there {
+            let r = artery.core.CellReader.new(bytes[start..end])
+            let (n, optional) = r.list(size)?
+            if size == 0 { put_le(mut out_bytes, n, 4) }
+            out_bytes.push(if optional { 1 } else { 0 })
+            for _ in 0..n {
+                if optional && !r.flag()? {
+                    out_bytes.push(0)
+                    continue
+                }
+                if optional { out_bytes.push(1) }
+                let raw = r.take(from_w)?
+                if from_item.kind is .I64 {
+                    let val = read_le_int(raw, from_signed)
+                    check_int_fit(val, from_item, to_item, name)?
+                    put_le(mut out_bytes, val.cast_unsigned(), to_w)
+                } else {
+                    let x: f64 = match from_w {
+                        2 => artery.kernel.f16_at(raw, 0).to_f64()
+                        4 => std.f32.from_bits(std.bytes.load_u32_le(raw, 0)).to_f64()
+                        _ => std.f64.from_bits(std.bytes.load_u64_le(raw, 0))
+                    }
+                    match to_w {
+                        2 => {
+                            let h = artery.kernel.narrow_f16(x.to_f32())
+                            let back = artery.kernel.widen_f16(h).to_f64()
+                            if back.abs() > std.f64.MAX && x.abs() <= std.f64.MAX {
+                                fail .Invalid { what: "'$name' has a value too large for ${describe(to_item)}" }
+                            }
+                            put_le(mut out_bytes, h.to_u64(), 2)
+                        }
+                        4 => {
+                            let y = x.to_f32()
+                            if y.to_f64().abs() > std.f64.MAX && x.abs() <= std.f64.MAX {
+                                fail .Invalid { what: "'$name' has a value too large for ${describe(to_item)}" }
+                            }
+                            put_le(mut out_bytes, y.to_bits().to_u64(), 4)
+                        }
+                        _ => put_le(mut out_bytes, x.to_bits(), 8)
+                    }
+                }
+            }
+        }
+        if out_bytes.len() > std.u32.MAX.to_u64() {
+            fail .Invalid { what: "'$name' has over 4 GB of list data, the most one segment can hold" }
+        }
+        out_ends.push(out_bytes.len().to_u32())
+        start = end
+    }
+    artery.core.Column { data: .Str { ends: out_ends, bytes: out_bytes }, valid: c.valid.clone() }
 }
 
 /// Column `field` for the documents `docs` of segment `i`. Not for one of vectors.
@@ -340,14 +457,19 @@ priv fn made_column(t: Table, i: u64, field: artery.core.Field, from: Source, do
             for f in used { m.verify_column(f)? }
             if SINGLE { v.eval(AnyColumns.Stored { columns }, docs)? } else { v.eval(columns, docs)? }
         }
-        .Column(f) | .Encoded(f) | .Fitted(f) | .Rescaled { field: f, .. } => {
+        .Column(f) | .Encoded(f) | .Fitted(f) | .Rescaled { field: f, .. } | .DecimalRescaled { field: f, .. } | .ListWidened { field: f, .. } => {
             m.verify_column(f)?
             let rows = new_rows(artery.core.Schema { fields: [t.schema.fields[f.to_u64()].clone()] })
             push_column(mut rows, 0, .Stored { columns }, f, docs)?
             rows.len = docs.len().to_u32()
             let batch = into_batch(move rows)
             let c = taken(mut batch.columns[0])
-            if from is .Rescaled { from: old, to: new, .. } { rescale(move c, field.name, old, new)? } else { fit_type(move c, field)? }
+            match from {
+                .Rescaled { from: old, to: new, .. } => rescale(move c, field.name, old, new)?
+                .DecimalRescaled { from_bits, from_scale, .. } => rescale_decimal_col(move c, field.name, from_bits, from_scale, field.meaning)?
+                .ListWidened { from_item, .. } => widen_list_col(move c, field.name, from_item, field.meaning)?
+                _ => fit_type(move c, t.store.schema().fields[f.to_u64()], field)?
+            }
         }
         .Nulls => null_column(field.kind, docs.len().to_u32())
     }

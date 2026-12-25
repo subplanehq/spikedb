@@ -87,6 +87,10 @@ priv fn push_details(mut out: std.bytes.Bytes, field: artery.core.Field) {
             push_fields(mut out, items, true)
         }
         .Some(.Null) => out.push_u32_le(11)
+        .Some(.Map { sorted, items }) => {
+            push_numbers(mut out, [12, if sorted { 1 } else { 0 }])
+            push_fields(mut out, items, true)
+        }
     }
     out.push_u32_le(field.notes.len().to_u32())
     for note in field.notes {
@@ -127,8 +131,16 @@ priv fn read_meaning(mut r: std.bytes.Reader, depth: u32) -> Option<artery.core.
         9 => .Some(.Struct { fields: need_u32(mut r, "schema")? })
         10 => .Some(.List { size: need_u32(mut r, "schema")?, items: read_fields(mut r, depth + 1)? })
         11 => .Some(.Null)
+        12 => {
+            artery.core.need_extras()?
+            .Some(read_map_meaning(mut r, depth)?)
+        }
         _ => fail corrupt("unknown kind of column")
     }
+}
+
+@inline(never) priv fn read_map_meaning(mut r: std.bytes.Reader, depth: u32) -> artery.core.Meaning fails { artery.core.Error } {
+    .Map { sorted: need_u32(mut r, "schema")? != 0, items: read_fields(mut r, depth + 1)? }
 }
 
 priv fn decode_schema(bytes: [u8]) -> artery.core.Schema fails { artery.core.Error } {

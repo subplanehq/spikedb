@@ -172,7 +172,7 @@ priv fn conform(move rows: artery.core.Batch, schema: artery.core.Schema) -> art
                     out.push(null_column(field.kind, n))
                 } else {
                     check_type(given, field)?
-                    out.push(fit(move c, field)?)
+                    out.push(fit_from(move c, given, field)?)
                 }
             }
             .None => {
@@ -190,6 +190,8 @@ priv fn conform(move rows: artery.core.Batch, schema: artery.core.Schema) -> art
     artery.core.Batch { schema: schema.clone(), rows: n, columns: out }
 }
 
+priv fn is_uint64(f: artery.core.Field) -> bool { f.meaning is .Some(.Int { bits: 64, signed: false }) }
+
 /// Whether values of `from` can go into `to`, but for numbers that turn out not to fit.
 priv fn check_type(from: artery.core.Field, to: artery.core.Field) fails { artery.core.Error } {
     let number = is_number(from) && is_number(to)
@@ -197,6 +199,10 @@ priv fn check_type(from: artery.core.Field, to: artery.core.Field) fails { arter
     let same = match to.meaning {
         .Some(.List { size, items }) => match from.meaning {
             .Some(.List { size: other, items: given }) => size == other && same_types(items, given)
+            _ => false
+        }
+        .Some(.Map { sorted, items }) => match from.meaning {
+            .Some(.Map { sorted: other, items: given }) => sorted == other && same_types(items, given)
             _ => false
         }
         .Some(.Struct { .. }) => from.meaning is .Some(.Struct { .. })
@@ -214,8 +220,8 @@ priv fn same_kind(a: artery.core.ColumnType, b: artery.core.ColumnType) -> bool 
     match a { .Vector { .. } => b is .Vector { .. }, _ => a == b }
 }
 
-/// Whether lists of one can be lists of the other. What an item is called does not matter, but the names in
-/// a struct do.
+/// Whether lists or maps of one can be those of the other. What an item is called does not matter, but the
+/// names in a struct do.
 priv fn same_types(a: [artery.core.Field], b: [artery.core.Field]) -> bool {
     if a.len() != b.len() { return false }
     for i in 0..a.len() {
@@ -224,6 +230,10 @@ priv fn same_types(a: [artery.core.Field], b: [artery.core.Field]) -> bool {
         let same = match a[i].meaning {
             .Some(.List { size, items }) => match b[i].meaning {
                 .Some(.List { size: other, items: given }) => size == other && same_types(items, given)
+                _ => false
+            }
+            .Some(.Map { sorted, items }) => match b[i].meaning {
+                .Some(.Map { sorted: other, items: given }) => sorted == other && same_types(items, given)
                 _ => false
             }
             _ => a[i].meaning == b[i].meaning
@@ -249,6 +259,7 @@ priv fn describe(f: artery.core.Field) -> str {
             let length = if size == 0 { "" } else { " of length $size" }
             "lists$length of ${describe(items[0])}"
         }
+        .Some(.Map { .. }) => "a map"
         .Some(.Null) => "null"
         .None => match f.kind { .Bool => "bool", .I64 => "int64", .F64 => "float64", .Str => "string", .Bytes => "binary", .Vector { .. } => "a vector" }
     }
@@ -256,8 +267,36 @@ priv fn describe(f: artery.core.Field) -> str {
 
 priv fn unit_name(u: artery.core.TimeUnit) -> str { match u { .Second => "s", .Milli => "ms", .Micro => "us", .Nano => "ns" } }
 
+/// Checks that a single stored integer `raw` from `from` fits `to`, failing `Invalid` if out of range.
+priv fn check_int_fit(raw: i64, from: artery.core.Field, to: artery.core.Field, name: str) fails { artery.core.Error } {
+    if is_uint64(to) {
+        if !is_uint64(from) && raw < 0 {
+            fail .Invalid { what: "$raw does not fit in '$name', which is ${describe(to)}" }
+        }
+        return
+    }
+    if is_uint64(from) {
+        let u = raw.cast_unsigned()
+        let most: u64 = match to.meaning {
+            .Some(.Int { bits, signed }) => if signed { (1u64 << (bits - 1).to_u64()) - 1 } else { (1u64 << bits.to_u64()) - 1 }
+            _ => std.i64.MAX.to_u64()
+        }
+        if u > most { fail .Invalid { what: "$u does not fit in '$name', which is ${describe(to)}" } }
+        return
+    }
+    if to.meaning is .Some(.Int { bits, signed }) {
+        let least = if signed { -(1i64 << (bits - 1).to_i64()) } else { 0i64 }
+        let most = if signed { (1i64 << (bits - 1).to_i64()) - 1 } else { (1i64 << bits.to_i64()) - 1 }
+        if raw < least || raw > most { fail .Invalid { what: "$raw does not fit in '$name', which is ${describe(to)}" } }
+    }
+}
+
 /// Turns numbers into those of the table's column.
-priv fn fit(move c: artery.core.Column, field: artery.core.Field) -> artery.core.Column fails { artery.core.Error } {
+priv fn fit_from(move c: artery.core.Column, from: artery.core.Field, field: artery.core.Field) -> artery.core.Column fails { artery.core.Error } {
+    if is_uint64(from) || is_uint64(field) {
+        artery.core.need_extras()?
+        return fit_uint64(move c, from, field)?
+    }
     let artery.core.Column { data, valid } = move c
     if field.kind is .F64 && data is .I64(ints) { data = .F64([x.to_f64() for x in ints]) }
     if field.meaning is .Some(.Float { bits }) && data is .F64(v) {
@@ -269,6 +308,24 @@ priv fn fit(move c: artery.core.Column, field: artery.core.Field) -> artery.core
         for row in 0..v.len() {
             let there = match valid { .Some(bits) => bits.contains(row.to_u32()), .None => true }
             if there && (v[row] < least || v[row] > most) { fail .Invalid { what: "${v[row]} does not fit in '${field.name}', which is ${describe(field)}" } }
+        }
+    }
+    artery.core.Column { data: move data, valid: move valid }
+}
+
+@inline(never) priv fn fit_uint64(move c: artery.core.Column, from: artery.core.Field, field: artery.core.Field) -> artery.core.Column fails { artery.core.Error } {
+    let artery.core.Column { data, valid } = move c
+    if field.kind is .F64 && data is .I64(ints) {
+        let from_u64 = is_uint64(from)
+        data = .F64([if from_u64 { x.cast_unsigned().to_f64() } else { x.to_f64() } for x in ints])
+    }
+    if field.meaning is .Some(.Float { bits }) && data is .F64(v) {
+        data = .F64([if bits == 32 { x.to_f32().to_f64() } else { artery.kernel.widen_f16(artery.kernel.narrow_f16(x.to_f32())).to_f64() } for x in v])
+    }
+    if field.kind is .I64 && data is .I64(v) {
+        for row in 0..v.len() {
+            let there = match valid { .Some(bits) => bits.contains(row.to_u32()), .None => true }
+            if there { check_int_fit(v[row], from, field, field.name)? }
         }
     }
     artery.core.Column { data: move data, valid: move valid }

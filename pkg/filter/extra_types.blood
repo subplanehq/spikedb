@@ -1,0 +1,686 @@
+/// Support for UInt64, Decimal128/256, Binary/FixedSizeBinary, hex literals, and Map `element_at`.
+/// All entry points reachable from the WebAssembly core are gated behind `artery.core.need_extras()?`.
+namespace artery.filter
+
+priv const TWO_64: f64 = 18446744073709551616.0
+
+/// An unsigned 64-bit integer literal, built in the extras chunk of the WebAssembly package.
+@inline(never) priv fn uint_const(n: u64, at: u64) -> Value {
+    let raw = std.bytes.Bytes.new()
+    raw.push_u64_le(n)
+    Value { node: .RawConst(raw.into_vec()), holds: .U64, nullable: false, at, depth: 0, meaning: .Some(.Int { bits: 64, signed: false }) }
+}
+
+/// Parses an `X'...'` or `x'...'` hex byte literal.
+priv fn hex_literal(text: str, at: u64) -> Value fails { artery.core.Error } {
+    let src: [u8] = text
+    if src.len() % 2 != 0 { fail bad("hex literal has odd length", at) }
+    let out: Vec<u8> = Vec.with_capacity(src.len() / 2)
+    let i: u64 = 0
+    while i < src.len() {
+        let .Some(hi) = std.enc.hex_nibble(src[i]) else { fail bad("invalid hex digit in literal", at) }
+        let .Some(lo) = std.enc.hex_nibble(src[i + 1]) else { fail bad("invalid hex digit in literal", at) }
+        out.push((hi << 4) | lo)
+        i += 2
+    }
+    Value { node: .RawConst(out), holds: .Bytes, nullable: false, at, depth: 0, meaning: .None }
+}
+
+priv fn flip_ord(ord: std.Ordering) -> std.Ordering {
+    match ord { .Less => .Greater, .Equal => .Equal, .Greater => .Less }
+}
+
+priv fn cmp_u64_i64(u: u64, i: i64) -> std.Ordering {
+    if i < 0 { .Greater } else { u.cmp(i.cast_unsigned()) }
+}
+
+priv fn f64_to_u64_trunc(x: f64) -> u64 {
+    let t = x.trunc()
+    if t >= TWO_63 { (t - TWO_63).to_u64() | (1u64 << 63) } else { t.to_u64() }
+}
+
+priv fn cmp_u64_f64(u: u64, x: f64) -> std.Ordering {
+    if x.is_nan() { return .Less }
+    if x < 0.0 { return .Greater }
+    if x >= TWO_64 { return .Less }
+    let whole = f64_to_u64_trunc(x)
+    let by = u.cmp(whole)
+    if by is .Equal && x > x.trunc() { .Less } else { by }
+}
+
+priv fn f64_to_u64_checked(x: f64) -> Option<u64> {
+    if x.is_nan() || x < -0.9999999999999999 || x >= TWO_64 {
+        let t = x.trunc()
+        if x.is_nan() || t < 0.0 || t >= TWO_64 { return .None }
+        return .Some(f64_to_u64_trunc(t))
+    }
+    let t = x.trunc()
+    if t < 0.0 || t >= TWO_64 { .None } else { .Some(f64_to_u64_trunc(t)) }
+}
+
+/// Signed-magnitude representation of an arbitrary-width integer (little-endian `u32` words, no trailing zeros).
+priv struct Dec { neg: bool, words: Vec<u32> }
+
+priv fn dec_trim(mut words: Vec<u32>) {
+    while !words.is_empty() && words[words.len() - 1] == 0 { words.truncate(words.len() - 1) }
+}
+
+priv fn dec_decode(raw: [u8]) -> Dec {
+    if raw.is_empty() { return Dec { neg: false, words: [] } }
+    let neg = (raw[raw.len() - 1] & 0x80) != 0
+    let mag: Vec<u8> = Vec.with_capacity(raw.len())
+    if neg {
+        let carry: u16 = 1
+        for b in raw {
+            let v = (~b).to_u16() + carry
+            mag.push((v & 0xff).to_u8())
+            carry = v >> 8
+        }
+    } else {
+        append(mut mag, raw)
+    }
+    let words: Vec<u32> = []
+    let at: u64 = 0
+    while at < mag.len() {
+        let w: u32 = 0
+        for j in 0..4u64 {
+            if at + j < mag.len() { w |= mag[at + j].to_u32() << (j * 8).to_u32() }
+        }
+        words.push(w)
+        at += 4
+    }
+    dec_trim(mut words)
+    Dec { neg: neg && !words.is_empty(), words }
+}
+
+priv fn dec_encode(d: Dec, bits: u32) -> Vec<u8> {
+    let n = (bits / 8).to_u64()
+    let out: Vec<u8> = Vec.filled(n, 0)
+    for i in 0..n {
+        let wi = i / 4
+        if wi < d.words.len() {
+            out[i] = ((d.words[wi] >> ((i % 4) * 8).to_u32()) & 0xff).to_u8()
+        }
+    }
+    if d.neg && !d.words.is_empty() {
+        let carry: u16 = 1
+        for i in 0..n {
+            let v = (~out[i]).to_u16() + carry
+            out[i] = (v & 0xff).to_u8()
+            carry = v >> 8
+        }
+    }
+    out
+}
+
+priv fn dec_mul_small(mut words: Vec<u32>, by: u32, add: u32) {
+    let carry = add.to_u64()
+    for word in mut words {
+        let v = word.to_u64() * by.to_u64() + carry
+        word = (v & 0xffff_ffff).to_u32()
+        carry = v >> 32
+    }
+    if carry != 0 { words.push(carry.to_u32()) }
+}
+
+priv fn dec_div_small(mut words: Vec<u32>, by: u32) -> u32 {
+    let rem: u64 = 0
+    let i = words.len()
+    while i > 0 {
+        i -= 1
+        let cur = (rem << 32) | words[i].to_u64()
+        words[i] = (cur / by.to_u64()).to_u32()
+        rem = cur % by.to_u64()
+    }
+    dec_trim(mut words)
+    rem.to_u32()
+}
+
+priv fn dec_cmp_mag(a: [u32], b: [u32]) -> std.Ordering {
+    if a.len() != b.len() { return a.len().cmp(b.len()) }
+    let i = a.len()
+    while i > 0 {
+        i -= 1
+        if a[i] != b[i] { return a[i].cmp(b[i]) }
+    }
+    .Equal
+}
+
+priv fn dec_bit_len(words: [u32]) -> u64 {
+    if words.is_empty() { return 0 }
+    let top = words[words.len() - 1]
+    (words.len() - 1) * 32 + (32 - top.leading_zeros()).to_u64()
+}
+
+priv fn dec_digits(words: [u32]) -> u64 {
+    if words.is_empty() { return 0 }
+    let copy = words.to_vec()
+    let count: u64 = 0
+    while !copy.is_empty() {
+        let _ = dec_div_small(mut copy, 10)
+        count += 1
+    }
+    count
+}
+
+priv fn dec_fits(d: Dec, bits: u32, precision: u32) -> bool {
+    if d.words.is_empty() { return precision >= 1 && (bits == 128 || bits == 256) }
+    if bits != 128 && bits != 256 { return false }
+    if precision == 0 || dec_digits(d.words) > precision.to_u64() { return false }
+    let limit = bits.to_u64() - 1
+    let bl = dec_bit_len(d.words)
+    if bl <= limit { return true }
+    if !d.neg || bl != bits.to_u64() { return false }
+    // Exactly -2^(bits - 1): top word is 0x8000_0000 and all lower words are 0.
+    let top = d.words.len() - 1
+    if d.words[top] != 0x8000_0000 { return false }
+    for i in 0..top { if d.words[i] != 0 { return false } }
+    true
+}
+
+priv fn dec_cmp_raw(a: [u8], scale_a: i32, b: [u8], scale_b: i32) -> std.Ordering {
+    let da = dec_decode(a)
+    let db = dec_decode(b)
+    if da.words.is_empty() && db.words.is_empty() { return .Equal }
+    if da.neg != db.neg { return if da.neg { .Less } else { .Greater } }
+    if da.words.is_empty() { return if db.neg { .Greater } else { .Less } }
+    if db.words.is_empty() { return if da.neg { .Less } else { .Greater } }
+    let ord: std.Ordering = if scale_a == scale_b {
+        dec_cmp_mag(da.words, db.words)
+    } else {
+        // Compare exact base-10 orders of magnitude first so huge scale gaps never allocate.
+        let exp_a = dec_digits(da.words).to_i64() - scale_a.to_i64()
+        let exp_b = dec_digits(db.words).to_i64() - scale_b.to_i64()
+        if exp_a != exp_b {
+            exp_a.cmp(exp_b)
+        } else if scale_a < scale_b {
+            for _ in 0..(scale_b.to_i64() - scale_a.to_i64()).to_u64() { dec_mul_small(mut da.words, 10, 0) }
+            dec_cmp_mag(da.words, db.words)
+        } else {
+            for _ in 0..(scale_a.to_i64() - scale_b.to_i64()).to_u64() { dec_mul_small(mut db.words, 10, 0) }
+            dec_cmp_mag(da.words, db.words)
+        }
+    }
+    if da.neg { flip_ord(ord) } else { ord }
+}
+
+/// Parses a decimal number string into an unscaled signed-magnitude value and its scale.
+priv fn parse_dec_text(text: [u8]) -> Option<(Dec, i32)> {
+    let t = trimmed(text)
+    if t.is_empty() { return .None }
+    let i: u64 = 0
+    let neg = t[0] == '-'
+    if neg || t[0] == '+' { i = 1 }
+    let words: Vec<u32> = []
+    let saw_digit = false
+    let saw_dot = false
+    let frac: i64 = 0
+    while i < t.len() {
+        let b = t[i]
+        if is_digit(b) {
+            saw_digit = true
+            dec_mul_small(mut words, 10, (b - '0').to_u32())
+            if saw_dot { frac += 1 }
+        } else if b == '.' && !saw_dot {
+            saw_dot = true
+        } else {
+            break
+        }
+        i += 1
+    }
+    if !saw_digit { return .None }
+    let exp: i64 = 0
+    if i < t.len() && (t[i] == 'e' || t[i] == 'E') {
+        i += 1
+        let down = i < t.len() && t[i] == '-'
+        if down || (i < t.len() && t[i] == '+') { i += 1 }
+        if i >= t.len() || !is_digit(t[i]) { return .None }
+        while i < t.len() {
+            if !is_digit(t[i]) { return .None }
+            if exp < 1_000_000_000 { exp = exp * 10 + (t[i] - '0').to_i64() }
+            i += 1
+        }
+        if down { exp = -exp }
+    }
+    if i != t.len() { return .None }
+    dec_trim(mut words)
+    if words.is_empty() { return .Some((Dec { neg: false, words }, 0)) }
+    let scale = frac - exp
+    // Strip trailing base-10 zeros so '1.500' carries minimal scale.
+    while !words.is_empty() {
+        let copy = words.clone()
+        if dec_div_small(mut copy, 10) != 0 { break }
+        words = move copy
+        scale -= 1
+    }
+    if scale < std.i32.MIN.to_i64() || scale > std.i32.MAX.to_i64() { return .None }
+    .Some((Dec { neg, words }, scale.to_i32()))
+}
+
+priv fn dec_scale_to(move d: Dec, from_scale: i32, to_bits: u32, to_precision: u32, to_scale: i32, exact: bool) -> Vec<u8> fails { artery.core.Error } {
+    if to_bits != 128 && to_bits != 256 { fail .Invalid { what: "decimal width must be 128 or 256 bits" } }
+    let max_prec: u32 = if to_bits == 128 { 38 } else { 76 }
+    if to_precision == 0 || to_precision > max_prec { fail .Invalid { what: "decimal precision $to_precision is out of range for Decimal$to_bits" } }
+    if !d.words.is_empty() {
+        let diff = to_scale.to_i64() - from_scale.to_i64()
+        if diff > 0 {
+            if dec_digits(d.words) + diff.to_u64() > to_precision.to_u64() {
+                fail .Invalid { what: "decimal value overflows precision $to_precision" }
+            }
+            for _ in 0..diff.to_u64() { dec_mul_small(mut d.words, 10, 0) }
+        } else if diff < 0 {
+            let steps = (-diff).to_u64()
+            let cur_digits = dec_digits(d.words)
+            if steps > cur_digits {
+                if exact { fail .Invalid { what: "decimal rescale would lose precision" } }
+                // Even rounding 0.499... gives 0; check whether the first fractional digit is >= 5.
+                let round_up = false
+                if steps == cur_digits + 1 {
+                    let top_d: u32 = 0
+                    let copy = d.words.clone()
+                    while !copy.is_empty() { top_d = dec_div_small(mut copy, 10) }
+                    round_up = top_d >= 5
+                }
+                d.words.clear()
+                if round_up { d.words.push(1) } else { d.neg = false }
+            } else {
+                let last_rem: u32 = 0
+                for _ in 0..steps {
+                    last_rem = dec_div_small(mut d.words, 10)
+                    if exact && last_rem != 0 { fail .Invalid { what: "decimal rescale would lose precision" } }
+                }
+                if !exact && last_rem >= 5 {
+                    let carry: u64 = 1
+                    for word in mut d.words {
+                        let sum = word.to_u64() + carry
+                        word = (sum & 0xffff_ffff).to_u32()
+                        carry = sum >> 32
+                    }
+                    if carry != 0 { d.words.push(carry.to_u32()) }
+                }
+                if d.words.is_empty() { d.neg = false }
+            }
+        }
+    }
+    if !dec_fits(d, to_bits, to_precision) {
+        fail .Invalid { what: "decimal value does not fit in Decimal($to_precision, $to_scale)" }
+    }
+    dec_encode(d, to_bits)
+}
+
+/// Rescales a raw little-endian signed 128- or 256-bit decimal value exactly.
+/// Fails `Invalid` if scaling down has a non-zero remainder or if the result overflows `to_precision` or `to_bits`.
+pub fn rescale_decimal(raw: [u8], from_bits: u32, from_scale: i32, to_bits: u32, to_precision: u32, to_scale: i32) -> Vec<u8> fails { artery.core.Error } {
+    if raw.len() != (from_bits / 8).to_u64() { fail .Invalid { what: "decimal value has the wrong byte length" } }
+    dec_scale_to(dec_decode(raw), from_scale, to_bits, to_precision, to_scale, true)?
+}
+
+priv fn parse_decimal_bytes(text: [u8], bits: u32, precision: u32, scale: i32, exact: bool) -> Vec<u8> fails { artery.core.Error } {
+    let .Some((d, from_scale)) = parse_dec_text(text) else { fail failed("cannot cast ${quote(text)} to DECIMAL($precision, $scale)") }
+    dec_scale_to(move d, from_scale, bits, precision, scale, exact)?
+}
+
+priv fn literal_decimal(text: [u8], at: u64) -> Option<Value> {
+    let (d, scale) = parse_dec_text(text)?
+    let prec: u32 = std.num.max(dec_digits(d.words), 1).to_u32()
+    if prec > 76 || !dec_fits(d, 256, 76) { return .None }
+    let bytes = dec_encode(d, 256)
+    .Some(Value {
+        node: .RawConst(bytes)
+        holds: .Decimal
+        nullable: false
+        at
+        depth: 0
+        meaning: .Some(.Decimal { bits: 256, precision: prec, scale })
+    })
+}
+
+priv fn dec_scale_of(v: Value) -> i32 {
+    if v.meaning is .Some(.Decimal { scale, .. }) { scale } else { 0 }
+}
+
+/// Exact comparison between values where at least one is `U64`, `Decimal`, or `Bytes` (or any scalar in `element_at`).
+priv fn cmp_extra(kind_a: Kind, scale_a: i32, a: Block, i: u64, kind_b: Kind, scale_b: i32, b: Block, j: u64) -> std.Ordering {
+    match (kind_a, kind_b) {
+        (.U64, .U64) => a.int(i).cast_unsigned().cmp(b.int(j).cast_unsigned())
+        (.U64, .I64) => cmp_u64_i64(a.int(i).cast_unsigned(), b.int(j))
+        (.I64, .U64) => flip_ord(cmp_u64_i64(b.int(j).cast_unsigned(), a.int(i)))
+        (.U64, .F32 | .F64) => cmp_u64_f64(a.int(i).cast_unsigned(), b.float(j))
+        (.F32 | .F64, .U64) => flip_ord(cmp_u64_f64(b.int(j).cast_unsigned(), a.float(i)))
+        (.I64, .F32 | .F64) => float_key(a.int(i).to_f64()).cmp(float_key(b.float(j)))
+        (.F32 | .F64, .I64) => float_key(a.float(i)).cmp(float_key(b.int(j).to_f64()))
+        (.Decimal, .Decimal) => dec_cmp_raw(a.text(i), scale_a, b.text(j), scale_b)
+        (.Bytes, .Bytes) => std.bytes.cmp(a.text(i), b.text(j))
+        _ => order(kind_a, a, i, b, j)
+    }
+}
+
+priv fn to_uint_value(move v: Value) -> Value fails { artery.core.Error } {
+    if v.holds is .U64 { return v }
+    if v.holds is .Null {
+        v.holds = .U64
+        v.meaning = .Some(.Int { bits: 64, signed: false })
+        return v
+    }
+    if v.holds is .I64 {
+        if v.node is .Const(.Some(.I64(n))) && n >= 0 { return uint_const(n.cast_unsigned(), v.at) }
+        return cast_to(move v, .Int { bits: 64, signed: false }, false)?
+    }
+    fail bad("${describe(v)} cannot be in this list", v.at)
+}
+
+priv fn alike_uint(move args: Vec<Value>) -> (Vec<Value>, Kind, Option<artery.core.Meaning>) fails { artery.core.Error } {
+    let out: Vec<Value> = []
+    for arg in move args { out.push(to_uint_value(move arg)?) }
+    (out, .U64, .Some(.Int { bits: 64, signed: false }))
+}
+
+priv fn like_uint_items(move list: Value, move other: Value) -> (Value, Value) fails { artery.core.Error } {
+    let (kind, _) = item_of(list)
+    if !(kind is .U64) { fail bad("${describe(other)} cannot be in this list", other.at) }
+    if other.holds is .List {
+        let (theirs, _) = item_of(other)
+        if theirs is .U64 | .Null { return (list, other) }
+        if theirs is .I64 && other.node is .Call { f: .MakeList, args } {
+            let at = other.at
+            let out: Vec<Value> = []
+            for arg in args { out.push(to_uint_value(arg.clone())?) }
+            let v = call(.MakeList, move out, .List, at)?
+            v.meaning = .Some(list_type(.U64, .Some(.Int { bits: 64, signed: false })))
+            return (list, v)
+        }
+        fail bad("${describe(other)} cannot be in this list", other.at)
+    }
+    let val = to_uint_value(move other)?
+    (list, val)
+}
+
+priv fn is_decimal_or_num(k: Kind) -> bool { k is .Decimal | .I64 | .U64 | .F32 | .F64 | .Null }
+
+priv fn is_arith_sign(tok: view Token) -> bool {
+    tok is .Sign(.Plus | .Minus | .Star | .Slash | .Percent | .ShiftLeft | .ShiftRight)
+}
+
+/// Converts a plain numeric literal into an exact decimal `.RawConst` using its original token text when available.
+priv fn exact_decimal(p: Parser, move v: Value) -> Value {
+    if v.holds is .U64 && v.node is .RawConst(bs) {
+        let u = std.bytes.load_u64_le(bs, 0)
+        return literal_decimal(std.bytes.of_str("$u"), v.at) ?? v
+    }
+    if !(v.node is .Const(.Some(.I64(_) | .F64(_)))) { return v }
+    for idx in 0..p.tokens.len() {
+        if p.tokens[idx].at != v.at { continue }
+        let neg = false
+        let num_idx = idx
+        if p.tokens[idx].token is .Sign(.Minus) && idx + 1 < p.tokens.len() {
+            neg = true
+            num_idx = idx + 1
+        } else if p.tokens[idx].token is .Sign(.Plus) && idx + 1 < p.tokens.len() {
+            num_idx = idx + 1
+        }
+        if num_idx < p.tokens.len() && p.tokens[num_idx].token is .Number(digits) {
+            if num_idx + 1 < p.tokens.len() && is_arith_sign(p.tokens[num_idx + 1].token) { break }
+            let raw = if neg { "-$digits" } else { digits.clone() }
+            if literal_decimal(std.bytes.of_str(raw), v.at) is .Some(dv) { return dv }
+        }
+        break
+    }
+    let buf: Vec<u8> = []
+    match v.node {
+        .Const(.Some(.I64(n))) => buf.push_str("$n")
+        .Const(.Some(.F64(x))) => push_float(mut buf, x, false)
+        _ => return v
+    }
+    literal_decimal(buf, v.at) ?? v
+}
+
+priv fn as_decimal(p: Parser, move v: Value) -> Value fails { artery.core.Error } {
+    if v.holds is .Decimal | .Null { return v }
+    if (v.holds is .U64 && v.node is .RawConst(_)) || v.node is .Const(.Some(.I64(_) | .F64(_))) {
+        let exact = exact_decimal(p, v.clone())
+        if exact.holds is .Decimal { return exact }
+    }
+    let at = v.at
+    let from_scale = dec_scale_of(v)
+    let to_bits: u32 = 256
+    let to_prec: u32 = 76
+    let to_scale: i32 = match v.holds {
+        .I64 | .U64 => 0
+        _ => 18
+    }
+    let out = call(.CastDecimal { from_scale, bits: to_bits, precision: to_prec, scale: to_scale, soft: false }, [move v], .Decimal, at)?
+    out.meaning = .Some(.Decimal { bits: to_bits, precision: to_prec, scale: to_scale })
+    out
+}
+
+priv fn prepare_extra_pair(p: Parser, move left: Value, move right: Value) -> (Value, Value) fails { artery.core.Error } {
+    let a = left
+    let b = right
+    if a.holds is .Null && b.holds is .Decimal { return (a, b) }
+    if b.holds is .Null && a.holds is .Decimal { return (a, b) }
+    if a.holds is .Decimal || b.holds is .Decimal {
+        if !is_decimal_or_num(a.holds) || !is_decimal_or_num(b.holds) {
+            if !(a.node is .Column(_)) && b.node is .Column(_) {
+                let (rb, ra) = prepare_extra_pair(p, move b, move a)?
+                return (ra, rb)
+            }
+            fail bad("${describe(a)} does not compare with ${describe(b)}", b.at)
+        }
+        return (as_decimal(p, move a)?, as_decimal(p, move b)?)
+    }
+    if a.holds is .Bytes || b.holds is .Bytes {
+        if !(a.holds is .Bytes | .Null) || !(b.holds is .Bytes | .Null) {
+            fail bad("${describe(a)} does not compare with ${describe(b)}", b.at)
+        }
+        return (a, b)
+    }
+    if a.holds is .U64 || b.holds is .U64 {
+        if !(a.holds is .U64 | .I64 | .F32 | .F64 | .Null) || !(b.holds is .U64 | .I64 | .F32 | .F64 | .Null) {
+            fail bad("${describe(a)} does not compare with ${describe(b)}", b.at)
+        }
+        return (a, b)
+    }
+    (a, b)
+}
+
+@inline(never) priv fn compare_extra(p: Parser, op: Compare, move left: Value, move right: Value) -> Value fails { artery.core.Error } {
+    if left.holds is .Map || right.holds is .Map {
+        fail bad("maps only support IS NULL and element_at", left.at)
+    }
+    if !is_extra_kind(left.holds) && !is_extra_kind(right.holds) {
+        return compare(op, move left, move right, p.names)?
+    }
+    let at = left.at
+    let (a, b) = prepare_extra_pair(p, move left, move right)?
+    if a.holds is .Null || b.holds is .Null {
+        return Value { node: .Const(.None), holds: .Bool, nullable: true, at, depth: 0, meaning: .None }
+    }
+    let (ka, kb) = (a.holds, b.holds)
+    let (sa, sb) = (dec_scale_of(a), dec_scale_of(b))
+    call(.CmpExtra { op, a: ka, b: kb, scale_a: sa, scale_b: sb, distinct: false }, [move a, move b], .Bool, at)?
+}
+
+@inline(never) priv fn within_extra(p: Parser, move x: Value, move items: Vec<Value>) -> Value fails { artery.core.Error } {
+    let at = x.at
+    let parts: Vec<Value> = []
+    for item in move items {
+        parts.push(compare_extra(p, .Eq, x.clone(), move item)?)
+    }
+    call(.Or, move parts, .Bool, at)?
+}
+
+@inline(never) priv fn between_extra(p: Parser, move left: Value, move lo: Value, move hi: Value) -> Value fails { artery.core.Error } {
+    let at = left.at
+    let above = compare_extra(p, .Ge, left.clone(), move lo)?
+    let below = compare_extra(p, .Le, move left, move hi)?
+    call(.And, [move above, move below], .Bool, at)?
+}
+
+priv fn distinct_extra(p: Parser, move left: Value, move right: Value) -> Value fails { artery.core.Error } {
+    let at = left.at
+    if left.holds is .Null && right.holds is .Null { return constant(.Some(.Bool(false)), at) }
+    if left.holds is .Null { return negate(is_null(move right)?)? }
+    if right.holds is .Null { return negate(is_null(move left)?)? }
+    let (a, b) = prepare_extra_pair(p, move left, move right)?
+    let (ka, kb) = (a.holds, b.holds)
+    let (sa, sb) = (dec_scale_of(a), dec_scale_of(b))
+    call(.CmpExtra { op: .Eq, a: ka, b: kb, scale_a: sa, scale_b: sb, distinct: true }, [move a, move b], .Bool, at)?
+}
+
+/// Evaluates `cast_decimal` for row `i`.
+priv fn cast_decimal_row(of: Kind, from_scale: i32, bits: u32, precision: u32, scale: i32, from: Block, i: u64, mut out: Block) fails { artery.core.Error } {
+    let bytes: Vec<u8> = match of {
+        .Decimal => dec_scale_to(dec_decode(from.text(i)), from_scale, bits, precision, scale, false)?
+        .Str => parse_decimal_bytes(from.text(i), bits, precision, scale, false)?
+        .I64 => parse_decimal_bytes(std.bytes.of_str("${from.int(i)}"), bits, precision, scale, false)?
+        .U64 => parse_decimal_bytes(std.bytes.of_str("${from.int(i).cast_unsigned()}"), bits, precision, scale, false)?
+        .F32 | .F64 => {
+            let x = from.float(i)
+            if x.is_nan() || x.abs() > std.f64.MAX { fail failed("cannot cast non-finite float to DECIMAL($precision, $scale)") }
+            let buf: Vec<u8> = []
+            push_float(mut buf, x, of is .F32)
+            parse_decimal_bytes(buf, bits, precision, scale, false)?
+        }
+        _ => fail failed("cannot cast this value to DECIMAL($precision, $scale)")
+    }
+    append(mut out.bytes, bytes)
+}
+
+/// Reads one cell of `fields[at]` into `target` (which has element kind `kind`).
+priv fn read_cell_into(mut target: Block, kind: Kind, fields: [artery.core.Field], at: u64, mut r: artery.core.CellReader) fails { artery.core.Error } {
+    if kind is .Other {
+        r.skip(fields, at)?
+        target.ints.push(0)
+    } else if kind is .Str | .Bytes | .Decimal {
+        let raw = if artery.core.cell_width(fields[at]) is .Some(w) { r.take(w)? } else { r.text()? }
+        append(mut target.bytes, raw)
+        target.end_text()?
+    } else {
+        let raw = r.take(artery.core.cell_width(fields[at]) ?? 0)?
+        if is_float(kind) {
+            target.floats.push(fraction(raw))
+            target.keep()
+            return
+        }
+        target.ints.push(whole_number(raw, fields[at]))
+    }
+    target.keep()
+}
+
+priv fn cell_kind_of(field: artery.core.Field) -> (Kind, Option<artery.core.Meaning>) {
+    if field.meaning is .Some(.Null) { return (.Null, .None) }
+    let kind = kind_of(field)
+    if kind is .List | .Map || field.meaning is .Some(.Float { bits: 16 } | .Struct { .. }) {
+        (.Other, .None)
+    } else {
+        (kind, if kind is .Time | .Decimal | .Bytes | .U64 { field.meaning.clone() } else { .None })
+    }
+}
+
+/// Loads a `Map<K, V>` column into a Block with `items[0]` = entry keys and `items[1]` = entry values.
+priv fn load_map<C: artery.core.Columns>(columns: C, v: Value, field: u32, docs: [u32]) -> Block fails { artery.core.Error } {
+    let out = load(columns, .Other, field, docs)
+    let .Some(.Map { items, .. }) = v.meaning else { return out }
+    let val_at = 1 + artery.core.field_span(items, 1)
+    let key_kind = cell_kind_of(items[1]).0
+    let val_kind = cell_kind_of(items[val_at]).0
+    let keys = Block {}
+    let vals = Block {}
+    for i in 0..docs.len() {
+        if out.has(i) {
+            let r = artery.core.CellReader.new(columns.bytes_at(field, docs[i]))
+            let (n, optional) = r.list(0)?
+            for _ in 0..n {
+                if optional && !r.flag()? {
+                    keys.push_null(key_kind)
+                    vals.push_null(val_kind)
+                    continue
+                }
+                if r.flag()? { read_cell_into(mut keys, key_kind, items, 1, mut r)? } else { keys.push_null(key_kind) }
+                if r.flag()? { read_cell_into(mut vals, val_kind, items, val_at, mut r)? } else { vals.push_null(val_kind) }
+            }
+        }
+        let n = keys.values(key_kind)
+        if n > MOST_TEXT { fail too_long() }
+        out.ends.push(n.to_u32())
+    }
+    out.item = key_kind
+    out.items = [move keys, move vals]
+    out
+}
+
+/// Handles `element_at(map, key)` returning `List<value_type>` of all values matching `key`.
+priv fn map_call(name: str, mut args: Vec<Value>, at: u64) -> Option<Value> fails { artery.core.Error } {
+    if !same_word(name, "element_at") { return .None }
+    if args.len() != 2 { fail bad("$name does not take ${args.len()} arguments", at) }
+    let key_arg = last(mut args)
+    let map_arg = last(mut args)
+    let .Some(.Map { items: raw_items, .. }) = map_arg.meaning else { fail bad("expected a map, and this is ${describe(map_arg)}", map_arg.at) }
+    let items = raw_items.clone()
+    let val_at = 1 + artery.core.field_span(items, 1)
+    let (key_kind, key_meaning) = cell_kind_of(items[1])
+    let (val_kind, _) = cell_kind_of(items[val_at])
+    if key_kind is .Other { fail bad("cannot look up map key", map_arg.at) }
+    let scale_a = if key_meaning is .Some(.Decimal { scale, .. }) { scale } else { 0 }
+    if key_kind is .Decimal {
+        if !is_decimal_or_num(key_arg.holds) { fail bad("${describe(key_arg)} cannot match this map's decimal keys", key_arg.at) }
+        if key_arg.holds is .I64 | .U64 | .F32 | .F64 {
+            let buf: Vec<u8> = []
+            match key_arg.node {
+                .Const(.Some(.I64(n))) => buf.push_str("$n")
+                .RawConst(bs) if key_arg.holds is .U64 => buf.push_str("${std.bytes.load_u64_le(bs, 0)}")
+                .Const(.Some(.F64(x))) => push_float(mut buf, x, false)
+                _ => {}
+            }
+            if !buf.is_empty() { key_arg = literal_decimal(buf, key_arg.at) ?? key_arg }
+        }
+    } else if key_kind is .Bytes {
+        if !(key_arg.holds is .Bytes | .Null) { fail bad("${describe(key_arg)} cannot match this map's binary keys", key_arg.at) }
+    } else if key_kind is .U64 {
+        if !(key_arg.holds is .U64 | .I64 | .F32 | .F64 | .Null) { fail bad("${describe(key_arg)} cannot match this map's unsigned integer keys", key_arg.at) }
+    } else if key_kind is .I64 && key_arg.holds is .U64 {
+        // Handled directly by cmp_extra.
+    } else if key_kind is .Time && key_meaning is .Some(km) {
+        key_arg = to_time(move key_arg, km, false)?
+    } else {
+        let shared = common(key_kind, key_arg.holds)
+        let .Some(k) = shared else { fail bad("${describe(key_arg)} cannot match this map's keys", key_arg.at) }
+        if k != key_arg.holds { key_arg = widen(move key_arg, k)? }
+    }
+    let scale_b = dec_scale_of(key_arg)
+    let arg_key = key_arg.holds
+    let v = call(.ElementAt { key: key_kind, arg_key, val: val_kind, scale_a, scale_b }, [move map_arg, move key_arg], .List, at)?
+    let out_item = items[val_at].clone()
+    out_item.name = "item"
+    out_item.nullable = true
+    let out_items: Vec<artery.core.Field> = [out_item]
+    let old_prefix = items[val_at].name.len()
+    for k in val_at + 1..items.len() {
+        let child = items[k].clone()
+        child.name = "item${child.name[old_prefix..child.name.len()]}"
+        out_items.push(move child)
+    }
+    v.meaning = .Some(.List { size: 0, items: out_items })
+    .Some(v)
+}
+
+/// Evaluates `ElementAt` for row `i`, appending all matching values into `out.items[0]`.
+priv fn map_row(f: Func, args: [Block], i: u64, mut out: Block) -> Option<bool> fails { artery.core.Error } {
+    let .ElementAt { key, arg_key, val, scale_a, scale_b } = f else { return .None }
+    let map = args[0]
+    let (from, to) = map.span(i)
+    let keys = map.items[0]
+    let vals = map.items[1]
+    for j in from..to {
+        if !keys.has(j) { continue }
+        if cmp_extra(key, scale_a, keys, j, arg_key, scale_b, args[1], i) is .Equal {
+            if vals.has(j) {
+                out.items[0].push_from(val, vals, j)?
+                out.items[0].keep()
+            } else {
+                out.items[0].push_null(val)
+            }
+        }
+    }
+    .Some(true)
+}

@@ -16,7 +16,7 @@ pub fn cell_width(f: Field) -> Option<u64> {
         .Some(.Int { bits, .. } | .Float { bits } | .Date { bits } | .Decimal { bits, .. }) => .Some(bits.to_u64() / 8)
         .Some(.Time { unit }) => .Some(if unit is .Second | .Milli { 4 } else { 8 })
         .Some(.Fixed { size }) => .Some(size.to_u64())
-        .Some(.Struct { .. } | .List { .. }) => .None
+        .Some(.Struct { .. } | .List { .. } | .Map { .. }) => .None
         _ => match f.kind { .Bool => .Some(1), .I64 | .F64 => .Some(8), _ => .None }
     }
 }
@@ -71,20 +71,8 @@ pub fn CellReader.skip(mut r: CellReader, fields: [Field], i: u64) fails { Error
                 j += field_span(fields, j)
             }
         }
-        .Some(.List { size, items }) => {
-            let (n, optional) = r.list(size)?
-            // Items that take no bytes could otherwise claim to be any number.
-            if !optional && n > 0 && takes_nothing(items) { fail bad_cell() }
-            let width = cell_width(items[0])
-            if !optional && width is .Some(w) && !(items[0].kind is .Bool) {
-                if n > r.bytes.len() / w { fail bad_cell() }
-                let _ = r.take(n * w)?
-                return
-            }
-            for _ in 0..n {
-                if !optional || r.flag()? { r.skip(items, 0)? } else if !items[0].nullable { fail bad_cell() }
-            }
-        }
+        .Some(.List { size, items }) => r.skip_list(size, items)?
+        .Some(.Map { items, .. }) => r.skip_list(0, items)?
         _ => {
             let text = r.text()?
             if fields[i].kind is .Str && !std.bytes.is_valid_utf8(text) { fail bad_cell() }
@@ -92,22 +80,53 @@ pub fn CellReader.skip(mut r: CellReader, fields: [Field], i: u64) fails { Error
     }
 }
 
+priv fn CellReader.skip_list(mut r: CellReader, size: u32, items: [Field]) fails { Error } {
+    let (n, optional) = r.list(size)?
+    // Items that take no bytes could otherwise claim to be any number.
+    if !optional && n > 0 && takes_nothing(items) { fail bad_cell() }
+    let width = cell_width(items[0])
+    if !optional && width is .Some(w) && !(items[0].kind is .Bool) {
+        if n > r.bytes.len() / w { fail bad_cell() }
+        let _ = r.take(n * w)?
+        return
+    }
+    for _ in 0..n {
+        if !optional || r.flag()? { r.skip(items, 0)? } else if !items[0].nullable { fail bad_cell() }
+    }
+}
+
 /// Checks each value of a `Bytes` column against what the field says it is.
 priv fn check_cells(field: Field, ends: [u32], bytes: [u8], valid: Option<DocBits>) fails { Error } {
     if field.meaning is .None { return }
+    let bad: Option<u64> = if field.meaning is .Some(.List { .. } | .Map { .. }) {
+        need_extras()?
+        check_nested_cells(field, ends, bytes, valid)
+    } else {
+        let found: Option<u64> = .None
+        let from: u64 = 0
+        for row in 0..ends.len() {
+            let cell = bytes[from..ends[row].to_u64()]
+            from = ends[row].to_u64()
+            if valid is .Some(v) && !v.contains(row.to_u32()) { continue }
+            if cell_width(field) != .Some(cell.len()) {
+                found = .Some(row)
+                break
+            }
+        }
+        found
+    }
+    if bad is .Some(row) { fail .Invalid { what: "'${field.name}' has a value in row $row that is not what the column holds" } }
+}
+
+@inline(never) priv fn check_nested_cells(field: Field, ends: [u32], bytes: [u8], valid: Option<DocBits>) -> Option<u64> {
     let fields = [field.clone()]
     let from: u64 = 0
     for row in 0..ends.len() {
         let cell = bytes[from..ends[row].to_u64()]
         from = ends[row].to_u64()
         if valid is .Some(v) && !v.contains(row.to_u32()) { continue }
-        let good = match field.meaning {
-            .Some(.List { .. }) => {
-                let r = CellReader.new(cell)
-                (try r.skip(fields, 0)) is .Ok(_) && r.is_empty()
-            }
-            _ => cell_width(field) == .Some(cell.len())
-        }
-        if !good { fail .Invalid { what: "'${field.name}' has a value in row $row that is not what the column holds" } }
+        let r = CellReader.new(cell)
+        if !((try r.skip(fields, 0)) is .Ok(_) && r.is_empty()) { return .Some(row) }
     }
+    .None
 }

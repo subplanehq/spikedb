@@ -49,7 +49,7 @@ priv fn too_long() -> artery.core.Error { .Invalid { what: "an expression gives 
 fn Block.push_nothing(mut b: Block, kind: Kind) {
     match kind {
         .F32 | .F64 => b.floats.push(0.0)
-        .Str => b.ends.push(b.bytes.len().to_u32())
+        .Str | .Bytes | .Decimal => b.ends.push(b.bytes.len().to_u32())
         .List => b.end_list()
         _ => b.ints.push(0)
     }
@@ -59,7 +59,7 @@ fn Block.push_nothing(mut b: Block, kind: Kind) {
 fn Block.push_from(mut b: Block, kind: Kind, from: Block, i: u64) fails { artery.core.Error } {
     match kind {
         .F32 | .F64 => b.floats.push(from.float(i))
-        .Str => {
+        .Str | .Bytes | .Decimal => {
             append(mut b.bytes, from.text(i))
             b.end_text()?
         }
@@ -110,8 +110,18 @@ priv fn repeated(b: Block, kind: Kind, n: u64) -> Block fails { artery.core.Erro
 /// The values of `v` for `docs`, of which there is at least one.
 priv fn run<C: artery.core.Columns>(v: Value, columns: C, docs: [u32], mut patterns: Patterns) -> Block fails { artery.core.Error } {
     match v.node {
-        .Column(field) => if v.holds is .List { load_list(columns, v, field, docs)? } else { load(columns, v.holds, field, docs) }
+        .Column(field) => if v.holds is .List { load_list(columns, v, field, docs)? } else if v.holds is .Map { load_map(columns, v, field, docs)? } else { load(columns, v.holds, field, docs) }
         .Const(value) => block_of(value)
+        .RawConst(bs) => {
+            let b = Block { one: true }
+            if v.holds is .U64 {
+                b.ints.push(std.bytes.load_u64_le(bs, 0).cast_signed())
+            } else {
+                append(mut b.bytes, bs)
+                b.ends.push(b.bytes.len().to_u32())
+            }
+            b
+        }
         .Call { f, args } => {
             if f is .ArrayHas && args[0].node is .Column(field) && args[1].node is .Const(.Some(value)) {
                 if scan_has(columns, args[0], field, value, docs)? is .Some(found) { return found }
@@ -143,7 +153,7 @@ priv fn load<C: artery.core.Columns>(columns: C, kind: Kind, field: u32, docs: [
     let first = docs[0]
     let whole = (docs[n - 1] - std.num.min(first, docs[n - 1])).to_u64() + 1 == n && ascending(docs)
     match kind {
-        .I64 | .Time => if whole {
+        .I64 | .U64 | .Time => if whole {
             b.ints = Vec.filled(n, 0)
             let out = b.ints.view_of_mut()
             columns.read_ints(field, first, mut out)
@@ -154,12 +164,12 @@ priv fn load<C: artery.core.Columns>(columns: C, kind: Kind, field: u32, docs: [
             columns.read_floats(field, first, mut out)
         } else { for doc in docs { b.floats.push(columns.float_at(field, doc)) } }
         .Bool => for doc in docs { b.ints.push(if columns.bool_at(field, doc) { 1 } else { 0 }) }
-        .Str => for i in 0..n {
+        .Str | .Bytes | .Decimal => for i in 0..n {
             if b.has(i) { append(mut b.bytes, columns.bytes_at(field, docs[i])) }
             b.ends.push(b.bytes.len().to_u32())
         }
         // Only its nulls are asked for.
-        .List | .Vector | .Other | .Null => {}
+        .List | .Map | .Vector | .Other | .Null => {}
     }
     b
 }
@@ -176,7 +186,12 @@ priv fn apply(f: Func, of: Kind, holds: Kind, args: [Block], docs: u64, mut patt
     let n = if out.one { 1 } else { docs }
     if holds is .List {
         out.items = [Block {}]
-        out.item = if f is .RegexpGroups { .Str } else if f is .ItemsToFloat(kind) { kind } else { of }
+        out.item = match f {
+            .RegexpGroups => .Str
+            .ItemsToFloat(kind) => kind
+            .ElementAt { val, .. } => val
+            _ => of
+        }
     }
     match f {
         .ItemsToFloat(kind) => {
@@ -212,7 +227,7 @@ priv fn apply(f: Func, of: Kind, holds: Kind, args: [Block], docs: u64, mut patt
             out.ints = Vec.filled(n, 0)
             compare_floats(op, args[0], args[1], mut out.ints)
         }
-        .Is(op) if !(of is .Str) => {
+        .Is(op) if !(of is .Str | .Bytes | .Decimal | .U64) => {
             out.ints = Vec.filled(n, 0)
             compare_ints(op, args[0], args[1], mut out.ints)
         }
@@ -224,7 +239,7 @@ priv fn apply(f: Func, of: Kind, holds: Kind, args: [Block], docs: u64, mut patt
             out.floats = Vec.filled(n, 0.0)
             fractions(f, args[0], args[1], mut out.floats)
         }
-        .ToFloat => { for i in 0..n { out.floats.push(if of is .I64 { args[0].int(i).to_f64() } else { args[0].float(i) }) } }
+        .ToFloat => { for i in 0..n { out.floats.push(if of is .I64 { args[0].int(i).to_f64() } else if of is .U64 { args[0].int(i).cast_unsigned().to_f64() } else { args[0].float(i) }) } }
         _ => for i in 0..n {
             let known = out.valid.is_empty() || out.valid[i]
             let strict = !takes_nulls(f)
@@ -236,7 +251,7 @@ priv fn apply(f: Func, of: Kind, holds: Kind, args: [Block], docs: u64, mut patt
                 if out.valid.is_empty() { out.valid = Vec.filled(n, true) }
                 out.valid[i] = false
                 out.push_nothing(holds)
-            } else if holds is .Str { out.end_text()? } else if holds is .List { out.end_list() }
+            } else if holds is .Str | .Bytes | .Decimal { out.end_text()? } else if holds is .List { out.end_list() }
         }
     }
     if holds is .F32 { for x in mut out.floats { x = as_held(x, .F32) } }
@@ -345,7 +360,8 @@ priv fn remainder(x: f64, y: f64) -> f64 {
 priv fn order(kind: Kind, a: Block, i: u64, b: Block, j: u64) -> std.Ordering {
     match kind {
         .F32 | .F64 => float_key(a.float(i)).cmp(float_key(b.float(j)))
-        .Str => std.bytes.cmp(a.text(i), b.text(j))
+        .Str | .Bytes => std.bytes.cmp(a.text(i), b.text(j))
+        .U64 => a.int(i).cast_unsigned().cmp(b.int(j).cast_unsigned())
         _ => a.int(i).cmp(b.int(j))
     }
 }
@@ -368,6 +384,16 @@ priv fn one_row(f: Func, of: Kind, holds: Kind, args: [Block], i: u64, mut out: 
         .Is(op) => {
             let at: i64 = match order(of, args[0], i, args[1], i) { .Less => 0, .Equal => 1, .Greater => 2 }
             out.ints.push((outcomes(op) >> at) & 1)
+        }
+        .CmpExtra { op, a, b, scale_a, scale_b, distinct } => {
+            if distinct {
+                let (ha, hb) = (args[0].has(i), args[1].has(i))
+                let same = ha == hb && (!ha || cmp_extra(a, scale_a, args[0], i, b, scale_b, args[1], i) is .Equal)
+                out.ints.push(if same { 0 } else { 1 })
+            } else {
+                let at: i64 = match cmp_extra(a, scale_a, args[0], i, b, scale_b, args[1], i) { .Less => 0, .Equal => 1, .Greater => 2 }
+                out.ints.push((outcomes(op) >> at) & 1)
+            }
         }
         .Distinct => {
             let (a, b) = (args[0].has(i), args[1].has(i))
@@ -437,8 +463,19 @@ priv fn one_row(f: Func, of: Kind, holds: Kind, args: [Block], i: u64, mut out: 
                 }
             }
         }
+        .CastDecimal { from_scale, bits, precision, scale, soft } => {
+            let done = try cast_decimal_row(of, from_scale, bits, precision, scale, args[0], i, mut out)
+            match move done {
+                .Ok(_) => {}
+                .Err(e) => {
+                    if soft { return false }
+                    fail e
+                }
+            }
+        }
         _ => {
             if time_row(f, args, i, mut out)? is .Some(known) { return known }
+            if map_row(f, args, i, mut out)? is .Some(known) { return known }
             if list_row(f, args, i, mut out)? is .Some(known) { return known }
             if number_row(f, of, args, i, mut out)? { return true }
             return text_row(f, args, i, mut out, mut patterns)?
@@ -451,7 +488,7 @@ priv fn one_row(f: Func, of: Kind, holds: Kind, args: [Block], i: u64, mut out: 
 priv fn push_value(kind: Kind, from: Block, i: u64, mut out: Block) {
     match kind {
         .F32 | .F64 => out.floats.push(from.float(i))
-        .Str => append(mut out.bytes, from.text(i))
+        .Str | .Bytes | .Decimal => append(mut out.bytes, from.text(i))
         _ => out.ints.push(from.int(i))
     }
 }
@@ -467,6 +504,7 @@ priv fn quote(text: [u8]) -> str {
 priv fn cast_row(of: Kind, to: Target, from: Block, i: u64, mut out: Block) fails { artery.core.Error } {
     match to {
         .Str => push_shown(of, from, i, mut out.bytes)
+        .Bytes => append(mut out.bytes, from.text(i))
         .Bool => out.ints.push(match of {
             .F32 | .F64 => if from.float(i) != 0.0 { 1 } else { 0 }
             .Str => match read_bool(from.text(i)) {
@@ -475,8 +513,31 @@ priv fn cast_row(of: Kind, to: Target, from: Block, i: u64, mut out: Block) fail
             }
             _ => if from.int(i) != 0 { 1 } else { 0 }
         })
+        .Int { bits: 64, signed: false } => {
+            let u: Option<u64> = match of {
+                .U64 => .Some(from.int(i).cast_unsigned())
+                .I64 => {
+                    let v = from.int(i)
+                    if v >= 0 { .Some(v.cast_unsigned()) } else { .None }
+                }
+                .F32 | .F64 => f64_to_u64_checked(from.float(i))
+                .Str => artery.core.parse_u64(trimmed(from.text(i)))
+                _ => .Some(from.int(i).cast_unsigned())
+            }
+            if u is .Some(val) {
+                out.ints.push(val.cast_signed())
+                return
+            }
+            let shown: Vec<u8> = []
+            push_shown(of, from, i, mut shown)
+            fail failed("cannot cast ${quote(shown)} to a positive whole number of 64 bits")
+        }
         .Int { bits, signed } => {
             let n: Option<i64> = match of {
+                .U64 => {
+                    let val = from.int(i).cast_unsigned()
+                    if val <= std.i64.MAX.to_u64() { .Some(val.cast_signed()) } else { .None }
+                }
                 .F32 | .F64 => {
                     let x = from.float(i).trunc()
                     if x >= -TWO_63 && x < TWO_63 { .Some(x.to_i64()) } else { .None }
@@ -484,7 +545,6 @@ priv fn cast_row(of: Kind, to: Target, from: Block, i: u64, mut out: Block) fail
                 .Str => read_int(from.text(i))
                 _ => .Some(from.int(i))
             }
-            // The largest 64-bit unsigned numbers do not fit in a column.
             let room = if signed { bits - 1 } else { std.num.min(bits, 63) }
             let most = std.i64.MAX >> (63 - room).to_i64()
             if n is .Some(n) && n <= most && n >= (if signed { -most - 1 } else { 0 }) {
@@ -497,14 +557,15 @@ priv fn cast_row(of: Kind, to: Target, from: Block, i: u64, mut out: Block) fail
         }
         .F32 | .F64 => {
             let x: f64 = match of {
+                .U64 => from.int(i).cast_unsigned().to_f64()
                 .F32 | .F64 => from.float(i)
                 .Str => match read_float(from.text(i)) { .Some(x) => x, .None => fail failed("cannot cast ${quote(from.text(i))} to a number") }
                 _ => from.int(i).to_f64()
             }
             out.floats.push(x)
         }
-        // These go through `to_time`.
-        .Date | .Stamp => {}
+        // These go through `to_time` or `CastDecimal`.
+        .Date | .Stamp | .Decimal { .. } => {}
     }
 }
 
@@ -513,6 +574,7 @@ priv fn push_shown(of: Kind, from: Block, i: u64, mut out: Vec<u8>) {
     match of {
         .Str => append(mut out, from.text(i))
         .Bool => out.push_str(if from.int(i) != 0 { "true" } else { "false" })
+        .U64 => out.push_str("${from.int(i).cast_unsigned()}")
         .F32 | .F64 => push_float(mut out, from.float(i), of is .F32)
         _ => out.push_str("${from.int(i)}")
     }

@@ -164,7 +164,7 @@ pub fn TextRules.from_tag(tag: u32, details: u32) -> Option<TextRules> {
 /// What a caller sees of a column, where that is more than its [[ColumnType]] says.
 @derive(Eq, Show)
 pub enum Meaning {
-    /// `I64`: an integer of 8, 16 or 32 bits.
+    /// `I64`: an integer of 8, 16, 32 bits, or unsigned 64 bits held as two's-complement bits.
     Int { bits: u32, signed: bool }
     /// `F64`: a float of 16 or 32 bits, held exactly.
     Float { bits: u32 }
@@ -186,6 +186,9 @@ pub enum Meaning {
     /// `Bytes`: a list, laid out as `cells.blood` says. `items` describes one item: a field, and after
     /// a struct the fields in it. A list of a fixed length says it in `size`, which is 0 otherwise.
     List { size: u32, items: Vec<Field> }
+    /// `Bytes`: a map, laid out as a variable-length list of entry structs (`cells.blood`).
+    /// `items` holds `[Struct { fields: n }, key_field, value_field...]`.
+    Map { sorted: bool, items: Vec<Field> }
     /// `Bool`: a column of nulls and nothing else.
     Null
 }
@@ -247,7 +250,7 @@ priv fn check_fields(fields: [Field], depth: u32) fails { Error } {
         if depth > 0 && field.kind is .Vector { .. } { fail .Invalid { what: "'${field.name}' is a vector inside a list" } }
         let .Some(meaning) = field.meaning else { continue }
         let fits = match meaning {
-            .Int { bits, .. } => field.kind is .I64 && (bits == 8 || bits == 16 || bits == 32)
+            .Int { bits, signed } => field.kind is .I64 && (bits == 8 || bits == 16 || bits == 32 || (bits == 64 && !signed))
             .Float { bits } => field.kind is .F64 && (bits == 16 || bits == 32)
             .Date { bits } => field.kind is .I64 && (bits == 32 || bits == 64)
             .Time { .. } | .Timestamp { .. } | .Duration { .. } => field.kind is .I64
@@ -264,12 +267,31 @@ priv fn check_fields(fields: [Field], depth: u32) fails { Error } {
                     } else { true }
                 }
             }
-            .List { items, .. } => {
-                check_fields(items, depth + 1)?
-                field.kind is .Bytes && !items.is_empty() && field_span(items, 0) == items.len()
+            .List { .. } | .Map { .. } => {
+                need_extras()?
+                check_nested_field(field, depth)?
             }
         }
         if !fits { fail .Invalid { what: "'${field.name}' has a type that its values are not held as" } }
+    }
+}
+
+@inline(never) priv fn check_nested_field(field: Field, depth: u32) -> bool fails { Error } {
+    match field.meaning {
+        .Some(.List { items, .. }) => {
+            check_fields(items, depth + 1)?
+            field.kind is .Bytes && !items.is_empty() && field_span(items, 0) == items.len()
+        }
+        .Some(.Map { items, .. }) => {
+            check_fields(items, depth + 1)?
+            if field.kind is .Bytes && items.len() >= 3 && items[0].meaning is .Some(.Struct { .. }) && field_span(items, 0) == items.len() {
+                let key_end = 1 + field_span(items, 1)
+                key_end < items.len() && key_end + field_span(items, key_end) == items.len()
+            } else {
+                false
+            }
+        }
+        _ => false
     }
 }
 

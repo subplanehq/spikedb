@@ -159,7 +159,7 @@ priv fn new_builder(fields: [artery.core.Field], i: u64) -> Builder {
                 j += artery.core.field_span(fields, j)
             }
         }
-        .Some(.List { items, .. }) => inside.push(new_builder(items, 0))
+        .Some(.List { items, .. } | .Map { items, .. }) => inside.push(new_builder(items, 0))
         _ => ()
     }
     Builder { data: std.bytes.Bytes.new(), inside }
@@ -204,6 +204,7 @@ priv fn push_null(mut b: Builder, fields: [artery.core.Field], i: u64) {
             if size == 0 { b.ends.push(b.inside[0].len.to_u32()) }
             for _ in 0..size { push_null(mut b.inside[0], items, 0) }
         }
+        .Some(.Map { .. }) => { b.ends.push(b.inside[0].len.to_u32()) }
         _ => b.ends.push(b.data.len().to_u32())
     }
 }
@@ -222,27 +223,30 @@ priv fn push_value(mut b: Builder, fields: [artery.core.Field], i: u64, mut r: a
                 j += artery.core.field_span(fields, j)
             }
         }
-        .Some(.List { size, items }) => {
-            let (n, optional) = r.list(size)?
-            if !optional && n > 0 && artery.core.takes_nothing(items) { fail .Corrupt { what: "a list is damaged", at: 0 } }
-            if !optional && artery.core.cell_width(items[0]) is .Some(width) {
-                if n > MAX_VALUES { fail .Corrupt { what: "a list is damaged", at: 0 } }
-                b.inside[0].data.push_bytes(r.take(n * width)?)
-                b.inside[0].len += n
-            } else {
-                for _ in 0..n {
-                    if !optional || r.flag()? { push_value(mut b.inside[0], items, 0, mut r)? } else { push_null(mut b.inside[0], items, 0) }
-                }
-            }
-            if b.inside[0].len > std.i32.MAX.to_u64() { fail .Invalid { what: "more than 2 billion values in the lists of '${fields[i].name}'" } }
-            if size == 0 { b.ends.push(b.inside[0].len.to_u32()) }
-        }
+        .Some(.List { size, items }) => push_list(mut b, fields[i].name, size, items, mut r)?
+        .Some(.Map { items, .. }) => push_list(mut b, fields[i].name, 0, items, mut r)?
         _ => {
             b.data.push_bytes(r.text()?)
             if b.data.len() > std.i32.MAX.to_u64() { fail .Invalid { what: "more than 2 GB of text in '${fields[i].name}'" } }
             b.ends.push(b.data.len().to_u32())
         }
     }
+}
+
+priv fn push_list(mut b: Builder, name: str, size: u32, items: [artery.core.Field], mut r: artery.core.CellReader) fails { artery.core.Error } {
+    let (n, optional) = r.list(size)?
+    if !optional && n > 0 && artery.core.takes_nothing(items) { fail .Corrupt { what: "a list is damaged", at: 0 } }
+    if !optional && artery.core.cell_width(items[0]) is .Some(width) {
+        if n > MAX_VALUES { fail .Corrupt { what: "a list is damaged", at: 0 } }
+        b.inside[0].data.push_bytes(r.take(n * width)?)
+        b.inside[0].len += n
+    } else {
+        for _ in 0..n {
+            if !optional || r.flag()? { push_value(mut b.inside[0], items, 0, mut r)? } else { push_null(mut b.inside[0], items, 0) }
+        }
+    }
+    if b.inside[0].len > std.i32.MAX.to_u64() { fail .Invalid { what: "more than 2 billion values in the lists of '$name'" } }
+    if size == 0 { b.ends.push(b.inside[0].len.to_u32()) }
 }
 
 /// Appends the node of each array, and returns how many buffers they have.
@@ -257,7 +261,7 @@ priv fn push_value(mut b: Builder, fields: [artery.core.Field], i: u64, mut r: a
                 j += artery.core.field_span(fields, j)
             }
         }
-        .Some(.List { items, .. }) => { n += count_arrays(b.inside[0], items, 0, mut nodes) }
+        .Some(.List { items, .. } | .Map { items, .. }) => { n += count_arrays(b.inside[0], items, 0, mut nodes) }
         _ => ()
     }
     n
@@ -269,6 +273,7 @@ priv fn buffer_count(f: artery.core.Field) -> u64 {
         .Some(.Null) => 0
         .Some(.Struct { .. }) => 1
         .Some(.List { size, .. }) => if size == 0 { 2 } else { 1 }
+        .Some(.Map { .. }) => 2
         .Some(.Fixed { .. } | .Decimal { .. }) => 2
         _ => match f.kind { .Bool | .I64 | .F64 => 2, .Str | .Bytes | .Vector { .. } => 3 }
     }
@@ -300,6 +305,12 @@ priv fn buffer_count(f: artery.core.Field) -> u64 {
                 put_ends(mut out, b.ends)
                 end_buffer(mut out, mut body, from)
             }
+            put_arrays(mut out, mut body, b.inside[0], items, 0)
+            return
+        }
+        .Some(.Map { items, .. }) => {
+            put_ends(mut out, b.ends)
+            end_buffer(mut out, mut body, from)
             put_arrays(mut out, mut body, b.inside[0], items, 0)
             return
         }

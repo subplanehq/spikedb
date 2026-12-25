@@ -5,7 +5,7 @@ namespace artery.filter
 /// that has been rounded, and `Time`, which is any date, time or span, as an `i64`. Only `IS NULL` applies to
 /// `Vector` and `Other`: structs, bytes and the like.
 @derive(Copy, Eq, Show)
-priv enum Kind { Null, Bool, I64, F32, F64, Str, Time, List, Vector, Other }
+priv enum Kind { Null, Bool, I64, U64, F32, F64, Str, Bytes, Decimal, Time, List, Map, Vector, Other }
 
 priv fn is_float(kind: Kind) -> bool { kind is .F32 | .F64 }
 
@@ -24,7 +24,12 @@ pub struct Value {
 }
 
 @derive(Eq, Show)
-priv enum Node { Column(u32), Const(Option<Literal>), Call { f: Func, args: Vec<Value> } }
+priv enum Node {
+    Column(u32)
+    Const(Option<Literal>)
+    RawConst(Vec<u8>)
+    Call { f: Func, args: Vec<Value> }
+}
 
 /// Values may nest this deep, so that running one cannot exhaust the stack.
 priv const MAX_NESTED: u32 = 200
@@ -36,11 +41,13 @@ pub fn Value.field(v: Value, name: str) -> artery.core.Field {
         .Bool | .Vector | .Other => (.Bool, .None)
         .Null => (.Bool, .Some(.Null))
         .I64 => (.I64, .None)
+        .U64 => (.I64, .Some(.Int { bits: 64, signed: false }))
         .F32 => (.F64, .Some(.Float { bits: 32 }))
         .F64 => (.F64, .None)
         .Str => (.Str, .None)
+        .Bytes | .Decimal => (.Bytes, v.meaning.clone())
         .Time => (.I64, v.meaning.clone())
-        .List => (.Bytes, v.meaning.clone())
+        .List | .Map => (.Bytes, v.meaning.clone())
     }
     artery.core.Field { name: name.clone(), kind, nullable: v.nullable, meaning }
 }
@@ -49,21 +56,25 @@ pub fn Value.field(v: Value, name: str) -> artery.core.Field {
 pub fn Value.of_column(schema: artery.core.Schema, field: u32) -> Value {
     let f = schema.fields[field.to_u64()]
     let holds = kind_of(f)
-    let meaning: Option<artery.core.Meaning> = if holds is .Time | .List | .Other { f.meaning.clone() } else { .None }
+    let meaning: Option<artery.core.Meaning> = if holds is .Time | .List | .Map | .Decimal | .Bytes | .U64 | .Other { f.meaning.clone() } else { .None }
     Value { node: .Column(field), holds, nullable: f.nullable, at: 0, depth: 0, meaning }
 }
 
 priv fn kind_of(f: artery.core.Field) -> Kind {
     match f.meaning {
+        .Some(.Int { bits: 64, signed: false }) => .U64
         .Some(.Date { .. } | .Time { .. } | .Timestamp { .. } | .Duration { .. }) => .Time
+        .Some(.Decimal { .. }) => .Decimal
         .Some(.List { .. }) => .List
+        .Some(.Map { .. }) => .Map
+        .Some(.Fixed { .. }) => .Bytes
         .None | .Some(.Int { .. } | .Float { .. }) => match f.kind {
             .Bool => .Bool
             .I64 => .I64
             .F64 => if f.meaning is .Some(.Float { bits: 32 }) { .F32 } else { .F64 }
             .Str => .Str
             .Vector { .. } => .Vector
-            .Bytes => .Other
+            .Bytes => .Bytes
         }
         _ => .Other
     }
@@ -76,7 +87,7 @@ pub fn Value.column(v: Value) -> Option<u32> { if v.node is .Column(f) { .Some(f
 pub fn Value.add_columns(v: Value, mut out: Vec<u32>) {
     match v.node {
         .Column(f) => { if !out.contains(f) { out.push(f) } }
-        .Const(_) => {}
+        .Const(_) | .RawConst(_) => {}
         .Call { args, .. } => { for arg in args { arg.add_columns(mut out) } }
     }
 }
@@ -86,6 +97,7 @@ pub fn Value.renumbered(v: Value, to: [u32]) -> Value {
     let node: Node = match v.node {
         .Column(f) => .Column(to[f.to_u64()])
         .Const(c) => .Const(c.clone())
+        .RawConst(bs) => .RawConst(bs.clone())
         .Call { f, args } => .Call { f, args: [arg.renumbered(to) for arg in args] }
     }
     Value { node, holds: v.holds, nullable: v.nullable, at: v.at, depth: v.depth, meaning: v.meaning.clone() }
@@ -97,6 +109,10 @@ pub fn Value.renumbered(v: Value, to: [u32]) -> Value {
 pub fn Value.cast(move v: Value, to: artery.core.Field) -> Value fails { artery.core.Error } {
     if to.meaning is .Some(m) {
         if sort_of(m) is .Some(_) { return retyped(to_time(v.clone(), m, false)?, v)? }
+        if m is .Decimal { bits, precision, scale } {
+            let out = retyped(cast_to(v.clone(), .Decimal { bits, precision, scale }, false)?, v)?
+            return out
+        }
         if m is .List { size, items } {
             if v.holds is .Null {
                 v.holds = .List
@@ -118,6 +134,7 @@ pub fn Value.cast(move v: Value, to: artery.core.Field) -> Value fails { artery.
         (.F64, .None) => .F64
         (.F64, .Some(.Float { bits: 32 })) => .F32
         (.Str, .None) => .Str
+        (.Bytes, .None) | (.Bytes, .Some(.Fixed { .. })) => .Bytes
         _ => fail bad("an expression cannot give what '${to.name}' holds", v.at)
     }
     retyped(cast_to(v.clone(), target, false)?, v)?
@@ -140,9 +157,9 @@ pub fn Value.eval<C: artery.core.Columns>(v: Value, columns: C, docs: [u32]) -> 
     }
     let Block { ints, floats, ends, bytes, .. } = move block
     let data: artery.core.ColumnData = match v.holds {
-        .I64 | .Time => .I64(move ints)
+        .I64 | .U64 | .Time => .I64(move ints)
         .F32 | .F64 => .F64(move floats)
-        .Str => .Str { ends: move ends, bytes: move bytes }
+        .Str | .Bytes | .Decimal => .Str { ends: move ends, bytes: move bytes }
         _ => .Bool([x != 0 for x in ints])
     }
     artery.core.Column { data: move data, valid: move valid }
@@ -150,7 +167,7 @@ pub fn Value.eval<C: artery.core.Columns>(v: Value, columns: C, docs: [u32]) -> 
 
 /// What `CAST` can turn a value into.
 @derive(Copy, Eq, Show)
-priv enum Target { Bool, Int { bits: u32, signed: bool }, F32, F64, Str, Date, Stamp }
+priv enum Target { Bool, Int { bits: u32, signed: bool }, F32, F64, Str, Bytes, Decimal { bits: u32, precision: u32, scale: i32 }, Date, Stamp }
 
 @derive(Copy, Eq, Show)
 priv enum Func {
@@ -169,11 +186,14 @@ priv enum Func {
     Times(i64), Parts { of: i64, down: bool }, ReadTime { day: i64, zone: Zone, soft: bool }, ShowTime { day: i64, zone: Zone, clock: bool }
     DatePart { part: Part, day: i64 }, DateTrunc { part: Part, day: i64 }
     MakeList, ItemsToFloat(Kind), ArrayHas, ArrayAny, ArrayAll, ArrayLength, ArrayEmpty, ArrayAt, ArrayFind, ArrayJoin
+    CmpExtra { op: Compare, a: Kind, b: Kind, scale_a: i32, scale_b: i32, distinct: bool }
+    CastDecimal { from_scale: i32, bits: u32, precision: u32, scale: i32, soft: bool }
+    ElementAt { key: Kind, arg_key: Kind, val: Kind, scale_a: i32, scale_b: i32 }
 }
 
 /// Whether nulls are for the function to deal with. The others give null if any argument is.
 priv fn takes_nulls(f: Func) -> bool {
-    f is .And | .Or | .Distinct | .IsNull | .Coalesce | .NullIf | .Nvl2 | .Greatest | .Least | .Concat | .ConcatWs | .Matches | .MakeList
+    f is .And | .Or | .Distinct | .CmpExtra { distinct: true, .. } | .IsNull | .Coalesce | .NullIf | .Nvl2 | .Greatest | .Least | .Concat | .ConcatWs | .Matches | .MakeList
 }
 
 /// A function by its SQL name. `takes` has a letter for each argument: `t` text, `x` anything, as text,
@@ -242,8 +262,8 @@ priv fn is_const(v: Value) -> bool { v.node is .Const(_) }
 priv fn call(f: Func, move args: Vec<Value>, holds: Kind, at: u64) -> Value fails { artery.core.Error } {
     let depth: u32 = 0
     let nullable = false
-    // No literal can hold a list.
-    let fixed = !(holds is .List)
+    // No Literal can hold a list, map, bytes, decimal, or full u64, and extra calls run in extras.
+    let fixed = !(holds is .List | .Map | .Bytes | .Decimal | .U64) && !(f is .CmpExtra { .. } | .CastDecimal { .. } | .ElementAt { .. })
     for arg in args {
         depth = std.num.max(depth, arg.depth + 1)
         nullable = nullable || arg.nullable
@@ -251,9 +271,9 @@ priv fn call(f: Func, move args: Vec<Value>, holds: Kind, at: u64) -> Value fail
     }
     if depth > MAX_NESTED { fail bad("nested too deeply", at) }
     match f {
-        .Distinct | .IsNull | .Matches | .Concat | .MakeList => { nullable = false }
+        .Distinct | .CmpExtra { distinct: true, .. } | .IsNull | .Matches | .Concat | .MakeList => { nullable = false }
         .NullIf | .RegexpGroups | .ArrayAt | .ArrayFind => { nullable = true }
-        .Cast { soft: true, .. } | .ReadTime { soft: true, .. } => { nullable = true }
+        .Cast { soft: true, .. } | .CastDecimal { soft: true, .. } | .ReadTime { soft: true, .. } => { nullable = true }
         .Coalesce => {
             nullable = true
             for arg in args { nullable = nullable && arg.nullable }
@@ -262,13 +282,13 @@ priv fn call(f: Func, move args: Vec<Value>, holds: Kind, at: u64) -> Value fail
     }
     if fixed {
         artery.core.need_extras()?
-        return result_of(f, args, holds, at)?
+        if result_of(f, args, holds, at)? is .Some(v) { return v }
     }
     Value { node: .Call { f, args: move args }, holds, nullable, at, depth, meaning: .None }
 }
 
-/// What `f` gives for constants.
-@inline(never) priv fn result_of(f: Func, args: [Value], holds: Kind, at: u64) -> Value fails { artery.core.Error } {
+/// What `f` gives for constants, or `.None` to defer runtime arithmetic errors (such as division by zero).
+@inline(never) priv fn result_of(f: Func, args: [Value], holds: Kind, at: u64) -> Option<Value> fails { artery.core.Error } {
     let of = if args.is_empty() { holds } else { args[0].holds }
     let blocks: Vec<Block> = []
     for arg in args { if arg.node is .Const(c) { blocks.push(block_of(c)) } }
@@ -277,8 +297,9 @@ priv fn call(f: Func, move args: Vec<Value>, holds: Kind, at: u64) -> Value fail
         .Ok(block) => {
             let v = constant(literal_in(block, holds), at)
             v.holds = holds
-            v
+            .Some(v)
         }
+        .Err(.Invalid { .. }) if f is .Div | .Rem => .None
         .Err(.Invalid { what }) => fail bad(what, at)
         .Err(e) => fail e
     }
@@ -300,15 +321,17 @@ priv fn describe(v: Value) -> str {
     match v.holds {
         .Null => "NULL"
         .Bool => "true or false"
-        .I64 => "a whole number"
-        .F32 | .F64 => "a number"
+        .I64 | .U64 => "a whole number"
+        .F32 | .F64 | .Decimal => "a number"
         .Str => "text"
+        .Bytes => "bytes"
         .Time => describe_time(v.meaning ?? .Null)
         .List => "a list"
+        .Map => "a map"
         .Vector => "a vector"
         .Other => match v.meaning {
             .Some(.Struct { .. }) => "a struct, whose fields go by names like meta.page"
-            .Some(.Decimal { .. }) => "a decimal number"
+            .Some(.Decimal { .. }) => "a number"
             .Some(.Null) => "a column of nulls"
             _ => "bytes"
         }
@@ -336,18 +359,53 @@ priv fn widen(move v: Value, kind: Kind) -> Value fails { artery.core.Error } {
 priv fn cast_to(move v: Value, to: Target, soft: bool) -> Value fails { artery.core.Error } {
     if to is .Date { return to_time(move v, .Date { bits: 32 }, soft)? }
     if to is .Stamp { return to_time(move v, .Timestamp { unit: .Micro, zone: "" }, soft)? }
+    if to is .Decimal { bits, precision, scale } {
+        if v.holds is .Null {
+            v.holds = .Decimal
+            v.meaning = .Some(.Decimal { bits, precision, scale })
+            return v
+        }
+        if !(v.holds is .Decimal | .Str | .I64 | .U64 | .F32 | .F64) {
+            fail bad("${describe(v)} cannot be cast to DECIMAL($precision, $scale)", v.at)
+        }
+        let from_scale = dec_scale_of(v)
+        let at = v.at
+        let out = call(.CastDecimal { from_scale, bits, precision, scale, soft }, [move v], .Decimal, at)?
+        out.meaning = .Some(.Decimal { bits, precision, scale })
+        return out
+    }
+    if to is .Bytes {
+        if v.holds is .Null || v.holds is .Bytes {
+            v.holds = .Bytes
+            return v
+        }
+        if !(v.holds is .Str) { fail bad("${describe(v)} cannot be cast to binary", v.at) }
+        let at = v.at
+        return call(.Cast { to: .Bytes, soft }, [move v], .Bytes, at)?
+    }
     if v.holds is .Time && !(to is .Bool) {
         if to is .Str { return shown_time(move v)? }
         v = as_number(move v)
     }
-    let holds: Kind = match to { .Bool => .Bool, .Int { .. } => .I64, .F32 => .F32, .F64 => .F64, _ => .Str }
-    if v.holds is .Time | .List | .Vector | .Other { fail bad("${describe(v)} cannot be cast to this", v.at) }
-    if v.holds is .Null || v.holds == holds && (to is .Bool | .Str | .F32 | .F64 || to == .Int { bits: 64, signed: true }) {
+    let holds: Kind = match to {
+        .Bool => .Bool
+        .Int { bits: 64, signed: false } => .U64
+        .Int { .. } => .I64
+        .F32 => .F32
+        .F64 => .F64
+        _ => .Str
+    }
+    if v.holds is .Time | .List | .Map | .Vector | .Decimal | .Other { fail bad("${describe(v)} cannot be cast to this", v.at) }
+    if v.holds is .Bytes && !(to is .Bytes) { fail bad("${describe(v)} cannot be cast to this", v.at) }
+    if v.holds is .Null || v.holds == holds && (to is .Bool | .Str | .F32 | .F64 || to == .Int { bits: 64, signed: true } || to == .Int { bits: 64, signed: false }) {
         v.holds = holds
+        if to is .Int { bits: 64, signed: false } { v.meaning = .Some(.Int { bits: 64, signed: false }) }
         return v
     }
     let at = v.at
-    call(.Cast { to, soft }, [move v], holds, at)?
+    let out = call(.Cast { to, soft }, [move v], holds, at)?
+    if to is .Int { bits: 64, signed: false } { out.meaning = .Some(.Int { bits: 64, signed: false }) }
+    out
 }
 
 /// `regexp_match` gives a list, but also stands as a condition: whether anything matches.
@@ -359,7 +417,7 @@ priv fn as_matches(move v: Value) -> Value fails { artery.core.Error } {
 /// Refuses what only special functions and `IS NULL` take.
 priv fn plain(v: Value) fails { artery.core.Error } {
     if v.holds is .List { fail bad("this is a list; only IS NULL and the functions on lists apply, such as array_has", v.at) }
-    if v.holds is .Vector | .Other { fail bad("this is ${describe(v)}; only IS NULL applies", v.at) }
+    if v.holds is .Map | .Vector | .Other { fail bad("this is ${describe(v)}; only IS NULL applies", v.at) }
 }
 
 /// The type both values can take, as SQL widens them.
@@ -385,6 +443,7 @@ priv fn find_rule(name: str, rules: [Rule]) -> Option<Rule> {
 /// Applies the function called `name`.
 priv fn call_named(name: str, move args: Vec<Value>, at: u64) -> Value fails { artery.core.Error } {
     if list_call(name, mut args, at)? is .Some(v) { return v }
+    if map_call(name, mut args, at)? is .Some(v) { return v }
     if time_call(name, mut args, at)? is .Some(v) { return v }
     if same_word(name, "pi") && args.is_empty() { return constant(.Some(.F64(std.f64.PI)), at) }
     let found: Option<Rule> = find_rule(name, RULES)
@@ -621,7 +680,7 @@ priv fn to_expr(v: Value) -> Expr {
         .Column(field) => return .Compare { op: .Eq, field, value: .Bool(true) }
         // An empty AND is true for every row, an empty OR for none.
         .Const(.Some(.Bool(keep))) => return if keep { .And([]) } else { .Or([]) }
-        .Const(_) => {}
+        .Const(_) | .RawConst(_) => {}
         .Call { f: .And, args } => return .And([to_expr(arg) for arg in args])
         .Call { f: .Or, args } => return .Or([to_expr(arg) for arg in args])
         .Call { f: .Not, args } => return .Not(Box.new(to_expr(args[0])))

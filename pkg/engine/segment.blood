@@ -329,13 +329,15 @@ priv fn value_groups(c: artery.core.Column, docs: u32) -> Vec<u32> {
 
 /// The index sections of column `field`. Vector columns have theirs made in [[encode_rows]].
 priv fn index_column(batch: artery.core.Batch, field: u32, text_data: [u8]) -> Vec<artery.format.Part> fails { artery.core.Error } {
-    let kind = batch.schema.fields[field.to_u64()].kind
+    let field_def = batch.schema.fields[field.to_u64()]
+    let kind = field_def.kind
     if kind is .Vector { .. } { return [] }
     if kind is .Bytes {
         let list = batch.schema.fields[field.to_u64()]
         let index = if SINGLE { artery.filter.build_list_index(AnyColumns.Given { batch }, field, list)? } else { artery.filter.build_list_index(batch, field, list)? }
         return if move index is .Some(bytes) { [artery.format.Part { kind: .ListIndex, field, bytes }] } else { [] }
     }
+    if is_uint64(field_def) { return [] }
     let parts = [artery.format.Part { kind: .ColumnIndex, field, bytes: if SINGLE { artery.filter.build_index(AnyColumns.Given { batch }, field, kind)? } else { artery.filter.build_index(batch, field, kind)? } }]
     if kind is .Str {
         let rules = batch.schema.fields[field.to_u64()].text

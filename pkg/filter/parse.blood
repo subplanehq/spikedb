@@ -273,7 +273,15 @@ priv fn Parser.expression(mut p: Parser, floor: u32) -> Value fails { artery.cor
             continue
         }
         match p.next() {
-            .Op(op) => { left = compare(op, move left, p.expression(COMPARE)?, p.names)? }
+            .Op(op) => {
+                let right = p.expression(COMPARE)?
+                if is_extra_kind(left.holds) || is_extra_kind(right.holds) {
+                    artery.core.need_extras()?
+                    left = compare_extra(p, op, move left, move right)?
+                } else {
+                    left = compare(op, move left, move right, p.names)?
+                }
+            }
             .Word(_) => {
                 p.pos -= 1
                 left = p.predicate(move left)?
@@ -287,6 +295,8 @@ priv fn Parser.expression(mut p: Parser, floor: u32) -> Value fails { artery.cor
     }
 }
 
+priv fn is_extra_kind(k: Kind) -> bool { k is .U64 | .Decimal | .Bytes | .Map }
+
 /// `left` and the operator that comes next, for those that no index or scan answers.
 @inline(never) priv fn Parser.worked_out(mut p: Parser, move left: Value, bind: u32) -> Value fails { artery.core.Error } {
     let at = p.at()
@@ -297,7 +307,13 @@ priv fn Parser.expression(mut p: Parser, floor: u32) -> Value fails { artery.cor
             let found = call_named("regexp_like", move args, at)?
             if not { negate(move found)? } else { found }
         }
-        .Sign(.Cast) => cast_to(move left, p.target()?, false)?
+        .Sign(.Cast) => {
+            let to = p.target()?
+            if to is .Decimal { .. } && left.node is .RawConst(_) | .Const(.Some(.I64(_) | .F64(_))) {
+                left = exact_decimal(p, move left)
+            }
+            cast_to(move left, to, false)?
+        }
         .Sign(.OpenList) => {
             let item = item_at(move left, p.expression(0)?, at)?
             if !p.eat_sign(.CloseList) { fail p.unexpected("']'") }
@@ -331,13 +347,25 @@ priv fn Parser.predicate(mut p: Parser, move left: Value) -> Value fails { arter
             p.pos -= 1
             fail p.unexpected("a value")
         }
-        within(move left, move items, p.names)?
+        let extra = is_extra_kind(left.holds)
+        for item in items { if is_extra_kind(item.holds) { extra = true } }
+        if extra {
+            artery.core.need_extras()?
+            within_extra(p, move left, move items)?
+        } else {
+            within(move left, move items, p.names)?
+        }
     } else if p.eat_word("BETWEEN") {
         let lo = p.expression(COMPARE)?
         if !p.eat_word("AND") { fail p.unexpected("AND") }
         let hi = p.expression(COMPARE)?
-        let above = compare(.Ge, left.clone(), move lo, p.names)?
-        call(.And, [move above, compare(.Le, move left, move hi, p.names)?], .Bool, at)?
+        if is_extra_kind(left.holds) || is_extra_kind(lo.holds) || is_extra_kind(hi.holds) {
+            artery.core.need_extras()?
+            between_extra(p, move left, move lo, move hi)?
+        } else {
+            let above = compare(.Ge, left.clone(), move lo, p.names)?
+            call(.And, [move above, compare(.Le, move left, move hi, p.names)?], .Bool, at)?
+        }
     } else {
         let fold = p.eat_word("ILIKE")
         if !fold && !p.eat_word("LIKE") { fail p.unexpected("IN, BETWEEN or LIKE") }
@@ -367,7 +395,12 @@ priv fn Parser.is(mut p: Parser, move left: Value) -> Value fails { artery.core.
     if p.eat_word("DISTINCT") {
         if !p.eat_word("FROM") { fail p.unexpected("FROM") }
         // LanceDB lets an AND after this belong to the right side, which nobody can mean.
-        let differ = distinct(move left, p.expression(COMPARE)?, p.names)?
+        let right = p.expression(COMPARE)?
+        let differ = if is_extra_kind(left.holds) || is_extra_kind(right.holds) {
+            distinct_extra(p, move left, move right)?
+        } else {
+            distinct(move left, move right, p.names)?
+        }
         return if not { negate(move differ)? } else { differ }
     }
     let want = p.eat_word("TRUE")
@@ -405,7 +438,13 @@ priv fn Parser.operand(mut p: Parser) -> Value fails { artery.core.Error } {
         .Text(s) => constant(.Some(.Str(s.clone())), at)
         .Quoted(s) if p.quotes is .Text => constant(.Some(.Str(s.clone())), at)
         .Name(_) | .Quoted(_) => p.column(start)?
-        .Number(digits) => constant(.Some(number(digits, false, at)?), at)
+        .Number(digits) => {
+            if digits.len() >= 19 && artery.core.parse_u64(digits) is .Some(n) && n > std.i64.MAX.to_u64() {
+                artery.core.need_extras()?
+                return uint_const(n, at)
+            }
+            constant(.Some(number(digits, false, at)?), at)
+        }
         .Sign(.Open) => {
             p.enter(at)?
             let v = p.expression(0)?
@@ -461,6 +500,11 @@ priv fn Parser.operand(mut p: Parser) -> Value fails { artery.core.Error } {
             v
         }
         .Word(w) => {
+            if same_word(w, "X") && p.peek() is .Text(hex) {
+                let text = hex.clone()
+                p.advance()
+                return hex_literal(text, at)?
+            }
             let moment = same_word(w, "TIMESTAMP") || same_word(w, "DATETIME")
             if moment || same_word(w, "DATE") {
                 let text: Option<str> = match p.peek() {
@@ -480,6 +524,9 @@ priv fn Parser.operand(mut p: Parser) -> Value fails { artery.core.Error } {
                 if !p.eat_word("AS") { fail p.unexpected("AS") }
                 let to = p.target()?
                 if !p.eat_sign(.Close) { fail p.unexpected("')'") }
+                if to is .Decimal { .. } && inner.node is .RawConst(_) | .Const(.Some(.I64(_) | .F64(_))) {
+                    inner = exact_decimal(p, move inner)
+                }
                 cast_to(move inner, to, same_word(w, "TRY_CAST"))?
             } else {
                 call_named(w, p.list(.Close)?, at)?
@@ -505,6 +552,25 @@ priv fn is_reserved(w: str) -> bool {
     false
 }
 
+priv fn Parser.dec_uint(mut p: Parser) -> u32 fails { artery.core.Error } {
+    let at = p.at()
+    if p.next() is .Number(d) && artery.core.parse_u64(d) is .Some(n) && n <= std.u32.MAX.to_u64() {
+        return n.to_u32()
+    }
+    fail bad("expected a whole number", at)
+}
+
+priv fn Parser.dec_scale(mut p: Parser) -> i32 fails { artery.core.Error } {
+    let at = p.at()
+    let minus = p.eat_sign(.Minus)
+    let _ = !minus && p.eat_sign(.Plus)
+    if p.next() is .Number(d) && artery.core.parse_u64(d) is .Some(n) {
+        if minus && n <= 1u64 << 31 { return (0i64 - n.to_i64()).to_i32() }
+        if !minus && n <= std.i32.MAX.to_u64() { return n.to_i32() }
+    }
+    fail bad("expected a decimal scale", at)
+}
+
 /// The type after `CAST(x AS` or `::`.
 priv fn Parser.target(mut p: Parser) -> Target fails { artery.core.Error } {
     let at = p.at()
@@ -517,10 +583,22 @@ priv fn Parser.target(mut p: Parser) -> Target fails { artery.core.Error } {
         if same_word(w, "FLOAT") { return .F32 }
         if same_word(w, "DOUBLE") { return .F64 }
         if same_word(w, "STRING") { return .Str }
+        if same_word(w, "BINARY") || same_word(w, "VARBINARY") { return .Bytes }
+        if same_word(w, "DECIMAL") || same_word(w, "NUMERIC") {
+            let (precision, scale): (u32, i32) = (38, 10)
+            if p.eat_sign(.Open) {
+                precision = p.dec_uint()?
+                scale = if p.eat_sign(.Comma) { p.dec_scale()? } else { 0 }
+                if !p.eat_sign(.Close) { fail p.unexpected("')'") }
+            }
+            if precision == 0 || precision > 76 { fail bad("decimal precision must be from 1 to 76", at) }
+            let bits: u32 = if precision <= 38 { 128 } else { 256 }
+            return .Decimal { bits, precision, scale }
+        }
         if same_word(w, "DATE") { return .Date }
         if same_word(w, "TIMESTAMP") || same_word(w, "DATETIME") { return .Stamp }
     }
-    fail bad("expected a type: boolean, tinyint, smallint, int, bigint, float, double, string, date or timestamp", at)
+    fail bad("expected a type: boolean, tinyint, smallint, int, bigint, float, double, string, binary, decimal, date or timestamp", at)
 }
 
 /// The column whose name is at token `start`. A name with dots is one name first.

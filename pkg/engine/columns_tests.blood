@@ -200,3 +200,136 @@ test "columns added, dropped and altered leave the rows as they should be" (seed
         }
     }
 }
+
+priv fn dec_bytes(lo: u64, hi: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled(16, 0)
+    std.bytes.store_u64_le_slice(mut out, 0, lo)
+    std.bytes.store_u64_le_slice(mut out, 8, hi)
+    out
+}
+
+priv fn i16_list_cell(items: [Option<i64>]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let n = items.len().to_u32()
+    for shift in [0u32, 8, 16, 24] { out.push(((n >> shift) & 0xff).to_u8()) }
+    let optional = false
+    for it in items { if it is .None { optional = true } }
+    out.push(if optional { 1 } else { 0 })
+    for it in items {
+        match it {
+            .Some(v) => {
+                if optional { out.push(1) }
+                let raw = v.cast_unsigned()
+                out.push((raw & 0xff).to_u8())
+                out.push(((raw >> 8) & 0xff).to_u8())
+            }
+            .None => out.push(0)
+        }
+    }
+    out
+}
+
+priv fn col_bytes(cells: [Vec<u8>], valid: Option<artery.core.DocBits>) -> artery.core.Column {
+    let (ends, bytes): (Vec<u32>, Vec<u8>) = ([], [])
+    for cell in cells {
+        bytes.push_bytes(cell)
+        ends.push(bytes.len().to_u32())
+    }
+    artery.core.Column { data: .Str { ends, bytes }, valid: valid.clone() }
+}
+
+test "alter_columns rescales decimals, widens list items, and checks UInt64 bounds atomically" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("artery")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let db = connect(dir.join("db"))?
+        let valid = artery.core.DocBits.all(2)
+        let i16_item = artery.core.Field { name: "item", kind: .I64, nullable: true, meaning: .Some(.Int { bits: 16, signed: true }) }
+        let batch = artery.core.Batch {
+            schema: artery.core.Schema {
+                fields: [
+                    artery.core.Field { name: "id", kind: .I64 }
+                    artery.core.Field { name: "price", kind: .Bytes, nullable: true, meaning: .Some(.Decimal { bits: 128, precision: 10, scale: 2 }) }
+                    artery.core.Field { name: "nums", kind: .Bytes, nullable: true, meaning: .Some(.List { size: 0, items: [i16_item] }) }
+                    artery.core.Field { name: "u", kind: .I64, meaning: .Some(.Int { bits: 64, signed: false }) }
+                ]
+            }
+            rows: 2
+            columns: [
+                artery.core.Column { data: .I64([1, 2]) }
+                col_bytes([dec_bytes(150, 0), dec_bytes((-200i64).cast_unsigned(), ~0u64)], .Some(valid.clone()))
+                col_bytes([i16_list_cell([.Some(-5), .None, .Some(300)]), i16_list_cell([.Some(7)])], .Some(valid))
+                artery.core.Column { data: .I64([10, 9223372036854788153u64.cast_signed()]) }
+            ]
+        }
+        let t = db.create_table("alt", move batch)?
+        defer t.close()?
+        t.optimize()?
+        // Add a logged row too.
+        let i16_item2 = artery.core.Field { name: "item", kind: .I64, nullable: true, meaning: .Some(.Int { bits: 16, signed: true }) }
+        let more = artery.core.Batch {
+            schema: artery.core.Schema {
+                fields: [
+                    artery.core.Field { name: "id", kind: .I64 }
+                    artery.core.Field { name: "price", kind: .Bytes, nullable: true, meaning: .Some(.Decimal { bits: 128, precision: 10, scale: 2 }) }
+                    artery.core.Field { name: "nums", kind: .Bytes, nullable: true, meaning: .Some(.List { size: 0, items: [i16_item2] }) }
+                    artery.core.Field { name: "u", kind: .I64, meaning: .Some(.Int { bits: 64, signed: false }) }
+                ]
+            }
+            rows: 1
+            columns: [
+                artery.core.Column { data: .I64([3]) }
+                col_bytes([dec_bytes(125, 0)], .None)
+                col_bytes([i16_list_cell([.Some(9)])], .None)
+                artery.core.Column { data: .I64([25]) }
+            ]
+        }
+        t.add(move more)?
+
+        // Decimal scale up: (10, 2) -> (14, 4), then exact scale down -> (12, 2).
+        t.alter_columns([ColumnChange { path: "price", to: .Some(artery.core.Field { name: "", kind: .Bytes, meaning: .Some(.Decimal { bits: 128, precision: 14, scale: 4 }) }) }])?
+        assert t.count_rows(.Some("price = 1.50 AND price = 1.5000"))? == 1
+        assert t.count_rows(.Some("price = -2.00"))? == 1
+        assert t.count_rows(.Some("price = 1.25"))? == 1
+
+        // Decimal rescale down losing precision (1.25 -> scale 1) fails atomically.
+        let v_before = t.version()
+        assert (try t.alter_columns([ColumnChange { path: "price", to: .Some(artery.core.Field { name: "", kind: .Bytes, meaning: .Some(.Decimal { bits: 128, precision: 10, scale: 1 }) }) }])) is .Err(.Invalid { .. })
+        assert t.version() == v_before
+        assert t.schema().fields[1].meaning == .Some(.Decimal { bits: 128, precision: 14, scale: 4 })
+
+        // Decimal precision overflow fails atomically.
+        assert (try t.alter_columns([ColumnChange { path: "price", to: .Some(artery.core.Field { name: "", kind: .Bytes, meaning: .Some(.Decimal { bits: 128, precision: 4, scale: 4 }) }) }])) is .Err(.Invalid { .. })
+        assert t.version() == v_before
+
+        // Decimal width upgrade 128 -> 256.
+        t.alter_columns([ColumnChange { path: "price", to: .Some(artery.core.Field { name: "", kind: .Bytes, meaning: .Some(.Decimal { bits: 256, precision: 40, scale: 2 }) }) }])?
+        assert t.count_rows(.Some("price = 1.25"))? == 1
+
+        // List item numeric widening Int16 -> Int64.
+        t.alter_columns([ColumnChange { path: "nums", to: .Some(artery.core.Field { name: "", kind: .Bytes, meaning: .Some(.List { size: 0, items: [artery.core.Field { name: "item", kind: .I64, nullable: true }] }) }) }])?
+        assert t.count_rows(.Some("array_has(nums, 300) AND array_has(nums, -5)"))? == 1
+        assert t.count_rows(.Some("array_has(nums, 9)"))? == 1
+
+        // List narrowing overflow (300 > 127) fails atomically.
+        let v_list = t.version()
+        assert (try t.alter_columns([ColumnChange { path: "nums", to: .Some(artery.core.Field { name: "", kind: .Bytes, meaning: .Some(.List { size: 0, items: [artery.core.Field { name: "item", kind: .I64, nullable: true, meaning: .Some(.Int { bits: 8, signed: true }) }] }) }) }])) is .Err(.Invalid { .. })
+        assert t.version() == v_list
+
+        // Cross-kind list alteration Int -> Float is rejected.
+        assert (try t.alter_columns([ColumnChange { path: "nums", to: .Some(artery.core.Field { name: "", kind: .Bytes, meaning: .Some(.List { size: 0, items: [artery.core.Field { name: "item", kind: .F64, nullable: true }] }) }) }])) is .Err(.Invalid { .. })
+
+        // UInt64 -> Int64 fails atomically while row 2 holds > 2^63 - 1.
+        let v_u = t.version()
+        assert (try t.alter_columns([ColumnChange { path: "u", to: .Some(artery.core.Field { name: "", kind: .I64 }) }])) is .Err(.Invalid { .. })
+        assert t.version() == v_u
+        let _ = t.delete("id = 2")?
+        t.alter_columns([ColumnChange { path: "u", to: .Some(artery.core.Field { name: "", kind: .I64 }) }])?
+        // Int64 -> UInt64 fails on negative value, succeeds after removing negative.
+        assert (try t.alter_columns([ColumnChange { path: "id", to: .Some(artery.core.Field { name: "", kind: .I64, meaning: .Some(.Int { bits: 64, signed: false }) }) }])) is .Ok(_)
+        let _ = t.update(.Some("u = 10"), artery.core.Batch { schema: artery.core.Schema { fields: [artery.core.Field { name: "u", kind: .I64 }] }, rows: 1, columns: [artery.core.Column { data: .I64([-1]) }] }, [])?
+        assert (try t.alter_columns([ColumnChange { path: "u", to: .Some(artery.core.Field { name: "", kind: .I64, meaning: .Some(.Int { bits: 64, signed: false }) }) }])) is .Err(.Invalid { .. })
+        t.verify()?
+    }
+}
+
