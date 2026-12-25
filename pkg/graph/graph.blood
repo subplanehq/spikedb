@@ -95,10 +95,12 @@ pub fn search_coarse<C: artery.core.Scorer, S: artery.core.Scorer, D: artery.cor
     let want = std.num.min(k, passing).to_u64()
     if want == 0 { return [] }
     let keep = std.num.max(k, ef).to_u64() * 3 / 2
-    let _ = collect(g, coarse, docs, std.num.min(keep, passing.to_u64()), keep, COARSE_WALK, COARSE_GROUP, mut scratch)?
+    // A scan has met them all, so it may as well leave enough to judge.
+    let _ = collect(g, coarse, docs, std.num.min(std.num.max(keep, ENOUGH_TO_JUDGE), passing.to_u64()), keep, COARSE_WALK, COARSE_GROUP, mut scratch)?
     let guide = rescore(exact, g.proportional, mut scratch)
     for wide in [ENOUGH_TO_JUDGE, WIDE_COARSE] {
-        if !(guide is .Vague) || keep >= wide || passing.to_u64() <= keep { continue }
+        let had = scratch.found.len()
+        if !(guide is .Vague) || had >= wide || passing.to_u64() <= had { continue }
         let _ = collect(g, coarse, docs, std.num.min(wide, passing.to_u64()), wide, COARSE_WALK, COARSE_GROUP, mut scratch)?
         guide = rescore(exact, g.proportional, mut scratch)
     }
