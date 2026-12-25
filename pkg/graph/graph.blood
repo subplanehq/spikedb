@@ -21,12 +21,24 @@ priv const COARSE_WALK: WalkCost = WalkCost { each: 60, sparse: 5 }
 priv const EXACT_GROUP: WalkCost = WalkCost { each: 18, sparse: 0 }
 priv const COARSE_GROUP: WalkCost = WalkCost { each: 30, sparse: 0 }
 
-/// Whether scoring the `passing` documents beats walking the graph for `keep` of them. A scan also
-/// tests every document, about 1,000 for the price of one distance. A walk's recall also falls off
-/// where this picks the scan.
-priv fn scan_is_cheaper(passing: u64, all: u64, keep: u64, walk: WalkCost) -> bool {
-    passing <= keep || (passing < all && passing + all / 1024 <= keep * (walk.each + walk.sparse * all / passing))
+/// Whether scoring `share` in 256 of the `passing` documents beats walking the graph for `keep` of them. A
+/// scan also tests every document, about 1,000 for the price of one distance, and picking some costs about a
+/// fifth of a distance for each that passes. A walk's recall also falls off where this picks the scan.
+priv fn scan_is_cheaper(passing: u64, all: u64, keep: u64, share: u64, walk: WalkCost) -> bool {
+    let scored = if share < 256 { passing * (PICK_COST + share) / 256 } else { passing }
+    passing <= keep || (passing < all && scored + all / 1024 <= keep * (walk.each + walk.sparse * all / passing))
 }
+
+/// What picking costs, in 256ths of a distance for each document.
+priv const PICK_COST: u64 = 40
+
+
+/// Picking among fewer documents than this for each one to keep gains nothing.
+priv const LIKELY_LEAST: u64 = 8
+
+/// Of 256 documents that pass, how many a scan scores when the scorer can tell which are likely: 16 in
+/// 100 for a search with an `ef` of 16, 26 for 64, and 47 for 256.
+priv fn scan_share(keep: u64) -> u64 { std.num.min(16 + (keep.to_f32() * 27.5).sqrt().to_u64(), 256) }
 
 /// Up to `k` of the nearest documents in `docs`, best first, keeping `ef` candidates (at least
 /// `k`). Documents outside `docs` are still walked through, just never returned, so a selective
@@ -98,7 +110,7 @@ pub fn search_coarse<C: artery.core.Scorer, S: artery.core.Scorer, D: artery.cor
     // A scan has met them all, so it may as well leave enough to judge.
     let _ = collect(g, coarse, docs, std.num.min(std.num.max(keep, ENOUGH_TO_JUDGE), passing.to_u64()), keep, COARSE_WALK, COARSE_GROUP, mut scratch)?
     let guide = rescore(exact, g.proportional, mut scratch)
-    for wide in [ENOUGH_TO_JUDGE, WIDE_COARSE] {
+    for wide in [ENOUGH_TO_JUDGE, 192, WIDE_COARSE] {
         let had = scratch.found.len()
         if !(guide is .Vague) || had >= wide || passing.to_u64() <= had { continue }
         let _ = collect(g, coarse, docs, std.num.min(wide, passing.to_u64()), wide, COARSE_WALK, COARSE_GROUP, mut scratch)?
@@ -118,8 +130,11 @@ priv fn collect<S: artery.core.Scorer, D: artery.core.DocSet>(g: Graph, scorer: 
     let starts: Vec<u32> = []
     if !most_alike_pass(bottom, docs, mut starts, mut t) { bottom.alike = 0 }
     let cost = if bottom.alike > 0 { grouped } else { spread }
-    if scan_is_cheaper(passing.to_u64(), g.docs.to_u64(), keep, cost) {
-        scan(scorer, docs, want, mut t)
+    // Left out of the browser package, for its size.
+    let picks = !(std.os.target() is .Wasm) && passing.to_u64() >= want * LIKELY_LEAST && scorer.likely([], 0, mut t.docs)
+    let share = if picks { scan_share(keep) } else { 256 }
+    if scan_is_cheaper(passing.to_u64(), g.docs.to_u64(), keep, share, cost) {
+        if !(share < 256 && scan_likely(scorer, docs, want, share, mut t)) { scan(scorer, docs, want, mut t) }
         return false
     }
     if bottom.alike > 0 {

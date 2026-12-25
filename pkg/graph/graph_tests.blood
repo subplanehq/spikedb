@@ -426,6 +426,47 @@ test "a search of one group for something unlike it does not score the whole gro
     }
 }
 
+/// Can tell which documents are likely, by the distance itself, and counts the distances asked for.
+priv struct Picky { cloud: view Cloud, query: Vec<f32>, asked: std.sync.Atomic<u64> }
+
+impl artery.core.Scorer for Picky {
+    fn len(s: Self) -> u32 { s.cloud.count() }
+    fn dist(s: Self, doc: u32) -> f32 {
+        let _ = s.asked.fetch_add(1, .Relaxed)
+        squared(s.query, s.cloud.row(doc))
+    }
+    fn likely(s: Self, docs: [u32], share: u64, mut out: Vec<u32>) -> bool {
+        let keys = [artery.core.Near { doc, dist: squared(s.query, s.cloud.row(doc)) } for doc in docs]
+        artery.core.sort(mut keys)
+        out.clear()
+        for key in keys.view_of()[0..docs.len() * share / 256] { out.push(key.doc) }
+        true
+    }
+}
+
+test "a filtered scan scores only the documents that are likely, if the scorer can tell" {
+    let cloud = clustered(23, 20_000, 8, 10)
+    let n: u32 = 20_000
+    let section = provide { std.tasks.PoolTasks } { artery.graph.build(cloud, artery.graph.BuildOptions { m: 8, ef: 64 })? }
+    let g = artery.graph.Graph.open(section, n)?
+    let docs = artery.core.DocBits.none(n)
+    for doc in 0..n { if doc % 20 == 3 { docs.insert(doc) } }
+    let lent: view Cloud = cloud
+    let scratch = artery.graph.Scratch.new()
+    for i in 0..20u32 {
+        let query = cloud.row(i * 80).to_vec()
+        let want = artery.core.flat_search(FromPoint { cloud: lent, query: query.clone() }, docs, 10)
+        let scorer = Picky { cloud: lent, query: move query, asked: std.sync.Atomic.new(0) }
+        assert artery.graph.search(g, scorer, docs, 10, 64, mut scratch)? == want
+        assert scorer.asked.load(.Relaxed) < 400
+    }
+    // With an `ef` this large, all of them.
+    let query = cloud.row(5).to_vec()
+    let scorer = Picky { cloud: lent, query: move query, asked: std.sync.Atomic.new(0) }
+    let _ = artery.graph.search(g, scorer, docs, 10, 5000, mut scratch)?
+    assert scorer.asked.load(.Relaxed) == 1000
+}
+
 test "groups that no search could use get no links, and must match the documents" {
     let cloud = clustered(13, 3000, 4, 3)
     let ids = [doc for doc in 0..3000u32]

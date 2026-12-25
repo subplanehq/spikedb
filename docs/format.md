@@ -28,6 +28,7 @@ to its own. A higher one fails `Version` (status 7) before anything else in the 
 | List index | 1 | the start | sections of kind 12, which older builds skip: they read the lists |
 | Vector codes | 0 | the start | sections of kind 11 |
 | | 1 | turned rows and heads | sections of kind 13, which older builds skip: they walk the graph by the rows |
+| Regions | 1 | December 2026 | sections of kind 14, which older builds skip: they score every row that passes a filter |
 | Graph | 0, 1 | the start, PR 55 | room for links within groups; 0 also stands for the unpacked layout below |
 | Text postings | 0, 1 | the start, PR 39 | four bits for every document for common words |
 
@@ -211,6 +212,7 @@ header and table. Section checksums are checked on request, so readers bounds-ch
 | 11 | Vector codes as made before kind 13, optional | vector |
 | 12 | List index, optional | filter |
 | 13 | Vector codes, optional | vector |
+| 14 | Regions of a vector column, optional | vector |
 
 `field` is the column's position in the file's own schema, 0 for the schema itself. Which column of the
 table that is, the manifest says.
@@ -314,6 +316,25 @@ otherwise not at all.
 
 Sections of kind 11 say 0 for the version. They have no heads, and their rows and queries are not turned.
 They are still read, and `optimize` writes kind 13.
+
+## Regions (*built*)
+
+Which of 1,024 parts of the space each row of a vector column is in, so that a search with a filter that
+few rows pass can score only those near the query. It goes with a section of kind 13 that has heads, is written
+for columns of at least 65,536 rows, and can be left out at any time.
+
+| Bytes | Field |
+|---|---|
+| 0..4 | version of this layout, 1 |
+| 4..8 | number of regions, 1,024 |
+| 8..12 | number of heads, 32 |
+| 12..16 | number of documents |
+| 16..64 | zeros |
+
+Then a center of 32 `f32` for each region, and a `u16` for each document: the region whose center is
+nearest to what the levels of the row's heads stand for, `(h - 7.5) * step[j]`. A query is compared with the
+centers by its `dot(q, axis[j])`, where `q` is the query less the mean. Any centers would do, since a search only takes the
+regions in the order of their centers' distance until they hold as many rows as it wants.
 
 ## Graph (*built*)
 

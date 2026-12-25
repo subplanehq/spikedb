@@ -241,6 +241,10 @@ priv fn search_vectors(
             let kind = codes_kind(segments[i], f)
             if segments[i].has(kind, f) {
                 let stored = artery.vector.Codes.open(segments[i].part(kind, f)?, dim, segments[i].head.docs)?
+                // Only a filtered search goes by regions.
+                if !(std.os.target() is .Wasm) && allowed[i] is .Some(_) && segments[i].has(.Regions, f) {
+                    stored = stored.with_regions(artery.vector.Regions.open(segments[i].part(.Regions, f)?, segments[i].head.docs)?)
+                }
                 codes = .Some(match scorer.turned_query() { .Some(turned) => stored.query_turned(move turned)?, .None => stored.query(query)? })
                 place = .Some(stored)
             }
