@@ -184,3 +184,32 @@ def test_cleaning_up_does_not_wait_for_a_build(tmp_path):
         time.sleep(0.05)
     assert len(took) > 5 and sorted(took)[len(took) // 2] < 0.2
     assert ids(table) == list(range(40_000))
+
+
+SAMPLE = Path(__file__).parents[3] / "pkg" / "engine" / "samples" / "versions-2"  # its versions have long expired
+
+
+@pytest.mark.parametrize("large", [False, True])
+def test_only_a_write_removes_old_versions(tmp_path, large):
+    """Whoever opens a table may have come for one of them, also if there is reason to optimize it."""
+    uri = shutil.copytree(SAMPLE, tmp_path / "db")
+    name = arterydb.connect(uri).table_names()[0]
+    if large:
+        table = arterydb.connect(uri, auto_optimize=False).open_table(name)
+        rows = table.to_arrow()
+        table.add(pa.concat_tables([rows] * (ENOUGH // len(rows) + 1)))
+        table.close()
+    table = arterydb.connect(uri).open_table(name)
+    before = [v["version"] for v in table.list_versions()]
+    assert len(before) > 3
+    newest = table.version
+    if large:
+        wait_for(lambda: table.version > newest)
+    table.search().limit(1).to_list()
+    time.sleep(1)
+    assert [v["version"] for v in table.list_versions()][: len(before)] == before
+    table.checkout(before[0])
+    assert table.count_rows() > 0
+    table.checkout_latest()
+    table.add(table.search().limit(1).to_arrow())
+    wait_for(lambda: before[0] not in [v["version"] for v in table.list_versions()])

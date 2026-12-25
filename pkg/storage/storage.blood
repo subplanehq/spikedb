@@ -706,7 +706,8 @@ pub fn Table.save_ahead(mut t: Table, add: [std.bytes.Bytes]) needs { std.sys.Fs
         let path = ahead_path(t.dir, t.next_segment + i.to_u32())
         let fd = match move (try std.sys.Fs.open(path, .CreateNew)) {
             .Ok(fd) => fd
-            .Err(e) => if e.kind is .Exists { return } else { fail io_error(e, path) }
+            // Without its directory the table was dropped, which [[Table.begin]] says.
+            .Err(e) => if e.kind is .Exists | .NotFound { return } else { fail io_error(e, path) }
         }
         defer std.sys.Fs.close_quiet(move fd)
         t.ahead.push(path.clone())

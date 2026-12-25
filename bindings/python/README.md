@@ -64,7 +64,7 @@ This writes a `<name>.artery` beside each `<name>.lance`, keeps the metric of ea
 - `nprobes`, `refine_factor`, and the settings of LanceDB's index types, such as `num_partitions`, are accepted and do nothing. ArteryDB does not have those index types; `ef` is the setting that trades speed for recall.
 - Filters always run before ranking.
 - Not here yet: remote databases, branches and `index_stats`.
-- Old versions stay for 7 days, as in LanceDB, and take space until `optimize()` finds them older than that. To keep them longer, tag them or use `auto_optimize=False`. To free the space of deleted rows now, call `optimize(cleanup_older_than=timedelta(0))`. Tagged versions stay.
+- Old versions stay for 7 days, as in LanceDB, and take space until `optimize()` finds them older than that. To keep them longer, tag them or use `auto_optimize=False`. Opening and reading a table removes none. To free the space of deleted rows now, call `optimize(cleanup_older_than=timedelta(0))`. Tagged versions stay.
 - A delete that matches nothing makes no version. Writes between two calls of `optimize` are cleaned up together, once the last is old enough. `list_versions` has no metadata.
 - A table keeps showing the newest version after someone else overwrites it; in LanceDB it needs `checkout_latest()`.
 - `add(mode="overwrite")` and `create_table(mode="overwrite")` replace the table in one step: a crash leaves the old one or the new one. Until it is done the disk holds both.
