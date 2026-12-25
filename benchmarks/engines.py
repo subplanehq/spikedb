@@ -7,6 +7,7 @@ vectors where it can, because that is what the README's targets are about.
 
 import importlib
 import importlib.metadata
+from datetime import timedelta
 from pathlib import Path
 
 import numpy as np
@@ -24,7 +25,7 @@ class ArteryDB:
     module = "arterydb"
     index = "graph, int8"
     kinds = ("vector", "filtered", "hybrid")
-    efforts = (16, 32, 64, 128, 256, 512)
+    efforts = (16, 24, 32, 48, 64, 96, 128, 256, 512)
 
     def build(self, path: Path, data: Data) -> None:
         import arterydb
@@ -35,12 +36,20 @@ class ArteryDB:
         )
         schema = pa.schema([("id", pa.int64()), vector, ("tag", pa.string()), ("text", pa.string())])
         table = arterydb.connect(path).create_table("bench", schema=schema)
+        # Every engine splits the text into the same words: no stemming, no stop words.
+        table.create_fts_index("text", stem=False, remove_stop_words=False)
         for rows in _arrow_batches(data):
             table.add(rows)
         self._index(table)
 
     def _index(self, table) -> None:
         table.optimize()
+
+    def clean(self, path: Path) -> None:
+        """Removes the versions before the last, which are otherwise kept for a week."""
+        import arterydb
+
+        arterydb.connect(path).open_table("bench").cleanup_old_versions(timedelta(0))
 
     def open(self, path: Path) -> None:
         import arterydb
@@ -175,7 +184,7 @@ class QdrantEdge:
     kinds = ("vector", "filtered", "hybrid")
     # (ef, how many times `k` candidates to score again with the original vectors, or 0). Its int8
     # scores alone stop short of 95% recall on some data, whatever the ef.
-    efforts = ((16, 0), (64, 0), (16, 2), (32, 2), (64, 2), (64, 4), (128, 4), (256, 4))
+    efforts = ((16, 0), (64, 0), (16, 2), (24, 2), (32, 2), (48, 2), (64, 2), (96, 2), (128, 2), (128, 4), (256, 4))
 
     def build(self, path: Path, data: Data) -> None:
         import qdrant_edge as q

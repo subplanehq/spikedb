@@ -100,6 +100,10 @@ def _files(path: Path) -> list[Path]:
     return [p for p in path.rglob("*") if p.is_file()]
 
 
+def _size(path: Path) -> int:
+    return sum(p.stat().st_size for p in _files(path))
+
+
 def _evict(path: Path) -> None:
     """Drops the files from the page cache, so a cold start reads the disk."""
     if hasattr(os, "posix_fadvise"):
@@ -124,7 +128,10 @@ def worker(step: str, name: str, data_directory: Path, path: Path, k: int) -> di
     if step == "build":
         start = time.perf_counter()
         engine.build(path, data)
-        return {"build_seconds": time.perf_counter() - start, "disk_bytes": sum(p.stat().st_size for p in _files(path))}
+        built = {"build_seconds": time.perf_counter() - start, "disk_bytes": _size(path)}
+        if hasattr(engine, "clean"):
+            engine.clean(path)
+        return built | {"clean_disk_bytes": _size(path)}
     if step == "cold":
         first = _arguments(data, "vector", 0)
         start = time.perf_counter()
@@ -222,7 +229,7 @@ def report(run: dict) -> str:
         ],
     )
     lines += ["", *_table(
-        ["Engine", "Open", "Open and first result", "Build (s)", "Disk (GB)", "Resident (GB)", "Resident / raw int8"],
+        ["Engine", "Open", "Open and first result", "Build (s)", "Disk (GB)", "Without old versions", "Resident (GB)", "Resident / raw int8"],
         [
             [
                 r["engine"],
@@ -230,6 +237,7 @@ def report(run: dict) -> str:
                 f"{r['first_result_ms']:.1f}",
                 f"{r['build_seconds']:.0f}",
                 f"{r['disk_bytes'] / 1e9:.2f}",
+                f"{r['clean_disk_bytes'] / 1e9:.2f}",
                 f"{r['resident_bytes'] / 1e9:.2f}",
                 f"{r['resident_bytes'] / raw:.2f}",
             ]
