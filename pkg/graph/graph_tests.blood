@@ -426,8 +426,9 @@ test "a search of one group for something unlike it does not score the whole gro
     }
 }
 
-/// Can tell which documents are likely, by the distance itself, and counts the distances asked for.
-priv struct Picky { cloud: view Cloud, query: Vec<f32>, asked: std.sync.Atomic<u64> }
+/// Can tell which documents are likely, and counts the distances asked for. It goes by the distance itself, or
+/// by luck alone when `by_luck`.
+priv struct Picky { cloud: view Cloud, query: Vec<f32>, by_luck: bool, asked: std.sync.Atomic<u64> }
 
 impl artery.core.Scorer for Picky {
     fn len(s: Self) -> u32 { s.cloud.count() }
@@ -435,36 +436,48 @@ impl artery.core.Scorer for Picky {
         let _ = s.asked.fetch_add(1, .Relaxed)
         squared(s.query, s.cloud.row(doc))
     }
-    fn likely(s: Self, docs: [u32], share: u64, mut out: Vec<u32>) -> bool {
-        let keys = [artery.core.Near { doc, dist: squared(s.query, s.cloud.row(doc)) } for doc in docs]
+    fn likely(s: Self, docs: [u32], share: u64, mut out: Vec<u32>, mut sizes: [u64; 4]) -> bool {
+        let rng = std.rand.seeded(docs.len())
+        let keys = [artery.core.Near { doc, dist: if s.by_luck { rng.normal_f32() } else { squared(s.query, s.cloud.row(doc)) } } for doc in docs]
         artery.core.sort(mut keys)
         out.clear()
-        for key in keys.view_of()[0..docs.len() * share / 256] { out.push(key.doc) }
+        let from: u64 = 0
+        for part in 0..4u64 {
+            let to = if part == 3 { docs.len() } else { std.num.min(docs.len() * (share << part.to_u32()) / 512, docs.len()) }
+            for key in keys.view_of()[from..to] { out.push(key.doc) }
+            for _ in to - from..docs.len() { out.push(0xffff_ffff) }
+            sizes[part] = to - from
+            from = to
+        }
         true
     }
 }
 
-test "a filtered scan scores only the documents that are likely, if the scorer can tell" {
-    let cloud = clustered(23, 20_000, 8, 10)
-    let n: u32 = 20_000
-    let section = provide { std.tasks.PoolTasks } { artery.graph.build(cloud, artery.graph.BuildOptions { m: 8, ef: 64 })? }
+test "a filtered scan stops once going on brings little, if the scorer can tell which documents are likely" {
+    let n: u32 = 100_000
+    let cloud = clustered(23, n, 8, 10)
+    let section = provide { std.tasks.PoolTasks } { artery.graph.build(cloud, artery.graph.BuildOptions { m: 4, ef: 16 })? }
     let g = artery.graph.Graph.open(section, n)?
     let docs = artery.core.DocBits.none(n)
     for doc in 0..n { if doc % 20 == 3 { docs.insert(doc) } }
+    let few = artery.core.DocBits.none(n)
+    for doc in 0..n { if doc % 50 == 3 { few.insert(doc) } }
     let lent: view Cloud = cloud
     let scratch = artery.graph.Scratch.new()
     for i in 0..20u32 {
         let query = cloud.row(i * 80).to_vec()
         let want = artery.core.flat_search(FromPoint { cloud: lent, query: query.clone() }, docs, 10)
-        let scorer = Picky { cloud: lent, query: move query, asked: std.sync.Atomic.new(0) }
-        assert artery.graph.search(g, scorer, docs, 10, 64, mut scratch)? == want
-        assert scorer.asked.load(.Relaxed) < 400
+        for by_luck in [false, true] {
+            let scorer = Picky { cloud: lent, query: query.clone(), by_luck, asked: std.sync.Atomic.new(0) }
+            assert artery.graph.search(g, scorer, docs, 10, 64, mut scratch)? == want
+            let asked = scorer.asked.load(.Relaxed)
+            assert if by_luck { asked >= 5000 } else { asked < 2500 }
+        }
+        // All of them when they are few.
+        let scorer = Picky { cloud: lent, query: move query, by_luck: false, asked: std.sync.Atomic.new(0) }
+        let _ = artery.graph.search(g, scorer, few, 10, 64, mut scratch)?
+        assert scorer.asked.load(.Relaxed) == 2000
     }
-    // With an `ef` this large, all of them.
-    let query = cloud.row(5).to_vec()
-    let scorer = Picky { cloud: lent, query: move query, asked: std.sync.Atomic.new(0) }
-    let _ = artery.graph.search(g, scorer, docs, 10, 5000, mut scratch)?
-    assert scorer.asked.load(.Relaxed) == 1000
 }
 
 test "groups that no search could use get no links, and must match the documents" {
