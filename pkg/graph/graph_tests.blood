@@ -191,6 +191,69 @@ test "queries far from every point find over 95% of their true neighbors too" {
     for times in [1.0f32, 1.5] { assert far_recall(cloud, g.with_proportional(), .Some(times))? > 0.95 }
 }
 
+priv fn cosine_dist(a: [f32], b: [f32]) -> f32 {
+    let (dot, na, nb): (f32, f32, f32) = (0.0, 0.0, 0.0)
+    for i in 0..a.len() {
+        dot += a[i] * b[i]
+        na += a[i] * a[i]
+        nb += b[i] * b[i]
+    }
+    if na == 0.0 || nb == 0.0 { 1.0 } else { 1.0 - dot / (na.sqrt() * nb.sqrt()) }
+}
+
+@derive(Copy)
+priv struct CosineCloud { cloud: view Cloud }
+
+impl artery.core.Points for CosineCloud {
+    fn len(s: Self) -> u32 { s.cloud.count() }
+    fn dist_between(s: Self, a: u32, b: u32) -> f32 { cosine_dist(s.cloud.row(a), s.cloud.row(b)) }
+}
+
+priv struct CosineCounted { cloud: view Cloud, query: Vec<f32>, asked: std.sync.Atomic<u64> }
+
+impl artery.core.Scorer for CosineCounted {
+    fn len(s: Self) -> u32 { s.cloud.count() }
+    fn dist(s: Self, doc: u32) -> f32 {
+        let _ = s.asked.fetch_add(1, .Relaxed)
+        cosine_dist(s.query, s.cloud.row(doc))
+    }
+}
+
+test "out-of-distribution 64d cosine queries widen at default ef while in-distribution queries do not" {
+    let cloud = clustered(4, 5000, 64, 50)
+    let lent: view Cloud = cloud
+    let section = provide { std.tasks.PoolTasks } { artery.graph.build(CosineCloud { cloud: lent }, artery.graph.BuildOptions {})? }
+    let g = artery.graph.Graph.open(section, 5000)?.with_proportional()
+    let every = artery.core.AllDocs { n: 5000 }
+    let scratch = artery.graph.Scratch.new()
+    let rng = std.rand.seeded(6)
+    let (hit, ood_asked): (u64, u64) = (0, 0)
+    for _ in 0..30 {
+        let query = [rng.normal_f32() for _ in 0..64u64]
+        let scorer = CosineCounted { cloud: lent, query, asked: std.sync.Atomic.new(0) }
+        let want = artery.core.flat_search(scorer, every, 10)
+        scorer.asked.store(0, .Relaxed)
+        let got = artery.graph.search(g, scorer, every, 10, 64, mut scratch)?
+        ood_asked += scorer.asked.load(.Relaxed)
+        for near in got { if want.contains(near) { hit += 1 } }
+    }
+    assert hit.to_f64() / 300.0 >= 0.9
+    let rng_in = std.rand.seeded(5)
+    let (in_asked, wide_asked): (u64, u64) = (0, 0)
+    for _ in 0..30 {
+        let doc = rng_in.below(5000).to_u32()
+        let query = [x + 0.2 * rng_in.normal_f32() for x in cloud.row(doc)]
+        let scorer = CosineCounted { cloud: lent, query, asked: std.sync.Atomic.new(0) }
+        let _ = artery.graph.search(g, scorer, every, 10, 64, mut scratch)?
+        in_asked += scorer.asked.load(.Relaxed)
+        scorer.asked.store(0, .Relaxed)
+        let _ = artery.graph.search(g, scorer, every, 10, 256, mut scratch)?
+        wide_asked += scorer.asked.load(.Relaxed)
+    }
+    assert ood_asked > in_asked
+    assert in_asked * 2 < wide_asked
+}
+
 /// Rough distances that are right on average, and off by more than what tells the nearest from the rest.
 priv struct Blurred { cloud: view Cloud, query: Vec<f32>, by: f32 }
 

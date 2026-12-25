@@ -332,13 +332,28 @@ priv fn read_query(json: [u8], move vector: Option<Vec<f32>>) -> artery.core.Que
         } else if key == "limit" { q.limit = j.whole()?
         } else if key == "ef" { q.ef = j.whole()?
         } else if key == "metric" { q.metric = .Some(metric_named(j.text()?)?)
-        } else if key == "fusion" { q.fusion = read_fusion(mut j)?
+        } else if key == "fusion" {
+            artery.core.need_text()?
+            q.fusion = read_fusion(mut j)?
         } else if key == "select" { q.select = .Some(j.texts()?)
         } else if key == "compute" { q.compute = j.expressions()?
-        } else { fail unknown(j, key) }
+        } else {
+            artery.core.need_extras()?
+            read_query_extra(mut j, key, mut q)?
+        }
     }
     j.end()?
     q
+}
+
+@inline(never) priv fn read_query_extra(mut j: Json, key: str, mut q: artery.core.Query) fails { artery.core.Error } {
+    if key == "postfilter" { q.postfilter = j.flag()?
+    } else if key == "return_score" {
+        let mode = j.text()?
+        if mode == "all" { q.all_scores = true } else if mode == "relevance" { q.all_scores = false } else {
+            fail .Invalid { what: "unknown return_score '$mode'; there are relevance and all" }
+        }
+    } else { fail unknown(j, key) }
 }
 
 /// `{"where": "..", "set": {"name": "expression"}}`. Without a `where`, or with an empty one, every row is
@@ -420,7 +435,7 @@ priv fn Json.text_to(mut j: Json, mut out: Option<str>) fails { artery.core.Erro
 priv fn unknown(j: Json, key: str) -> artery.core.Error { .Invalid { what: "unknown field '$key' in the ${j.what}" } }
 
 /// `{"rrf": {"k": 60}}` or `{"linear": {"weight": 0.7}}`, whose numbers may be left out.
-priv fn read_fusion(mut j: Json) -> artery.core.Fusion fails { artery.core.Error } {
+@inline(never) priv fn read_fusion(mut j: Json) -> artery.core.Fusion fails { artery.core.Error } {
     let out: Option<artery.core.Fusion> = .None
     let first = true
     while j.key(mut first)? is .Some(name) {

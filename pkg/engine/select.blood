@@ -9,6 +9,8 @@ priv struct Plan {
     shown: u64
     /// `_distance`, `_score` or `_relevance_score`, if the query ranks.
     score: Option<str>
+    /// Whether a hybrid query returns `_distance`, `_score` and `_relevance_score`.
+    all_scores: bool = false
     computed: Vec<Computed>
 }
 
@@ -24,21 +26,26 @@ priv fn plan(schema: artery.core.Schema, query: artery.core.Query) -> Plan fails
         (.None, .Some(_)) => .Some(SCORE)
         (.None, .None) => .None
     }
+    let all_scores = query.all_scores && query.vector is .Some(_) && query.text is .Some(_)
     let read = pick_columns(schema, query.select)?
     let shown = read.len()
-    if query.compute.is_empty() { return Plan { read, shown, score, computed: [] } }
+    if query.compute.is_empty() { return Plan { read, shown, score, all_scores, computed: [] } }
     artery.core.need_extras()?
-    plan_computed(schema, query, move read, move score)?
+    plan_computed(schema, query, move read, move score, all_scores)?
 }
 
-@inline(never) priv fn plan_computed(schema: artery.core.Schema, query: artery.core.Query, move read: Vec<u64>, move score: Option<str>) -> Plan fails { artery.core.Error } {
+@inline(never) priv fn plan_computed(schema: artery.core.Schema, query: artery.core.Query, move read: Vec<u64>, move score: Option<str>, all_scores: bool) -> Plan fails { artery.core.Error } {
     let shown = read.len()
     let computed: Vec<Computed> = []
     // Expressions may use what the search adds, as in `1 - _distance`.
     let stored = schema.fields.len()
     let all = artery.core.Schema { fields: [f.clone() for f in schema.fields] }
     all.fields.push(artery.core.Field { name: ROW_ID, kind: .I64 })
-    if score is .Some(name) { all.fields.push(artery.core.Field { name: name.clone(), kind: .F64 }) }
+    if all_scores {
+        all.fields.push(artery.core.Field { name: DISTANCE, kind: .F64, nullable: true })
+        all.fields.push(artery.core.Field { name: SCORE, kind: .F64, nullable: true })
+        all.fields.push(artery.core.Field { name: RELEVANCE, kind: .F64 })
+    } else if score is .Some(name) { all.fields.push(artery.core.Field { name: name.clone(), kind: .F64 }) }
     let used: Vec<u32> = []
     for c in query.compute {
         let name = c.name.clone()

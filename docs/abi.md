@@ -305,12 +305,19 @@ The fields of `artery.core.Query`, all optional:
   "ef": 64,
   "fusion": {"rrf": {"k": 60}},
   "select": ["id", "text"],
-  "compute": {"days": "hours / 24", "closeness": "1 - _distance"}
+  "compute": {"days": "hours / 24", "closeness": "1 - _distance"},
+  "postfilter": false,
+  "return_score": "relevance"
 }
 ```
 
 `metric` is `l2`, `cosine` or `dot`, or `hamming` for a vector of `UInt8`, whose query is whole numbers
 from 0 to 255. `fusion` is `{"rrf": {"k": 60}}` or `{"linear": {"weight": 0.7}}`.
+`postfilter` applies `filter` after ranking instead of before, so vector, text and hybrid queries rank
+all live rows first and then keep only matching results.
+`return_score` is `"relevance"` (default) or `"all"`. With `"all"` on a hybrid query, results carry
+nullable `_distance` and `_score` (`Float32`, null when a row came from only one leg) alongside
+`_relevance_score`, and computed columns may reference any of the three.
 Without `text_column` the string columns picked by a `text` index are searched, or all when none is, and a row gets its best column's score.
 
 `text` may also be one of these, each with an optional `"column"`:
@@ -334,7 +341,8 @@ or put several of them, or strings, together:
 
 `"select": []` returns no table columns, and a query with neither `vector` nor `text` returns rows in
 storage order. Results carry the selected columns, then the computed ones in the order given, then `_rowid`,
-then `_distance`, `_score` or `_relevance_score`. A computed column is an expression, or the exact name of a
+then `_distance`, `_score` or `_relevance_score` (or all three, in that order, for a hybrid query with
+`"return_score": "all"`). A computed column is an expression, or the exact name of a
 column to give it another one, and may use what the search adds. With only `compute` wanted, pass `"select": []`.
 
 ## Expressions

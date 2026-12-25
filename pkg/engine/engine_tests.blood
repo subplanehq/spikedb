@@ -604,3 +604,106 @@ test "no table gets a name that Windows keeps for a device" {
         assert db.table_names()?.len() == 6
     }
 }
+
+test "postfilter keeps only matches from the unfiltered top results" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("artery")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let db = connect(dir.join("db"))?
+        let (vals, tags, texts, vecs): (Vec<i64>, Vec<str>, Vec<str>, Vec<f32>) = ([], [], [], [])
+        for i in 0..20u32 {
+            vals.push(i.to_i64())
+            tags.push(if i % 2 == 0 { "even" } else { "odd" })
+            texts.push("common ${if i < 5 { "early" } else { "late" }}")
+            for x in [i.to_f32(), 0.0f32, 0.0f32, 0.0f32] { vecs.push(x) }
+        }
+        let batch = artery.core.Batch {
+            schema: sample_schema()
+            rows: 20
+            columns: [
+                artery.core.Column { data: .I64(vals) }
+                strings(tags)
+                strings(texts)
+                artery.core.Column { data: .Vector { dim: 4, values: vecs } }
+            ]
+        }
+        let t = db.create_table("pf", move batch)?
+        defer t.close()?
+        t.optimize()?
+        // Vector: raw top-5 are ids 0..4; odd keeps [1, 3], id >= 10 keeps [].
+        let v_part = t.search(artery.core.Query { vector: .Some([0.0, 0.0, 0.0, 0.0]), filter: .Some("tag = 'odd'"), limit: 5, postfilter: true })?
+        assert ids(v_part) == [1, 3]
+        let v_none = t.search(artery.core.Query { vector: .Some([0.0, 0.0, 0.0, 0.0]), filter: .Some("id >= 10"), limit: 5, postfilter: true })?
+        assert v_none.rows == 0
+        // FTS: every row has "common", top-5 for "early" are 0..4; odd keeps 2 rows, id >= 10 keeps 0 rows.
+        let t_part = t.search(artery.core.Query { text: .Some(artery.core.Words.any("early")), text_column: .Some("text"), filter: .Some("tag = 'odd'"), limit: 5, postfilter: true })?
+        assert t_part.rows == 2
+        for id in ids(t_part) { assert id < 5 && id % 2 == 1 }
+        let t_none = t.search(artery.core.Query { text: .Some(artery.core.Words.any("early")), text_column: .Some("text"), filter: .Some("id >= 10"), limit: 5, postfilter: true })?
+        assert t_none.rows == 0
+        // Hybrid: raw top-5 fused results are ids 0..4; postfilter filters after fusing to limit.
+        let h_part = t.search(artery.core.Query { vector: .Some([0.0, 0.0, 0.0, 0.0]), text: .Some(artery.core.Words.any("early")), text_column: .Some("text"), filter: .Some("tag = 'odd'"), limit: 5, ef: 5, postfilter: true })?
+        assert h_part.rows == 2
+        for id in ids(h_part) { assert id < 5 && id % 2 == 1 }
+        let h_none = t.search(artery.core.Query { vector: .Some([0.0, 0.0, 0.0, 0.0]), text: .Some(artery.core.Words.any("early")), text_column: .Some("text"), filter: .Some("id >= 10"), limit: 5, ef: 5, postfilter: true })?
+        assert h_none.rows == 0
+        // Hybrid with all_scores and postfilter.
+        let ha_part = t.search(artery.core.Query { vector: .Some([0.0, 0.0, 0.0, 0.0]), text: .Some(artery.core.Words.any("early")), text_column: .Some("text"), filter: .Some("tag = 'odd'"), limit: 5, ef: 5, postfilter: true, all_scores: true })?
+        assert ha_part.rows == 2
+        assert ha_part.schema.index_of("_distance") is .Some(_) && ha_part.schema.index_of("_score") is .Some(_) && ha_part.schema.index_of("_relevance_score") is .Some(_)
+    }
+}
+
+test "hybrid all_scores emits nullable _distance and _score alongside _relevance_score and supports compute" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("artery")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let db = connect(dir.join("db"))?
+        let batch = artery.core.Batch {
+            schema: sample_schema()
+            rows: 3
+            columns: [
+                artery.core.Column { data: .I64([1, 2, 3]) }
+                strings(["a", "b", "c"])
+                strings(["alpha", "beta", "gamma"])
+                artery.core.Column { data: .Vector { dim: 4, values: [0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 5.0, 0.0, 0.0, 0.0] } }
+            ]
+        }
+        let t = db.create_table("hs", move batch)?
+        defer t.close()?
+        t.optimize()?
+        // limit=2, ef=1 (k=2): vector returns id=1, id=2; text returns id=3 -> top-2 RRF rows are id=1 and id=3, both single-leg.
+        let res = t.search(artery.core.Query {
+            vector: .Some([0.0, 0.0, 0.0, 0.0])
+            text: .Some(artery.core.Words.any("gamma"))
+            text_column: .Some("text")
+            select: .Some(["id"])
+            compute: [made("has_dist", "coalesce(_distance, -1.0)"), made("has_score", "coalesce(_score, -1.0)"), made("rel", "_relevance_score * 2.0")]
+            limit: 2
+            ef: 1
+            all_scores: true
+        })?
+        res.validate()?
+        assert [f.name.clone() for f in res.schema.fields] == ["id", "has_dist", "has_score", "rel", "_rowid", "_distance", "_score", "_relevance_score"]
+        assert res.schema.fields[5].nullable && res.schema.fields[6].nullable && !res.schema.fields[7].nullable
+        assert res.rows == 2
+        let (saw_vec_only, saw_text_only) = (false, false)
+        for row in 0..res.rows {
+            let id = artery.core.Columns.int_at(res, 0, row)
+            let d_null = artery.core.Columns.is_null(res, 5, row)
+            let s_null = artery.core.Columns.is_null(res, 6, row)
+            let hd = artery.core.Columns.float_at(res, 1, row)
+            let hs = artery.core.Columns.float_at(res, 2, row)
+            let rel = artery.core.Columns.float_at(res, 7, row)
+            assert artery.core.Columns.float_at(res, 3, row) == rel * 2.0
+            if id == 1 {
+                assert !d_null && s_null && hd == 0.0 && hs == -1.0
+                saw_vec_only = true
+            } else if id == 3 {
+                assert d_null && !s_null && hd == -1.0 && hs > 0.0
+                saw_text_only = true
+            }
+        }
+        assert saw_vec_only && saw_text_only
+    }
+}

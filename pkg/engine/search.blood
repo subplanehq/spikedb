@@ -128,17 +128,22 @@ fn text_fields(schema: artery.core.Schema, name: Option<str>) -> Vec<u64> fails 
 /// is exact but slower.
 pub fn Table.search(mut t: Table, query: artery.core.Query) -> artery.core.Batch needs { std.sys.Fs, std.tasks.Tasks } fails { artery.core.Error } {
     let plan = plan(t.schema, query)?
-    let allowed = allowed_rows(t, query.filter)?
     // Each side of a hybrid query looks deeper than `limit`, so that a row ranked low by both can
     // still win once they are merged.
     let hybrid = query.vector is .Some(_) && query.text is .Some(_)
+    let post = query.postfilter && query.filter is .Some(_)
+    let all_scores = hybrid && query.all_scores
+    if post || all_scores { artery.core.need_extras()? }
+    let allowed = allowed_rows(t, query.filter)?
+    let live_only: Vec<Option<artery.core.DocBits>> = if post { allowed_rows(t, .None)? } else { [] }
+    let search_allowed: view Vec<Option<artery.core.DocBits>> = if post { live_only } else { allowed }
     let k = if hybrid { std.num.max(query.limit, query.ef) } else { query.limit }
     // Bring the indexes of logged rows up to date first, so that the searches only read.
     let field: u64 = 0
     let fixed: Vec<u32> = []
     if query.vector is .Some(_) {
         field = vector_field(t.schema, query.vector_column)?
-        if t.filter_fields[field] is .Some(_) { fixed = fixed_fields(t, query.filter)? }
+        if !post && t.filter_fields[field] is .Some(_) { fixed = fixed_fields(t, query.filter)? }
         if t.logged.rows.len >= CODED_MIN_ROWS { t.logged.vectors[field].encode()? }
     }
     let columns: Vec<u64> = []
@@ -161,10 +166,10 @@ pub fn Table.search(mut t: Table, query: artery.core.Query) -> artery.core.Batch
     for i in 0..allowed.len() { rows += source_docs(t, i).to_u64() }
     let wide = hybrid && rows >= t.split_min_rows && !(std.os.target() is .Wasm)
     if wide && query.vector is .Some(v) && query.text is .Some(text) {
-        let s = TextSearch { schema: t.schema, column: query.text_column.clone(), parts: text_parts(t, columns)?, text_data: t.text_data(), allowed }
+        let s = TextSearch { schema: t.schema, column: query.text_column.clone(), parts: text_parts(t, columns)?, text_data: t.text_data(), allowed: search_allowed }
         scope {
             let words = fork { s.run(text, k)? }
-            let mine = try search_vectors(t, mut scratch, field, v, query.metric, allowed, fixed, k, query.ef, cold)
+            let mine = try search_vectors(t, mut scratch, field, v, query.metric, search_allowed.view_of(), fixed, k, query.ef, cold)
             let theirs = std.tasks.Task.join(move words)
             match move mine {
                 .Ok(rows) => { near = move rows }
@@ -176,23 +181,35 @@ pub fn Table.search(mut t: Table, query: artery.core.Query) -> artery.core.Batch
             }
         }
     } else {
-        if query.vector is .Some(v) { near = search_vectors(t, mut scratch, field, v, query.metric, allowed, fixed, k, query.ef, cold)? }
+        if query.vector is .Some(v) { near = search_vectors(t, mut scratch, field, v, query.metric, search_allowed.view_of(), fixed, k, query.ef, cold)? }
         if query.text is .Some(text) {
-            let s = TextSearch { schema: t.schema, column: query.text_column.clone(), parts: text_parts(t, columns)?, text_data: t.text_data(), allowed }
+            let s = TextSearch { schema: t.schema, column: query.text_column.clone(), parts: text_parts(t, columns)?, text_data: t.text_data(), allowed: search_allowed }
             matches = s.run(text, k)?
         }
     }
     t.scratch = move scratch
     if hybrid {
+        if all_scores {
+            let merged = artery.fusion.fuse_all(near, matches, query.fusion, query.limit)?
+            if post { merged = postfilter_fused(t, allowed, move merged) }
+            if cold && !(std.os.target() is .Wasm) { warm_values(t, plan.read, [s.row for s in merged])? }
+            return gather_all_scores(t, plan, merged)?
+        }
         let merged = artery.fusion.fuse(near, matches, query.fusion, query.limit)?
-        if cold && !(std.os.target() is .Wasm) { warm_values(t, plan.read, [s.row for s in merged])? }
-        return gather(t, plan, [(s.row, s.score) for s in merged])?
+        let hits = [(s.row, s.score) for s in merged]
+        if post { hits = postfilter_hits(t, allowed, move hits) }
+        if cold && !(std.os.target() is .Wasm) { warm_values(t, plan.read, [h.0 for h in hits])? }
+        return gather(t, plan, hits)?
     }
     if query.vector is .Some(_) {
+        if post { near = postfilter_hits(t, allowed, move near) }
         if cold && !(std.os.target() is .Wasm) { warm_values(t, plan.read, [hit.0 for hit in near])? }
         return gather(t, plan, near)?
     }
-    if query.text is .Some(_) { return gather(t, plan, matches)? }
+    if query.text is .Some(_) {
+        if post { matches = postfilter_hits(t, allowed, move matches) }
+        return gather(t, plan, matches)?
+    }
     let hits: Vec<(artery.core.RowId, f32)> = []
     for i in 0..allowed.len() {
         let segment = source_id(t, i)
@@ -351,6 +368,60 @@ priv fn gather(t: Table, p: Plan, hits: [(artery.core.RowId, f32)]) -> artery.co
     for hit in hits {
         rows.columns[picked.len()].ints.push(hit.0.to_u64().to_i64())
         if p.score is .Some(_) { rows.columns[picked.len() + 1].floats.push(hit.1.to_f64()) }
+    }
+    compute(p, into_batch(move rows))?
+}
+
+priv fn is_allowed(t: Table, allowed: [Option<artery.core.DocBits>], row: artery.core.RowId) -> bool {
+    let idx: u64 = if row.segment == artery.storage.LOG_SEGMENT {
+        allowed.len() - 1
+    } else {
+        let .Some(i) = t.store.segments().find_index({ m => m.id == row.segment }) else { return false }
+        i
+    }
+    match allowed[idx] {
+        .Some(bits) => bits.contains(row.doc)
+        .None => true
+    }
+}
+
+@inline(never) priv fn postfilter_hits(t: Table, allowed: [Option<artery.core.DocBits>], move hits: Vec<(artery.core.RowId, f32)>) -> Vec<(artery.core.RowId, f32)> {
+    [h for h in hits if is_allowed(t, allowed, h.0)]
+}
+
+@inline(never) priv fn postfilter_fused(t: Table, allowed: [Option<artery.core.DocBits>], move hits: Vec<artery.fusion.Fused>) -> Vec<artery.fusion.Fused> {
+    [h for h in hits if is_allowed(t, allowed, h.row)]
+}
+
+/// Like [[gather]], appending `_rowid`, nullable `_distance`, nullable `_score`, and `_relevance_score`.
+@inline(never) priv fn gather_all_scores(t: Table, p: Plan, hits: [artery.fusion.Fused]) -> artery.core.Batch fails { artery.core.Error } {
+    let picked = p.read.view_of()
+    let fields = [t.schema.fields[i].clone() for i in picked]
+    let base = picked.len()
+    fields.push(artery.core.Field { name: ROW_ID, kind: .I64 })
+    fields.push(artery.core.Field { name: DISTANCE, kind: .F64, nullable: true })
+    fields.push(artery.core.Field { name: SCORE, kind: .F64, nullable: true })
+    fields.push(artery.core.Field { name: RELEVANCE, kind: .F64 })
+    let rows = new_rows(artery.core.Schema { fields })
+    gather_rows(t, picked, [h.row for h in hits], mut rows)?
+    for i in 0..hits.len() {
+        let hit = hits[i]
+        rows.columns[base].ints.push(hit.row.to_u64().to_i64())
+        match hit.distance {
+            .Some(d) => rows.columns[base + 1].floats.push(d.to_f64())
+            .None => {
+                rows.columns[base + 1].floats.push(0.0)
+                set_missing(mut rows.columns[base + 1], i.to_u32())
+            }
+        }
+        match hit.text_score {
+            .Some(s) => rows.columns[base + 2].floats.push(s.to_f64())
+            .None => {
+                rows.columns[base + 2].floats.push(0.0)
+                set_missing(mut rows.columns[base + 2], i.to_u32())
+            }
+        }
+        rows.columns[base + 3].floats.push(hit.score.to_f64())
     }
     compute(p, into_batch(move rows))?
 }

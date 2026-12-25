@@ -209,3 +209,48 @@ test "JSON is read as strictly as it is written" {
     let names = ["a \"b\" \\", "é\u{1}\n"]
     assert json_of(names).view_of() == std.bytes.of_str(r#"["a \"b\" \\","é\u0001\u000a"]"#)
 }
+
+test "postfilter and return_score options are parsed and validated" {
+    let q = read_query(std.bytes.of_str(r#"{"postfilter": true, "return_score": "all"}"#), .None)?
+    assert q.postfilter && q.all_scores
+    let q2 = read_query(std.bytes.of_str(r#"{"postfilter": false, "return_score": "relevance"}"#), .None)?
+    assert !q2.postfilter && !q2.all_scores
+    for bad in [r#"{"postfilter": 1}"#, r#"{"return_score": "both"}"#, r#"{"return_score": 1}"#] {
+        assert (try read_query(std.bytes.of_str(bad), .None)) is .Err(.Invalid { .. })
+    }
+}
+
+test "nullable Float32 score columns preserve validity bitmap through Arrow IPC" {
+    let d_valid = artery.core.DocBits.all(3)
+    d_valid.remove(1)
+    let s_valid = artery.core.DocBits.all(3)
+    s_valid.remove(0)
+    let batch = artery.core.Batch {
+        schema: artery.core.Schema {
+            fields: [
+                artery.core.Field { name: "id", kind: .I64 }
+                artery.core.Field { name: "_distance", kind: .F64, nullable: true }
+                artery.core.Field { name: "_score", kind: .F64, nullable: true }
+                artery.core.Field { name: "_relevance_score", kind: .F64 }
+            ]
+        }
+        rows: 3
+        columns: [
+            artery.core.Column { data: .I64([1, 2, 3]) }
+            artery.core.Column { data: .F64([0.25, 0.0, 1.5]), valid: .Some(move d_valid) }
+            artery.core.Column { data: .F64([0.0, 2.5, 3.0]), valid: .Some(move s_valid) }
+            artery.core.Column { data: .F64([0.5, 0.75, 1.0]) }
+        ]
+    }
+    let bytes = batch_stream(batch)?
+    let got = read_arrow(bytes)?
+    got.validate()?
+    assert got.schema.fields[1].meaning == .Some(.Float { bits: 32 }) && got.schema.fields[1].nullable
+    assert got.schema.fields[2].meaning == .Some(.Float { bits: 32 }) && got.schema.fields[2].nullable
+    assert got.schema.fields[3].meaning == .Some(.Float { bits: 32 }) && !got.schema.fields[3].nullable
+    assert !artery.core.Columns.is_null(got, 1, 0) && artery.core.Columns.is_null(got, 1, 1) && !artery.core.Columns.is_null(got, 1, 2)
+    assert artery.core.Columns.is_null(got, 2, 0) && !artery.core.Columns.is_null(got, 2, 1) && !artery.core.Columns.is_null(got, 2, 2)
+    assert artery.core.Columns.float_at(got, 1, 0) == 0.25 && artery.core.Columns.float_at(got, 1, 2) == 1.5
+    assert artery.core.Columns.float_at(got, 2, 1) == 2.5 && artery.core.Columns.float_at(got, 2, 2) == 3.0
+    assert artery.core.Columns.float_at(got, 3, 1) == 0.75
+}
