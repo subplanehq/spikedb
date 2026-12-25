@@ -47,6 +47,23 @@ test("says that it has only English stems and stop words", async () => {
   await assert.rejects(table.createIndex("text", { config: arterydb.Index.fts({ baseTokenizer: "icu" }) }), /icu/);
 });
 
+test("finds the nearest rows even where a few elements are much larger than the rest", async () => {
+  let state = 7;
+  const random = () => (state = (state * 48271) % 2147483647) / 2147483647;
+  const normal = () => Math.sqrt(-2 * Math.log(random())) * Math.cos(2 * Math.PI * random());
+  const rows = Array.from({ length: 2500 }, (_, id) => ({ id, vector: Array.from({ length: 63 }, (_, i) => normal() * (i % 31 === 5 ? 10 : 1) + 0.3) }));
+  const dot = (a: number[], b: number[]) => a.reduce((sum, x, i) => sum + x * b[i]!, 0);
+  const table = await (await arterydb.connect("recall")).createTable("t", rows);
+  await table.createIndex("vector", { config: arterydb.Index.graph({ distanceType: "dot" }) });
+  let found = 0;
+  for (let i = 0; i < 2500; i += 25) {
+    const query = rows[i]!.vector;
+    const nearest = new Set(rows.map((row) => [dot(query, row.vector), row.id] as const).sort((a, b) => b[0] - a[0]).slice(0, 10).map(([, id]) => id));
+    for (const row of await table.search(query).limit(10).toArray()) if (nearest.has(row.id)) found += 1;
+  }
+  assert.ok(found >= 940, `${found} of 1000`);
+});
+
 test("the size is on record", () => {
   console.log(`arterydb.wasm: ${gzipSync(wasm, { level: 9 }).length} bytes gzipped`);
 });

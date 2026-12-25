@@ -53,8 +53,7 @@ to find candidates, then score those with `Vectors.query`. `codes_help` says whi
 
 `artery.graph.build` links every row twice, quickly and then with care in the finished graph, and gives rows that few
 others link to more links from the free cells of others. `artery.vector.Rounding` decides how a segment
-rounds new `I8` rows. The browser package does neither, to stay small: its files are as valid, and find a
-little less.
+rounds new `I8` rows. The browser package does both too.
 
 Indexes see `u32` document numbers inside one segment. Only the engine and fusion see `RowId`.
 
