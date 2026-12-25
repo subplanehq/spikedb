@@ -149,7 +149,7 @@ You also need Clang 16+, `wasm-ld`, Python 3.10+ with pytest, numpy and pyarrow,
 
 ## Project Status
 
-ArteryDB is currently **pre-alpha**, tracking the Blood compiler's evolution. The immediate focus is locking down the on-disk format, SIMD distance kernels, and deterministic storage engine before opening the Python/TS bindings.
+ArteryDB is currently **pre-alpha**, tracking the Blood compiler's evolution. The on-disk format is [frozen](docs/format.md): every later version opens the local tables written since 25 December 2026. The immediate focus is locking down the SIMD distance kernels, and deterministic storage engine before opening the Python/TS bindings.
 
 ## License
 
