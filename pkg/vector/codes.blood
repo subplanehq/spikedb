@@ -461,6 +461,32 @@ priv fn Codes.row(c: Codes, doc: u32) -> [u8] {
     c.rows[at..at + c.stride]
 }
 
+/// Starts bringing the rows of `docs` into cache. Few instructions to a row, because the processor only
+/// looks some hundreds ahead for loads to run side by side. Rows it does not have are left out.
+@inline(always) @overflow(wrap)
+priv fn Codes.warm(c: Codes, docs: [u32]) {
+    let (rows, stride) = (c.rows, c.stride)
+    let seen: u8 = 0
+    if stride == 128 {
+        for doc in docs {
+            let at = doc.to_u64() * 128
+            if at + 127 < rows.len() { seen |= rows[at] | rows[at + 64] | rows[at + 127] }
+        }
+    } else {
+        for doc in docs {
+            let at = doc.to_u64() * stride
+            let last = at + stride - 1
+            if last >= rows.len() { continue }
+            seen |= rows[last]
+            while at < last {
+                seen |= rows[at]
+                at += 64
+            }
+        }
+    }
+    let _ = seen.black_box()
+}
+
 /// Rows `dist_many` fetches side by side. More than the processor can have on their way at once
 /// gains nothing.
 priv const CODE_BATCH: u64 = 32
@@ -495,7 +521,7 @@ impl artery.core.Scorer for CodeScorer {
             let end = std.num.min(at + CODE_BATCH, docs.len())
             // The processor fetches neighboring rows ahead by itself.
             if docs[end - 1].wrapping_sub(docs[at]).to_u64() != end - 1 - at {
-                for doc in docs[at..end] { artery.kernel.warm(s.codes.row(doc)) }
+                s.codes.warm(docs[at..end])
             }
             for i in at..end { out[i] = s.estimate(docs[i]) }
             at = end
