@@ -114,14 +114,13 @@ priv enum Walk {
     Past { near: u64 }
 }
 
-/// Best-first search of one layer from `start` and `root`, which may be the same slot, leaving in
-/// `t.best` the `ef` nearest slots found whose documents are in `docs`. On the bottom layer `root`
-/// is the document every other can be reached from. Traps unless both are below `links.count()`.
-priv fn beam<S: artery.core.Scorer, L: Links, D: artery.core.DocSet>(scorer: S, links: L, docs: D, start: u32, root: u32, ef: u64, walk: Walk, mut t: Scratch) -> bool fails { artery.core.Error } {
+/// Best-first search of one layer from `starts`, leaving in `t.best` the `ef` nearest slots found whose
+/// documents are in `docs`. Traps unless all are below `links.count()`.
+priv fn beam<S: artery.core.Scorer, L: Links, D: artery.core.DocSet>(scorer: S, links: L, docs: D, starts: [u32], ef: u64, walk: Walk, mut t: Scratch) -> bool fails { artery.core.Error } {
     let (past, wide): (bool, u64) = match walk { .Past { near } => (true, near), .Through { limit: _ } => (false, 0) }
-    t.reset(links.count(), std.num.max(links.width(), links.alike_width()), links.width() * 3 + links.alike_width(), past)
-    t.make_room(3)
-    for slot in [start, root] {
+    t.reset(links.count(), std.num.max(links.width(), links.alike_width()), std.num.max(links.width() * 3 + links.alike_width(), starts.len()), past)
+    t.make_room(starts.len() + 1)
+    for slot in starts {
         t.queued[t.n] = slot
         t.n += t.visit(slot)
     }
@@ -169,9 +168,9 @@ priv fn beam<S: artery.core.Scorer, L: Links, D: artery.core.DocSet>(scorer: S, 
 /// `beam` with no filter, over a layer of a graph of `docs` documents.
 priv fn walk_all<S: artery.core.Scorer, L: Links>(scorer: S, links: L, docs: u32, start: u32, ef: u64, mut t: Scratch) fails { artery.core.Error } {
     let _ = if std.os.target() is .Wasm {
-        beam(scorer, links, artery.core.AnyDocs.All { n: docs }, start, start, ef, EVERYWHERE, mut t)?
+        beam(scorer, links, artery.core.AnyDocs.All { n: docs }, [start], ef, EVERYWHERE, mut t)?
     } else {
-        beam(scorer, links, artery.core.AllDocs { n: docs }, start, start, ef, EVERYWHERE, mut t)?
+        beam(scorer, links, artery.core.AllDocs { n: docs }, [start], ef, EVERYWHERE, mut t)?
     }
 }
 
@@ -195,18 +194,25 @@ priv fn walk_all<S: artery.core.Scorer, L: Links>(scorer: S, links: L, docs: u32
 /// Leaves in `t.best` the nearest `keep` documents of `docs`, by scoring them all.
 priv fn scan<S: artery.core.Scorer, D: artery.core.DocSet>(scorer: S, docs: D, keep: u64, mut t: Scratch) {
     t.reset(0, 0, SCAN_BATCH + 64, false)
-    t.docs.clear()
+    if t.docs.len() < SCAN_BATCH + 64 { t.docs = Vec.filled(SCAN_BATCH + 64, 0) }
     let words = (scorer.len().to_u64() + 63) / 64
+    let (n, worst): (u64, u64) = (0, 0xffff_ffff_ffff_ffff)
     for w in 0..words {
         let word = docs.word(w.to_u32())
         while word != 0 {
-            t.docs.push((w * 64 + word.trailing_zeros()).to_u32())
+            t.docs[n] = (w * 64 + word.trailing_zeros()).to_u32()
+            n += 1
             word &= word - 1
         }
-        if t.docs.len() < SCAN_BATCH && w + 1 < words { continue }
-        scorer.dist_many(t.docs, mut t.dists)
-        for i in 0..t.docs.len() { t.keep(pack(t.dists[i], t.docs[i]), keep) }
-        t.docs.clear()
+        if n < SCAN_BATCH && w + 1 < words { continue }
+        scorer.dist_many(t.docs[0..n], mut t.dists)
+        for i in 0..n {
+            let key = pack(t.dists[i], t.docs[i])
+            if key >= worst { continue }
+            t.keep(key, keep)
+            if t.best.len() == keep { worst = t.worst() }
+        }
+        n = 0
     }
 }
 

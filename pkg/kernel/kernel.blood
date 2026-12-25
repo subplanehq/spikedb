@@ -204,8 +204,7 @@ pub const BIT_BLOCK: u64 = 128
 pub fn dot_bits(planes: [u8], code: [u8]) -> u32 {
     let n = code.len()
     let q = planes[0..(n + 31) / 32 * BIT_BLOCK]
-    let zero = std.simd.i16x16.splat(0)
-    let (low, high) = (zero, zero)
+    let (even, odd) = (std.simd.i16x16.splat(0), std.simd.i16x16.splat(0))
     let i: u64 = 0
     while i + 32 <= n {
         let c = std.simd.u8x32.load(code, i)
@@ -217,13 +216,12 @@ pub fn dot_bits(planes: [u8], code: [u8]) -> u32 {
         // p0 + 2 * (p1 + 2 * (p2 + 2 * p3)), at most 120 a byte.
         let upper = p2.wrapping_add(p3).wrapping_add(p3)
         let middle = p1.wrapping_add(upper).wrapping_add(upper)
-        let bytes = p0.wrapping_add(middle).wrapping_add(middle).to_array()
-        low = low.wrapping_add(std.simd.i16x16.widen_u8(std.simd.u8x16.load(bytes, 0)))
-        high = high.wrapping_add(std.simd.i16x16.widen_u8(std.simd.u8x16.load(bytes, 16)))
+        let pairs = std.simd.i16x16.load(p0.wrapping_add(middle).wrapping_add(middle).to_array(), 0)
+        even = even.wrapping_add(pairs & std.simd.i16x16.splat(255))
+        odd = odd.wrapping_add(pairs >> 8)
         i += 32
     }
-    let ones = std.simd.i16x16.splat(1)
-    let sum = low.madd(ones).wrapping_add(high.madd(ones)).reduce_add().to_u64()
+    let sum = add_pairs(even).wrapping_add(add_pairs(odd)).reduce_add().to_u64()
     let block = i * 4
     while i < n {
         let c = std.bytes.load_u64_le(code, i)
@@ -235,6 +233,15 @@ pub fn dot_bits(planes: [u8], code: [u8]) -> u32 {
         i += 8
     }
     sum.to_u32()
+}
+
+/// The sums of neighboring lanes, none of which is negative.
+@inline(always)
+priv fn add_pairs(xs: simd<i16, 16>) -> simd<i32, 8> {
+    let bytes: [u8; 32] = [0; 32]
+    std.simd.i16x16.store(xs, mut bytes, 0)
+    let both = std.simd.i32x8.load(bytes, 0)
+    (both & std.simd.i32x8.splat(0xffff)).wrapping_add(both >> 16)
 }
 
 /// `sum(q[i] * c[i])` over 32 numbers of four bits: `c[i]` is the low half of byte `i` of `code`, and
