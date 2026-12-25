@@ -216,14 +216,14 @@ priv fn scan<S: artery.core.Scorer, D: artery.core.DocSet>(scorer: S, docs: D, k
     }
 }
 
-/// `scan` of only the `share` in 256 of the documents that [[artery.core.Scorer.likely]] picks. False if the
-/// scorer cannot pick, or picked fewer than `keep`: then `scan` has to do it.
+/// `scan` that begins with the documents [[artery.core.Scorer.likely]] puts first and stops when going on seems
+/// to bring little: after `share` in 256 of them or more, once a part brought no more than one in `PATIENCE`
+/// of the best `keep`. False if the scorer cannot tell which are likely: then `scan` has to do it.
 priv fn scan_likely<S: artery.core.Scorer, D: artery.core.DocSet>(scorer: S, docs: D, keep: u64, share: u64, mut t: Scratch) -> bool {
     // Left out of the browser package, for its size.
     if std.os.target() is .Wasm { return false }
-    let passing = docs.count().to_u64()
     t.reset(0, 0, SCAN_BATCH, false)
-    t.make_room(passing + 64)
+    t.make_room(docs.count().to_u64() + 64)
     let n: u64 = 0
     for w in 0..(scorer.len().to_u64() + 63) / 64 {
         let word = docs.word(w.to_u32())
@@ -233,16 +233,33 @@ priv fn scan_likely<S: artery.core.Scorer, D: artery.core.DocSet>(scorer: S, doc
             word &= word - 1
         }
     }
-    if !scorer.likely(t.queued.view_of()[0..n], share, mut t.docs) || t.docs.len() < keep { return false }
-    let at: u64 = 0
-    while at < t.docs.len() {
-        let end = std.num.min(at + SCAN_BATCH, t.docs.len())
-        scorer.dist_many(t.docs[at..end], mut t.dists)
-        for i in at..end { t.keep(pack(t.dists[i - at], t.docs[i]), keep) }
-        at = end
+    let sizes: [u64; 4] = [0; 4]
+    if !scorer.likely(t.queued.view_of()[0..n], share, mut t.docs, mut sizes) { return false }
+    for part in 0..4u64 {
+        // Those that came to be among the best in this part.
+        t.trail.clear()
+        let (at, to) = (part * n, part * n + sizes[part])
+        while at < to {
+            let end = std.num.min(at + SCAN_BATCH, to)
+            scorer.dist_many(t.docs[at..end], mut t.dists)
+            for i in at..end {
+                let key = pack(t.dists[i - at], t.docs[i])
+                if t.best.len() >= keep && key >= t.worst() { continue }
+                t.trail.push(key)
+                t.keep(key, keep)
+            }
+            at = end
+        }
+        if part == 0 || t.best.len() < keep { continue }
+        let (worst, came) = (t.worst(), 0u64)
+        for key in t.trail { came += if key <= worst { 1u64 } else { 0 } }
+        if came * PATIENCE <= keep { return true }
     }
     true
 }
+
+/// See `scan_likely`.
+priv const PATIENCE: u64 = 4
 
 /// Documents scored at a time in a scan.
 priv const SCAN_BATCH: u64 = 256
