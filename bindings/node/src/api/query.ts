@@ -137,6 +137,14 @@ export class Query implements AsyncIterable<RecordBatch> {
     return this;
   }
 
+  /** Sorts results by column or expression, ascending with nulls last by default. */
+  orderBy(ordering: string | string[] | { column: string; ascending?: boolean; nullsFirst?: boolean }[]): this {
+    this.params.order_by = (Array.isArray(ordering) ? ordering : [ordering]).map((o) =>
+      typeof o === "string" ? o : { column: o.column, ascending: o.ascending, nulls_first: o.nullsFirst },
+    );
+    return this;
+  }
+
   /** Also returns each row's `_rowid`. */
   withRowId(): this {
     this.rowId = true;

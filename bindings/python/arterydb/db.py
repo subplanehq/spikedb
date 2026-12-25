@@ -75,6 +75,9 @@ class DBConnection:
         if data is None:
             rows = _arrow.stored_schema(schema).empty_table()
         else:
+            meta_schema = schema if schema is not None else (data.schema if isinstance(data, pa.Table) else None)
+            if meta_schema is not None:
+                data = _arrow.embed_data(data, meta_schema)
             rows = _arrow.to_table(data, schema, on_bad_vectors, fill_value)
         buffer, arguments = _native.rows(rows)
         make = _handles.replace if mode == "overwrite" else _handles.create

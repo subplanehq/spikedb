@@ -146,6 +146,10 @@ const RARE: Record<string, Step> = {
     return (await t.query().nearestTo([1, 0]).fullTextSearch("memory").select(["id"]).rerank(r).toArray())
       .map((row) => [row.id, typeof row._rowid, row._distance, row._score === null, typeof row._relevance_score]);
   }),
+  "orderBy": on("indexed", async (t) => (await t.query().orderBy([{ column: "id", ascending: false }]).limit(2).select(["id"]).toArray()).map((r) => r.id)),
+  "combined fields": on("indexed", async (t) =>
+    (await t.search(new arterydb.CombinedFieldsQuery("memory storage", ["text", "tag"], { operator: arterydb.Operator.And })).select(["id"]).toArray()).map((r) => r.id)),
+  "indexStats": on("indexed", (t) => t.indexStats("vector_idx")),
 };
 
 /** Calls that need the file for regular expressions. */

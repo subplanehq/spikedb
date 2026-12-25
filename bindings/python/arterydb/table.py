@@ -9,7 +9,7 @@ import pyarrow as pa
 
 from . import _arrow, _handles, _native, _threads
 from .exceptions import InvalidInputError, NotFoundError
-from .index import FTS, IndexConfig, text_rules
+from .index import FTS, IndexConfig, IndexStatistics, text_rules
 from .merge import MergeInsertBuilder, MergeResult
 from .query import METRICS, QueryBuilder
 from .versions import (
@@ -45,10 +45,24 @@ class Table:
         return self._latest.name
 
     @property
-    def schema(self) -> pa.Schema:
+    def _raw_schema(self) -> pa.Schema:
         with self._shared.use() as table:
             result = _native.call_out("artery_table_schema", table)
         return _native.take_table(result).schema
+
+    @property
+    def schema(self) -> pa.Schema:
+        return _arrow.restore_metadata(self._raw_schema)
+
+    @property
+    def embedding_functions(self) -> dict[str, Any]:
+        """Mapping from vector column name to its configured `EmbeddingFunctionConfig`."""
+        meta = self.schema.metadata
+        if not meta or (_arrow.EMBEDDING_SCHEMA_KEY not in meta and "embedding_functions" not in meta):
+            return {}
+        from .embeddings import EmbeddingFunctionRegistry
+
+        return EmbeddingFunctionRegistry.get_instance().parse_functions(meta)
 
     def count_rows(self, filter: str | None = None) -> int:
         with self._shared.use() as table:
@@ -61,7 +75,9 @@ class Table:
         """
         if mode not in ("append", "overwrite"):
             raise ValueError(f"mode must be 'append' or 'overwrite', not {mode!r}")
-        rows = _arrow.to_table(data, self.schema, on_bad_vectors, fill_value)
+        schema = self.schema
+        data = _arrow.embed_data(data, schema)
+        rows = _arrow.to_table(data, schema, on_bad_vectors, fill_value)
         if mode == "overwrite":
             if self._old:
                 raise InvalidInputError("table cannot be modified when a specific version is checked out")
@@ -110,7 +126,9 @@ class Table:
         return MergeInsertBuilder(self, on)
 
     def _merge(self, options: bytes, data: Any, on_bad_vectors: str, fill_value: float) -> MergeResult:
-        rows = _arrow.to_table(data, self.schema, on_bad_vectors, fill_value, partial=True)
+        schema = self.schema
+        data = _arrow.embed_data(data, schema)
+        rows = _arrow.to_table(data, schema, on_bad_vectors, fill_value, partial=True)
         buffer, arguments = _native.rows(rows)
         with self._shared.use() as table:
             result = _native.call_out("artery_table_merge", table, options, len(options), *arguments)
@@ -142,7 +160,7 @@ class Table:
         the same kind, such as `pa.int32()` for an `int64` or `pa.date32()` for a timestamp. A vector
         cast to `float16` is stored in half the space and still reads as `float32`.
         """
-        changes, types, now = [], [], self.schema
+        changes, types, now = [], [], self._raw_schema
         for i, given in enumerate(alterations):
             unknown = set(given) - {"path", "rename", "nullable", "data_type"}
             if unknown or "path" not in given:
@@ -424,6 +442,25 @@ class Table:
         for column in columns:
             self._build_index({"column": column, "text": rules})
 
+    def _index_stats_raw(self, table: int, index_name: str) -> dict[str, Any] | None:
+        result = _native.call_out("artery_table_index_stats", table, *_native.text(index_name))
+        data = _native.take_json(result)
+        return data if data.get("found") else None
+
+    def index_stats(self, index_name: str) -> IndexStatistics | None:
+        """Statistics for an index by name (or column name), or `None` if it does not exist."""
+        with self._shared.use() as table:
+            data = self._index_stats_raw(table, index_name)
+        if data is None:
+            return None
+        return IndexStatistics(
+            num_indexed_rows=data["num_indexed_rows"],
+            num_unindexed_rows=data["num_unindexed_rows"],
+            index_type=data["index_type"],
+            distance_type=data["distance_type"],
+            num_indices=data["num_indices"],
+        )
+
     def list_indices(self) -> list[IndexConfig]:
         """One index for each column but bytes, structs, and lists of those or of fractions: a column is indexed
         whether asked for or not."""
@@ -431,11 +468,25 @@ class Table:
         def kind(type: pa.DataType) -> str:
             return "Graph" if _arrow.is_vector(type) else "FTS" if pa.types.is_string(type) else "LabelList" if _arrow.is_list(type) else "BTree"
 
-        return [
-            IndexConfig(f"{field.name}_idx", kind(field.type), [field.name])
-            for field in self.schema
-            if not _arrow.is_unindexed(field.type)
-        ]
+        schema = self.schema
+        indices: list[IndexConfig] = []
+        with self._shared.use() as table:
+            for field in schema:
+                if _arrow.is_unindexed(field.type):
+                    continue
+                name = f"{field.name}_idx"
+                stats = self._index_stats_raw(table, name)
+                indices.append(
+                    IndexConfig(
+                        name,
+                        kind(field.type),
+                        [field.name],
+                        num_indexed_rows=None if stats is None else stats["num_indexed_rows"],
+                        num_unindexed_rows=None if stats is None else stats["num_unindexed_rows"],
+                        num_segments=None if stats is None else stats["num_indices"],
+                    )
+                )
+        return indices
 
     def wait_for_index(self, index_names: Any = None, timeout: timedelta | None = None) -> None:
         """Returns at once: indexes are ready when the call that builds them returns."""

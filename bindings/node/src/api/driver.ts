@@ -37,6 +37,7 @@ export interface Driver {
   readonly history?: History;
   verify(table: bigint): Promise<void>;
   createIndex(table: bigint, options: string): Promise<void>;
+  indexStats?(table: bigint, name: string): Promise<string>;
   /** `query` is the JSON from `docs/abi.md`, without its vector. */
   search(table: bigint, query: string, vector: Float32Array | null): Promise<Uint8Array>;
 }

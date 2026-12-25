@@ -16,6 +16,7 @@ export enum FullTextQueryType {
   MatchPhrase = "match_phrase",
   Boost = "boost",
   MultiMatch = "multi_match",
+  CombinedFields = "combined_fields",
   Boolean = "boolean",
 }
 
@@ -96,6 +97,23 @@ export class MultiMatchQuery extends FullTextQuery {
   }
   queryType(): FullTextQueryType {
     return FullTextQueryType.MultiMatch;
+  }
+}
+
+/** Looks for the words of `query` across `columns`, scored as one combined BM25F field. */
+export class CombinedFieldsQuery extends FullTextQuery {
+  /** @internal */
+  readonly inner: object;
+  constructor(query: string, columns: string[], options: { boosts?: number[]; operator?: Operator } = {}) {
+    super();
+    const { boosts, operator } = options;
+    if (!columns.length || (boosts && (boosts.length !== columns.length || boosts.some((b) => !(b >= 1 && b < Infinity))))) {
+      throw new ArteryError("Invalid", "Invalid combined columns or boosts");
+    }
+    this.inner = { combined: query, columns, boosts, operator: operator?.toLowerCase() };
+  }
+  queryType(): FullTextQueryType {
+    return FullTextQueryType.CombinedFields;
   }
 }
 

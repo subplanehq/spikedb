@@ -13,9 +13,9 @@ import pyarrow as pa
 
 from .db import DBConnection, connect
 from .fulltext import FullTextQuery
-from .index import IndexConfig
+from .index import IndexConfig, IndexStatistics
 from .merge import MergeInsertBuilder, MergeResult
-from .query import QueryBuilder
+from .query import QueryBuilder, _normalize_ordering
 from .table import Table
 from .versions import (
     AddColumnsResult,
@@ -136,6 +136,14 @@ class AsyncTable:
         """Indexes one column, with a configuration from `arterydb.index` if given."""
         await asyncio.to_thread(self._table.create_index, column, config=config, **options)
 
+    async def embedding_functions(self) -> dict[str, Any]:
+        """Mapping from vector column name to its configured `EmbeddingFunctionConfig`."""
+        return await asyncio.to_thread(lambda: self._table.embedding_functions)
+
+    async def index_stats(self, index_name: str) -> IndexStatistics | None:
+        """Statistics for an index by name (or column name), or `None` if it does not exist."""
+        return await asyncio.to_thread(self._table.index_stats, index_name)
+
     async def list_indices(self) -> list[IndexConfig]:
         return await asyncio.to_thread(self._table.list_indices)
 
@@ -187,16 +195,35 @@ class AsyncTable:
                 if fts_columns is not None:
                     found._text_column = fts_columns
                 return found
-            if isinstance(query, (str, FullTextQuery)):
+            if isinstance(query, str):
+                qb = await asyncio.to_thread(
+                    self._table.search, query, vector_column_name, query_type, fts_columns, operator=operator
+                )
+                found = self.query().nearest_to(qb._vector).nearest_to_text(qb._text, fts_columns, operator=operator)
+                if "vector_column" in qb._options:
+                    found.column(qb._options["vector_column"])
+                return found
+            if isinstance(query, FullTextQuery):
                 column = vector_column_name if vector_column_name is not None else "vector"
                 raise ValueError(f"Column '{column}' has no registered embedding function.")
             self._table.search(query, vector_column_name, query_type, fts_columns, operator=operator)
             raise ValueError("Hybrid search requires a text query")
+        if isinstance(query, str):
+            qb = await asyncio.to_thread(
+                self._table.search, query, vector_column_name, query_type, fts_columns, operator=operator
+            )
+            found = self.query()
+            if qb._vector is not None:
+                found.nearest_to(qb._vector)
+                if "vector_column" in qb._options:
+                    found.column(qb._options["vector_column"])
+                return found
+            return found.nearest_to_text(query, fts_columns, operator=operator)
         self._table.search(query, vector_column_name, query_type, fts_columns, operator=operator)  # refuses bad arguments
         found = self.query()
         if query is None:
             return found
-        if isinstance(query, (str, FullTextQuery)):
+        if isinstance(query, FullTextQuery):
             return found.nearest_to_text(query, fts_columns, operator=operator)
         found.nearest_to(query)
         return found if vector_column_name is None else found.column(vector_column_name)
@@ -283,6 +310,10 @@ class AsyncQuery:
 
     def offset(self, offset: int) -> "AsyncQuery":
         return self._step("offset", offset)
+
+    def order_by(self, ordering: Any = None) -> "AsyncQuery":
+        normalized = _normalize_ordering(ordering)
+        return self._step("order_by", normalized)
 
     def select(self, columns: list[str] | dict[str, str]) -> "AsyncQuery":
         return self._step("select", columns)

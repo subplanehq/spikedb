@@ -20,7 +20,7 @@ const close = (a: number, b: number): boolean => Math.abs(a - b) < 1e-5;
 
 /** `connect` opens the database `name`, the same one each time within a run. */
 export function suite({
-  BooleanQuery, BoostQuery, Index, MatchQuery, MultiMatchQuery, Occur, Operator, PhraseQuery, rerankers, Vector,
+  BooleanQuery, BoostQuery, CombinedFieldsQuery, FullTextQueryType, Index, MatchQuery, MultiMatchQuery, Occur, Operator, PhraseQuery, rerankers, Vector,
 }: Package, connect: (name: string) => Promise<arterydb.Connection>): void {
   let count = 0;
   const fresh = () => connect(`db${count++}`);
@@ -754,5 +754,119 @@ export function suite({
 
     await assert.rejects(table.search([1, 0]).rerank({ rerankFts: custom.rerankFts }, "q").toArray(), { kind: "Unsupported" });
     await assert.rejects(table.search([1, 0]).rerank(custom, "q").toArrow(), { kind: "Unsupported" });
+  });
+
+  test("indexStats reports vector, FTS, BTree, LabelList, and unknown indices before and after optimize", async () => {
+    const schema = new Schema([
+      new Field("id", new Int32(), true),
+      new Field("text", new Utf8(), true),
+      new Field("vec", new FixedSizeList(2, new Field("item", new Float32(), true)), true),
+      new Field("tags", new ArrowList(new Field("item", new Utf8(), true)), true),
+      new Field("raw", new Binary(), true),
+      new Field("meta", new Struct([new Field("a", new Int32(), true)]), true),
+    ]);
+    const table = await (await fresh()).createTable("stats", [
+      { id: 1, text: "alpha", vec: [1, 0], tags: ["a"], raw: Uint8Array.of(1), meta: { a: 1 } },
+      { id: 2, text: "beta", vec: [0, 1], tags: ["b"], raw: Uint8Array.of(2), meta: { a: 2 } },
+      { id: 3, text: "gamma", vec: [1, 1], tags: ["a", "b"], raw: Uint8Array.of(3), meta: { a: 3 } },
+    ], { schema });
+    await table.createIndex("tags", { config: Index.labelList() });
+
+    assert.deepEqual(await table.indexStats("vec"), {
+      numIndexedRows: 0, numUnindexedRows: 3, indexType: "Graph", distanceType: "l2", numIndices: 0,
+    });
+    assert.deepEqual(await table.indexStats("vec_idx"), {
+      numIndexedRows: 0, numUnindexedRows: 3, indexType: "Graph", distanceType: "l2", numIndices: 0,
+    });
+    assert.deepEqual(await table.indexStats("text"), {
+      numIndexedRows: 0, numUnindexedRows: 3, indexType: "FTS", distanceType: null, numIndices: 0,
+    });
+    assert.deepEqual(await table.indexStats("id_idx"), {
+      numIndexedRows: 0, numUnindexedRows: 3, indexType: "BTree", distanceType: null, numIndices: 0,
+    });
+    assert.deepEqual(await table.indexStats("tags_idx"), {
+      numIndexedRows: 0, numUnindexedRows: 3, indexType: "LabelList", distanceType: null, numIndices: 0,
+    });
+    assert.equal(await table.indexStats("missing"), null);
+    assert.equal(await table.indexStats("missing_idx"), null);
+    assert.equal(await table.indexStats("raw"), null);
+    assert.equal(await table.indexStats("meta"), null);
+
+    await table.optimize();
+    assert.deepEqual(await table.indexStats("vec_idx"), {
+      numIndexedRows: 3, numUnindexedRows: 0, indexType: "Graph", distanceType: "l2", numIndices: 1,
+    });
+
+    await table.add([{ id: 4, text: "delta", vec: [0, 0], tags: [], raw: Uint8Array.of(4), meta: { a: 4 } }]);
+    assert.deepEqual(await table.indexStats("vec_idx"), {
+      numIndexedRows: 3, numUnindexedRows: 1, indexType: "Graph", distanceType: "l2", numIndices: 1,
+    });
+    assert.deepEqual(await table.indexStats("text_idx"), {
+      numIndexedRows: 3, numUnindexedRows: 1, indexType: "FTS", distanceType: null, numIndices: 1,
+    });
+
+    await table.createIndex("vec", { config: Index.graph({ distanceType: "cosine" }) });
+    assert.deepEqual(await table.indexStats("vec"), {
+      numIndexedRows: 4, numUnindexedRows: 0, indexType: "Graph", distanceType: "cosine", numIndices: 1,
+    });
+  });
+
+  test("orderBy sorts single/multi-column, asc/desc, nullsFirst, and unranked scans with limit", async () => {
+    const table = await (await fresh()).createTable("ord", [
+      { id: 3, g: 1, x: null },
+      { id: 1, g: 2, x: 10 },
+      { id: 4, g: 1, x: 5 },
+      { id: 2, g: 2, x: 20 },
+    ]);
+    assert.deepEqual((await table.query().orderBy("id").limit(2).select(["id"]).toArray()).map((r) => r.id), [1, 2]);
+    assert.deepEqual((await table.query().orderBy(["g", "id"]).select(["id"]).toArray()).map((r) => r.id), [3, 4, 1, 2]);
+    assert.deepEqual(
+      (await table.query().orderBy([{ column: "g", ascending: true }, { column: "id", ascending: false }]).select(["id"]).toArray()).map((r) => r.id),
+      [4, 3, 2, 1],
+    );
+    assert.deepEqual(
+      (await table.query().orderBy([{ column: "x", ascending: false, nullsFirst: true }]).select(["x"]).toArray()).map((r) => r.x),
+      [null, 20, 10, 5],
+    );
+    assert.deepEqual(
+      (await table.query().orderBy([{ column: "x", ascending: false, nullsFirst: false }]).select(["x"]).toArray()).map((r) => r.x),
+      [20, 10, 5, null],
+    );
+    assert.deepEqual(
+      (await table.query().orderBy([{ column: "x", ascending: true, nullsFirst: true }]).limit(2).select(["x"]).toArray()).map((r) => r.x),
+      [null, 5],
+    );
+  });
+
+  test("CombinedFieldsQuery searches across columns with default/custom boosts, AND, and validation", async () => {
+    const table = await (await fresh()).createTable("cf", [
+      { id: 0, title: "quick brown", body: "fox jumps" },
+      { id: 1, title: "quick", body: "red" },
+      { id: 2, title: "red", body: "fox fox" },
+      { id: 3, title: "unrelated", body: "text" },
+    ]);
+    await table.createIndex("title", { config: Index.fts() });
+    await table.createIndex("body", { config: Index.fts() });
+
+    const qDefault = new CombinedFieldsQuery("quick fox", ["title", "body"]);
+    assert.equal(qDefault.queryType(), FullTextQueryType.CombinedFields);
+    const defaultRows = await table.search(qDefault).toArray();
+    assert.deepEqual(defaultRows.map((r) => r.id).sort(), [0, 1, 2]);
+    assert.equal(defaultRows[0].id, 0);
+
+    const qAnd = new CombinedFieldsQuery("quick fox", ["title", "body"], { operator: Operator.And });
+    assert.deepEqual((await table.query().fullTextSearch(qAnd).toArray()).map((r) => r.id), [0]);
+
+    const titleHeavy = await table.search(new CombinedFieldsQuery("quick fox", ["title", "body"], { boosts: [5, 1] })).toArray();
+    const bodyHeavy = await table.search(new CombinedFieldsQuery("quick fox", ["title", "body"], { boosts: [1, 5] })).toArray();
+    const scoreOf = (rows: any[], id: number) => rows.find((r) => r.id === id)._score;
+    assert.ok(scoreOf(titleHeavy, 1) > scoreOf(titleHeavy, 2));
+    assert.ok(scoreOf(bodyHeavy, 2) > scoreOf(bodyHeavy, 1));
+
+    assert.throws(() => new CombinedFieldsQuery("a", []), { kind: "Invalid" });
+    assert.throws(() => new CombinedFieldsQuery("a", ["title", "body"], { boosts: [2] }), { kind: "Invalid" });
+    for (const bad of [0.5, 0, -1, NaN, Infinity]) {
+      assert.throws(() => new CombinedFieldsQuery("a", ["title"], { boosts: [bad] }), { kind: "Invalid" });
+    }
   });
 }

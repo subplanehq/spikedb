@@ -34,6 +34,7 @@ interface Exports {
   artery_table_version(table: Handle, version: Num): Num;
   artery_table_verify(table: Handle): Num;
   artery_table_create_index(table: Handle, options: Num, optionsLength: Num): Num;
+  artery_table_index_stats(table: Handle, name: Num, nameLength: Num, result: Num): Num;
   artery_table_search(table: Handle, query: Num, queryLength: Num, result: Num): Num;
   artery_table_search_vector(
     table: Handle, query: Num, queryLength: Num, vector: Num, dim: Num, result: Num,
@@ -269,6 +270,9 @@ export class Engine implements Driver {
   }
   async createIndex(table: bigint, options: string): Promise<void> {
     await this.call([options], ([p], [n]) => this.wasm.artery_table_create_index(table, p!, n!));
+  }
+  async indexStats(table: bigint, name: string): Promise<string> {
+    return new TextDecoder().decode(await this.bytes([name], ([p], [n], out) => this.wasm.artery_table_index_stats(table, p!, n!, out)));
   }
   search(table: bigint, query: string, vector: Float32Array | null): Promise<Uint8Array> {
     if (!vector) return this.bytes([query], ([p], [n], out) => this.wasm.artery_table_search(table, p!, n!, out));

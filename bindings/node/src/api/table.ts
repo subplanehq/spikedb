@@ -91,6 +91,21 @@ export interface ColumnAlteration {
   dataType?: DataType;
 }
 
+/** Statistics returned by `Table.indexStats`. */
+export interface IndexStatistics {
+  numIndexedRows: number;
+  numUnindexedRows: number;
+  indexType: string;
+  distanceType: string | null;
+  numIndices: number;
+}
+
+/** @internal */
+export interface EmbedHook {
+  fill(data: Data, fields: ColumnField[]): Data | Promise<Data>;
+  query(text: string, fields: ColumnField[]): { column: string; vector: Promise<Float32Array> } | null;
+}
+
 /** Closes a table whose last `Table` was dropped without `close`. */
 const dropped = new FinalizationRegistry<Shared>((shared) => {
   shared.release().catch(() => {});
@@ -123,6 +138,7 @@ export class Table implements AsyncDisposable {
     private readonly driver: Driver,
     private shared: Shared,
     private readonly overwrite?: (arrow: Uint8Array) => Promise<Table>,
+    private readonly embed?: EmbedHook,
   ) {
     shared.use();
     dropped.register(this, shared, this);
@@ -160,22 +176,26 @@ export class Table implements AsyncDisposable {
     const mode = options?.mode ?? "append";
     if (!["append", "overwrite"].includes(mode)) throw new ArteryError("Invalid", `mode: ${mode}`);
     if (mode === "overwrite" && this.old) throw new ArteryError("Invalid", "checked out");
-    return this.withFields(async (fields) => {
-      const rows = moreRows(data, fields);
-      const numRows = rows.batches.reduce((n, b) => n + b.rows, 0);
-      if (mode === "append") {
-        if (!numRows) throw new ArteryError("Invalid", "No rows");
-        return { version: await this.driver.add(handle, encode(rows)), numRows };
-      }
-      const next = await this.overwrite!(encode(rows));
-      const version = await next.version();
-      if (next.shared !== this.shared) {
-        dropped.unregister(this);
-        (this.shared = next.shared).use();
-        dropped.register(this, this.shared, this);
-      }
-      await next.close();
-      return { version, numRows };
+    return this.withFields((fields) => {
+      const go = async (ready: Data) => {
+        const rows = moreRows(ready, fields);
+        const numRows = rows.batches.reduce((n, b) => n + b.rows, 0);
+        if (mode === "append") {
+          if (!numRows) throw new ArteryError("Invalid", "No rows");
+          return { version: await this.driver.add(handle, encode(rows)), numRows };
+        }
+        const next = await this.overwrite!(encode(rows));
+        const version = await next.version();
+        if (next.shared !== this.shared) {
+          dropped.unregister(this);
+          (this.shared = next.shared).use();
+          dropped.register(this, this.shared, this);
+        }
+        await next.close();
+        return { version, numRows };
+      };
+      const filled = this.embed?.fill(data, fields) ?? data;
+      return filled instanceof Promise ? filled.then(go) : go(filled);
     });
   }
 
@@ -344,11 +364,19 @@ export class Table implements AsyncDisposable {
 
   /** Searches by vector, or by text if `query` is a string or a full-text query. For both: `query().nearestTo(v).fullTextSearch(s)`. */
   search(query: string | FullTextQuery, queryType?: "auto" | "fts", ftsColumns?: string | string[]): Query;
+  search(query: string, queryType: "vector" | "hybrid", ftsColumns?: string | string[]): VectorQuery;
   search(query: IntoVector, queryType?: "auto" | "vector"): VectorQuery;
   search(query: string | FullTextQuery | IntoVector, queryType = "auto", ftsColumns?: string | string[]): Query | VectorQuery {
     if (typeof query !== "string" && !(query instanceof FullTextQuery)) {
       if (queryType === "fts") throw new ArteryError("Invalid", "Vector query with fts");
       return this.vectorSearch(query);
+    }
+    if (queryType !== "fts" && typeof query === "string") {
+      const emb = this.embed?.query(query, this.live().fields);
+      if (emb) {
+        const base = queryType === "hybrid" ? this.query().fullTextSearch(query, { columns: ftsColumns }) : this.query();
+        return base.nearestTo(emb.vector).column(emb.column);
+      }
     }
     if (queryType !== "auto" && queryType !== "fts") throw new ArteryError("Unsupported", "No embedding");
     return this.query().fullTextSearch(query, { columns: ftsColumns });
@@ -385,6 +413,20 @@ export class Table implements AsyncDisposable {
       indexType: k.type === "vector" ? "Graph" : k.type === "text" ? "FTS" : k.type === "list" ? "LabelList" : "BTree",
       columns: [name],
     }));
+  }
+
+  /** Statistics for an index by column or `<column>_idx` name, or `null` if none matches. */
+  async indexStats(name: string): Promise<IndexStatistics | null> {
+    const { handle } = this.live();
+    if (!this.driver.indexStats) throw new ArteryError("Unsupported", "No indexStats");
+    const s = JSON.parse(await this.driver.indexStats(handle, name));
+    return s.found ? {
+      numIndexedRows: s.num_indexed_rows,
+      numUnindexedRows: s.num_unindexed_rows,
+      indexType: s.index_type,
+      distanceType: s.distance_type,
+      numIndices: s.num_indices,
+    } : null;
   }
 
   /** Resolves immediately; indexes are ready when created. */

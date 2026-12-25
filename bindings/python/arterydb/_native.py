@@ -53,6 +53,7 @@ _STATUS_FUNCTIONS = {
     "artery_table_tag": (_U64, *_TEXT),
     "artery_table_verify": (_U64,),
     "artery_table_create_index": (_U64, *_TEXT),
+    "artery_table_index_stats": (_U64, *_TEXT, _OUT),
     "artery_table_search": (_U64, *_TEXT, _OUT),
     "artery_table_search_vector": (_U64, *_TEXT, *_FLOATS, _OUT),
     "artery_table_search_many": (_U64, *_TEXT, *_FLOATS, _U64, _OUT),

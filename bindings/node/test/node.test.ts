@@ -261,3 +261,107 @@ test("tables run optimize by themselves, unless told not to", { skip: process.pl
 test("only opens directories on this machine", async () => {
   await assert.rejects(arterydb.connect("s3://bucket/db"), { kind: "Unsupported" });
 });
+
+test("embedding registry persists metadata, auto-embeds on write, reopens, and searches", async () => {
+  const { Field, Int32, Schema, Utf8 } = await import("apache-arrow");
+  const registry = arterydb.getRegistry();
+  const seen: string[][] = [];
+
+  class KeywordEmbed extends arterydb.EmbeddingFunction<string, { dim: number }> {
+    ndims(): number {
+      return this.options.dim;
+    }
+    override async computeSourceEmbeddings(data: string[]): Promise<number[][]> {
+      seen.push(data);
+      return data.map((s) => this.encode(s));
+    }
+    override async computeQueryEmbeddings(data: string): Promise<number[]> {
+      seen.push([data]);
+      return this.encode(data);
+    }
+    private encode(s: string): number[] {
+      const t = s.toLowerCase();
+      return [t.includes("cat") ? 1 : 0, t.includes("dog") ? 1 : t.includes("playful") ? 0.5 : 0, ...Array(Math.max(0, this.options.dim - 2)).fill(0)];
+    }
+  }
+
+  arterydb.register("keyword-test")(KeywordEmbed);
+  const fn = registry.get<KeywordEmbed>("keyword-test")!.create({ dim: 2 });
+  const schema = arterydb.LanceSchema({
+    id: new Field("id", new Int32(), false),
+    text: fn.sourceField(new Utf8()),
+    vector: fn.vectorField(),
+  });
+
+  const db = await arterydb.connect(join(root, "embeddings"));
+  const table = await db.createTable("pets", [
+    { id: 1, text: "sleepy cat" },
+    { id: 2, text: "happy dog" },
+    { id: 3, text: "explicit", vector: [0, 1] },
+  ], { schema });
+
+  const tableSchema = await table.schema();
+  const vecMeta = tableSchema.fields.find((f) => f.name === "vector")?.metadata.get(arterydb.EMBEDDING_METADATA_KEY);
+  assert.ok(vecMeta);
+  assert.deepEqual(JSON.parse(vecMeta), { name: "keyword-test", sourceColumn: "text", vectorColumn: "vector", options: { dim: 2 } });
+
+  // Only the two rows without explicit vectors were embedded.
+  assert.deepEqual(seen.pop(), ["sleepy cat", "happy dog"]);
+  const row3 = (await table.query().where("id = 3").toArray())[0]!;
+  assert.deepEqual([...row3.vector], [0, 1]);
+
+  await table.add([{ id: 4, text: "playful cat" }]);
+  assert.deepEqual(seen.pop(), ["playful cat"]);
+  await table.close();
+
+  // Reopen resolves the registered embedding function from persisted field metadata.
+  const reopened = await db.openTable("pets");
+  await reopened.add([{ id: 5, text: "loud dog" }]);
+  assert.deepEqual(seen.pop(), ["loud dog"]);
+
+  const vecHits = await reopened.search("cat", "vector").limit(2).toArray();
+  assert.deepEqual(vecHits.map((r) => r.id).sort(), [1, 4]);
+  assert.deepEqual(seen.pop(), ["cat"]);
+
+  const autoHits = await reopened.search("cat", "auto").limit(2).toArray();
+  assert.deepEqual(autoHits.map((r) => r.id).sort(), [1, 4]);
+  assert.deepEqual(seen.pop(), ["cat"]);
+
+  const hybridHits = await reopened.search("playful cat", "hybrid").limit(2).toArray();
+  assert.equal(hybridHits[0]!.id, 4);
+  assert.deepEqual(seen.pop(), ["playful cat"]);
+
+  const ftsHits = await reopened.search("sleepy", "fts").toArray();
+  assert.deepEqual(ftsHits.map((r) => r.id), [1]);
+
+  // Empty table created via createEmptyTable also persists metadata and embeds on add.
+  const empty = await db.createEmptyTable("empty_pets", schema);
+  await empty.add([{ id: 10, text: "tiny cat" }]);
+  assert.deepEqual((await empty.search("cat", "vector").limit(1).toArray()).map((r) => r.id), [10]);
+
+  // Also works with a subclass implementing only `embed`.
+  class SimpleEmbed extends arterydb.EmbeddingFunction<string> {
+    ndims(): number { return 2; }
+    override async embed(batch: string[]): Promise<number[][]> {
+      return batch.map((s) => (s.includes("x") ? [1, 0] : [0, 1]));
+    }
+  }
+  registry.register("simple-test")(SimpleEmbed);
+  const simple = registry.get("simple-test")!.create();
+  const sSchema = arterydb.LanceSchema({ id: new Int32(), body: simple.sourceField(new Utf8()), vec: simple.vectorField() });
+  const st = await db.createTable("simple", [{ id: 1, body: "x" }, { id: 2, body: "y" }], { schema: sSchema });
+  assert.deepEqual((await st.search("x", "vector").limit(1).toArray()).map((r) => r.id), [1]);
+
+  // A table with no embedding config preserves FTS for `auto` and refuses `vector`/`hybrid`.
+  const plain = await db.createTable("plain", [{ id: 1, text: "alpha" }], {
+    schema: new Schema([new Field("id", new Int32(), false), new Field("text", new Utf8(), true)]),
+  });
+  assert.deepEqual((await plain.search("alpha", "auto").toArray()).map((r) => r.id), [1]);
+  await assert.rejects(async () => plain.search("alpha", "vector").toArray(), { kind: "Unsupported" });
+  await assert.rejects(async () => plain.search("alpha", "hybrid").toArray(), { kind: "Unsupported" });
+
+  // Unregistered embedding function fails cleanly on auto-embed.
+  registry.reset();
+  await assert.rejects(reopened.add([{ id: 6, text: "cat" }]), { kind: "NotFound" });
+  await assert.rejects(reopened.search("cat", "vector").toArray(), { kind: "NotFound" });
+});

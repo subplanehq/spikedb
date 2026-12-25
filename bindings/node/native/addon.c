@@ -27,7 +27,7 @@ enum op {
   OP_CLOSE_TABLE, OP_SCHEMA, OP_ADD, OP_DELETE, OP_COUNT, OP_OPTIMIZE, OP_CREATE_INDEX, OP_SEARCH,
   OP_SEARCH_VECTOR, OP_VERIFY, OP_REPLACE_TABLE, OP_UPDATE, OP_MERGE, OP_CHANGE_COLUMNS,
   OP_OPTIMIZE_ONLY, OP_CLEAN, OP_VERSION, OP_VERSIONS, OP_OPEN_VERSION, OP_RESTORE, OP_TAG,
-  OP_SET_AUTO_OPTIMIZE,
+  OP_SET_AUTO_OPTIMIZE, OP_INDEX_STATS,
   OP_COUNT_OF
 };
 
@@ -61,6 +61,7 @@ static struct {
   uint64_t (*last_version)(void);
   int32_t (*table_verify)(uint64_t);
   int32_t (*table_create_index)(uint64_t, const uint8_t *, size_t);
+  int32_t (*table_index_stats)(uint64_t, const uint8_t *, size_t, uint64_t *);
   int32_t (*table_search)(uint64_t, const uint8_t *, size_t, uint64_t *);
   int32_t (*table_search_vector)(uint64_t, const uint8_t *, size_t, const float *, size_t, uint64_t *);
   const uint8_t *(*result_data)(uint64_t, uint64_t *);
@@ -96,7 +97,7 @@ struct call {
 
 static bool returns_bytes(enum op op) {
   return op == OP_TABLE_NAMES || op == OP_SCHEMA || op == OP_SEARCH || op == OP_SEARCH_VECTOR ||
-         op == OP_UPDATE || op == OP_MERGE || op == OP_CLEAN || op == OP_VERSIONS;
+         op == OP_UPDATE || op == OP_MERGE || op == OP_CLEAN || op == OP_VERSIONS || op == OP_INDEX_STATS;
 }
 
 /* Whether the promise is for [answer, version] rather than the answer alone. */
@@ -128,6 +129,7 @@ static int32_t dispatch(struct call *c, uint64_t *out) {
     case OP_COUNT: return lib.table_count(c->handle, a, an, out);
     case OP_OPTIMIZE: return lib.table_optimize(c->handle);
     case OP_CREATE_INDEX: return lib.table_create_index(c->handle, a, an);
+    case OP_INDEX_STATS: return lib.table_index_stats(c->handle, a, an, out);
     case OP_SEARCH: return lib.table_search(c->handle, a, an, out);
     case OP_SEARCH_VECTOR:
       return lib.table_search_vector(c->handle, a, an, (const float *)b, bn / sizeof(float), out);
@@ -590,6 +592,7 @@ static napi_value load(napi_env env, napi_callback_info info) {
     NEED(last_version, "artery_last_version");
     NEED(table_verify, "artery_table_verify");
     NEED(table_create_index, "artery_table_create_index");
+    NEED(table_index_stats, "artery_table_index_stats");
     NEED(table_search, "artery_table_search");
     NEED(table_search_vector, "artery_table_search_vector");
     NEED(result_data, "artery_result_data");

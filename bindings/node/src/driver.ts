@@ -25,7 +25,7 @@ const Op = {
   connect: 0, disconnect: 1, tableNames: 2, createTable: 3, openTable: 4, dropTable: 5, closeTable: 6,
   schema: 7, add: 8, delete: 9, count: 10, optimize: 11, createIndex: 12, search: 13, searchVector: 14,
   verify: 15, replaceTable: 16, update: 17, merge: 18, changeColumns: 19,
-  optimizeOnly: 20, clean: 21, version: 22, versions: 23, openVersion: 24, restore: 25, tag: 26, setAutoOptimize: 27,
+  optimizeOnly: 20, clean: 21, version: 22, versions: 23, openVersion: 24, restore: 25, tag: 26, setAutoOptimize: 27, indexStats: 28,
 } as const;
 
 const here = (path: string): string => fileURLToPath(new URL(path, import.meta.url));
@@ -56,7 +56,7 @@ interface Queue {
 
 /** Ops that change nothing a later call could see, so nothing waits for them. */
 const FREE: ReadonlySet<number> = new Set([
-  Op.schema, Op.count, Op.search, Op.searchVector, Op.optimize, Op.optimizeOnly, Op.verify, Op.version, Op.versions, Op.openVersion,
+  Op.schema, Op.count, Op.search, Op.searchVector, Op.optimize, Op.optimizeOnly, Op.verify, Op.version, Op.versions, Op.openVersion, Op.indexStats,
 ]);
 
 /**
@@ -198,6 +198,9 @@ export class NativeDriver implements Driver, HistoryDriver {
   }
   async createIndex(table: bigint, options: string): Promise<void> {
     await this.run(Op.createIndex, table, utf8(options));
+  }
+  async indexStats(table: bigint, name: string): Promise<string> {
+    return new TextDecoder().decode(await this.bytes(Op.indexStats, table, utf8(name)));
   }
   search(table: bigint, query: string, vector: Float32Array | null): Promise<Uint8Array> {
     if (!vector) return this.bytes(Op.search, table, utf8(query));

@@ -4,6 +4,7 @@ import json
 import re
 from array import array
 from bisect import bisect_left
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 import pyarrow as pa
@@ -13,6 +14,7 @@ from .exceptions import FilterError
 from .fulltext import (
     BooleanQuery,
     BoostQuery,
+    CombinedFieldsQuery,
     FullTextOperator,
     FullTextQuery,
     MatchQuery,
@@ -29,6 +31,8 @@ if TYPE_CHECKING:
 __all__ = [
     "BooleanQuery",
     "BoostQuery",
+    "ColumnOrdering",
+    "CombinedFieldsQuery",
     "FullTextOperator",
     "FullTextQuery",
     "MatchQuery",
@@ -102,6 +106,98 @@ def _restore_score(
     return results.set_column(idx, pa.field(name, restored.type, nullable=True), restored)
 
 
+@dataclass(frozen=True)
+class ColumnOrdering:
+    """A single sort key for `order_by`, matching `lancedb.query.ColumnOrdering`."""
+
+    column_name: str
+    ascending: bool = True
+    nulls_first: bool = False
+
+
+_COLUMN_ORDERING_KEYS = frozenset({"column_name", "ascending", "nulls_first"})
+_ORDERING_EXAMPLE = '[{"column_name": "id", "ascending": True}]'
+
+
+def _normalize_ordering_item(item: Any, index: int) -> ColumnOrdering:
+    prefix = f"order_by entry {index}"
+    if isinstance(item, ColumnOrdering):
+        if not item.column_name:
+            raise ValueError(f"{prefix} has an empty column_name")
+        return item
+    if isinstance(item, str):
+        if not item:
+            raise ValueError(f"{prefix} is an empty column name")
+        return ColumnOrdering(column_name=item)
+    if isinstance(item, tuple):
+        if len(item) != 2:
+            raise ValueError(f"{prefix} must be a (column_name, 'asc'|'desc') tuple; got {item!r}")
+        column_name, direction = item
+        if not isinstance(column_name, str) or not column_name:
+            raise ValueError(f"{prefix} must start with a non-empty column name; got {item!r}")
+        if not isinstance(direction, str) or direction.lower() not in ("asc", "desc"):
+            raise ValueError(f"{prefix} has invalid direction {direction!r}; expected 'asc' or 'desc'")
+        return ColumnOrdering(column_name=column_name, ascending=direction.lower() == "asc")
+    if isinstance(item, dict):
+        unknown_keys = set(item) - _COLUMN_ORDERING_KEYS
+        if unknown_keys:
+            raise ValueError(
+                f"{prefix} has unsupported key(s) {sorted(map(str, unknown_keys))}; "
+                f"expected keys: {sorted(_COLUMN_ORDERING_KEYS)}. Example: {_ORDERING_EXAMPLE}"
+            )
+        if "column_name" not in item:
+            raise ValueError(f"{prefix} is missing 'column_name'. Example: {_ORDERING_EXAMPLE}")
+        column_name = item["column_name"]
+        if not isinstance(column_name, str) or not column_name:
+            raise ValueError(f"{prefix} has an invalid or empty column_name")
+        ascending = item.get("ascending", True)
+        nulls_first = item.get("nulls_first", False)
+        if not isinstance(ascending, bool) or not isinstance(nulls_first, bool):
+            raise ValueError(f"{prefix} 'ascending' and 'nulls_first' must be bools")
+        return ColumnOrdering(column_name=column_name, ascending=ascending, nulls_first=nulls_first)
+    raise TypeError(
+        f"{prefix} must be a column name, a (column_name, 'asc'|'desc') tuple, "
+        f"a ColumnOrdering, or a dict with 'column_name'; got {type(item).__name__}"
+    )
+
+
+def _normalize_ordering(ordering: Any) -> list[ColumnOrdering] | None:
+    if ordering is None:
+        return None
+    if isinstance(ordering, tuple):
+        items: list[Any] = [ordering]
+    elif isinstance(ordering, list):
+        items = ordering
+    else:
+        items = [ordering]
+    normalized = [_normalize_ordering_item(item, index) for index, item in enumerate(items)]
+    return normalized or None
+
+
+def _embedding_for(table: "Table", vector_column: str | None) -> tuple[str, Any] | None:
+    funcs = table.embedding_functions
+    if not funcs:
+        return None
+    if vector_column is not None:
+        conf = funcs.get(vector_column)
+        return (vector_column, conf) if conf is not None else None
+    if len(funcs) == 1:
+        return next(iter(funcs.items()))
+    vector_cols = [f.name for f in table.schema if _arrow.is_vector(f.type)]
+    if len(vector_cols) == 1 and vector_cols[0] in funcs:
+        return vector_cols[0], funcs[vector_cols[0]]
+    if len(vector_cols) > 1:
+        raise ValueError(f"Table has multiple vector columns {vector_cols}; specify vector_column_name")
+    return None
+
+
+def _embed_query(conf: Any, query: str) -> array:
+    embedded = conf.function.compute_query_embeddings(query)
+    if not embedded or embedded[0] is None:
+        raise ValueError("embedding function returned no vector for query")
+    return _arrow.query_vector(embedded[0])
+
+
 class QueryBuilder:
     """Each method returns the builder; `to_arrow`, `to_list`, `to_pandas` and `to_polars` run it."""
 
@@ -125,6 +221,7 @@ class QueryBuilder:
         self._limit: int | None = _DEFAULT_LIMIT
         self._offset = 0
         self._filters: list[str] = []
+        self._order_by: list[ColumnOrdering] | None = None
         self._select: list[str] | None = None
         self._compute: dict[str, str] = {}
         self._row_id = False
@@ -138,13 +235,49 @@ class QueryBuilder:
             self._options["vector_column"] = vector_column
         if len(self._text_columns) == 1:
             self._options["text_column"] = self._text_columns[0]
+        if operator is not None and (not isinstance(query, str) or query_type not in ("auto", "fts")):
+            raise ValueError("operator requires a string full-text query")
         if query is None:
             if query_type == "auto":
                 self._limit = None
-        elif isinstance(query, (str, FullTextQuery)):
+        elif isinstance(query, FullTextQuery):
             if query_type == "vector":
-                raise ValueError("a vector search needs a vector, not a string: ArteryDB runs no embedding functions")
+                col = vector_column or "vector"
+                raise ValueError(f"Column '{col}' has no registered embedding function.")
             self._text = query
+        elif isinstance(query, str):
+            if query_type == "fts":
+                self._text = query
+            elif query_type == "vector":
+                found = _embedding_for(table, vector_column)
+                if found is None:
+                    col = vector_column or "vector"
+                    raise ValueError(f"Column '{col}' has no registered embedding function.")
+                col, conf = found
+                self._options["vector_column"] = col
+                self._vector = _embed_query(conf, query)
+            elif query_type == "hybrid":
+                found = _embedding_for(table, vector_column)
+                if found is None:
+                    col = vector_column or "vector"
+                    raise ValueError(
+                        f"Column '{col}' has no registered embedding function; hybrid search needs a vector."
+                    )
+                col, conf = found
+                self._options["vector_column"] = col
+                self._vector = _embed_query(conf, query)
+                self._text = query
+            else:  # auto
+                found = _embedding_for(table, vector_column)
+                if found is not None:
+                    if operator is not None:
+                        raise ValueError("operator requires a string full-text query")
+                    col, conf = found
+                    self._options["vector_column"] = col
+                    self._vector = _embed_query(conf, query)
+                    self._type = "vector"
+                else:
+                    self._text = query
         elif query_type == "fts":
             raise TypeError(f"'fts' query must be a string or a FullTextQuery: {type(query)}")
         elif _arrow.several_vectors(query):
@@ -155,8 +288,6 @@ class QueryBuilder:
         else:
             self._vector = _arrow.query_vector(query)
         if operator is not None:
-            if not isinstance(query, str) or query_type not in ("auto", "fts"):
-                raise ValueError("operator requires a string full-text query")
             self.operator(operator)
 
     def vector(self, vector: Any) -> "QueryBuilder":
@@ -212,6 +343,15 @@ class QueryBuilder:
 
     def offset(self, offset: int) -> "QueryBuilder":
         self._offset = max(offset or 0, 0)
+        return self
+
+    def order_by(self, ordering: Any = None) -> "QueryBuilder":
+        """Set the ordering for the results.
+
+        Accepts a column name, `(column_name, 'asc'|'desc')`, `ColumnOrdering`, a dict with
+        `column_name` (and optional `ascending`/`nulls_first`), a list of those, or `None`/`[]` to clear.
+        """
+        self._order_by = _normalize_ordering(ordering)
         return self
 
     def select(self, columns: list[str] | dict[str, str]) -> "QueryBuilder":
@@ -320,8 +460,8 @@ class QueryBuilder:
         if self._type == "hybrid":
             if self._vector is None:
                 raise ValueError(
-                    "a hybrid search needs a vector: ArteryDB runs no embedding functions, so use "
-                    'search(query_type="hybrid").vector(v).text("words")'
+                    "a hybrid search needs a vector: use "
+                    'search(query_type="hybrid").vector(v).text("words") or register an embedding function'
                 )
             if self._text is None:
                 raise ValueError('a hybrid search needs text: add .text("words")')
@@ -332,6 +472,11 @@ class QueryBuilder:
             query["text"] = engine_text(self._text, self._text_columns, self._operator, self._phrase)
         if self._filters:
             query["filter"] = _all_of(self._filters)
+        if self._order_by is not None:
+            query["order_by"] = [
+                {"column": o.column_name, "ascending": o.ascending, "nulls_first": o.nulls_first}
+                for o in self._order_by
+            ]
         query["limit"] = _MAX_LIMIT if self._limit is None else min(self._limit + self._offset, _MAX_LIMIT)
         if self._select is not None:
             query["select"] = self._select
