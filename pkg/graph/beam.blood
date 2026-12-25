@@ -357,7 +357,7 @@ priv fn Scratch.expand_past<L: Links, D: artery.core.DocSet>(mut t: Scratch, lin
     // meanwhile, is what makes this fast.
     let i: u64 = 0
     while i < n {
-        let left = passing(links, docs, seen[i..std.num.min(i + 64, n)])
+        let left = passing(docs, seen[i..std.num.min(i + 64, n)])
         while left != 0 {
             let next = t.row[i + left.trailing_zeros()]
             t.queued[t.n] = next
@@ -369,12 +369,20 @@ priv fn Scratch.expand_past<L: Links, D: artery.core.DocSet>(mut t: Scratch, lin
     t.look(slot)
 }
 
-/// A bit for each of up to 64 `slots` whose document passes, the first slot's lowest.
-@inline(always) priv fn passing<L: Links, D: artery.core.DocSet>(links: L, docs: D, slots: [u32]) -> u64 {
-    let out: u64 = 0
-    for i in 0..slots.len() { out |= (if docs.contains(links.doc(slots[i])) { 1u64 } else { 0 }) << i }
+/// A bit for each of up to 64 `slots` of the bottom layer that passes, the first slot's lowest.
+@inline(always) @overflow(wrap)
+priv fn passing<D: artery.core.DocSet>(docs: D, slots: [u32]) -> u64 {
+    let (out, i): (u64, u32) = (0, 0)
+    for slot in slots {
+        out |= passes(docs, slot) << i
+        i += 1
+    }
     out
 }
+
+/// 1 if document `doc` passes, 0 if not. Taking it from the word has less to check than `contains`.
+@inline(always) @overflow(wrap)
+priv fn passes<D: artery.core.DocSet>(docs: D, doc: u32) -> u64 { (docs.word(doc >> 6) >> (doc & 63)) & 1 }
 
 /// Queues the unseen neighbors of `slot` that pass, or with `all` every one, and adds those that do
 /// not pass and were not looked past to the first `hidden` of `t.hidden`. Returns how many those are
@@ -386,12 +394,12 @@ priv fn Scratch.expand_past<L: Links, D: artery.core.DocSet>(mut t: Scratch, lin
     let every: u64 = if all { 1 } else { 0 }
     for i in 0..n {
         let next = t.row[i]
-        let passes: u64 = if docs.contains(links.doc(next)) { 1 } else { 0 }
+        let pass = passes(docs, next)
         // Room for one more is always there, so what is not kept is written over.
         t.queued[t.n] = next
-        if passes | every == 1 { t.n += t.visit(next) }
+        if pass | every == 1 { t.n += t.visit(next) }
         t.hidden[end] = next
-        end += (passes ^ 1) & (((t.looked[(next / 64).to_u64()] >> (next % 64)) & 1) ^ 1)
+        end += (pass ^ 1) & (((t.looked[(next / 64).to_u64()] >> (next % 64)) & 1) ^ 1)
     }
     (end, n)
 }
