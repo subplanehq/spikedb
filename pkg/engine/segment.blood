@@ -210,13 +210,13 @@ priv fn push_stored(mut to: VectorColumn, from: artery.vector.Vectors, docs: [u3
         for doc in docs { to.data.push_row(from, doc)? }
         return
     }
-    if std.os.target() is .Wasm {
-        push_plain(mut to.data, from, docs)?
-        return
-    }
     let by: Option<artery.vector.Rounding> = if to.encoding is .I8 && docs.len() >= GRAPH_MIN_DOCS.to_u64() && !is_hollow(from) { artery.vector.Rounding.new(from, docs) } else { .None }
     let .Some(rounding) = by else {
         push_plain(mut to.data, from, docs)?
+        return
+    }
+    if std.os.target() is .Wasm {
+        to.data.append(round_rows(to.data, from, docs, rounding)?)
         return
     }
     let empty = to.data.empty_like()?

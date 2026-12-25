@@ -275,7 +275,7 @@ priv fn Builder.run<P: artery.core.Points + std.Shareable, S: artery.core.Scorer
             // The first pass prunes hard to get a graph worth searching; the second adds long edges.
             b.insert_all<P, S, Q>(points, probes, at, order, linked, 1.0, mut workers)
             b.insert_all<P, S, Q>(points, probes, at, order, order.len(), b.options.alpha, mut workers)
-        } else if std.os.target() is .Wasm || at > 0 || !b.layers[0].docs.is_empty() {
+        } else if at > 0 || !b.layers[0].docs.is_empty() {
             b.insert_all<P, S, Q>(points, probes, at, order, linked, b.options.alpha, mut workers)
         } else {
             // Documents linked early had few others to choose from. So the first pass is a quick one, and
@@ -290,7 +290,7 @@ priv fn Builder.run<P: artery.core.Points + std.Shareable, S: artery.core.Scorer
         b.layers[at].add_links(points, [], width, b.options.alpha)
     }
     b.connect(points, mut workers[0])
-    if !(std.os.target() is .Wasm) && b.layers[0].docs.is_empty() { b.lead_to_rare(points) }
+    if b.layers[0].docs.is_empty() { b.lead_to_rare(points) }
 }
 
 /// Gives the documents of layer `at + 1` the same links in layer `at`.
@@ -546,12 +546,9 @@ priv fn Builder.lead_to_rare<P: artery.core.Points + std.Shareable>(mut b: Build
     // For each of `rare`, the best to link it from, as keys. More than it needs, since rows fill up.
     let offers: Vec<u64> = Vec.filled(rare.len() * sought, FREE)
     let bottom: view Layer = b.layers[0]
-    in_chunks(mut offers, GRAIN * sought) { (chunk: u64, mut out: [u64]) -> () =>
-        let w = new_worker()
-        for r in 0..out.len() / sought {
-            bottom.offers(points, rare[chunk * GRAIN + r], mut w)
-            for i in 0..std.num.min(w.found.len(), sought) { out[r * sought + i] = w.found[i] }
-        }
+    // A second use of `in_chunks` with these types would put more of this into the browser's first download.
+    if std.os.target() is .Wasm { bottom.offer_all(points, rare, sought, mut offers) } else {
+        in_chunks(mut offers, GRAIN * sought) { (chunk: u64, mut out: [u64]) -> () => bottom.offer_all(points, rare[chunk * GRAIN..], sought, mut out) }
     }
     let (room, width) = (b.layers[0].room, b.layers[0].width)
     for r in 0..rare.len() {
@@ -563,6 +560,15 @@ priv fn Builder.lead_to_rare<P: artery.core.Points + std.Shareable>(mut b: Build
             b.layers[0].cells[key_slot(key).to_u64() * room + held] = pack(key_dist(key), rare[r])
             has += 1
         }
+    }
+}
+
+/// Writes to `out`, for each of the first of `rare` it has room for, the `sought` best documents to link it from.
+priv fn Layer.offer_all<P: artery.core.Points>(l: Layer, points: P, rare: [u32], sought: u64, mut out: [u64]) {
+    let w = new_worker()
+    for r in 0..out.len() / sought {
+        l.offers(points, rare[r], mut w)
+        for i in 0..std.num.min(w.found.len(), sought) { out[r * sought + i] = w.found[i] }
     }
 }
 
