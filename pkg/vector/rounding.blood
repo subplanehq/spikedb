@@ -1,0 +1,109 @@
+/// Rounding `I8` rows so that the error does least harm.
+///
+/// Rounding each element to the nearest step gives an error that is as large in one direction as in any
+/// other. Embeddings are not: most of a query's length lies along a few directions, and what an error adds to a
+/// distance is its dot product with the query. So each element here is rounded only once the errors of those
+/// before it are known, to whichever step makes up for them along the directions that matter. The error
+/// gets a little longer and ends up mostly where queries have little. Of the ten nearest of a million
+/// Wikipedia passages, a scan of the rows then finds 99.6% instead of 99.4%.
+///
+/// A row rounded like this is read like any other, so nothing about it is stored.
+namespace artery.vector
+
+/// How to round the rows of one column, worked out from a sample of them.
+pub struct Rounding {
+    dim: u64
+    /// `dim` rows of as many little-endian `f32`s. Of row `j` only the elements before `j` are used: how much of
+    /// the error of element `j` each of them has to make up for.
+    priv shares: std.bytes.Bytes
+}
+
+/// Rows the sample has.
+priv const ROUNDING_ROWS: u64 = 2048
+/// The time a row takes grows with the square of its length, so longer rows are rounded plainly.
+priv const ROUNDING_MOST: u32 = 2048
+/// How much every direction counts beyond what the sample has in it, as a part of what the average one has.
+/// Less helps queries like the stored rows a little more, and harms others: with a third of this, captions
+/// searched against pictures find fewer than if rows were rounded plainly.
+priv const ROUNDING_FLOOR: f32 = 0.3
+
+/// For the vectors `docs` of `v`. `.None` if rows like those should be rounded plainly.
+pub fn Rounding.new(v: Vectors, docs: [u32]) -> Option<Rounding> {
+    let n = v.header.dim.to_u64()
+    if v.header.dim < TURN_FROM || v.header.dim > ROUNDING_MOST || docs.is_empty() { return .None }
+    // The lower half of a matrix that has, for each pair of elements, the sum of their products.
+    let products: Vec<f32> = Vec.filled(n * n, 0.0)
+    let (row, bytes): (Vec<f32>, std.bytes.Bytes) = ([], std.bytes.Bytes.new())
+    bytes.resize(n * 4, 0)
+    let ask = std.num.min(docs.len(), ROUNDING_ROWS)
+    let total: f32 = 0.0
+    for i in 0..ask {
+        turned_row(v, docs[i * docs.len() / ask], .Cosine, mut row)
+        let size2 = artery.kernel.norm2(row)
+        if !size2.is_finite() { continue }
+        total += size2
+        artery.kernel.store_f32(row, mut bytes.slice_mut(0, n * 4))
+        for j in 0..n { artery.kernel.add_f32(mut products[j * n..j * n + j + 1], row[j], bytes) }
+    }
+    if !(total > 0.0 && total.is_finite()) { return .None }
+    let floor = total / n.to_f32() * ROUNDING_FLOOR
+    // The matrix as the product of a triangular one and its mirror image, which is what `shares` holds first.
+    let shares = std.bytes.Bytes.new()
+    shares.resize(n * n * 4, 0)
+    let sizes: Vec<f32> = []
+    for j in 0..n {
+        let line = products[j * n..j * n + j + 1].to_vec()
+        line[j] += floor
+        for i in 0..j { line[i] = (line[i] - artery.kernel.dot_f32(line[0..i], shares.view_of()[i * n * 4..(i * n + i) * 4])) / sizes[i] }
+        let left = line[j] - artery.kernel.norm2(line[0..j])
+        // Never below the floor, but for what rounding took off.
+        sizes.push(std.num.max(left, floor * 0.5).sqrt())
+        artery.kernel.store_f32(line[0..j], mut shares.slice_mut(j * n * 4, (j * n + j) * 4))
+    }
+    for j in 0..n {
+        for i in 0..j {
+            let at = (j * n + i) * 4
+            shares.put_u32_le(at, (std.f32.from_bits(std.bytes.load_u32_le(shares, at)) / sizes[i]).to_bits())
+        }
+    }
+    .Some(Rounding { dim: n, shares })
+}
+
+/// Rounds `xs / scale` to whole numbers of at most 127 either way, from the last element to the first.
+priv fn Rounding.store(r: Rounding, xs: [f32], scale: f32, mut out: [u8]) {
+    let owed = [x / scale for x in xs]
+    for back in 0..r.dim {
+        let j = r.dim - 1 - back
+        // What earlier errors left to make up for has been taken off already.
+        let step = std.num.clamp(owed[j].round(), -127.0, 127.0)
+        out[j] = step.to_i32().to_u8()
+        let error = step - xs[j] / scale
+        artery.kernel.add_f32(mut owed[0..j], -error, r.shares.view_of()[j * r.dim * 4..(j * r.dim + j) * 4])
+    }
+}
+
+/// [[Encoded.push]], but an `I8` row that is turned is rounded as `by` says. Traps unless `by` is for
+/// vectors of this length.
+pub fn Encoded.push_rounded(mut e: Encoded, values: [f32], by: Rounding) fails { artery.core.Error } {
+    e.push(values)?
+    if !e.header.turned { return }
+    // `push` left the turned row in `spare`, perhaps times a power of two that `scale` is free of.
+    let steps = i8_scale(e.spare)?
+    let from = e.rows.len() - e.header.stride.to_u64()
+    let row = e.rows.slice_mut(from, from + by.dim)
+    by.store(e.spare, steps, mut row)
+    let at = e.side.len() - SIDE_BYTES
+    let scale = std.f32.from_bits(std.bytes.load_u32_le(e.side, at))
+    let stored = e.rows.view_of()[from..from + by.dim]
+    e.side.put_u32_le(at + 4, i8_dot(stored, stored, scale, scale).to_bits())
+}
+
+/// Appends the rows of `more`, a column of the same kind.
+pub fn Encoded.append(mut e: Encoded, more: Encoded) {
+    assert more.header.dim == e.header.dim && more.header.encoding == e.header.encoding && more.header.turned == e.header.turned
+    e.rows.push_bytes(more.rows.view_of()[more.rows.len() - more.len() * more.header.stride.to_u64()..more.rows.len()])
+    e.side.push_bytes(more.side)
+}
+
+/// A column of the same kind without rows.
+pub fn Encoded.empty_like(e: Encoded) -> Encoded fails { artery.core.Error } { Encoded.new(e.header.dim, e.header.encoding, e.header.metric)? }

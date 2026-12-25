@@ -277,6 +277,30 @@ test "every document can be reached, and a search that keeps enough is exact" {
     }
 }
 
+/// How many documents fewer than `few` others link to.
+priv fn rarely_linked(section: [u8], few: u32) -> u64 {
+    let (docs, width) = (std.bytes.load_u32_le(section, 4).to_u64(), std.bytes.load_u32_le(section, 8).to_u64() * 2)
+    let row = (width * std.bytes.load_u32_le(section, 20).to_u64() + 7) / 8
+    let links: Vec<u32> = Vec.filled(docs, 0)
+    for doc in 0..docs {
+        for i in 0..width {
+            let .Some(next) = packed(section, 64 + doc * row, i) else { break }
+            links[next.to_u64()] += 1
+        }
+    }
+    let n: u64 = 0
+    for has in links { if has < few { n += 1 } }
+    n
+}
+
+/// Pruning alone leaves many documents with one or two links to them, which searches then miss however many
+/// candidates they keep.
+test "nearly every document has links from several others" {
+    let cloud = clustered(12, 5000, 24, 5000)
+    let section = provide { std.tasks.PoolTasks } { artery.graph.build(cloud, artery.graph.BuildOptions { ef: 60 })? }
+    assert rarely_linked(section, 8) <= 50
+}
+
 /// The document at the entry slot of the top layer.
 priv fn entry(section: [u8]) -> u32 {
     let (m, upper) = (std.bytes.load_u32_le(section, 8).to_u64(), std.bytes.load_u32_le(section, 16).to_u64())

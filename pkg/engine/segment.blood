@@ -205,17 +205,52 @@ priv fn build_segment(t: Table, merge: [u64], with_logged: bool, schema: artery.
 
 /// Appends stored vectors. Those already in the right encoding are copied as they are, so merging
 /// never loses precision.
-priv fn push_stored(mut to: VectorColumn, from: artery.vector.Vectors, docs: [u32]) fails { artery.core.Error } {
+priv fn push_stored(mut to: VectorColumn, from: artery.vector.Vectors, docs: [u32]) needs { std.tasks.Tasks } fails { artery.core.Error } {
     if from.header.encoding == to.encoding && !is_hollow(from) {
         for doc in docs { to.data.push_row(from, doc)? }
         return
     }
+    if std.os.target() is .Wasm {
+        push_plain(mut to.data, from, docs)?
+        return
+    }
+    let by: Option<artery.vector.Rounding> = if to.encoding is .I8 && docs.len() >= GRAPH_MIN_DOCS.to_u64() && !is_hollow(from) { artery.vector.Rounding.new(from, docs) } else { .None }
+    let .Some(rounding) = by else {
+        push_plain(mut to.data, from, docs)?
+        return
+    }
+    let empty = to.data.empty_like()?
+    let parts = std.tasks.par_map_dynamic([i * ROUNDING_TASK for i in 0..(docs.len() + ROUNDING_TASK - 1) / ROUNDING_TASK], 1, { start => try round_rows(empty, from, docs[start..std.num.min(start + ROUNDING_TASK, docs.len())], rounding) })
+    for part in move parts {
+        match move part {
+            .Ok(rows) => to.data.append(rows)
+            .Err(e) => fail e
+        }
+    }
+}
+
+/// Rows that one task rounds.
+priv const ROUNDING_TASK: u64 = 2048
+
+priv fn push_plain(mut to: artery.vector.Encoded, from: artery.vector.Vectors, docs: [u32]) fails { artery.core.Error } {
     let values: Vec<f32> = []
     for doc in docs {
         values.clear()
         decode_rows(from, [doc], mut values)
-        to.data.push(values)?
+        to.push(values)?
     }
+}
+
+/// `docs` of `from` in a column like `like`.
+priv fn round_rows(like: artery.vector.Encoded, from: artery.vector.Vectors, docs: [u32], by: artery.vector.Rounding) -> artery.vector.Encoded fails { artery.core.Error } {
+    let out = like.empty_like()?
+    let values: Vec<f32> = []
+    for doc in docs {
+        values.clear()
+        decode_rows(from, [doc], mut values)
+        out.push_rounded(values, by)?
+    }
+    out
 }
 
 /// The segment records `stored`, the schema the table was created with, whatever the vectors are now

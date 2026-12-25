@@ -245,6 +245,11 @@ then to elements `n - m..n` with `r = 1`, counting `i` from the start of each ra
 2. Replace element `i` by the sum over `j` of element `j`, negated if `i & j` has an odd number of bits set,
    divided by `sqrt(m)`: the Walsh-Hadamard transform.
 
+A reader must not count on `round` in the table: an element may hold any whole number from -127 to 127 near
+`x / scale`. When a segment takes enough new rows, each element is rounded to the step that makes up for the
+errors of the others along the directions in which the rows are longest (`pkg/vector/rounding.blood`), so that the errors
+do less to a distance. `norm2` is that of the row as stored, as always.
+
 A segment may hold rows from before version 3, which are not turned. Its header says so, and they are read
 and searched as they are. Writing such rows into a new segment turns them, which rounds them once more; turned
 rows are copied as they are.
