@@ -802,9 +802,13 @@ def main() -> int:
     parser.add_argument("--kill-minutes", type=float, help="kill each workload about this often, and start it again")
     parser.add_argument("--fresh", action="store_true", help="forget earlier runs of these workloads")
     parser.add_argument("--report", action="store_true", help="only print what was found so far")
+    parser.add_argument("--alone", action="store_true", help="never call optimize, with tables large enough to do it by themselves")
     parser.add_argument("--child", help=argparse.SUPPRESS)
     args = parser.parse_args()
     args.dir.mkdir(parents=True, exist_ok=True)
+    if args.alone:
+        for name, w in WORKLOADS.items():
+            WORKLOADS[name] = dataclasses.replace(w, optimize_every=None, rows=max(w.rows, 25_000))
     if args.child:
         return child(args.child, args.dir, args.minutes)
     if not args.report:
@@ -815,7 +819,7 @@ def main() -> int:
             shutil.rmtree(args.dir / name, ignore_errors=True)
             for end in ("jsonl", "state", "journal"):
                 (args.dir / f"{name}.{end}").unlink(missing_ok=True)
-        command = [sys.executable, __file__, "--dir", str(args.dir), "--minutes", str(args.minutes), "--child"]
+        command = [sys.executable, __file__, "--dir", str(args.dir), "--minutes", str(args.minutes), *(["--alone"] if args.alone else []), "--child"]
         keepers = [threading.Thread(target=keep_running, args=([*command, n], WORKLOADS[n].pool, args.kill_minutes)) for n in names]
         for k in keepers:
             k.start()

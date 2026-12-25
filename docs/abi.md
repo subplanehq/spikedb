@@ -26,10 +26,10 @@ The contract `artery.capi` exports and every binding calls.
   has. A table too damaged to open, or written by a later version, is dropped first, so then a crash in
   between leaves none. Until it is done the disk holds both.
 - A table tidies itself: once 10,000 rows wait for `artery_table_optimize`, added or deleted, or a version
-  is older than 8 days, a thread of the library does what that call does. It uses one core, or all while
+  is older than 8 days when something is written, a thread of the library does what that call does. It uses one core, or all while
   another call waits for it to end, and searches and writes go on. Like the call, it makes a version and
   gives rows other ids. Closing the table waits only if it is writing its result, and drops the work otherwise.
-  After a failure, as on a full disk, it tries again when twice as many rows wait. `artery_set_auto_optimize`
+  Opening a table and reading it removes no versions. After a failure, as on a full disk, it tries again when twice as many rows wait. `artery_set_auto_optimize`
   with 0 turns this off for tables that are created or opened through `db` afterwards. Tables on Windows and
   in browsers never do it, and in browsers the function fails `11`.
 - After `fork`, a table the parent opened fails `1` in the child, for everything but

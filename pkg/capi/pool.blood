@@ -32,6 +32,9 @@ priv linear struct Pool {
     tidying: bool
     /// Whether there was reason to since it began.
     asked: bool
+    /// Whether it may remove old versions. Only once something was written: whoever opens a table may have
+    /// come for one of them.
+    cleans: bool
     /// How many rows are reason enough. More after it failed, as on a full disk.
     tidy_rows: u64
     closing: bool
@@ -76,7 +79,7 @@ priv fn new_pool(db: artery.engine.Database, name: str, version: Option<u64>, ti
     let most = if !artery.storage.CAN_SHARE { 1 } else { std.num.max(std.tasks.Tasks.width(), 2) }
     idle.reserve(most + 2)
     let may_tidy = tidies && !ONE_THREAD && artery.storage.CAN_SHARE
-    let worn = may_tidy && is_worn(t, TIDY_ROWS)
+    let worn = may_tidy && t.wants_optimize(TIDY_ROWS)
     idle.push_linear(move t)
     let lanes = std.sync.Shared.new(Lanes {
         db: db.clone()
@@ -89,9 +92,9 @@ priv fn new_pool(db: artery.engine.Database, name: str, version: Option<u64>, ti
         build: std.sync.Semaphore.new(1)
         publish: std.sync.Semaphore.new(1)
     })
-    match move std.hot.try_box_new_shared_with_key(Pool { process: this_process(), idle, tidying: false, asked: false, tidy_rows: TIDY_ROWS, closing: false, shared: lanes }, TABLE) {
+    match move std.hot.try_box_new_shared_with_key(Pool { process: this_process(), idle, tidying: false, asked: false, cleans: false, tidy_rows: TIDY_ROWS, closing: false, shared: lanes }, TABLE) {
         .Ok(h) => {
-            if worn { ask_to_tidy(h) }
+            if worn { ask_to_tidy(h, false) }
             h
         }
         .Err(back) => {
@@ -188,7 +191,7 @@ priv fn with_table(h: u64, lane: Lane, move call: TableCall) -> u64 needs { std.
     if !ONE_THREAD && done is .Ok(_) { Shim.note_version(t.version()) }
     // A table whose last write failed part way refuses everything until it is opened again.
     if done is .Err(.Poisoned) { let _ = try t.close() } else { give_back(h, move t) }
-    if worn { ask_to_tidy(h) }
+    if worn { ask_to_tidy(h, true) }
     done?
 }
 
@@ -197,11 +200,12 @@ priv fn is_worn(t: artery.engine.Table, rows: u64) -> bool needs { std.sys.Clock
     t.wants_optimize(rows) || t.has_versions_before(std.u64.saturating_sub(time(), KEEP + SLACK))
 }
 
-/// Starts a thread that tidies the table, or has the one there is go on.
-priv fn ask_to_tidy(h: u64) needs { std.tasks.Tasks, Shim } {
+/// Starts a thread that tidies the table, or has the one there is go on. `wrote` is whether a write is the reason.
+priv fn ask_to_tidy(h: u64, wrote: bool) needs { std.tasks.Tasks, Shim } {
     let .Ok(held) = move (try claim(h, TABLE)) else { return }
     let (lease, p) = move held
     let busy = p.tidying
+    p.cleans = p.cleans || wrote
     p.tidying = true
     if busy { p.asked = true }
     std.hot.box_restore(move lease, move p)
@@ -233,7 +237,7 @@ priv fn tidy(h: u64) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, Shim } 
 priv fn tidy_up(h: u64, lanes: std.sync.Shared<Lanes>, mut t: artery.engine.Table) -> u64 needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, Shim } fails { artery.core.Error } {
     t.refresh()?
     let before = std.u64.saturating_sub(time(), KEEP)
-    if t.has_versions_before(before) {
+    if may_clean(h) && t.has_versions_before(before) {
         // First, since that makes room.
         if !start_publishing(h, lanes) { return 0 }
         let cleaned = try { t.clean(before)? }
@@ -249,8 +253,16 @@ priv fn tidy_up(h: u64, lanes: std.sync.Shared<Lanes>, mut t: artery.engine.Tabl
     t.set_time(time())
     let published = try { t.publish(move built)? }
     end_publishing(lanes)
-    if !(published?) { ask_to_tidy(h) }
+    if !(published?) { ask_to_tidy(h, false) }
     0
+}
+
+priv fn may_clean(h: u64) -> bool needs { std.tasks.Tasks } {
+    let .Ok(held) = move (try claim(h, TABLE)) else { return false }
+    let (lease, p) = move held
+    let cleans = p.cleans
+    std.hot.box_restore(move lease, move p)
+    cleans
 }
 
 /// False if the handle is being closed, and then nothing may be written any more.
