@@ -126,8 +126,12 @@ pub fn search_coarse<C: artery.core.Scorer, S: artery.core.Scorer, D: artery.cor
         // Mostly the first of these settles it, but seldom when nothing near the query passes.
         let last = wide > ENOUGH_TO_JUDGE || (should_pass(scratch, passing, g.docs, 3) && none_near(bottom, docs, mut scratch))
         if last && scan_is_cheaper(passing.to_u64(), g.docs.to_u64(), std.num.max(wide, 192), 256, around) {
-            // Scoring all that pass costs less than a wider search, and leaves enough for the widest.
-            scan(coarse, docs, std.num.min(WIDE_COARSE, passing.to_u64()), mut scratch)
+            // Scoring all that pass, or those that are likely, costs less than a wider search, and leaves enough
+            // for the widest.
+            let most = std.num.min(WIDE_COARSE, passing.to_u64())
+            if !(passing.to_u64() > LIKELY_LEAST && scan_likely(coarse, docs, most, scan_share(wide), patience(wide), mut scratch)) {
+                scan(coarse, docs, most, mut scratch)
+            }
         } else {
             let _ = collect(g, coarse, docs, std.num.min(wide, passing.to_u64()), wide, COARSE_WALK, COARSE_GROUP, mut scratch)?
         }
