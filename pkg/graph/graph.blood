@@ -11,10 +11,10 @@ priv const EVERYWHERE: Walk = .Through { limit: 0xffff_ffff_ffff_ffff }
 @derive(Copy)
 priv struct WalkCost { each: u64, sparse: u64 }
 
-priv const EXACT_WALK: WalkCost = WalkCost { each: 64, sparse: 4 }
+priv const EXACT_WALK: WalkCost = WalkCost { each: 90, sparse: 4 }
 
 /// Coarse distances are cheap, so following links weighs more.
-priv const COARSE_WALK: WalkCost = WalkCost { each: 26, sparse: 14 }
+priv const COARSE_WALK: WalkCost = WalkCost { each: 90, sparse: 12 }
 
 /// Following links within a group, a walk meets nothing it has to look past.
 priv const EXACT_GROUP: WalkCost = WalkCost { each: 18, sparse: 0 }
@@ -124,13 +124,18 @@ priv fn collect<S: artery.core.Scorer, D: artery.core.DocSet>(g: Graph, scorer: 
         at -= 1
     }
     if passing < g.docs / PAST_BELOW {
-        let _ = beam(scorer, bottom, docs, slot, root, keep, .Past, mut t)?
+        let _ = beam(scorer, bottom, docs, slot, root, keep, .Past { near: if bottom.alike > 0 { 0 } else { std.num.min(keep / 2, MOST_NEAR) } }, mut t)?
         if t.best.len() == keep { return true }
     }
     if beam(scorer, bottom, docs, slot, root, keep, .Through { limit: passing.to_u64() }, mut t)? { return true }
     scan(scorer, docs, want, mut t)
     false
 }
+
+/// A filtered walk goes through half as many of the nearest documents, passing or not, as it keeps
+/// candidates. More finds more for each candidate kept, but no more for the time it takes. Never more
+/// than this many, which is enough to find the way.
+priv const MOST_NEAR: u64 = 96
 
 /// How many documents `most_alike_pass` asks about.
 priv const SAMPLES: u64 = 8

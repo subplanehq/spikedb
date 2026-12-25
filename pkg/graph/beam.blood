@@ -2,9 +2,11 @@ namespace artery.graph
 
 /// Working memory for `search`, reused between queries so a warm search does not allocate.
 pub struct Scratch {
-    /// A bit per slot met. Only those of the slots in `queued` and `passed` are set, so clearing
-    /// costs what the search did.
+    /// A bit per slot met. Only those of the slots in `queued` are set, so clearing costs what the
+    /// search did.
     priv visited: Vec<u64>
+    /// A bit per slot in `passed`.
+    priv looked: Vec<u64>
     /// Slots scored, in order. The batch being scored is at the end. Only the first `n` count: the
     /// rest is room to write a slot before knowing whether to keep it.
     priv queued: Vec<u32>
@@ -20,6 +22,8 @@ pub struct Scratch {
     priv frontier: std.BinaryHeap<u64>
     /// The best slots found, as keys, the worst on top.
     priv best: std.BinaryHeap<u64>
+    /// The best slots found whether or not they pass, as keys, the worst on top.
+    priv near: std.BinaryHeap<u64>
     /// Keys of the slots expanded, in order. Vamana picks neighbors from these.
     priv trail: Vec<u64>
     /// Slots outside the filter that `expand_past` is looking past.
@@ -29,7 +33,7 @@ pub struct Scratch {
 }
 
 pub fn Scratch.new() -> Scratch {
-    Scratch { visited: [], queued: [], n: 0, passed: [], docs: [], row: [], dists: [], frontier: std.BinaryHeap.new(), best: std.BinaryHeap.new(), trail: [], hidden: [], found: [] }
+    Scratch { visited: [], looked: [], queued: [], n: 0, passed: [], docs: [], row: [], dists: [], frontier: std.BinaryHeap.new(), best: std.BinaryHeap.new(), near: std.BinaryHeap.new(), trail: [], hidden: [], found: [] }
 }
 
 /// A distance and a slot in one integer that sorts as `artery.core.Near` does: by distance, NaN
@@ -51,17 +55,19 @@ pub fn Scratch.new() -> Scratch {
     std.f32.from_bits(if bits >> 31 == 1 { bits & 0x7fff_ffff } else { ~bits })
 }
 
-priv fn Scratch.reset(mut t: Scratch, slots: u32, width: u64, batch: u64) {
+priv fn Scratch.reset(mut t: Scratch, slots: u32, width: u64, batch: u64, look: bool) {
     for slot in t.queued.view_of()[0..t.n] { t.visited[(slot / 64).to_u64()] = 0 }
-    for slot in t.passed { t.visited[(slot / 64).to_u64()] = 0 }
+    for slot in t.passed { t.looked[(slot / 64).to_u64()] = 0 }
     let words = (slots.to_u64() + 63) / 64
     if t.visited.len() < words { t.visited = Vec.filled(words, 0) }
+    if look && t.looked.len() < words { t.looked = Vec.filled(words, 0) }
     if t.dists.len() < batch { t.dists = Vec.filled(batch, 0.0) }
     if t.row.len() < width { t.row = Vec.filled(width, 0) }
     t.n = 0
     t.passed.clear()
     t.frontier.clear()
     t.best.clear()
+    t.near.clear()
     t.trail.clear()
 }
 
@@ -100,22 +106,25 @@ priv enum Walk {
     /// Score and expand them like any other. Gives up, returning false, once it has scored `limit`
     /// slots.
     Through { limit: u64 }
-    /// Never score them: look past them, to the nearest documents that pass. Far cheaper when few
-    /// do, but it can end early when they lie far apart.
-    Past
+    /// Look past them, to the nearest documents that pass. Far cheaper when few do. That alone ends
+    /// early when those that pass near the query lie in groups far apart, as when a filter goes by
+    /// what a document is about. So this also walks through the `near` nearest documents whether they
+    /// pass or not, which leads to each of those groups. None need that when the links used stay
+    /// within the filter.
+    Past { near: u64 }
 }
 
 /// Best-first search of one layer from `start` and `root`, which may be the same slot, leaving in
 /// `t.best` the `ef` nearest slots found whose documents are in `docs`. On the bottom layer `root`
 /// is the document every other can be reached from. Traps unless both are below `links.count()`.
 priv fn beam<S: artery.core.Scorer, L: Links, D: artery.core.DocSet>(scorer: S, links: L, docs: D, start: u32, root: u32, ef: u64, walk: Walk, mut t: Scratch) -> bool fails { artery.core.Error } {
-    t.reset(links.count(), std.num.max(links.width(), links.alike_width()), links.width() * 2 + links.alike_width())
+    let (past, wide): (bool, u64) = match walk { .Past { near } => (true, near), .Through { limit: _ } => (false, 0) }
+    t.reset(links.count(), std.num.max(links.width(), links.alike_width()), links.width() * 3 + links.alike_width(), past)
     t.make_room(3)
     for slot in [start, root] {
         t.queued[t.n] = slot
         t.n += t.visit(slot)
     }
-    let past = walk is .Past
     // Where the batch starts in `queued`.
     let from: u64 = 0
     loop {
@@ -124,8 +133,11 @@ priv fn beam<S: artery.core.Scorer, L: Links, D: artery.core.DocSet>(scorer: S, 
             let slot = t.queued[i]
             let key = pack(t.dists[i - from], slot)
             let full = t.best.len() >= ef
-            if full && key >= t.worst() { continue }
+            if wide > 0 && t.is_near(key, wide) {
+                if t.near.len() < wide { t.near.push(key) } else { let _ = t.near.replace_top(key) }
+            } else if full && key >= t.worst() { continue }
             t.frontier.push(~key)
+            if full && key >= t.worst() { continue }
             if docs.contains(links.doc(slot)) {
                 if full { let _ = t.best.replace_top(key) } else { t.best.push(key) }
             }
@@ -137,11 +149,21 @@ priv fn beam<S: artery.core.Scorer, L: Links, D: artery.core.DocSet>(scorer: S, 
         while t.n == from {
             let .Some(flipped) = t.frontier.pop() else { return true }
             let key = ~flipped
-            if t.best.len() >= ef && key > t.worst() { return true }
+            let fits = t.best.len() < ef || key <= t.worst()
+            let near = wide > 0 && t.is_near(key, wide)
+            if !fits && !near { return true }
+            // Those that do not pass are only a way onward near the query.
+            if wide > 0 && !near && !docs.contains(links.doc(key_slot(key))) { continue }
             t.trail.push(key)
-            if past { t.expand_past(links, docs, key_slot(key))? } else { t.expand(links, key_slot(key))? }
+            if past { t.expand_past(links, docs, key_slot(key), near, fits)? } else { t.expand(links, key_slot(key))? }
         }
     }
+}
+
+/// Whether `key` is among the nearest `wide` met, or would be.
+@inline(always) priv fn Scratch.is_near(t: Scratch, key: u64, wide: u64) -> bool {
+    if t.near.len() < wide { return true }
+    if t.near.peek_view() is .Some(top) { key <= top.to_owned() } else { false }
 }
 
 /// `beam` with no filter, over a layer of a graph of `docs` documents.
@@ -172,7 +194,7 @@ priv fn walk_all<S: artery.core.Scorer, L: Links>(scorer: S, links: L, docs: u32
 
 /// Leaves in `t.best` the nearest `keep` documents of `docs`, by scoring them all.
 priv fn scan<S: artery.core.Scorer, D: artery.core.DocSet>(scorer: S, docs: D, keep: u64, mut t: Scratch) {
-    t.reset(0, 0, SCAN_BATCH + 64)
+    t.reset(0, 0, SCAN_BATCH + 64, false)
     t.docs.clear()
     let words = (scorer.len().to_u64() + 63) / 64
     for w in 0..words {
@@ -280,14 +302,13 @@ priv const MISLED_MOST: u64 = 3
 /// Queues unseen slots near `slot` that pass: its neighbors, then those of the neighbors that do
 /// not pass, up to about as many as a row holds. Looks further out only while it has found almost
 /// none, and then reads a bounded number of rows. In a search of one group, the links within it are
-/// usually all it needs.
-priv fn Scratch.expand_past<L: Links, D: artery.core.DocSet>(mut t: Scratch, links: L, docs: D, slot: u32) fails { artery.core.Error } {
+/// usually all it needs. With `all` it queues the neighbors that do not pass too, and need not look
+/// further out; with `look` false it does only that.
+priv fn Scratch.expand_past<L: Links, D: artery.core.DocSet>(mut t: Scratch, links: L, docs: D, slot: u32, all: bool, look: bool) fails { artery.core.Error } {
     let width = links.width()
-    let from = t.n
-    t.make_room(width * 2 + links.alike_width() + 1)
-    if t.hidden.len() < width + 1 { grow(mut t.hidden, width + 1) }
-    let (near, held) = t.sort_row(links, docs, slot, 0)?
-    let alike = links.alike(slot, held, mut t.row)
+    t.make_room(width * 3 + links.alike_width() + 1)
+    let held = t.sort_row(links, docs, slot, 0, all)?
+    let alike = links.alike(slot, held.1, mut t.row)
     if alike > 0 {
         let pass: u64 = 0
         for i in 0..alike {
@@ -300,46 +321,52 @@ priv fn Scratch.expand_past<L: Links, D: artery.core.DocSet>(mut t: Scratch, lin
             }
         }
         // Unless the filter also drops much of the group, there is nothing to look past.
-        if pass * 2 >= alike {
-            t.forget(0, near)
-            return
-        }
+        if pass * 2 >= alike { return }
     }
+    if !look { return }
+    let near = held.0
+    let from = t.n
     for i in 0..near { links.warm(t.hidden[i]) }
     let at: u64 = 0
     while at < near && t.n - from < width {
-        let row = t.hidden[at]
-        let n = t.read(links, row)?
-        let seen = t.row.view_of()[0..n]
-        // Few pass, and the rest need no marking. Finding those first, without storing anything
-        // meanwhile, is what makes this fast.
-        let i: u64 = 0
-        while i < n {
-            let left = passing(links, docs, seen[i..std.num.min(i + 64, n)])
-            while left != 0 {
-                let next = t.row[i + left.trailing_zeros()]
-                t.queued[t.n] = next
-                t.n += t.visit(next)
-                left &= left - 1
-            }
-            i += 64
-        }
-        t.passed.push(row)
+        t.look_past(links, docs, t.hidden[at])?
         at += 1
     }
-    if t.n - from < PAST_ENOUGH {
-        // Read the same rows again, now for the way onward.
-        let (hidden, read): (u64, u64) = (near, 0)
-        while read < hidden && read < width * PAST_ROWS && t.n - from < PAST_ENOUGH {
-            let row = t.hidden[read]
-            if t.hidden.len() < hidden + width + 1 { grow(mut t.hidden, (hidden + width) * 2) }
-            hidden = t.sort_row(links, docs, row, hidden)?.0
-            if read >= near { t.passed.push(row) }
-            read += 1
+    if all || t.n - from >= PAST_ENOUGH { return }
+    // Read the same rows again, now for the way onward.
+    let (hidden, read): (u64, u64) = (near, 0)
+    while read < hidden && read < width * PAST_ROWS && t.n - from < PAST_ENOUGH {
+        let row = t.hidden[read]
+        hidden = t.sort_row(links, docs, row, hidden, false)?.0
+        if read >= near { t.look(row) }
+        read += 1
+    }
+}
+
+/// Marks `slot` as looked past.
+@inline(always) priv fn Scratch.look(mut t: Scratch, slot: u32) {
+    t.looked[(slot / 64).to_u64()] |= 1u64 << (slot % 64)
+    t.passed.push(slot)
+}
+
+/// Queues the unseen neighbors of `slot` that pass.
+@inline(always) priv fn Scratch.look_past<L: Links, D: artery.core.DocSet>(mut t: Scratch, links: L, docs: D, slot: u32) fails { artery.core.Error } {
+    let n = t.read(links, slot)?
+    let seen = t.row.view_of()[0..n]
+    // Few pass, and the rest need no marking. Finding those first, without storing anything
+    // meanwhile, is what makes this fast.
+    let i: u64 = 0
+    while i < n {
+        let left = passing(links, docs, seen[i..std.num.min(i + 64, n)])
+        while left != 0 {
+            let next = t.row[i + left.trailing_zeros()]
+            t.queued[t.n] = next
+            t.n += t.visit(next)
+            left &= left - 1
         }
-        at = std.num.max(at, read)
-        t.forget(at, hidden)
-    } else { t.forget(at, near) }
+        i += 64
+    }
+    t.look(slot)
 }
 
 /// A bit for each of up to 64 `slots` whose document passes, the first slot's lowest.
@@ -349,30 +376,24 @@ priv fn Scratch.expand_past<L: Links, D: artery.core.DocSet>(mut t: Scratch, lin
     out
 }
 
-/// Queues the unseen neighbors of `slot` that pass, and adds the others to the first `hidden` of
-/// `t.hidden`. Returns how many those are then, and how many neighbors `slot` has.
-@inline(always) priv fn Scratch.sort_row<L: Links, D: artery.core.DocSet>(mut t: Scratch, links: L, docs: D, slot: u32, hidden: u64) -> (u64, u64) fails { artery.core.Error } {
+/// Queues the unseen neighbors of `slot` that pass, or with `all` every one, and adds those that do
+/// not pass and were not looked past to the first `hidden` of `t.hidden`. Returns how many those are
+/// then, and how many neighbors `slot` has.
+@inline(always) priv fn Scratch.sort_row<L: Links, D: artery.core.DocSet>(mut t: Scratch, links: L, docs: D, slot: u32, hidden: u64, all: bool) -> (u64, u64) fails { artery.core.Error } {
+    if t.hidden.len() < hidden + links.width() + 1 { grow(mut t.hidden, (hidden + links.width()) * 2 + 1) }
     let end = hidden
     let n = t.read(links, slot)?
+    let every: u64 = if all { 1 } else { 0 }
     for i in 0..n {
         let next = t.row[i]
-        let new = t.visit(next)
-        let passes: u64 = if docs.contains(links.doc(next)) { new } else { 0 }
+        let passes: u64 = if docs.contains(links.doc(next)) { 1 } else { 0 }
+        // Room for one more is always there, so what is not kept is written over.
         t.queued[t.n] = next
-        t.n += passes
+        if passes | every == 1 { t.n += t.visit(next) }
         t.hidden[end] = next
-        end += new - passes
+        end += (passes ^ 1) & (((t.looked[(next / 64).to_u64()] >> (next % 64)) & 1) ^ 1)
     }
     (end, n)
-}
-
-/// Unmarks slots `from..to` of `t.hidden`: not looked past yet, they may still lead somewhere from
-/// another slot.
-@inline priv fn Scratch.forget(mut t: Scratch, from: u64, to: u64) {
-    for i in from..to {
-        let slot = t.hidden[i]
-        t.visited[(slot / 64).to_u64()] &= ~(1u64 << (slot % 64))
-    }
 }
 
 /// The slot a beam of one ended on, or `start` if it returned nothing.
