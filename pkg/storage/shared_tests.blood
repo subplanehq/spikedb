@@ -338,6 +338,25 @@ test "a segment is written before its publish has the lock, and what a crash lea
     }
 }
 
+test "a table dropped while a segment is built is not found, and nothing is left of it" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let a = artery.storage.Table.create("/x/db/b.artery", schema(), SHARED)?
+        defer a.close()?
+        write(mut a, 1, 5)?
+        artery.storage.drop_table("/x/db", "b", true)?
+        assert (try { publish_ahead(mut a, [segment(0, 5)?], 1)? }) is .Err(.NotFound { .. })
+        assert !std.sys.Fs.exists("/x/db/b.artery")?
+        // Another of its name keeps its files and nothing else.
+        let b = artery.storage.Table.create("/x/db/b.artery", schema(), SHARED)?
+        defer b.close()?
+        let done = try { publish_ahead(mut a, [segment(0, 5)?], 1)? }
+        assert done is .Err(_)
+        b.verify()?
+        assert b.segments().is_empty()
+        for entry in std.sys.Fs.list("/x/db/b.artery")? { assert !entry.name.ends_with(".new") }
+    }
+}
+
 /// [[publish_ahead]], cut at every write, sync and rename.
 priv layer SavedAhead(): std.sim.CutSweepTarget needs { std.sys.Fs } {
     fn setup() fails { std.sys.IoError } {
