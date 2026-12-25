@@ -18,7 +18,7 @@ Where ArteryDB wins (median times):
 
 Where Qdrant Edge wins or draws:
 
-- **A filter that keeps 1 row in 100, at 3,000,000 rows**: ArteryDB takes 1.4 times as long at 95% recall, 1.3 times at 97% and 1.2 times at 98%. The slowest 1% take 2.6 times as long at 95%. At 99% it is ahead.
+- **A filter that keeps 1 row in 100, at 3,000,000 rows**: ArteryDB takes 1.4 times as long at 95% recall, 1.3 times at 97% and 1.2 times at 98%. The slowest 1% take 2.6 times as long at 95% at 85d3311, where PR 117 made them slower (it was 1.8 times at 46fecd9). At 99% it is ahead.
 - **99% recall on the 3,000,000 Cohere vectors**: Qdrant Edge gets there in 2.3 ms. ArteryDB with int8 vectors does not, up to effort 512. With f16 vectors it does, about level (2.2 against 2.4 ms, p99 2.9 against 2.6), for 1.7 times the disk space.
 - **A filter that keeps 1 row in 1,000**: about level (0.21 against 0.20 ms at 999,000 rows, 0.59 against 0.55 at 3,000,000).
 - **The slowest 1% of filtered searches at 99,000 rows, without `filter_column`**: at 95% recall, p99 is 0.55 against 0.35 ms for 1 row in 10, 1.09 against 0.83 for another subject, and 0.36 against 0.32 for the query's own subject. The medians there are ahead, and so is p99 with `filter_column`.
