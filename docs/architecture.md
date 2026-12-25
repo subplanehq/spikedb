@@ -159,6 +159,15 @@ a shared file lock on the log (`Table.begin_build`). Naming a version and removi
 but leave log and segments as they are, which `refresh` notices (`Table.take_over`): what was built still
 fits. `restore` and changes of the columns do cost a build.
 
+A segment is written and flushed before the lock is taken (`Table.save_ahead`), so that writers only wait
+while it is renamed and the log copied.
+
+Tables run `optimize` by themselves. After each write `is_worn` in `pool.blood` looks whether enough rows
+wait for it. If so, `shim.c` starts a thread that takes the place of a build, with `Tasks.width` at 1 until
+a call waits for that place. The build writes nothing, and what does, `Table.publish`, has a gate of its
+own (`Lane.Publish`), so closing a handle never waits for a build and nothing is written afterwards. A thread
+that is stopped by a bug stays noted as running, so the same bug is not hit again and again.
+
 An engine `Table` does one thing at a time, so behind each handle `artery.capi` keeps a few
 (`pool.blood`): one a core for searches, one for writes and one for builds. Each holds its own copy of
 the logged rows, so a large log takes that much more memory while many search it. WebAssembly and

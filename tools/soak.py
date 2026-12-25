@@ -71,6 +71,7 @@ WORKLOADS = {
     "steady": Workload("adds and deletes at a constant size, optimized now and then", 20_000),
     "codes": Workload("the same with int8 cosine vectors, and the index rebuilt now and then", 10_000, dim=256, encoding="i8", metric="cosine", index_every=700),
     "never": Workload("the same without ever calling optimize", 2_000, batch=20, optimize_every=None, reopen_every=5_000),
+    "alone": Workload("large enough to optimize itself, searched meanwhile", 25_000, batch=200, optimize_every=None, reopen_every=700, threads=True, pool=2),
     "small": Workload("one row at a time, optimized often", 3_000, batch=1, dim=32, optimize_every=50, searches=1),
     "grow": Workload("adds only, up to a size, then the table is dropped", 60_000, batch=500, dim=32, grow=True),
     "reopen": Workload("opened anew at every step, beside short-lived tables", 2_000, optimize_every=7, reopen_every=1, side_tables=True),

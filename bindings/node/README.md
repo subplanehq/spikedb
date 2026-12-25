@@ -38,8 +38,12 @@ Change the import. What is here behaves as in `@lancedb/lancedb`, except:
 - A vector in a result is a `Float32Array` that also has an Arrow vector's `get` and `toArray`.
 - A vector of the wrong length is an error, not a null.
 - Old versions stay for 7 days, as in LanceDB, and take space until `optimize()` finds them older than that. To
-  free the space of deleted rows now, call `optimize({ cleanupOlderThan: new Date() })`. Tagged versions stay. In a
+  keep them longer, tag them or use `autoOptimize: false`. To free the space of deleted rows now, call `optimize({ cleanupOlderThan: new Date() })`. Tagged versions stay. In a
   browser only the newest version is kept, so `checkout`, `restore`, `listVersions` and `tags` fail there.
+- Tables run `optimize()` by themselves, in the background on one core, once 10,000 new or deleted rows wait for
+  it. `connect(path, { autoOptimize: false })` leaves it to you. Until it is done new rows are found by scanning, so
+  call `optimize()` after a large `add` if you want fast searches right away: it uses every core. It makes a new
+  version and can change `_rowid`s, so do not keep those. On Windows and in browsers it does not run by itself.
 - `restore` also takes a version or a tag, and `optimize` returns nothing.
 - Text search works without an index. `Index.fts` has LanceDB's 18 languages (in a browser only
   English) and its tokenizers `simple`, `whitespace`, `raw`, `ngram`, `code`, and outside browsers `icu` and
