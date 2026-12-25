@@ -1,0 +1,178 @@
+/// Which part of the space each row of a column lies in, so that a scan of the rows that pass a filter
+/// can leave out those that are far from the query without even reading their codes.
+///
+/// Rows are told apart by what they have along the axes of their codes' heads, which is where they differ
+/// most. The regions are found by k-means over some of the rows.
+namespace artery.vector
+
+/// How many regions a column has. More tell rows apart better, but no longer by much.
+priv const REGIONS: u32 = 1024
+/// Rows for each region that the centers are worked out from, and in how many rounds.
+priv const REGION_SAMPLE: u32 = 24
+priv const REGION_ROUNDS: u32 = 6
+
+priv const REGIONS_VERSION: u32 = 1
+/// Bytes of a center: one `f32` for each head.
+priv const CENTER_BYTES: u64 = 128
+/// Where the rows' regions start, after a 64-byte header and the centers.
+priv const REGIONS_START: u64 = 64 + 1024 * 128
+
+/// Whether to store the regions of a column of `docs` rows. In a smaller one a scan of the rows that pass
+/// takes no longer than a walk of the graph anyway.
+pub fn regions_help(docs: u32, encoding: artery.core.Encoding, dim: u32) -> bool {
+    docs >= 65_536 && codes_help(encoding, dim) && code_heads(dim) > 0
+}
+
+/// Finds the regions of a column. Rows can be done in parts, on several threads.
+pub struct RegionMaker {
+    priv codes: Codes
+    priv centers: std.bytes.Bytes
+}
+
+/// Appends what row `doc` has along each axis, in little-endian `f32`s.
+priv fn Codes.head_point(c: Codes, doc: u32, mut out: std.bytes.Bytes) {
+    let at = plane_bytes(c.dim) * c.bits.to_u64() + CODE_SIDE_BYTES
+    let nibbles = c.row(doc)[at..at + HEAD_BYTES]
+    for head in 0..c.heads.to_u64() {
+        let level = (nibbles[head % HEAD_BYTES] >> (if head < HEAD_BYTES { 0 } else { 4 })) & 15
+        let x = (level.to_f32() - 7.5) * head_step(c.start, c.dim, head)
+        out.push_u32_le(x.to_bits())
+    }
+}
+
+/// The center nearest to `point`.
+priv fn nearest_center(centers: [u8], point: [u8]) -> u32 {
+    let (best, least): (u32, f32) = (0, std.f32.INFINITY)
+    for i in 0..REGIONS {
+        let at = i.to_u64() * CENTER_BYTES
+        let far = artery.kernel.l2_f32_rows(point, centers[at..at + CENTER_BYTES])
+        if far < least {
+            least = far
+            best = i
+        }
+    }
+    best
+}
+
+/// Looks at the column as a whole. Traps unless `codes` have heads and at least one row.
+pub fn RegionMaker.new(codes: Codes) -> RegionMaker {
+    assert codes.heads == HEADS && codes.docs > 0
+    let ask = std.num.min(codes.docs, REGIONS * REGION_SAMPLE)
+    let points = std.bytes.Bytes.with_capacity(ask.to_u64() * CENTER_BYTES)
+    for i in 0..ask { codes.head_point((i.to_u64() * codes.docs.to_u64() / ask.to_u64()).to_u32(), mut points) }
+    let centers = std.bytes.Bytes.new()
+    for i in 0..REGIONS {
+        let at = i.to_u64() * ask.to_u64() / REGIONS.to_u64() * CENTER_BYTES
+        centers.push_bytes(points.view_of()[at..at + CENTER_BYTES])
+    }
+    for _ in 0..REGION_ROUNDS {
+        let sums: Vec<f32> = Vec.filled(REGIONS.to_u64() * HEADS.to_u64(), 0.0)
+        let counts: Vec<u32> = Vec.filled(REGIONS.to_u64(), 0)
+        for i in 0..ask.to_u64() {
+            let point = points.view_of()[i * CENTER_BYTES..(i + 1) * CENTER_BYTES]
+            let own = nearest_center(centers, point).to_u64()
+            counts[own] += 1
+            for j in 0..HEADS.to_u64() { sums[own * HEADS.to_u64() + j] += std.f32.from_bits(std.bytes.load_u32_le(point, j * 4)) }
+        }
+        for i in 0..REGIONS.to_u64() {
+            // One that lost all its rows stays where it is.
+            if counts[i] == 0 { continue }
+            for j in 0..HEADS.to_u64() { centers.put_u32_le(i * CENTER_BYTES + j * 4, (sums[i * HEADS.to_u64() + j] / counts[i].to_f32()).to_bits()) }
+        }
+    }
+    RegionMaker { codes, centers }
+}
+
+/// The regions of documents `from..to`, in the order they have in the section.
+pub fn RegionMaker.rows(m: RegionMaker, from: u32, to: u32) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity((to - from).to_u64() * 2)
+    let point = std.bytes.Bytes.with_capacity(CENTER_BYTES)
+    for doc in from..to {
+        point.clear()
+        m.codes.head_point(doc, mut point)
+        out.push_u16_le(nearest_center(m.centers, point).to_u16())
+    }
+    out
+}
+
+/// The bytes of a `Regions` section with all rows, in order, in `parts`.
+pub fn RegionMaker.finish(move m: RegionMaker, move parts: Vec<std.bytes.Bytes>) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(REGIONS_START + m.codes.docs.to_u64() * 2)
+    for x in [REGIONS_VERSION, REGIONS, HEADS, m.codes.docs] { out.push_u32_le(x) }
+    out.resize(64, 0)
+    out.push_bytes(m.centers)
+    for part in parts { out.push_bytes(part) }
+    out
+}
+
+/// A column's regions, borrowed from its `Regions` section.
+@derive(Copy)
+pub struct Regions {
+    priv centers: [u8]
+    /// The region of each row, as little-endian `u16`s.
+    priv rows: [u8]
+}
+
+/// Fails `Corrupt` unless `bytes` hold the regions of `docs` rows, and `Version` if they are of a later layout.
+pub fn Regions.open(bytes: [u8], docs: u32) -> Regions fails { artery.core.Error } {
+    if bytes.len() < 64 { fail .Corrupt { what: "regions cut short", at: 0 } }
+    let version = std.bytes.load_u32_le(bytes, 0)
+    if version > REGIONS_VERSION { fail .Version { found: version, supported: REGIONS_VERSION } }
+    if std.bytes.load_u32_le(bytes, 4) != REGIONS || std.bytes.load_u32_le(bytes, 8) != HEADS || std.bytes.load_u32_le(bytes, 12) != docs || bytes.len() != REGIONS_START + docs.to_u64() * 2 {
+        fail .Corrupt { what: "regions do not hold $docs rows", at: 0 }
+    }
+    Regions { centers: bytes[64..REGIONS_START], rows: bytes[REGIONS_START..] }
+}
+
+/// The region of `doc`. One that a damaged file names and there is not becomes another.
+@inline(always)
+priv fn Regions.of(r: Regions, doc: u32) -> u64 { (std.bytes.load_u16_le(r.rows, doc.to_u64() * 2) & (REGIONS - 1).to_u16()).to_u64() }
+
+/// Leaves in `out` those of `docs` that are in the regions nearest to a query, as many regions as it takes
+/// for about `share` in 256 of them. `point` is what the query has along each axis, and with `by_dot` near
+/// means a large dot product.
+fn Regions.pick(r: Regions, point: [u8], by_dot: bool, docs: [u32], share: u64, mut out: Vec<u32>) {
+    // How many of them are in each region, going by some: a filter may keep more of one than of another.
+    let counts: [u32; 1024] = [0; 1024]
+    let seen: u64 = 0
+    while (seen + 1) * REGION_ASK <= docs.len() {
+        // At no fixed distance, for rows may come in turns.
+        counts[r.of(docs[seen * REGION_ASK + std.rand.splitmix_word(0, seen) % REGION_ASK])] += 1
+        seen += 1
+    }
+    let order: Vec<u64> = Vec.with_capacity(REGIONS.to_u64())
+    for i in 0..REGIONS.to_u64() {
+        let center = r.centers[i * CENTER_BYTES..(i + 1) * CENTER_BYTES]
+        let far = if by_dot { -artery.kernel.dot_f32_rows(point, center) } else { artery.kernel.l2_f32_rows(point, center) }
+        // Sorts as the distance does.
+        let bits = far.to_bits()
+        order.push(((if bits >> 31 == 1 { ~bits } else { bits | 0x8000_0000 }).to_u64() << 32) | i)
+    }
+    artery.core.sort(mut order)
+    let chosen: [u8; 1024] = [0; 1024]
+    let have: u64 = 0
+    for key in order {
+        if have * 256 >= seen * share { break }
+        let i = key & 0xffff_ffff
+        chosen[i] = 1
+        have += counts[i].to_u64()
+    }
+    if out.len() < docs.len() + 1 { out = Vec.filled(docs.len() + 1, 0) }
+    let n = keep_chosen(r.rows, chosen, docs, mut out)
+    out.truncate(n)
+}
+
+/// One in this many documents is asked for its region before the regions are chosen.
+priv const REGION_ASK: u64 = 8
+
+/// Writes to `out` those of `docs` whose region is `chosen`, and returns how many they are.
+@overflow(wrap)
+priv fn keep_chosen(rows: [u8], chosen: [u8], docs: [u32], mut out: [u32]) -> u64 {
+    let n: u64 = 0
+    for doc in docs {
+        // Written before knowing whether it stays, because no processor could guess.
+        out[n] = doc
+        n += chosen[(std.bytes.load_u16_le(rows, doc.to_u64() * 2) & 1023).to_u64()].to_u64()
+    }
+    n
+}

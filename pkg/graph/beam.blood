@@ -216,6 +216,34 @@ priv fn scan<S: artery.core.Scorer, D: artery.core.DocSet>(scorer: S, docs: D, k
     }
 }
 
+/// `scan` of only the `share` in 256 of the documents that [[artery.core.Scorer.likely]] picks. False if the
+/// scorer cannot pick, or picked fewer than `keep`: then `scan` has to do it.
+priv fn scan_likely<S: artery.core.Scorer, D: artery.core.DocSet>(scorer: S, docs: D, keep: u64, share: u64, mut t: Scratch) -> bool {
+    // Left out of the browser package, for its size.
+    if std.os.target() is .Wasm { return false }
+    let passing = docs.count().to_u64()
+    t.reset(0, 0, SCAN_BATCH, false)
+    t.make_room(passing + 64)
+    let n: u64 = 0
+    for w in 0..(scorer.len().to_u64() + 63) / 64 {
+        let word = docs.word(w.to_u32())
+        while word != 0 {
+            t.queued[n] = (w * 64 + word.trailing_zeros()).to_u32()
+            n += 1
+            word &= word - 1
+        }
+    }
+    if !scorer.likely(t.queued.view_of()[0..n], share, mut t.docs) || t.docs.len() < keep { return false }
+    let at: u64 = 0
+    while at < t.docs.len() {
+        let end = std.num.min(at + SCAN_BATCH, t.docs.len())
+        scorer.dist_many(t.docs[at..end], mut t.dists)
+        for i in at..end { t.keep(pack(t.dists[i - at], t.docs[i]), keep) }
+        at = end
+    }
+    true
+}
+
 /// Documents scored at a time in a scan.
 priv const SCAN_BATCH: u64 = 256
 

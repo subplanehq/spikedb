@@ -49,7 +49,10 @@ a row, two cache lines, where `I8` has 12 and `F32` 48. A code has a bit for eac
 for each of the 32 directions in which the rows vary most, which hold over a third of all variance and
 would otherwise blur the bits. `Codes.query` gives a `Scorer` over it by the
 column's own metric, and `Codes.query_row` one for a stored row. Its distances are estimates: use them
-to find candidates, then score those with `Vectors.query`. `codes_help` says which columns gain.
+to find candidates, then score those with `Vectors.query`. `codes_help` says which columns gain. `Regions`
+say which part of the space each row is in: when few rows pass a filter, a scan scores only those in the
+parts nearest to the query, more of them the larger `ef` is. That is `Scorer.likely` to the graph, which
+otherwise knows nothing of it.
 
 `artery.graph.build` links every row twice, quickly and then with care in the finished graph, and gives rows that few
 others link to more links from the free cells of others. `artery.vector.Rounding` decides how a segment
