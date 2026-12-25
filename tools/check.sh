@@ -7,7 +7,8 @@ cd "$(dirname "$0")/.."
 blood pkg fetch
 blood check
 blood lint pkg/
-blood test
+# Two tests that build many graphs come near the usual 30 seconds in a debug build.
+BLOOD_TEST_TIMEOUT_MS=60000 blood test
 blood test --release
 tools/build.sh
 node --test tools/wasm-small.test.mjs
