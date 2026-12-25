@@ -1,8 +1,13 @@
 # On-disk format
 
-Not frozen yet, but every version so far still opens: see [Versions](#versions) and
-[Changing the format](#changing-the-format). All integers and floats are little-endian.
-`pkg/format` implements the parts marked *built*; the rest is the plan for the package named.
+Frozen since 25 December 2026: every later version of ArteryDB opens the tables written from then on, with
+all their rows and with right answers. The [older ones](#versions) still open too. The format can grow, but
+only as [Changing the format](#changing-the-format) says. A table that a later version wrote may need that
+version: an older one then refuses it, and never misreads it. This holds for tables in a
+directory, as described here. A way to keep tables in object storage would be frozen on its own.
+
+All integers and floats are little-endian. `pkg/format` implements the parts marked *built*; the rest is the
+plan for the package named.
 
 ## Versions
 
@@ -45,8 +50,9 @@ writes such a segment again from its rows, as version 2.
 
 ## Changing the format
 
-Rows must never be lost to an upgrade, and an older build must never misread a newer file. So, for any
-change to the bytes of a file or to what they mean, including how words are split:
+The format is frozen, so support for reading what an earlier version wrote is never dropped. Rows must never
+be lost to an upgrade, and an older build must never misread a newer file. So, for any change to the bytes of
+a file or to what they mean, including how words are split:
 
 1. Raise the version of what changed. If builds already released would accept the new bytes and
    misread them, raise that of the segment file, manifest or log too, so that they refuse the file.
