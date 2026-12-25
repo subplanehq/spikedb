@@ -290,7 +290,8 @@ multiple of 64, and one row per document:
 | heads | `k / 2` bytes: head `j` is the low half of byte `j`, and head `j + 16` the high half |
 | padding | zeros up to the stride |
 
-The axes are directions of length 1, at right angles, in which the rows vary most. An axis of zeros is
+The axes are directions of length 1, at right angles, that span those in which the rows vary most, turned
+so that each has a like share of the variance. An axis of zeros is
 unused. With `d` the row less the mean, head `j` has the level `h = floor(dot(d, axis[j]) / step[j]) + 8`,
 kept within 0 to 15, which stands for `(h - 7.5) * step[j]` along that axis. The bits describe what the axes
 leave: `r`, which is `d` less its part along each. The mean and axes come from a sample of the rows, and any
@@ -302,6 +303,11 @@ for 1 to 4 bits. `total` is the sum of the codes. With `u = c - (2^bits - 1) / 2
 `g = dot(r, r) / dot(r, u)`, a query less the mean and the axes, `q`, has `dot(r, q)` of about `g * dot(u, q)`. `gain` is `-2 * g` for L2
 and `-g` otherwise, and `base` is the part of the distance that depends only on the row: `dot(d, d)`
 for L2, otherwise `-dot(d, mean)`. A row whose length is not finite has a NaN `base`, so it sorts last.
+
+What a level stands for differs a little from `dot(d, axis[j])`. With `lost` the sum over the heads of
+`dot(d, axis[j])` times that difference, `base` is less by `2 * lost` for L2 and by `lost` for cosine, which
+makes up for it when the query is near the row. Readers add `base` whatever it holds. Sections written
+before 25 December 2026 do without this, and most of what their axes hold may be on one of them.
 
 The stride rounds a row up to 64 bytes when that adds at most an eighth, or a quarter if `k` is 0, and
 otherwise not at all.

@@ -182,7 +182,30 @@ priv fn strongest(sample: [u8], n: u64, count: u64) -> std.bytes.Bytes {
         }
         straighten(mut next, mut axes)
     }
+    share(mut next, mut axes)
     axes
+}
+
+/// Turns the axes among themselves so that each has about as much of what they hold together. Rounding
+/// what a row has along an axis is off by a share of how much rows vary along it, and a query multiplies
+/// that by what it has there itself, so one axis with most of the variance would blur every distance: on
+/// Cohere's passages one has half, and the best 200 codes held 7 of the 10 nearest rows.
+priv fn share(mut from: Vec<Vec<f32>>, mut axes: std.bytes.Bytes) {
+    // Not when some are missing, which would leave the others neither long enough nor at right angles.
+    for xs in from { if artery.kernel.norm2(xs) < 0.5 { return } }
+    let half = from.len() / 2
+    while half > 0 {
+        for axis in 0..from.len() {
+            if axis & half != 0 { continue }
+            for i in 0..from[axis].len() {
+                let (a, b) = (from[axis][i], from[axis + half][i])
+                from[axis][i] = (a + b) * 0.70710678
+                from[axis + half][i] = (a - b) * 0.70710678
+            }
+        }
+        half /= 2
+    }
+    straighten(mut from, mut axes)
 }
 
 /// Stores `from` in `axes` with each made to have length one, at right angles to those before it.
@@ -224,17 +247,22 @@ pub fn CodeMaker.rows(m: CodeMaker, from: u32, to: u32) -> std.bytes.Bytes {
         }
         let size2 = artery.kernel.norm2(row)
         let at = (doc - from).to_u64() * stride
+        // What rounding the heads takes off the row's dot product with itself, and so with any query near it.
+        let lost: f32 = 0.0
         for head in 0..m.heads.to_u64() {
             let x = take_head(m.start, m.vectors.header.dim, m.heads, head, mut row)
             let step = head_step(m.start, m.vectors.header.dim, head)
             let level = if step > 0.0 { std.num.clamp((x / step + 8.0).floor(), 0.0, 15.0).to_u8() } else { 0 }
+            lost += x * (x - (level.to_f32() - 7.5) * step)
             let place = at + coded + CODE_SIDE_BYTES + head % HEAD_BYTES
             out.set(place, out.byte(place) | if head < HEAD_BYTES { level } else { level << 4 })
         }
         let side = write_planes(row, m.bits, mut out.slice_mut(at, at + coded))
         let (gain, base) = match metric {
-            .L2 => (-2.0 * side.gain, size2)
-            .Dot | .Cosine | .Hamming => (-side.gain, m.mean2 - toward)
+            .L2 => (-2.0 * side.gain, size2 - 2.0 * lost)
+            .Cosine => (-side.gain, m.mean2 - toward - lost)
+            // By dot product, the queries that matter may be much shorter or longer than the row.
+            .Dot | .Hamming => (-side.gain, m.mean2 - toward)
         }
         let usable = size2.is_finite() && gain.is_finite() && base.is_finite()
         out.put_u32_le(at + coded, (if usable { gain } else { 0.0 }).to_bits())

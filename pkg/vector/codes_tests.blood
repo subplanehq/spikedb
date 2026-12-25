@@ -83,6 +83,36 @@ test "a few strong directions do not blur the rest" {
     }
 }
 
+/// Rows on two sides, as Cohere's passages are: which side they are on is half of all variance, and no
+/// two rows are near enough for an error of that size not to matter.
+test "one direction with half the variance does not hide the nearest" {
+    let rng = std.tape.fresh(23)
+    let (dim, rows): (u64, u64) = (512, 3000)
+    let strong: Vec<f32> = [rng.pick(2001).to_f32() / 1000.0 - 1.0 for _ in 0..dim]
+    let centers: Vec<f32> = [rng.pick(2001).to_f32() / 1000.0 - 1.0 for _ in 0..dim * 30]
+    let values: Vec<f32> = []
+    for row in 0..rows + 40 {
+        let side = (if row % 2 == 0 { 1.4 } else { -1.4 }) + rng.pick(2001).to_f32() / 2500.0 - 0.4
+        for i in 0..dim { values.push(side * strong[i] + 0.6 * centers[row % 30 * dim + i] + rng.pick(2001).to_f32() / 1250.0 - 0.8) }
+    }
+    let asked = values.view_of()[rows * dim..].to_vec()
+    values.truncate(rows * dim)
+    for metric in METRICS {
+        let e = artery.vector.encode(values, dim.to_u32(), .F32, metric)?
+        let v = artery.vector.Vectors.open(e.rows, e.side, rows.to_u32())?
+        let bytes = artery.vector.encode_codes(v)
+        let codes = artery.vector.Codes.open(bytes, dim.to_u32(), rows.to_u32())?
+        let found: u64 = 0
+        for q in 0..40u64 {
+            let query = asked.view_of()[q * dim..(q + 1) * dim]
+            let all = artery.core.AllDocs { n: rows.to_u32() }
+            let want = artery.core.flat_search(v.query(query, metric)?, all, 10)
+            for g in artery.core.flat_search(codes.query(query)?, all, 50) { for w in want { if g.doc == w.doc { found += 1 } } }
+        }
+        assert found >= 390
+    }
+}
+
 test "codes made in parts are the same" {
     let rng = std.tape.fresh(8)
     let p = points(mut rng, 200, 300, 1)
