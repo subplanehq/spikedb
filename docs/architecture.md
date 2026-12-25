@@ -208,6 +208,11 @@ pool of threads, which `BLOOD_THREADS` limits; WebAssembly runs the same code on
 stale or mistyped one is an error rather than a crash. Every call that uses files goes through `run`,
 and its export chooses the file system. `shim.c` holds the last error of each thread.
 
+Python reads one result at a time, so with several threads most of the time once went into waking them up.
+`shim.c` therefore lets no more threads search than there are cores, each for a few milliseconds before the
+next (`artery_shim_enter`), and lets a search return only when its thread may read the result at once
+(`artery_shim_take_turn`). Both only save time: a thread that waits long goes ahead anyway.
+
 ## Platforms
 
 The builds need AVX2 on x86-64, ARMv8.2 with dot product on Linux arm64 (Graviton 2 or a Raspberry Pi 5,
