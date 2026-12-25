@@ -30,10 +30,12 @@ pub struct Scratch {
     priv hidden: Vec<u32>
     /// What the search found, as keys, best first.
     priv found: Vec<u64>
+    /// The documents a scan is to score, likeliest first. Never cleared, for filling it takes as long as using it.
+    priv dealt: Vec<u32>
 }
 
 pub fn Scratch.new() -> Scratch {
-    Scratch { visited: [], looked: [], queued: [], n: 0, passed: [], docs: [], row: [], dists: [], frontier: std.BinaryHeap.new(), best: std.BinaryHeap.new(), near: std.BinaryHeap.new(), trail: [], hidden: [], found: [] }
+    Scratch { visited: [], looked: [], queued: [], n: 0, passed: [], docs: [], row: [], dists: [], frontier: std.BinaryHeap.new(), best: std.BinaryHeap.new(), near: std.BinaryHeap.new(), trail: [], hidden: [], found: [], dealt: [] }
 }
 
 /// A distance and a slot in one integer that sorts as `artery.core.Near` does: by distance, NaN
@@ -217,9 +219,9 @@ priv fn scan<S: artery.core.Scorer, D: artery.core.DocSet>(scorer: S, docs: D, k
 }
 
 /// `scan` that begins with the documents [[artery.core.Scorer.likely]] puts first and stops when going on seems
-/// to bring little: after `share` in 256 of them or more, once a part brought no more than one in `PATIENCE`
+/// to bring little: after `share` in 256 of them or more, once a part brought no more than one in `patience`
 /// of the best `keep`. False if the scorer cannot tell which are likely: then `scan` has to do it.
-priv fn scan_likely<S: artery.core.Scorer, D: artery.core.DocSet>(scorer: S, docs: D, keep: u64, share: u64, mut t: Scratch) -> bool {
+priv fn scan_likely<S: artery.core.Scorer, D: artery.core.DocSet>(scorer: S, docs: D, keep: u64, share: u64, patience: u64, mut t: Scratch) -> bool {
     // Left out of the browser package, for its size.
     if std.os.target() is .Wasm { return false }
     t.reset(0, 0, SCAN_BATCH, false)
@@ -234,16 +236,16 @@ priv fn scan_likely<S: artery.core.Scorer, D: artery.core.DocSet>(scorer: S, doc
         }
     }
     let sizes: [u64; 4] = [0; 4]
-    if !scorer.likely(t.queued.view_of()[0..n], share, mut t.docs, mut sizes) { return false }
+    if !scorer.likely(t.queued.view_of()[0..n], share, mut t.dealt, mut sizes) { return false }
     for part in 0..4u64 {
         // Those that came to be among the best in this part.
         t.trail.clear()
         let (at, to) = (part * n, part * n + sizes[part])
         while at < to {
             let end = std.num.min(at + SCAN_BATCH, to)
-            scorer.dist_many(t.docs[at..end], mut t.dists)
+            scorer.dist_many(t.dealt[at..end], mut t.dists)
             for i in at..end {
-                let key = pack(t.dists[i - at], t.docs[i])
+                let key = pack(t.dists[i - at], t.dealt[i])
                 if t.best.len() >= keep && key >= t.worst() { continue }
                 t.trail.push(key)
                 t.keep(key, keep)
@@ -253,13 +255,14 @@ priv fn scan_likely<S: artery.core.Scorer, D: artery.core.DocSet>(scorer: S, doc
         if part == 0 || t.best.len() < keep { continue }
         let (worst, came) = (t.worst(), 0u64)
         for key in t.trail { came += if key <= worst { 1u64 } else { 0 } }
-        if came * PATIENCE <= keep { return true }
+        if came * patience <= keep { return true }
     }
     true
 }
 
-/// See `scan_likely`.
-priv const PATIENCE: u64 = 4
+/// How soon `scan_likely` stops for a search that keeps this many: one with an `ef` below the default asks for
+/// speed.
+priv fn patience(keep: u64) -> u64 { if keep < 64 { 2 } else { 4 } }
 
 /// Documents scored at a time in a scan.
 priv const SCAN_BATCH: u64 = 256

@@ -23,15 +23,15 @@ priv const COARSE_GROUP: WalkCost = WalkCost { each: 30, sparse: 0 }
 
 /// Whether scoring `share` in 256 of the `passing` documents beats walking the graph for `keep` of them. A
 /// scan also tests every document, about 1,000 for the price of one distance. When it picks some, it often has
-/// to score twice as many as `share` says, reads them in a worse order, and spends a while choosing. A walk's
+/// to score twice as many as `share` says, unless it has little patience, and spends a while choosing. A walk's
 /// recall also falls off where this picks the scan.
 priv fn scan_is_cheaper(passing: u64, all: u64, keep: u64, share: u64, walk: WalkCost) -> bool {
-    let scored = if share < 256 { passing * (PICK_COST + share * 2) / 256 } else { passing }
+    let scored = if share < 256 { passing * (PICK_COST + share) * patience(keep) / 512 } else { passing }
     passing <= keep || (passing < all && scored + all / 1024 <= keep * (walk.each + walk.sparse * all / passing))
 }
 
 /// What picking costs, in 256ths of a distance for each document.
-priv const PICK_COST: u64 = 80
+priv const PICK_COST: u64 = 40
 
 /// When no more documents than this pass, a scan scores them all. That takes about a tenth of a millisecond.
 priv const LIKELY_LEAST: u64 = 3072
@@ -115,8 +115,8 @@ pub fn search_coarse<C: artery.core.Scorer, S: artery.core.Scorer, D: artery.cor
     let keep = std.num.max(k, ef).to_u64() * 3 / 2
     // A scan has met them all, so it may as well leave enough to judge, and a long one enough that nothing has
     // to be searched again.
-    let enough = if passing >= LONG_SCAN { WIDE_COARSE } else { ENOUGH_TO_JUDGE }
-    let _ = collect(g, coarse, docs, std.num.min(std.num.max(keep, enough), passing.to_u64()), keep, COARSE_WALK, COARSE_GROUP, mut scratch)?
+    let enough = if passing >= LONG_SCAN { std.num.clamp(keep * 4, ENOUGH_TO_JUDGE, WIDE_COARSE) } else { ENOUGH_TO_JUDGE }
+    let _ = collect(g, coarse, docs, std.num.min(std.num.max(enough, keep), passing.to_u64()), keep, COARSE_WALK, COARSE_GROUP, mut scratch)?
     let guide = rescore(exact, g.proportional, mut scratch)
     for wide in [ENOUGH_TO_JUDGE, 192, WIDE_COARSE] {
         let had = scratch.found.len()
@@ -149,7 +149,7 @@ priv fn collect<S: artery.core.Scorer, D: artery.core.DocSet>(g: Graph, scorer: 
     let picks = !(std.os.target() is .Wasm) && passing.to_u64() > LIKELY_LEAST && scorer.likely([], 0, mut t.docs, mut [0; 4])
     let share = if picks { scan_share(keep) } else { 256 }
     if scan_is_cheaper(passing.to_u64(), g.docs.to_u64(), keep, share, cost) {
-        if share < 256 && scan_likely(scorer, docs, std.num.max(want, ENOUGH_TO_JUDGE), share, mut t) { return false }
+        if share < 256 && scan_likely(scorer, docs, std.num.max(want, ENOUGH_TO_JUDGE), share, patience(keep), mut t) { return false }
         share = 256
         if scan_is_cheaper(passing.to_u64(), g.docs.to_u64(), keep, share, cost) {
             scan(scorer, docs, want, mut t)
