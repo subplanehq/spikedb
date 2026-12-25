@@ -98,6 +98,16 @@ test "both layouts find over 95% of the true neighbors, filtered or not" {
     }
 }
 
+/// A filter on what a document is about lets through whole clusters, here one in twelve. For a query
+/// about something else those that pass lie apart, with nothing that passes between them.
+test "a filter on the subject finds its nearest documents whatever the query is about" {
+    let cloud = clustered(5, 20_000, 16, 1000)
+    let pass = artery.core.DocBits.none(20_000)
+    for doc in 0..20_000u32 { if (doc / 20) * 7919 % 1009 % 12 == 0 { pass.insert(doc) } }
+    let section = provide { std.tasks.PoolTasks } { artery.graph.build(cloud, artery.graph.BuildOptions { m: 8, ef: 64 })? }
+    assert recall(cloud, section, pass, 16)? > 0.9
+}
+
 /// Distances up to a tenth off, always by the same amount for the same document, times `times`.
 priv struct Rough { cloud: view Cloud, query: Vec<f32>, times: f32 = 1.0 }
 
