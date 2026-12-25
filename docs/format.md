@@ -26,6 +26,8 @@ to its own. A higher one fails `Version` (status 7) before anything else in the 
 | | 3 | turned vectors | bytes 20 to 24 of a vector header; still 2 for a file without such a column |
 | Column value index | 1, 2 | the start, PR 23 | cuts in place of a bitmap for every 64 bins |
 | List index | 1 | the start | sections of kind 12, which older builds skip: they read the lists |
+| Vector codes | 0 | the start | sections of kind 11 |
+| | 1 | turned rows and heads | sections of kind 13, which older builds skip: they walk the graph by the rows |
 | Graph | 0, 1 | the start, PR 55 | room for links within groups; 0 also stands for the unpacked layout below |
 | Text postings | 0, 1 | the start, PR 39 | four bits for every document for common words |
 
@@ -204,8 +206,9 @@ header and table. Section checksums are checked on request, so readers bounds-ch
 | 8 | Column data | storage |
 | 9 | Column validity | storage |
 | 10 | Column value index | filter |
-| 11 | Vector codes, optional | vector |
+| 11 | Vector codes as made before kind 13, optional | vector |
 | 12 | List index, optional | filter |
+| 13 | Vector codes, optional | vector |
 
 `field` is the column's position in the file's own schema, 0 for the schema itself. Which column of the
 table that is, the manifest says.
@@ -258,24 +261,46 @@ hamming and nothing else does. Such a column has no vector codes.
 Codes estimate distances by the metric in the vector header, well enough to pick the rows to score
 exactly. They can be left out or rebuilt from the vectors at any time.
 
-A 64-byte header (bits per element, 1 to 4, then metric, dimension and stride as `u32`, then zeros),
-the mean of the rows as `f32` values, zeros to a multiple of 64, then one row per document. For
-cosine, rows are scaled to length 1 before anything here is computed.
+Before anything here is computed, a row or query is scaled to length 1 if the metric is cosine, and
+turned as `I8` rows are (see "Vectors"). A 64-byte header comes first, all of it `u32`:
+
+| Bytes | Field |
+|---|---|
+| 0..4 | bits per element, 1 to 4 |
+| 4..12 | metric, dimension |
+| 12..16 | stride |
+| 16..20 | version of this layout, 1 |
+| 20..24 | number of heads `k`, 0 or 32 |
+| 24..64 | zeros |
+
+Then the mean of the rows, `k` steps, and `k` axes of as many elements as a vector, all `f32`, zeros to a
+multiple of 64, and one row per document:
 
 | Part of a row | Contents |
 |---|---|
 | bit planes, lowest bit first | bit `i % 8` of byte `i / 8` belongs to element `i`; each is padded to 8 bytes |
 | `gain`, `base`, `total` | three `f32` values |
+| heads | `k / 2` bytes: head `j` is the low half of byte `j`, and head `j + 16` the high half |
 | padding | zeros up to the stride |
 
-With `r` the row less the mean and `s` the root mean square of `r`, element `i` has the code
+The axes are directions of length 1, at right angles, in which the rows vary most. An axis of zeros is
+unused. With `d` the row less the mean, head `j` has the level `h = floor(dot(d, axis[j]) / step[j]) + 8`,
+kept within 0 to 15, which stands for `(h - 7.5) * step[j]` along that axis. The bits describe what the axes
+leave: `r`, which is `d` less its part along each. The mean and axes come from a sample of the rows, and any
+others would do, since rows and queries use the same ones.
+
+With `s` the root mean square of `r`, element `i` has the code
 `c = floor(r[i] / (step * s)) + 2^bits / 2`, kept within `bits` bits. `step` is 1, 0.996, 0.586 or 0.335
 for 1 to 4 bits. `total` is the sum of the codes. With `u = c - (2^bits - 1) / 2` and
-`g = dot(r, r) / dot(r, u)`, a query less the mean, `q`, has `dot(r, q)` of about `g * dot(u, q)`. `gain` is `-2 * g` for L2
-and `-g` otherwise, and `base` is the part of the distance that depends only on the row: `dot(r, r)`
-for L2, otherwise `-dot(r, mean)`. A row whose length is not finite has a NaN `base`, so it sorts last.
+`g = dot(r, r) / dot(r, u)`, a query less the mean and the axes, `q`, has `dot(r, q)` of about `g * dot(u, q)`. `gain` is `-2 * g` for L2
+and `-g` otherwise, and `base` is the part of the distance that depends only on the row: `dot(d, d)`
+for L2, otherwise `-dot(d, mean)`. A row whose length is not finite has a NaN `base`, so it sorts last.
 
-The stride rounds a row up to 64 bytes when that adds at most a quarter, and otherwise not at all.
+The stride rounds a row up to 64 bytes when that adds at most an eighth, or a quarter if `k` is 0, and
+otherwise not at all.
+
+Sections of kind 11 say 0 for the version. They have no heads, and their rows and queries are not turned.
+They are still read, and `optimize` writes kind 13.
 
 ## Graph (*built*)
 

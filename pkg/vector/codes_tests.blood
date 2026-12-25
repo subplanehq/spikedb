@@ -39,6 +39,62 @@ test "the ten nearest are among the fifty that codes rank first" {
     }
 }
 
+priv fn strong_row(mut rng: std.Tape, strong: [f32], dim: u64) -> Vec<f32> {
+    let along: Vec<f32> = [rng.pick(2001).to_f32() / 500.0 - 2.0 for _ in 0..12u64]
+    let row: Vec<f32> = [rng.pick(2001).to_f32() / 250.0 - 4.0 for _ in 0..dim]
+    for i in 0..dim {
+        for j in 0..12u64 { row[i] += along[j] * strong[j * dim + i] }
+        if i % 100 == 7 { row[i] = row[i] * 6.0 + 20.0 }
+    }
+    row
+}
+
+/// Rows that vary mostly in a few directions, none of them an element's, with some elements far larger than
+/// the rest: what embeddings are like, and what a sign for each element describes worst.
+test "a few strong directions do not blur the rest" {
+    let rng = std.tape.fresh(21)
+    let (dim, rows): (u64, u64) = (512, 1500)
+    let strong: Vec<f32> = [rng.pick(2001).to_f32() / 1000.0 - 1.0 for _ in 0..dim * 12]
+    let values: Vec<f32> = []
+    for _ in 0..rows { values.append_copy(strong_row(mut rng, strong, dim)) }
+    let encodings: [artery.core.Encoding; 2] = [.F32, .I8]
+    for encoding in encodings {
+        let e = artery.vector.encode(values, dim.to_u32(), encoding, .Cosine)?
+        let v = artery.vector.Vectors.open(e.rows, e.side, rows.to_u32())?
+        let bytes = artery.vector.encode_codes(v)
+        let codes = artery.vector.Codes.open(bytes, dim.to_u32(), rows.to_u32())?
+        let (error, spread): (f64, f64) = (0.0, 0.0)
+        for _ in 0..20u64 {
+            let query = strong_row(mut rng, strong, dim)
+            let exact = v.query(query, .Cosine)?
+            let near = codes.query(query)?
+            if exact.turned_query() is .Some(turned) {
+                let same = codes.query_turned(turned.clone())?
+                for d in 0..20u32 { assert (same.dist(d) - near.dist(d)).abs() < 0.0001 }
+            }
+            let mean: f64 = 0.0
+            for d in 0..200u32 { mean += exact.dist(d).to_f64() / 200.0 }
+            for d in 0..200u32 {
+                error += (near.dist(d) - exact.dist(d)).to_f64().abs()
+                spread += (exact.dist(d).to_f64() - mean).abs()
+            }
+        }
+        assert error * 7.5 < spread
+    }
+}
+
+test "codes made in parts are the same" {
+    let rng = std.tape.fresh(8)
+    let p = points(mut rng, 200, 300, 1)
+    let e = artery.vector.encode(p.rows, 200, .I8, .L2)?
+    let v = artery.vector.Vectors.open(e.rows, e.side, 300)?
+    let maker = artery.vector.CodeMaker.new(v)
+    let parts: Vec<std.bytes.Bytes> = [maker.rows(0, 7), maker.rows(7, 128), maker.rows(128, 300)]
+    let (joined, whole) = (maker.finish(move parts), artery.vector.encode_codes(v))
+    assert joined.len() == whole.len()
+    for i in 0..whole.len() { assert joined.byte(i) == whole.byte(i) }
+}
+
 /// Errors on both sides cancel out over many queries, so estimates mean what exact distances do.
 test "estimates are on the scale of the exact distance and unbiased" {
     let rng = std.tape.fresh(5)
@@ -125,10 +181,13 @@ test "damaged codes are refused or score something, and never trap" (seed: u64) 
     assert (try artery.vector.Codes.open(good, 70, 9)) is .Err(.Corrupt { .. })
     assert (try artery.vector.Codes.open(good.view_of()[0..60], 70, 8)) is .Err(.Corrupt { .. })
     assert (try artery.vector.Codes.open(good, 70, 8)?.query([1.0f32])) is .Err(.Dimension { want: 70, got: 1 })
+    let later = good.clone()
+    later.set(16, 2)
+    assert (try artery.vector.Codes.open(later, 70, 8)) is .Err(.Version { found: 2, supported: 1 })
     for _ in 0..200u64 {
         let bad = good.clone()
         // The header half the time, since most of the bytes are not in it.
-        let at = if rng.pick(2) == 0 { rng.pick(16) } else { rng.pick(good.len()) }
+        let at = if rng.pick(2) == 0 { rng.pick(24) } else { rng.pick(good.len()) }
         bad.set(at, rng.pick(256).to_u8())
         let .Ok(codes) = try artery.vector.Codes.open(bad, 70, 8) else { continue }
         let s = codes.query(p.queries)?
@@ -140,8 +199,9 @@ test "damaged codes are refused or score something, and never trap" (seed: u64) 
     }
 }
 
-test "codes are only for columns they add at most a tenth to" {
+test "codes are only for columns much larger than they are" {
     assert artery.vector.codes_help(.F32, 768) && artery.vector.codes_help(.F16, 768) && artery.vector.codes_help(.F32, 256)
-    assert !artery.vector.codes_help(.I8, 768) && !artery.vector.codes_help(.I8, 1536) && !artery.vector.codes_help(.F32, 128)
+    assert artery.vector.codes_help(.I8, 768) && artery.vector.codes_help(.I8, 1024) && artery.vector.codes_help(.I8, 1536)
+    assert !artery.vector.codes_help(.I8, 384) && !artery.vector.codes_help(.F32, 128)
     assert !artery.vector.codes_help(.Bit, 768) && !artery.vector.codes_help(.F32, 8)
 }

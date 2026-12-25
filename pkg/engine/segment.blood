@@ -146,6 +146,18 @@ priv fn codes_speed_builds(h: artery.format.VectorHeader) -> bool {
     artery.vector.codes_help(h.encoding, h.dim) || (!(h.encoding is .Bit | .U8) && h.stride >= 512)
 }
 
+/// Rows whose codes one task makes.
+priv const CODES_TASK: u32 = 8192
+
+/// [[artery.vector.encode_codes]] on every core.
+priv fn encode_codes(v: artery.vector.Vectors) -> std.bytes.Bytes needs { std.tasks.Tasks } {
+    if std.os.target() is .Wasm { return artery.vector.encode_codes(v) }
+    let maker = artery.vector.CodeMaker.new(v)
+    let starts: Vec<u32> = [i * CODES_TASK for i in 0..v.len() / CODES_TASK + 1]
+    let parts = std.tasks.par_map_dynamic(starts, 1, { from => maker.rows(from, std.num.min(from + CODES_TASK, v.len())) })
+    maker.finish(move parts)
+}
+
 /// Finds a stored row's neighbors by the codes of its column.
 priv struct RowProbes { codes: artery.vector.Codes, vectors: artery.vector.Vectors }
 
@@ -235,14 +247,14 @@ priv fn encode_batch(move batch: artery.core.Batch, move vectors: Vec<VectorColu
             let encoded = artery.vector.Vectors.open(data.rows, data.side, docs)?
             let groups: Vec<u32> = match encoded.header.filter_field { .Some(f) => value_groups(batch.columns[f.to_u64()], docs), .None => [] }
             if codes_speed_builds(encoded.header) {
-                let bytes = artery.vector.encode_codes(encoded)
+                let bytes = encode_codes(encoded)
                 let codes = artery.vector.Codes.open(bytes, encoded.header.dim, docs)?
                 let graph = if SINGLE { artery.graph.build_grouped(encoded, AnyProbes { codes: .Some(codes), vectors: encoded }, groups, artery.graph.BuildOptions {})? } else {
                     artery.graph.build_grouped(encoded, RowProbes { codes, vectors: encoded }, groups, artery.graph.BuildOptions {})?
                 }
                 parts.push(artery.format.Part { kind: .Graph, field, bytes: graph })
                 if artery.vector.codes_help(encoded.header.encoding, encoded.header.dim) {
-                    parts.push(artery.format.Part { kind: .VectorCodes, field, bytes: move bytes })
+                    parts.push(artery.format.Part { kind: .TurnedCodes, field, bytes: move bytes })
                 }
             } else {
                 parts.push(artery.format.Part { kind: .Graph, field, bytes: if SINGLE || !groups.is_empty() { artery.graph.build_grouped(encoded, AnyProbes { codes: .None, vectors: encoded }, groups, artery.graph.BuildOptions {})? } else {

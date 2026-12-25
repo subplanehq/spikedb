@@ -196,12 +196,21 @@ priv const SCAN_BATCH: u64 = 256
     if t.best.len() < keep { t.best.push(key) } else if key < t.worst() { let _ = t.best.replace_top(key) }
 }
 
-/// Moves the documents in `t.best` to `t.found`, measured again with `exact`. False if the distances
-/// they came with were no guide to these. Being chosen for a small distance favors those that were
+/// How well rough distances guided a search.
+priv enum Guide {
+    Good
+    /// Some of the nearest were only just chosen, so others were probably just missed.
+    Vague
+    /// The choice was mostly error.
+    Wrong
+}
+
+/// Moves the documents in `t.best` to `t.found`, measured again with `exact`, and judges the distances
+/// they came with by these. Being chosen for a small distance favors those that were
 /// judged too near, and when most of the choice was error, many more claim to be nearer than the few
 /// that really are the nearest. When the error is the same way for all, most turn out nearer than any
 /// claimed to be.
-priv fn rescore<S: artery.core.Scorer>(exact: S, mut t: Scratch) -> bool {
+priv fn rescore<S: artery.core.Scorer>(exact: S, proportional: bool, mut t: Scratch) -> Guide {
     let n = t.best.len()
     t.docs.clear()
     // The search is over, so the trail has room to spare.
@@ -215,15 +224,32 @@ priv fn rescore<S: artery.core.Scorer>(exact: S, mut t: Scratch) -> bool {
     t.found.clear()
     for i in 0..n { t.found.push(pack(t.dists[i], t.docs[i])) }
     artery.core.sort(mut t.found)
-    if n < MISLED_FEW { return true }
+    if n < MISLED_FEW { return .Good }
     let near = key_dist(t.found[n / MISLED_FEW - 1])
     let (claims, surprises): (u64, u64) = (0, 0)
     for key in t.trail { claims += if key_dist(key) < near { 1u64 } else { 0 } }
     // The nearest came off the heap last.
     let boldest = key_dist(t.trail[n - 1])
     for key in t.found { surprises += if key_dist(key) < boldest { 1u64 } else { 0 } }
-    claims * MISLED_MOST <= n && surprises * 2 <= n
+    if claims * MISLED_MOST > n || surprises * 2 > n { return .Wrong }
+    // The distances are still in the order of the rough ones, worst first.
+    let (quarter, late): (f32, u64) = (key_dist(t.found[n / 4 - 1]), 0)
+    for dist in t.dists.view_of()[0..n / 2] { late += if dist <= quarter { 1u64 } else { 0 } }
+    if !proportional { return if late * VAGUE_PART_ALONE >= n { .Vague } else { .Good } }
+    let (eighth, half) = (key_dist(t.found[n / 8 - 1]), key_dist(t.found[n / 2 - 1]))
+    if half < eighth * CROWD || (half < eighth * BUNCHED && late * VAGUE_PART >= n) { .Vague } else { .Good }
 }
+
+/// A guide is vague when at least one in `VAGUE_PART` of the choice were among its nearest quarter and yet in
+/// the worse half by the rough distances, and all are about equally far: half of them less than `BUNCHED`
+/// times as far as an eighth of them. When that is less than `CROWD`, a walk misses many of the nearest
+/// however good its guide. One or the other is so for most captions searched against pictures, and for 1 in
+/// 1,000 passages searched against passages. Where distances are not in proportion only the first can be
+/// asked, and has to be clearer.
+priv const VAGUE_PART: u64 = 24
+priv const VAGUE_PART_ALONE: u64 = 16
+priv const BUNCHED: f32 = 1.045
+priv const CROWD: f32 = 1.03
 
 /// `rescore` compares the nearest one in `MISLED_FEW`, and allows one in `MISLED_MOST` to have claimed
 /// to be nearer. Of 1,000 captions searched against 100,000 pictures this finds 99 in 100, and of

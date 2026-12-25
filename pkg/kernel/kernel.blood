@@ -200,6 +200,7 @@ pub const BIT_BLOCK: u64 = 128
 /// element's lowest bit, laid out like `code`, then 32 with the next bit, and so on. Exact up to
 /// 65,536 elements. Traps unless `code` is a multiple of 8 bytes and `planes` has a whole block for
 /// every 32 of them or part of 32.
+@inline
 pub fn dot_bits(planes: [u8], code: [u8]) -> u32 {
     let n = code.len()
     let q = planes[0..(n + 31) / 32 * BIT_BLOCK]
@@ -234,6 +235,15 @@ pub fn dot_bits(planes: [u8], code: [u8]) -> u32 {
         i += 8
     }
     sum.to_u32()
+}
+
+/// `sum(q[i] * c[i])` over 32 numbers of four bits: `c[i]` is the low half of byte `i` of `code`, and
+/// `c[i + 16]` the high half. Exact. Traps if either side is shorter.
+@inline
+pub fn dot_nibbles(q: [i16], code: [u8]) -> i32 {
+    let both = std.simd.i16x16.widen_u8(std.simd.u8x16.load(code, 0))
+    let low = (both & std.simd.i16x16.splat(15)).madd(std.simd.i16x16.load_slice(q, 0))
+    low.wrapping_add((both >> 4).madd(std.simd.i16x16.load_slice(q, 16))).reduce_add()
 }
 
 /// Bits that differ.

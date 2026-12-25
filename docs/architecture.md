@@ -45,7 +45,9 @@ Score lists of documents through `Scorer.dist_many`: rows in a large segment are
 overlaps them, which roughly halves the time per row.
 
 `artery.vector.encode_codes` makes a second, much smaller copy of a column: at 768 dimensions 128 bytes
-a row, two cache lines, where `I8` has 12 and `F32` 48. `Codes.query` gives a `Scorer` over it by the
+a row, two cache lines, where `I8` has 12 and `F32` 48. A code has a bit for each element, and four bits
+for each of the 32 directions in which the rows vary most, which hold over a third of all variance and
+would otherwise blur the bits. `Codes.query` gives a `Scorer` over it by the
 column's own metric, and `Codes.query_row` one for a stored row. Its distances are estimates: use them
 to find candidates, then score those with `Vectors.query`. `codes_help` says which columns gain.
 
