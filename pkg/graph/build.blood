@@ -249,13 +249,13 @@ priv fn shuffled(n: u32, seed: u64) -> Vec<u32> {
     order
 }
 
+priv fn new_worker() -> Worker { Worker { scratch: Scratch.new(), found: [], chosen: [], docs: [], dists: [], links: [] } }
+
 /// Builds the layers from the top down. Each starts as a copy of the one above, which holds some of
 /// its documents already linked, and the rest are then inserted.
 priv fn Builder.run<P: artery.core.Points + std.Shareable, S: artery.core.Scorer, Q: Probes<S> + std.Shareable>(mut b: Builder, points: P, probes: Q) needs { std.tasks.Tasks } {
     if b.layers[0].count == 0 { return }
-    // Asking WebAssembly, whose answer is one, would bring in the code that starts threads.
-    let width = if std.os.target() is .Wasm { 1 } else { std.num.max(std.tasks.Tasks.width(), 1) }
-    let workers: Vec<Worker> = [Worker { scratch: Scratch.new(), found: [], chosen: [], docs: [], dists: [], links: [] } for _ in 0..width]
+    let workers: Vec<Worker> = [new_worker()]
     let at = b.layers.len()
     while at > 0 {
         at -= 1
@@ -323,7 +323,11 @@ priv fn Builder.insert_all<P: artery.core.Points + std.Shareable, S: artery.core
         let batch = order[from..std.num.min(from + size, order.len())]
         let next = std.sync.Atomic.new(0u64)
         let built: view Builder = b
-        in_chunks(mut workers, 1) { (_i: u64, mut one: [Worker]) -> () =>
+        // Asked each time, since it may change on the way. Asking WebAssembly, whose answer is one, would
+        // bring in the code that starts threads.
+        let width = if std.os.target() is .Wasm { 1 } else { std.num.max(std.tasks.Tasks.width(), 1) }
+        while workers.len() < width { workers.push(new_worker()) }
+        in_chunks(mut workers[0..width], 1) { (_i: u64, mut one: [Worker]) -> () =>
             loop {
                 let start = next.fetch_add(GRAIN, .Relaxed)
                 if start >= batch.len() { break }

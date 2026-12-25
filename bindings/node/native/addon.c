@@ -27,6 +27,7 @@ enum op {
   OP_CLOSE_TABLE, OP_SCHEMA, OP_ADD, OP_DELETE, OP_COUNT, OP_OPTIMIZE, OP_CREATE_INDEX, OP_SEARCH,
   OP_SEARCH_VECTOR, OP_VERIFY, OP_REPLACE_TABLE, OP_UPDATE, OP_MERGE, OP_CHANGE_COLUMNS,
   OP_OPTIMIZE_ONLY, OP_CLEAN, OP_VERSION, OP_VERSIONS, OP_OPEN_VERSION, OP_RESTORE, OP_TAG,
+  OP_SET_AUTO_OPTIMIZE,
   OP_COUNT_OF
 };
 
@@ -35,6 +36,7 @@ static struct {
   size_t (*last_error)(uint8_t *, size_t);
   int32_t (*connect)(const uint8_t *, size_t, uint64_t *);
   int32_t (*disconnect)(uint64_t);
+  int32_t (*set_auto_optimize)(uint64_t, uint32_t);
   int32_t (*table_names)(uint64_t, uint64_t *);
   int32_t (*create_table)(uint64_t, const uint8_t *, size_t, const uint8_t *, size_t, uint64_t *);
   int32_t (*replace_table)(uint64_t, const uint8_t *, size_t, const uint8_t *, size_t, uint64_t *);
@@ -141,6 +143,7 @@ static int32_t dispatch(struct call *c, uint64_t *out) {
     case OP_OPEN_VERSION: return lib.table_open_version(c->handle, eight(a, an), out);
     case OP_RESTORE: return lib.table_restore(c->handle, eight(a, an));
     case OP_TAG: return lib.table_tag(c->handle, a, an);
+    case OP_SET_AUTO_OPTIMIZE: return lib.set_auto_optimize(c->handle, eight(a, an) != 0);
     case OP_COUNT_OF: break;
   }
   return 1;
@@ -562,6 +565,7 @@ static napi_value load(napi_env env, napi_callback_info info) {
     NEED(last_error, "artery_last_error");
     NEED(connect, "artery_connect");
     NEED(disconnect, "artery_disconnect");
+    NEED(set_auto_optimize, "artery_set_auto_optimize");
     NEED(table_names, "artery_table_names");
     NEED(create_table, "artery_create_table");
     NEED(replace_table, "artery_replace_table");

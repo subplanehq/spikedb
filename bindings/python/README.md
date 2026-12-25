@@ -59,12 +59,12 @@ This writes a `<name>.artery` beside each `<name>.lance`, keeps the metric of ea
 - Accents and vowel signs written as characters of their own belong to the word they are in, which matters most in Tamil and Hindi: LanceDB splits words there. Chinese characters and hiragana are a word each, unless you choose `icu`, which knows the words of Chinese, Japanese, Thai, Lao, Khmer and Burmese.
 - A table made before manifest version 6 leaves out the word "won", by mistake, until you call `create_fts_index`.
 - A table made by a version of ArteryDB without these rules keeps matching exact words until you call `create_fts_index`.
-- Rows added since the last `optimize()` are found by scanning, so call it after a large `add`.
+- Tables run `optimize()` by themselves, in the background on one core, once 10,000 new or deleted rows wait for it. `connect(path, auto_optimize=False)` leaves it to you. Until it is done new rows are found by scanning, so call `optimize()` after a large `add` if you want fast searches right away: it uses every core. It makes a new version and can change `_rowid`s, so do not keep those. On Windows it does not run by itself.
 - `create_index(filter_column="tag")` makes vector searches that filter on `tag = '...'` faster, for about 60 bytes a row and a slower `optimize`. It is off by default.
 - `nprobes`, `refine_factor`, and the settings of LanceDB's index types, such as `num_partitions`, are accepted and do nothing. ArteryDB does not have those index types; `ef` is the setting that trades speed for recall.
 - Filters always run before ranking.
 - Not here yet: remote databases, branches and `index_stats`.
-- Old versions stay for 7 days, as in LanceDB, and take space until `optimize()` finds them older than that. To free the space of deleted rows now, call `optimize(cleanup_older_than=timedelta(0))`. Tagged versions stay.
+- Old versions stay for 7 days, as in LanceDB, and take space until `optimize()` finds them older than that. To keep them longer, tag them or use `auto_optimize=False`. To free the space of deleted rows now, call `optimize(cleanup_older_than=timedelta(0))`. Tagged versions stay.
 - A delete that matches nothing makes no version. Writes between two calls of `optimize` are cleaned up together, once the last is old enough. `list_versions` has no metadata.
 - A table keeps showing the newest version after someone else overwrites it; in LanceDB it needs `checkout_latest()`.
 - `add(mode="overwrite")` and `create_table(mode="overwrite")` replace the table in one step: a crash leaves the old one or the new one. Until it is done the disk holds both.

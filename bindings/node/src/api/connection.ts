@@ -23,9 +23,11 @@ const opened = new WeakMap<Driver, Map<string, Promise<Shared>>>();
 /** The last replacement under way of a table. They take turns, since each may have to close what the last one opened. */
 const replacing = new Map<string, Promise<unknown>>();
 
-export async function connectWith(driver: Driver, uri: string): Promise<Connection> {
+export async function connectWith(driver: Driver, uri: string, setUp?: (db: bigint) => Promise<void>): Promise<Connection> {
   const path = driver.resolve(uri);
-  return new Connection(driver, path, await driver.connect(path));
+  const db = await driver.connect(path);
+  await setUp?.(db);
+  return new Connection(driver, path, db);
 }
 
 /** A directory of tables. */

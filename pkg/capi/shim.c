@@ -102,12 +102,59 @@ HIDDEN void artery_shim_release_locks(void) {
 #endif
 }
 
+/* How many calls wait for a build to end, in all tables. */
+static uint32_t waiting;
+
+HIDDEN void artery_shim_wait_for_build(void) { __atomic_add_fetch(&waiting, 1, __ATOMIC_RELAXED); }
+HIDDEN void artery_shim_end_wait(void) { __atomic_sub_fetch(&waiting, 1, __ATOMIC_RELAXED); }
+HIDDEN uint32_t artery_shim_waiting(void) { return __atomic_load_n(&waiting, __ATOMIC_RELAXED); }
+
 HIDDEN void artery_shim_note_lane(uint32_t number) { lane = number; }
 
 HIDDEN uint32_t artery_shim_take_lane(void) {
     uint32_t number = lane;
     lane = 0;
     return number;
+}
+
+#ifndef _WIN32
+extern int32_t artery_internal_tidy(uint64_t handle);
+
+static void *tidy(void *handle) {
+    artery_internal_tidy((uint64_t)(size_t)handle);
+    return NULL;
+}
+#endif
+
+/* Runs artery_internal_tidy on a thread of its own, which nobody waits for. 0 if there cannot be one. */
+HIDDEN int32_t artery_shim_start_tidy(uint64_t handle) {
+#ifdef _WIN32
+    (void)handle;
+    return 0;
+#else
+    /* Every system's own types fit in these. A pthread_t is a pointer or as large as one. */
+    typedef struct { _Alignas(16) uint8_t bytes[256]; } room;
+    extern int pthread_attr_init(void *), pthread_attr_destroy(void *), pthread_attr_setstacksize(void *, size_t);
+    extern int pthread_create(void **, const void *, void *(*)(void *), void *), pthread_detach(void *);
+    extern int pthread_sigmask(int, const void *, void *), sigfillset(void *);
+#ifdef __APPLE__
+    const int set_mask = 3;
+#else
+    const int set_mask = 2;
+#endif
+    room attr, all, before;
+    void *thread;
+    if (pthread_attr_init(&attr)) return 0;
+    pthread_attr_setstacksize(&attr, 8u << 20);
+    /* Signals are for the program's own threads. */
+    sigfillset(&all);
+    int masked = pthread_sigmask(set_mask, &all, &before) == 0;
+    int started = pthread_create(&thread, &attr, tidy, (void *)(size_t)handle) == 0;
+    if (masked) pthread_sigmask(set_mask, &before, NULL);
+    if (started) pthread_detach(thread);
+    pthread_attr_destroy(&attr);
+    return started;
+#endif
 }
 #endif
 

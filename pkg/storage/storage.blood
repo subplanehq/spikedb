@@ -203,6 +203,8 @@ pub linear struct Table {
     /// The last operation known to be on stable storage.
     priv durable: u64
     priv poisoned: bool
+    /// What [[Table.save_ahead]] wrote.
+    priv ahead: Vec<str>
     /// The log up to `log_end` as opening read and checked it, for the first replay. Dropped by the
     /// first write.
     priv opened: Option<std.bytes.Bytes>
@@ -303,7 +305,7 @@ priv fn lock_new(dir: str, wait: bool) -> std.os.Fd needs { std.sys.Fs } fails {
 priv fn stage_new(dir: str, schema: artery.core.Schema, ops: [Op], options: Options, move lock: Option<std.os.Fd>) -> Table needs { std.sys.Fs } fails { artery.core.Error } {
     let line = Line { head: ops.len(), time: options.now }
     let opened = try {
-        sweep(dir, [], true)?
+        sweep(dir, [], true, false)?
         // One that stayed would speak of a log that is gone.
         if exists(seal_path(dir, 1))? { fail .Io { path: seal_path(dir, 1), what: "cannot be removed" } }
         write_new(log_path(dir, 1), log_header(0, 0))?
@@ -334,6 +336,7 @@ priv fn stage_new(dir: str, schema: artery.core.Schema, ops: [Op], options: Opti
         next_seq: 1
         durable: 0
         poisoned: false
+        ahead: []
         opened: .None
         log_version: LOG_VERSION
         frame: std.bytes.Bytes.new()
@@ -411,7 +414,7 @@ priv fn open_files(dir: str, options: Options, move lock: Option<std.os.Fd>, ver
     bytes.truncate(scan.end)
     if version is .Some(v) { scan = cut_at(mut bytes, scan, m.line, v)? }
     // Files of a history that was not read are not known to be old.
-    if m.line.unread { sync_dir(dir)? } else if repair { sweep(dir, live_files(m), m.number == 1)? }
+    if m.line.unread { sync_dir(dir)? } else if repair { sweep(dir, live_files(m), m.number == 1, options.can_share() && is_marked(log))? }
     let tail: Option<(u64, u64)> = if repair || scan.last == scan.base { .None } else { .Some((scan.tail, std.bytes.load_u64_le(bytes, scan.tail + 16))) }
     Table {
         dir: dir.clone()
@@ -428,6 +431,7 @@ priv fn open_files(dir: str, options: Options, move lock: Option<std.os.Fd>, ver
         next_seq: scan.last + 1
         durable: if repair || options.read_only { scan.last } else { m.published }
         poisoned: false
+        ahead: []
         opened: if scan.end == LOG_HEADER { .None } else { .Some(move bytes) }
         log_version: scan.version
         frame: std.bytes.Bytes.new()
@@ -679,11 +683,41 @@ pub fn Table.end_build(t: Table) needs { std.sys.Fs } {
 
 /// Whether someone else is between [[Table.begin_build]] and [[Table.end_build]].
 pub fn Table.is_building(t: Table) -> bool needs { std.sys.Fs } {
-    if !t.options.can_share() { return false }
-    match (try std.sys.Fs.lock(t.log, .ExclusiveNonBlocking)) {
-        .Ok(_) => { t.end_build(); false }
+    t.options.can_share() && is_marked(t.log)
+}
+
+priv fn is_marked(log: std.os.Fd) -> bool needs { std.sys.Fs } {
+    match (try std.sys.Fs.lock(log, .ExclusiveNonBlocking)) {
+        .Ok(_) => {
+            let _ = try std.sys.Fs.lock(log, .Unlock)
+            false
+        }
         .Err(e) => e.kind is .WouldBlock
     }
+}
+
+/// Writes and flushes the segments that the next publish is to add, before [[Table.begin]], since that
+/// takes long and others may write meanwhile. For whoever is between [[Table.begin_build]] and
+/// [[Table.end_build]]. Does nothing if someone else is doing the same, and then publishing writes them.
+/// [[Table.end_ahead]] has to follow, published or not.
+pub fn Table.save_ahead(mut t: Table, add: [std.bytes.Bytes]) needs { std.sys.Fs } fails { artery.core.Error } {
+    if !t.options.can_share() || t.held { return }
+    for i in 0..add.len() {
+        let path = ahead_path(t.dir, t.next_segment + i.to_u32())
+        let fd = match move (try std.sys.Fs.open(path, .CreateNew)) {
+            .Ok(fd) => fd
+            .Err(e) => if e.kind is .Exists { return } else { fail io_error(e, path) }
+        }
+        defer std.sys.Fs.close_quiet(move fd)
+        t.ahead.push(path.clone())
+        try { std.sys.Fs.write_all(fd, add[i])? } catch { e => fail io_error(e, path) }
+        sync_file(fd, path)?
+    }
+}
+
+/// Removes what [[Table.save_ahead]] wrote and no publish took.
+pub fn Table.end_ahead(mut t: Table) needs { std.sys.Fs } {
+    for path in std.mem.replace(mut t.ahead, []) { discard_file(path) }
 }
 
 /// [[Table.refresh]] for whoever holds the lock, which also repairs what a writer that died left.
@@ -693,7 +727,7 @@ priv fn Table.catch_up(mut t: Table) -> Change needs { std.sys.Fs } fails { arte
         // Writes made on top of a manifest whose name is lost in a power loss would go with it.
         sync_dir(t.dir)?
         let m = read_manifest(t.dir)?
-        sweep(t.dir, live_files(m), false)?
+        sweep(t.dir, live_files(m), false, t.is_building())?
         t.settled = true
     }
     let path = log_path(t.dir, t.log_number)
@@ -1176,7 +1210,12 @@ priv fn release(move s: Staged) needs { std.sys.Fs } {
 priv fn Table.stage(t: Table, m: Manifest, add: [std.bytes.Bytes], ops: [Op], moved: [(u64, Vec<artery.core.RowId>)]) -> Staged needs { std.sys.Fs } fails { artery.core.Error } {
     let segments: Vec<Mapped> = Vec.new_linear()
     errdefer { let _ = unmap_all(move segments) }
-    for i in 0..add.len() { write_new(segment_path(t.dir, t.next_segment + i.to_u32()), add[i])? }
+    for i in 0..add.len() {
+        let id = t.next_segment + i.to_u32()
+        // Someone may have swept it up. Mapping it below notices if it is not this segment.
+        let saved = CAN_SHARE && t.ahead.contains(ahead_path(t.dir, id)) && (try std.sys.Fs.rename(ahead_path(t.dir, id), segment_path(t.dir, id))) is .Ok(_)
+        if !saved { write_new(segment_path(t.dir, id), add[i])? }
+    }
     for entry in m.segments {
         if t.segments().any({ s => is_mapped_as(s, entry) }) { continue }
         segments.push_linear(map_segment(t.dir, entry, m.schema)?)

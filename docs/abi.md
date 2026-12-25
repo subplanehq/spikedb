@@ -25,6 +25,13 @@ The contract `artery.capi` exports and every binding calls.
   its columns, from their next call on; where only one can have a table open, it fails `9` while one
   has. A table too damaged to open, or written by a later version, is dropped first, so then a crash in
   between leaves none. Until it is done the disk holds both.
+- A table tidies itself: once 10,000 rows wait for `artery_table_optimize`, added or deleted, or a version
+  is older than 8 days, a thread of the library does what that call does. It uses one core, or all while
+  another call waits for it to end, and searches and writes go on. Like the call, it makes a version and
+  gives rows other ids. Closing the table waits only if it is writing its result, and drops the work otherwise.
+  After a failure, as on a full disk, it tries again when twice as many rows wait. `artery_set_auto_optimize`
+  with 0 turns this off for tables that are created or opened through `db` afterwards. Tables on Windows and
+  in browsers never do it, and in browsers the function fails `11`.
 - After `fork`, a table the parent opened fails `1` in the child, for everything but
   `artery_table_close`, which frees it there and leaves the parent's table and lock alone.
 - An empty filter counts every row in `artery_table_count`, and an empty query or options string means
@@ -38,6 +45,7 @@ size_t  artery_last_error(uint8_t *out, size_t cap);
 
 int32_t artery_connect(const uint8_t *path, size_t path_len, uint64_t *db);
 int32_t artery_disconnect(uint64_t db);
+int32_t artery_set_auto_optimize(uint64_t db, uint32_t on);
 int32_t artery_table_names(uint64_t db, uint64_t *result);            /* JSON array */
 int32_t artery_create_table(uint64_t db, const uint8_t *name, size_t name_len,
                             const uint8_t *arrow, size_t arrow_len, uint64_t *table);
@@ -184,8 +192,8 @@ a table left it at, and so the one a write made.
   between two calls that publish, such as `optimize`, share a log, and go together once the last is that old.
 
 **Old versions take space.** Deleted, changed and rewritten rows stay on disk until the versions that have them
-are cleaned up. `artery_table_optimize` begins by removing those older than 7 days;
-`artery_table_optimize_only` does not. For no history at all, call `artery_table_clean` with an age of 0 before
+are cleaned up. `artery_table_optimize`, which tables also run by themselves, begins by removing those older than 7 days;
+`artery_table_optimize_only` does not. To keep untagged ones longer, turn `artery_set_auto_optimize` off. For no history at all, call `artery_table_clean` with an age of 0 before
 and after it.
 
 In the WebAssembly module only the newest version is kept, and its number can be asked. The rest fails `Unsupported`.

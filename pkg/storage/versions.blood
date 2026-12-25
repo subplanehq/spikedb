@@ -307,11 +307,16 @@ priv fn check_tag(name: str) fails { artery.core.Error } {
 pub fn Table.forget(mut t: Table, before: u64) -> (u64, u64) needs { std.sys.Fs } fails { artery.core.Error } {
     check_writable(t)?
     let had = version_count(t)
-    let old = t.line.old.any({ o => o.time < before && (o.first != o.last || !(t.line.tags.any { x => x.1 == o.first })) })
+    let old = t.has_versions_before(before)
     if !old && (t.version() == t.line.version || t.time >= before) { return (0, 0) }
     let m = plan(t, [], [], [], t.published, t.schema, false)?
     let bytes = commit(mut t, m, [], [], [], Turn { counts: false, before })?
     (had - version_count(t), bytes)
+}
+
+/// Whether [[Table.forget]] would remove any but those of the live log.
+pub fn Table.has_versions_before(t: Table, before: u64) -> bool {
+    t.line.old.any({ o => o.time < before && (o.first != o.last || !(t.line.tags.any { x => x.1 == o.first })) })
 }
 
 priv fn version_count(t: Table) -> u64 {

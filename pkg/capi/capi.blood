@@ -14,6 +14,10 @@ priv shareable extern service Shim {
     fn release_locks() = "artery_shim_release_locks"
     fn note_lane(lane: u32) = "artery_shim_note_lane"
     fn take_lane() -> u32 = "artery_shim_take_lane"
+    fn wait_for_build() = "artery_shim_wait_for_build"
+    fn end_wait() = "artery_shim_end_wait"
+    fn waiting() -> u32 = "artery_shim_waiting"
+    fn start_tidy(handle: u64) -> i32 = "artery_shim_start_tidy"
     fn note_version(version: u64) = "artery_shim_note_version"
     fn last_version() -> u64 = "artery_shim_last_version"
     fn can_run() -> i32 = "artery_shim_can_run"
@@ -29,7 +33,10 @@ priv struct BadHandle {}
 
 priv struct ResultBytes { bytes: std.bytes.Bytes }
 
-priv const DATABASE: std.hot.BoxKey<artery.engine.Database> = std.hot.box_key<artery.engine.Database>()
+/// A database, and whether the tables opened from it tidy themselves.
+priv struct Connection { db: artery.engine.Database, tidies: bool }
+
+priv const DATABASE: std.hot.BoxKey<Connection> = std.hot.box_key<Connection>()
 priv const TABLE: std.hot.BoxKey<Pool> = std.hot.box_key<Pool>()
 priv const RESULT: std.hot.BoxKey<ResultBytes> = std.hot.box_key<ResultBytes>()
 
@@ -87,10 +94,12 @@ priv fn bytes_of(text: str) -> std.bytes.Bytes {
     out
 }
 
-priv fn database(h: u64) -> artery.engine.Database needs { std.tasks.Tasks } fails { BadHandle } {
-    let (lease, db) = claim(h, DATABASE)?
-    let copy = db.clone()
-    std.hot.box_restore(move lease, move db)
+priv fn database(h: u64) -> artery.engine.Database needs { std.tasks.Tasks } fails { BadHandle } { connection(h)?.db.clone() }
+
+priv fn connection(h: u64) -> Connection needs { std.tasks.Tasks } fails { BadHandle } {
+    let (lease, c) = claim(h, DATABASE)?
+    let copy = c.clone()
+    std.hot.box_restore(move lease, move c)
     copy
 }
 
@@ -110,14 +119,14 @@ priv const KEEP: u64 = 604_800_000_000
 priv enum Op {
     Connect, TableNames, CreateTable, ReplaceTable, OpenTable, DropTable
     Close, Add, Delete, Update, Merge, Optimize, Verify, CreateIndex, Count, Schema, Search, SearchVector, Columns
-    Version, Versions, OpenVersion, Restore, Tag, Clean, OptimizeOnly
+    Version, Versions, OpenVersion, Restore, Tag, Clean, OptimizeOnly, Tidy
 }
 
 /// An operation crosses `shim.c` as its position here.
-priv const OPS: [Op; 26] = [
+priv const OPS: [Op; 27] = [
     .Connect, .TableNames, .CreateTable, .ReplaceTable, .OpenTable, .DropTable
     .Close, .Add, .Delete, .Update, .Merge, .Optimize, .Verify, .CreateIndex, .Count, .Schema, .Search, .SearchVector, .Columns
-    .Version, .Versions, .OpenVersion, .Restore, .Tag, .Clean, .OptimizeOnly
+    .Version, .Versions, .OpenVersion, .Restore, .Tag, .Clean, .OptimizeOnly, .Tidy
 ]
 
 /// An operation with its handle and its arguments, those it has.
@@ -135,6 +144,12 @@ priv layer std.sys.Fs.NotingLocks: std.sys.Fs needs { std.sys.Fs, Shim } {
         if how is .Unlock { Shim.forget_lock(fd.borrow().raw_fd()) } else { Shim.note_lock(fd.borrow().raw_fd()) }
         std.sys.Fs.lock(fd, how)?
     }
+    ..
+}
+
+/// For work in the background: leaves the other cores to searches, unless a call waits for it to end.
+priv layer std.tasks.Tasks.OneCore: std.tasks.Tasks needs { std.tasks.Tasks, Shim } {
+    fn width() -> u64 { if Shim.waiting() > 0 { std.tasks.Tasks.width() } else { 1 } }
     ..
 }
 
@@ -162,7 +177,22 @@ pub fn run_call(op: u32, handle: u64, a: [u8], b: [u8], vector: [f32], mut out: 
     if std.os.target() is .Wasm { return provide { WebFiles, Shim } { run(Call { op, handle, a, b, vector }, mut out) } }
     // A table that nobody shares keeps its lock between calls.
     if !artery.storage.CAN_SHARE { return provide { NativeFiles, Shim } { run(Call { op, handle, a, b, vector }, mut out) } }
-    provide { NativeFiles, Shim } { provide { std.sys.Fs.NotingLocks } { run(Call { op, handle, a, b, vector }, mut out) } }
+    provide { NativeFiles, Shim } {
+        provide { std.sys.Fs.NotingLocks } {
+            if op is .Tidy { provide { std.tasks.Tasks.OneCore } {
+                tidy(handle)
+                0
+            } } else { run(Call { op, handle, a, b, vector }, mut out) }
+        }
+    }
+}
+
+/// Not part of the C ABI: `shim.c` calls it on a thread of its own.
+@export("artery_internal_tidy")
+pub fn run_tidy(table: u64) -> i32 {
+    if ONE_THREAD || !artery.storage.CAN_SHARE { return UNSUPPORTED }
+    let none: u64 = 0
+    provide { std.tasks.PoolTasks, Shim } { guarded(.Tidy, table, [], [], [], mut none) }
 }
 
 /// A number as an argument of a [[Call]].
@@ -201,25 +231,25 @@ priv fn perform(call: Call) -> u64 needs { std.sys.Fs, std.sys.Clock, std.tasks.
     match call.op {
         .Connect => {
             let opened = artery.engine.connect(text(call.a, "path")?)?.with_data(library_dir())
-            match std.hot.try_box_new_shared_with_key(move opened, DATABASE) {
+            match std.hot.try_box_new_shared_with_key(Connection { db: opened, tidies: true }, DATABASE) {
                 .Ok(h) => h
                 .Err(_) => fail full()
             }
         }
         .TableNames => new_result(json_of(database(h)?.table_names()?))?
         .CreateTable => {
-            let (db, name) = (database(h)?, text(call.a, "table name")?)
+            let (Connection { db, tidies }, name) = (connection(h)?, text(call.a, "table name")?)
             db.set_time(time())
-            new_pool(db, name, .None, db.create_table(name, read_arrow(call.b)?)?)?
+            new_pool(db, name, .None, tidies, db.create_table(name, read_arrow(call.b)?)?)?
         }
         .ReplaceTable => {
-            let (db, name) = (database(h)?, text(call.a, "table name")?)
+            let (Connection { db, tidies }, name) = (connection(h)?, text(call.a, "table name")?)
             db.set_time(time())
-            new_pool(db, name, .None, db.replace_table(name, read_arrow(call.b)?)?)?
+            new_pool(db, name, .None, tidies, db.replace_table(name, read_arrow(call.b)?)?)?
         }
         .OpenTable => {
-            let (db, name) = (database(h)?, text(call.a, "table name")?)
-            new_pool(db, name, .None, db.open_table(name)?)?
+            let (Connection { db, tidies }, name) = (connection(h)?, text(call.a, "table name")?)
+            new_pool(db, name, .None, tidies, db.open_table(name)?)?
         }
         .DropTable => {
             database(h)?.drop_table(text(call.a, "table name")?)?
@@ -238,16 +268,17 @@ priv fn perform(call: Call) -> u64 needs { std.sys.Fs, std.sys.Clock, std.tasks.
         .Version => with_table(h, .Read, .Version)?
         // In a browser no old versions are kept, and the exports for them say so themselves.
         .Versions | .OpenVersion | .Restore | .Tag | .Clean | .OptimizeOnly if ONE_THREAD => fail .Unsupported { what: "" }
+        .Tidy => 0
         .OptimizeOnly => with_table(h, .Build, .OptimizeOnly)?
         .Versions => with_table(h, .Read, .Versions)?
         .OpenVersion => {
             let (db, name) = with_table_name(h)?
             let v = std.bytes.load_u64_le(call.a, 0)
-            new_pool(db, name, .Some(v), db.open_version(name, v)?)?
+            new_pool(db, name, .Some(v), false, db.open_version(name, v)?)?
         }
         .Restore => with_table(h, .Write, .Restore(std.bytes.load_u64_le(call.a, 0)))?
         .Tag => with_table(h, .Write, read_tag_options(call.a)?)?
-        .Clean => with_table(h, .Build, .Clean(std.bytes.load_u64_le(call.a, 0)))?
+        .Clean => with_table(h, .Write, .Clean(std.bytes.load_u64_le(call.a, 0)))?
         .Verify => with_table(h, .Build, .Verify)?
         .CreateIndex => with_table(h, .Build, .Index(read_index_options(call.a)?))?
         .Count => with_table(h, .Read, .Count(if call.a.len() == 0 { .None } else { .Some(text(call.a, "filter")?) }))?
@@ -267,7 +298,24 @@ pub fn connect(path: [u8], mut db: u64) -> i32 {
 @export("artery_disconnect")
 pub fn disconnect(db: u64) -> i32 {
     provide { Shim } {
-        if std.hot.try_box_drop<artery.engine.Database>(db) { 0 } else { bad_handle() }
+        if std.hot.try_box_drop<Connection>(db) { 0 } else { bad_handle() }
+    }
+}
+
+/// Whether tables opened from `db` after this tidy themselves, which they do unless told otherwise.
+@export("artery_set_auto_optimize")
+pub fn set_auto_optimize(db: u64, on: u32) -> i32 {
+    if ONE_THREAD { return UNSUPPORTED }
+    provide { std.tasks.PoolTasks, Shim } {
+        match move (try claim(db, DATABASE)) {
+            .Ok(held) => {
+                let (lease, c) = move held
+                c.tidies = on != 0
+                std.hot.box_restore(move lease, move c)
+                0
+            }
+            .Err(_) => bad_handle()
+        }
     }
 }
 
@@ -314,6 +362,7 @@ priv enum TableCall {
     Search(artery.core.Query)
     Optimize
     OptimizeOnly
+    Tidy
     Verify
     Index(IndexOptions)
 }
@@ -407,6 +456,7 @@ priv fn run_on(mut t: artery.engine.Table, move call: TableCall) -> u64 needs { 
             t.optimize()?
             0
         }
+        .Tidy => 0
         .Verify => {
             t.refresh()?
             t.verify()?

@@ -683,6 +683,50 @@ priv fn rebuild_once(mut t: Table, why: Rebuild) -> bool needs { std.sys.Fs, std
     publish_rewrite(mut t, move plan, schema)?
 }
 
+/// Whether `optimize` has at least `rows` rows to move from the log or to drop from segments that are due.
+pub fn Table.wants_optimize(t: Table, rows: u64) -> bool {
+    let work = t.logged.rows.len.to_u64() - t.logged.gone.len()
+    for i in 0..t.live.len() {
+        if t.live[i] is .Some(live) {
+            let gone = (live.len() - artery.core.DocBits.count(live)).to_u64()
+            if gone * 5 >= live.len().to_u64() { work += gone }
+        }
+    }
+    work >= rows
+}
+
+/// What [[Table.build]] made.
+pub struct Built { priv plan: Rewrite, priv schema: artery.core.Schema }
+
+/// The first half of [[Table.optimize]]: builds a segment, without the lock and without writing anything.
+/// `.None` if there is nothing to do or someone else is at it. Otherwise ends with [[Table.publish]] or
+/// [[Table.discard]]. In between nothing else may be done with `t`.
+pub fn Table.build(mut t: Table) -> Option<Built> needs { std.sys.Fs, std.tasks.Tasks } fails { artery.core.Error } {
+    t.refresh()?
+    let merge = small_segments(t)
+    if (t.logged.rows.len == 0 && merge.is_empty()) || t.store.is_building() { return .None }
+    t.store.begin_build()
+    let done = try {
+        let schema = t.schema.clone()
+        for field in schema.fields { if field.kind is .Str { t.need_data(field.text)? } }
+        let filter_fields = t.filter_fields.clone()
+        Built { plan: plan_rewrite(t, [move merge], schema, filter_fields, .None)?, schema }
+    }
+    if done is .Err(_) { t.store.end_build() }
+    .Some(move done?)
+}
+
+/// The second half. False if someone else published meanwhile, and then nothing has changed.
+pub fn Table.publish(mut t: Table, move built: Built) -> bool needs { std.sys.Fs } fails { artery.core.Error } {
+    let Built { plan, schema } = move built
+    let done = try { publish_rewrite(mut t, move plan, schema)? }
+    t.store.end_build()
+    t.store.end()
+    done?
+}
+
+pub fn Table.discard(t: Table) needs { std.sys.Fs } { t.store.end_build() }
+
 /// The segments that `optimize` would fold the logged rows into.
 priv fn small_segments(t: Table) -> Vec<u64> {
     choose_merge(t.logged.rows.len.to_u64() - t.logged.gone.len(), logged_text(t.logged), segment_sizes(t))
@@ -750,6 +794,16 @@ priv fn stored_schema(t: Table, schema: artery.core.Schema) -> artery.core.Schem
 /// meanwhile stays in the log. False if another process published first, which may have taken the
 /// segments away. Leaves the table's lock taken.
 priv fn publish_rewrite(mut t: Table, move plan: Rewrite, schema: artery.core.Schema) -> bool needs { std.sys.Fs } fails { artery.core.Error } {
+    if SINGLE { return publish_saved(mut t, move plan, schema)? }
+    let done = try {
+        t.store.save_ahead(plan.files)?
+        publish_saved(mut t, move plan, schema)?
+    }
+    t.store.end_ahead()
+    done?
+}
+
+priv fn publish_saved(mut t: Table, move plan: Rewrite, schema: artery.core.Schema) -> bool needs { std.sys.Fs } fails { artery.core.Error } {
     let .Some(later) = begin_write(mut t)? else { return false }
     let Rewrite { merge, copied, files, moving, through, logged } = move plan
     let moved: Vec<(u64, Vec<artery.core.RowId>)> = []
