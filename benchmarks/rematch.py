@@ -147,17 +147,18 @@ class ArteryDB:
     # A hybrid search looks max(ef, FUSED) deep on both sides.
     hybrid_efforts = (64, 96)
 
-    def __init__(self, filter_column: str | None = None):
-        self.filter_column = filter_column
-        if filter_column:
-            self.name = f"arterydb filter_column={filter_column}"
-        self.folder = f"arterydb-{filter_column or 'plain'}"
+    def __init__(self, option: str | None = None):
+        self.encoding = "f16" if option == "f16" else "i8"
+        self.filter_column = None if option == "f16" else option
+        if option:
+            self.name = "arterydb f16" if option == "f16" else f"arterydb filter_column={option}"
+        self.folder = f"arterydb-{option or 'plain'}"
 
     def create(self, path: Path, dim: int, columns=(*RANDOM, "subject")):
         import arterydb
         import pyarrow as pa
 
-        encoding = {"artery.encoding": "i8", "artery.metric": "cosine"}
+        encoding = {"artery.encoding": self.encoding, "artery.metric": "cosine"}
         fields = [("id", pa.int64()), pa.field("vector", pa.list_(pa.float32(), dim), metadata=encoding)]
         fields += [(name, pa.string()) for name in columns] + [("price", pa.int64()), ("text", pa.string())]
         self.table = arterydb.connect(path, auto_optimize=False).create_table("bench", schema=pa.schema(fields))
@@ -318,7 +319,7 @@ class QdrantEdge:
 
 
 def engine_named(name: str):
-    """`arterydb`, `arterydb:tag` with that filter_column, `qdrant`, or `qdrant:Bits4` with TurboQuant codes."""
+    """`arterydb`, `arterydb:tag` with that filter_column, `arterydb:f16` with f16 vectors, `qdrant`, or `qdrant:Bits4` with TurboQuant codes."""
     kind, _, option = name.partition(":")
     return {"arterydb": ArteryDB, "qdrant": QdrantEdge}[kind](option or None)
 
