@@ -32,17 +32,35 @@ pub fn unturn(mut xs: [f32]) {
     flip(mut xs[0..most], 0)
 }
 
-/// Changes the sign of the elements whose bit is set in the SplitMix64 stream from seed `round`: bit
-/// `i % 64` of word `i / 64` for element `i`.
+/// Word `at` of the SplitMix64 stream from seed `round`. Written out because files depend on it.
+@inline(always)
+priv fn sign_word(round: u64, at: u64) -> u64 {
+    let z = round.wrapping_add((at + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15))
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9)
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb)
+    z ^ (z >> 31)
+}
+
+/// Changes the sign of the elements whose bit is set: bit `i % 64` of [[sign_word]] `i / 64` for element
+/// `i`.
 priv fn flip(mut xs: [f32], round: u64) {
     let i: u64 = 0
+    let signs: u64 = 0
+    let each = std.simd.i32x8.from_array([1, 2, 4, 8, 16, 32, 64, 128])
+    while i + 8 <= xs.len() {
+        if i % 64 == 0 { signs = sign_word(round, i / 64) }
+        let set = (std.simd.i32x8.splat((signs & 0xff).to_i32()) & each) != std.simd.i32x8.splat(0)
+        let x = std.simd.f32x8.load_slice(xs, i)
+        std.simd.f32x8.select(set, std.simd.f32x8.neg(x), x).store_slice(mut xs, i)
+        signs >>= 8
+        i += 8
+    }
+    // Fewer than eight elements: `mix` takes a power of two.
+    if i == 0 { signs = sign_word(round, 0) }
     while i < xs.len() {
-        let signs = std.rand.splitmix_word(round, i / 64)
-        for j in i..std.num.min(i + 64, xs.len()) {
-            let bit = ((signs >> (j - i)) & 1).to_u32()
-            xs[j] = std.f32.from_bits(xs[j].to_bits() ^ (bit << 31))
-        }
-        i += 64
+        if signs & 1 == 1 { xs[i] = -xs[i] }
+        signs >>= 1
+        i += 1
     }
 }
 
@@ -50,35 +68,75 @@ priv fn flip(mut xs: [f32], round: u64) {
 /// of two.
 priv fn mix(mut xs: [f32]) {
     let n = xs.len()
-    let half = n / 2
-    while half >= 8 {
-        let at: u64 = 0
-        while at < n {
-            let (low, high) = (at, at + half)
-            let i: u64 = 0
-            while i < half {
-                let a = std.simd.f32x8.load_slice(xs, low + i)
-                let b = std.simd.f32x8.load_slice(xs, high + i)
-                (a + b).store_slice(mut xs, low + i)
-                (a - b).store_slice(mut xs, high + i)
-                i += 8
-            }
-            at += half * 2
-        }
-        half /= 2
-    }
-    while half >= 1 {
-        let at: u64 = 0
-        while at < n {
-            for i in at..at + half {
+    let scale = 1.0 / n.to_f32().sqrt()
+    if n < 8 {
+        let half = n / 2
+        while half >= 1 {
+            for i in 0..n {
+                if i & half != 0 { continue }
                 let (a, b) = (xs[i], xs[i + half])
                 xs[i] = a + b
                 xs[i + half] = a - b
             }
-            at += half * 2
+            half /= 2
         }
-        half /= 2
+        for i in 0..n { xs[i] = xs[i] * scale }
+        return
     }
-    let scale = 1.0 / n.to_f32().sqrt()
-    for x in mut xs { x *= scale }
+    // Two of the steps that halve the distance at a time, which loads and stores half as often.
+    let far = n
+    while far >= 32 {
+        let quarter = far / 4
+        let at: u64 = 0
+        while at < n {
+            four(mut xs[at..at + far], quarter)
+            at += far
+        }
+        far = quarter
+    }
+    let last = std.simd.f32x8.splat(scale)
+    let at: u64 = 0
+    while at < n {
+        if far == 16 {
+            let (a, b) = (std.simd.f32x8.load_slice(xs, at), std.simd.f32x8.load_slice(xs, at + 8))
+            within(a + b, last).store_slice(mut xs, at)
+            within(a - b, last).store_slice(mut xs, at + 8)
+            at += 16
+        } else {
+            within(std.simd.f32x8.load_slice(xs, at), last).store_slice(mut xs, at)
+            at += 8
+        }
+    }
+}
+
+/// Mixes elements `quarter`, `2 * quarter` and `3 * quarter` apart.
+@inline(always)
+priv fn four(mut xs: [f32], quarter: u64) {
+    let i: u64 = 0
+    while i < quarter {
+        let a = std.simd.f32x8.load_slice(xs, i)
+        let b = std.simd.f32x8.load_slice(xs, i + quarter)
+        let c = std.simd.f32x8.load_slice(xs, i + quarter * 2)
+        let d = std.simd.f32x8.load_slice(xs, i + quarter * 3)
+        let (e, f, g, h) = (a + c, b + d, a - c, b - d)
+        (e + f).store_slice(mut xs, i)
+        (e - f).store_slice(mut xs, i + quarter)
+        (g + h).store_slice(mut xs, i + quarter * 2)
+        (g - h).store_slice(mut xs, i + quarter * 3)
+        i += 8
+    }
+}
+
+/// Mixes the lanes of `v` and scales them.
+@inline(always)
+priv fn within(v: simd<f32, 8>, scale: simd<f32, 8>) -> simd<f32, 8> {
+    let x = v.to_array()
+    let far = std.simd.f32x8.from_array([x[4], x[5], x[6], x[7], x[0], x[1], x[2], x[3]])
+    let a = far + v * std.simd.f32x8.from_array([1.0, 1.0, 1.0, 1.0, -1.0, -1.0, -1.0, -1.0])
+    let y = a.to_array()
+    let near = std.simd.f32x8.from_array([y[2], y[3], y[0], y[1], y[6], y[7], y[4], y[5]])
+    let b = near + a * std.simd.f32x8.from_array([1.0, 1.0, -1.0, -1.0, 1.0, 1.0, -1.0, -1.0])
+    let z = b.to_array()
+    let next = std.simd.f32x8.from_array([z[1], z[0], z[3], z[2], z[5], z[4], z[7], z[6]])
+    (next + b * std.simd.f32x8.from_array([1.0, -1.0, 1.0, -1.0, 1.0, -1.0, 1.0, -1.0])) * scale
 }

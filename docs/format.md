@@ -23,6 +23,7 @@ to its own. A higher one fails `Version` (status 7) before anything else in the 
 | Log | 2 | `update` and `merge_insert` | operation 3, and a time in every operation |
 | Segment file | 1 | the start | see below |
 | | 2 | PR 56 | none in the layout: it marks files free of what version 1 may hold |
+| | 3 | turned vectors | bytes 20 to 24 of a vector header; still 2 for a file without such a column |
 | Column value index | 1, 2 | the start, PR 23 | cuts in place of a bitmap for every 64 bins |
 | List index | 1 | the start | sections of kind 12, which older builds skip: they read the lists |
 | Vector codes | 0 | the start | sections of kind 11 |
@@ -61,7 +62,7 @@ change to the bytes of a file or to what they mean, including how words are spli
    those with links by tag (`samples/links-*`), of every type (`samples/types-*`, of which `types-2-lists` has a list index), with text rules
    (`samples/texts-*`), with vectors of bytes (`samples/bytes-*`), with changed rows
    (`samples/changes-*`), with other languages and tokenizers (`samples/words-*`), with changed
-   columns (`samples/columns-*`), with phrases (`samples/phrases-*`) and with old versions (`samples/versions-*`) are.
+   columns (`samples/columns-*`), with phrases (`samples/phrases-*`), with `I8` vectors long enough to be turned (`samples/wide-*`) and with old versions (`samples/versions-*`) are.
 6. Add a line to the table above.
 
 `blood test pkg/engine/` opens every saved table, compares every row and every kind of query with what
@@ -215,7 +216,7 @@ table that is, the manifest says.
 ## Vectors (*built*)
 
 A 64-byte header (encoding, metric, dimension and stride as `u32`; then the field number, plus one, of
-the column whose equal values the graph links, or 0; then zeros), then one row per document. The stride rounds the row up to 64 bytes when that adds at most an eighth, otherwise to 4.
+the column whose equal values the graph links, or 0; then 1 if the rows are turned, or 0; then zeros), then one row per document. The stride rounds the row up to 64 bytes when that adds at most an eighth, otherwise to 4.
 Side data is 8 bytes a row: `scale: f32`, `norm2: f32`. `norm2` is the squared length of
 the row as stored: the sum of squares of the `F32` or `F16` values, `scale * scale * dot_i8(row, row)`
 for `I8`, and for `Bit`, which has no length of its own, that of the original vector. Using the original
@@ -228,6 +229,23 @@ length for `I8` would leave L2 off by a share of the vectors' lengths, not of th
 | 2 | `I8` | `round(x / scale)`, where `scale = max(abs(x)) / 127`, or 1 if that is zero |
 | 3 | `Bit` | bit `i % 8` of byte `i / 8` is set when `x[i] >= 0`; scale is 1 |
 | 4 | `U8` | `x`, a whole number from 0 to 255; scale is 1 and `norm2` 0 |
+
+`I8` vectors of 64 elements or more are turned before `scale` is worked out: `x` in the table above is then the
+turned vector. Embeddings tend to have a few elements ten times larger than the rest, the same ones in every
+row, and those would use up the 127 steps. Turning spreads them out and changes no length, distance or angle.
+For `n` elements, with `m` the largest power of two up to `n`, it does this to elements `0..m` with `r = 0`,
+then to elements `n - m..n` with `r = 1`, counting `i` from the start of each range:
+
+1. Change the sign of element `i` if bit `i % 64` of word `i / 64` is set. Word `k` is that of the SplitMix64
+   stream from seed `r`: with `z = r + (k + 1) * 0x9e3779b97f4a7c15`, then
+   `z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9` and `z = (z ^ (z >> 27)) * 0x94d049bb133111eb`, all modulo 2^64, it
+   is `z ^ (z >> 31)`.
+2. Replace element `i` by the sum over `j` of element `j`, negated if `i & j` has an odd number of bits set,
+   divided by `sqrt(m)`: the Walsh-Hadamard transform.
+
+A segment may hold rows from before version 3, which are not turned. Its header says so, and they are read
+and searched as they are. Writing such rows into a new segment turns them, which rounds them once more; turned
+rows are copied as they are.
 
 For `I8`, `dot(a, b)` is about `scale_a * scale_b * dot_i8(a, b)`, and L2 is
 `norm2_a + norm2_b - 2 * dot(a, b)`, clamped at 0.
