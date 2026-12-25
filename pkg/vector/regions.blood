@@ -128,10 +128,11 @@ pub fn Regions.open(bytes: [u8], docs: u32) -> Regions fails { artery.core.Error
 @inline(always)
 priv fn Regions.of(r: Regions, doc: u32) -> u64 { (std.bytes.load_u16_le(r.rows, doc.to_u64() * 2) & (REGIONS - 1).to_u16()).to_u64() }
 
-/// Leaves in `out` those of `docs` that are in the regions nearest to a query, as many regions as it takes
-/// for about `share` in 256 of them. `point` is what the query has along each axis, and with `by_dot` near
-/// means a large dot product.
-fn Regions.pick(r: Regions, point: [u8], by_dot: bool, docs: [u32], share: u64, mut out: Vec<u32>) {
+/// Sorts `docs` as [[artery.core.Scorer.likely]] says, taking the regions in the order of their distance to
+/// a query. `point` is what the query has along each axis, and with `by_dot` near means a large dot product.
+/// False if they lie together in a few regions, as those of one subject do. Their regions say little then:
+/// what makes one of them nearer than another is mostly in the other directions.
+fn Regions.pick(r: Regions, point: [u8], by_dot: bool, docs: [u32], share: u64, mut out: Vec<u32>, mut sizes: [u64; 4]) -> bool {
     // How many of them are in each region, going by some: a filter may keep more of one than of another.
     let counts: [u32; 1024] = [0; 1024]
     let seen: u64 = 0
@@ -140,6 +141,9 @@ fn Regions.pick(r: Regions, point: [u8], by_dot: bool, docs: [u32], share: u64, 
         counts[r.of(docs[seen * REGION_ASK + std.rand.splitmix_word(0, seen) % REGION_ASK])] += 1
         seen += 1
     }
+    let pairs: u64 = 0
+    for n in counts { pairs += n.to_u64() * (n.to_u64() - std.num.min(n, 1).to_u64()) }
+    if pairs * REGIONS.to_u64() > seen * seen * TOGETHER { return false }
     let order: Vec<u64> = Vec.with_capacity(REGIONS.to_u64())
     for i in 0..REGIONS.to_u64() {
         let center = r.centers[i * CENTER_BYTES..(i + 1) * CENTER_BYTES]
@@ -149,30 +153,35 @@ fn Regions.pick(r: Regions, point: [u8], by_dot: bool, docs: [u32], share: u64, 
         order.push(((if bits >> 31 == 1 { ~bits } else { bits | 0x8000_0000 }).to_u64() << 32) | i)
     }
     artery.core.sort(mut order)
-    let chosen: [u8; 1024] = [0; 1024]
-    let have: u64 = 0
+    let parts: [u8; 1024] = [0; 1024]
+    let (have, part): (u64, u8) = (0, 0)
     for key in order {
-        if have * 256 >= seen * share { break }
+        // Ends at half the share, the share, and twice the share.
+        while part < 3 && have * 512 >= (seen * share) << part.to_u32() { part += 1 }
         let i = key & 0xffff_ffff
-        chosen[i] = 1
+        parts[i] = part
         have += counts[i].to_u64()
     }
-    if out.len() < docs.len() + 1 { out = Vec.filled(docs.len() + 1, 0) }
-    let n = keep_chosen(r.rows, chosen, docs, mut out)
-    out.truncate(n)
+    if out.len() < docs.len() * 4 { out = Vec.filled(docs.len() * 4, 0) }
+    deal(r.rows, parts, docs, mut out, mut sizes)
+    true
 }
 
 /// One in this many documents is asked for its region before the regions are chosen.
 priv const REGION_ASK: u64 = 8
 
-/// Writes to `out` those of `docs` whose region is `chosen`, and returns how many they are.
+/// Rows lie together when two of them share a region this many times as often as if all regions were alike.
+priv const TOGETHER: u64 = 6
+
+/// Writes each of `docs` to its part of `out`, going by the part of its region.
 @overflow(wrap)
-priv fn keep_chosen(rows: [u8], chosen: [u8], docs: [u32], mut out: [u32]) -> u64 {
-    let n: u64 = 0
+priv fn deal(rows: [u8], parts: [u8], docs: [u32], mut out: [u32], mut sizes: [u64; 4]) {
+    let all = docs.len()
+    let ends: [u64; 4] = [0, all, all * 2, all * 3]
     for doc in docs {
-        // Written before knowing whether it stays, because no processor could guess.
-        out[n] = doc
-        n += chosen[(std.bytes.load_u16_le(rows, doc.to_u64() * 2) & 1023).to_u64()].to_u64()
+        let part = (parts[(std.bytes.load_u16_le(rows, doc.to_u64() * 2) & 1023).to_u64()] & 3).to_u64()
+        out[ends[part]] = doc
+        ends[part] += 1
     }
-    n
+    for i in 0..4u64 { sizes[i] = ends[i] - all * i }
 }

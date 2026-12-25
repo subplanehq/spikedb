@@ -50,9 +50,10 @@ for each of the 32 directions in which the rows vary most, which hold over a thi
 would otherwise blur the bits. `Codes.query` gives a `Scorer` over it by the
 column's own metric, and `Codes.query_row` one for a stored row. Its distances are estimates: use them
 to find candidates, then score those with `Vectors.query`. `codes_help` says which columns gain. `Regions`
-say which part of the space each row is in: when few rows pass a filter, a scan scores only those in the
-parts nearest to the query, more of them the larger `ef` is. That is `Scorer.likely` to the graph, which
-otherwise knows nothing of it.
+say which part of the space each row is in: when few rows pass a filter, but more than 3,072, a scan begins
+with those in the parts nearest to the query, more of them the larger `ef` is, and stops once going on brings few
+that are nearer. When those that pass lie together in a few parts, as rows on one subject do, it scores them all: what
+makes one of them nearer than another hardly shows in the parts. That is `Scorer.likely` to the graph, which otherwise knows nothing of it.
 
 `artery.graph.build` links every row twice, quickly and then with care in the finished graph, and gives rows that few
 others link to more links from the free cells of others. `artery.vector.Rounding` decides how a segment

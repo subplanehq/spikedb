@@ -22,22 +22,22 @@ priv const EXACT_GROUP: WalkCost = WalkCost { each: 18, sparse: 0 }
 priv const COARSE_GROUP: WalkCost = WalkCost { each: 30, sparse: 0 }
 
 /// Whether scoring `share` in 256 of the `passing` documents beats walking the graph for `keep` of them. A
-/// scan also tests every document, about 1,000 for the price of one distance, and picking some costs about a
-/// fifth of a distance for each that passes. A walk's recall also falls off where this picks the scan.
+/// scan also tests every document, about 1,000 for the price of one distance. When it picks some, it often has
+/// to score twice as many as `share` says, reads them in a worse order, and spends a while choosing. A walk's
+/// recall also falls off where this picks the scan.
 priv fn scan_is_cheaper(passing: u64, all: u64, keep: u64, share: u64, walk: WalkCost) -> bool {
-    let scored = if share < 256 { passing * (PICK_COST + share) / 256 } else { passing }
+    let scored = if share < 256 { passing * (PICK_COST + share * 2) / 256 } else { passing }
     passing <= keep || (passing < all && scored + all / 1024 <= keep * (walk.each + walk.sparse * all / passing))
 }
 
 /// What picking costs, in 256ths of a distance for each document.
-priv const PICK_COST: u64 = 40
+priv const PICK_COST: u64 = 80
 
+/// When no more documents than this pass, a scan scores them all. That takes about a tenth of a millisecond.
+priv const LIKELY_LEAST: u64 = 3072
 
-/// Picking among fewer documents than this for each one to keep gains nothing.
-priv const LIKELY_LEAST: u64 = 8
-
-/// Of 256 documents that pass, how many a scan scores when the scorer can tell which are likely: 16 in
-/// 100 for a search with an `ef` of 16, 26 for 64, and 47 for 256.
+/// Of 256 documents that pass, how many a scan scores at least when the scorer can tell which are likely: 16
+/// in 100 for a search with an `ef` of 16, 26 for 64, and 47 for 256.
 priv fn scan_share(keep: u64) -> u64 { std.num.min(16 + (keep.to_f32() * 27.5).sqrt().to_u64(), 256) }
 
 /// Up to `k` of the nearest documents in `docs`, best first, keeping `ef` candidates (at least
@@ -68,6 +68,12 @@ priv const WIDE: u64 = 256
 
 /// Candidates to keep when rough distances turned out to be too rough to choose from fewer.
 priv const WIDE_COARSE: u64 = 384
+
+/// Scoring this many documents takes far longer than measuring `WIDE_COARSE` candidates again.
+priv const LONG_SCAN: u32 = 16_384
+
+/// When a guide is wrong about many documents that pass a filter, one in this many are measured again.
+priv const ROUGH_PART: u64 = 16
 
 /// Among fewer candidates than this, one or two by chance make a good guide look vague. Then a search
 /// for this many settles it, for a third of what one for `WIDE_COARSE` takes.
@@ -100,15 +106,17 @@ priv fn same_documents(g: Graph, scored: u32) fails { artery.core.Error } {
 /// candidates, and `exact` picks the best `k` of them and gives their distances. It keeps half as
 /// many candidates again as `ef` says, which makes up for the recall that `coarse` loses. When the
 /// candidates show that `coarse` is a vague guide for this query it searches again for more of them, and
-/// when it is a wrong one, with `exact` alone.
+/// when it is a wrong one, with `exact` alone, or by the best of all that pass a filter that few do.
 pub fn search_coarse<C: artery.core.Scorer, S: artery.core.Scorer, D: artery.core.DocSet>(g: Graph, coarse: C, exact: S, docs: D, k: u32, ef: u32, mut scratch: Scratch) -> Vec<artery.core.Near> fails { artery.core.Error } {
     same_documents(g, exact.len())?
     let passing = std.num.min(docs.count(), g.docs)
     let want = std.num.min(k, passing).to_u64()
     if want == 0 { return [] }
     let keep = std.num.max(k, ef).to_u64() * 3 / 2
-    // A scan has met them all, so it may as well leave enough to judge.
-    let _ = collect(g, coarse, docs, std.num.min(std.num.max(keep, ENOUGH_TO_JUDGE), passing.to_u64()), keep, COARSE_WALK, COARSE_GROUP, mut scratch)?
+    // A scan has met them all, so it may as well leave enough to judge, and a long one enough that nothing has
+    // to be searched again.
+    let enough = if passing >= LONG_SCAN { WIDE_COARSE } else { ENOUGH_TO_JUDGE }
+    let _ = collect(g, coarse, docs, std.num.min(std.num.max(keep, enough), passing.to_u64()), keep, COARSE_WALK, COARSE_GROUP, mut scratch)?
     let guide = rescore(exact, g.proportional, mut scratch)
     for wide in [ENOUGH_TO_JUDGE, 192, WIDE_COARSE] {
         let had = scratch.found.len()
@@ -116,7 +124,14 @@ pub fn search_coarse<C: artery.core.Scorer, S: artery.core.Scorer, D: artery.cor
         let _ = collect(g, coarse, docs, std.num.min(wide, passing.to_u64()), wide, COARSE_WALK, COARSE_GROUP, mut scratch)?
         guide = rescore(exact, g.proportional, mut scratch)
     }
-    if guide is .Wrong && passing.to_u64() > keep { walk_exact(g, exact, docs, want, std.num.max(k, ef).to_u64(), mut scratch)? }
+    if guide is .Wrong && passing >= LONG_SCAN && passing < g.docs / PAST_BELOW {
+        // Those that pass are mostly far from the query, where rough distances are off by more than they
+        // differ, and a walk hardly gets. But the nearest are still among the first of many.
+        scan(coarse, docs, passing.to_u64() / ROUGH_PART, mut scratch)
+        let _ = rescore(exact, g.proportional, mut scratch)
+    } else if guide is .Wrong && passing.to_u64() > keep {
+        walk_exact(g, exact, docs, want, std.num.max(k, ef).to_u64(), mut scratch)?
+    }
     first_nearest(scratch, want)
 }
 
@@ -131,11 +146,15 @@ priv fn collect<S: artery.core.Scorer, D: artery.core.DocSet>(g: Graph, scorer: 
     if !most_alike_pass(bottom, docs, mut starts, mut t) { bottom.alike = 0 }
     let cost = if bottom.alike > 0 { grouped } else { spread }
     // Left out of the browser package, for its size.
-    let picks = !(std.os.target() is .Wasm) && passing.to_u64() >= want * LIKELY_LEAST && scorer.likely([], 0, mut t.docs)
+    let picks = !(std.os.target() is .Wasm) && passing.to_u64() > LIKELY_LEAST && scorer.likely([], 0, mut t.docs, mut [0; 4])
     let share = if picks { scan_share(keep) } else { 256 }
     if scan_is_cheaper(passing.to_u64(), g.docs.to_u64(), keep, share, cost) {
-        if !(share < 256 && scan_likely(scorer, docs, want, share, mut t)) { scan(scorer, docs, want, mut t) }
-        return false
+        if share < 256 && scan_likely(scorer, docs, std.num.max(want, ENOUGH_TO_JUDGE), share, mut t) { return false }
+        share = 256
+        if scan_is_cheaper(passing.to_u64(), g.docs.to_u64(), keep, share, cost) {
+            scan(scorer, docs, want, mut t)
+            return false
+        }
     }
     if bottom.alike > 0 {
         // From where the query leads there may be no way into the group, when it is about something else.
@@ -155,14 +174,34 @@ priv fn collect<S: artery.core.Scorer, D: artery.core.DocSet>(g: Graph, scorer: 
         at -= 1
     }
     // Every other document can be reached from the root.
+    let limit = passing.to_u64()
     if passing < g.docs / PAST_BELOW {
         let _ = beam(scorer, bottom, docs, [slot, root], keep, .Past { near: std.num.min(keep / 2, MOST_NEAR) }, mut t)?
+        // It may have filled up on the first of them it came by. A scan of this many costs little more.
+        if !(std.os.target() is .Wasm) && passing < LONG_SCAN * 2 && none_near(bottom, docs, passing, mut t) {
+            scan(scorer, docs, want, mut t)
+            return false
+        }
         if t.best.len() == keep { return true }
+        limit /= GIVE_UP
     }
-    if beam(scorer, bottom, docs, [slot, root], keep, .Through { limit: passing.to_u64() }, mut t)? { return true }
+    if beam(scorer, bottom, docs, [slot, root], keep, .Through { limit }, mut t)? { return true }
     scan(scorer, docs, want, mut t)
     false
 }
+
+/// Whether none of the documents nearest to the query that a walk went through pass, when several would if
+/// those that pass were spread evenly. Then the filter goes for something else than the query does.
+priv fn none_near<D: artery.core.DocSet>(l: StoredLayer, docs: D, passing: u32, mut t: Scratch) -> bool {
+    if t.near.len() * passing.to_u64() < l.count.to_u64() * 3 { return false }
+    while t.near.pop() is .Some(key) { if docs.contains(l.doc(key_slot(key))) { return false } }
+    true
+}
+
+/// When looking past documents did not find enough, those that pass lie far from the query, and a walk through
+/// everything only gets to meet one in this many of them before a scan takes over: each step costs about ten
+/// times what scoring a document in order does.
+priv const GIVE_UP: u64 = 32
 
 /// A filtered walk goes through half as many of the nearest documents, passing or not, as it keeps
 /// candidates. More finds more for each candidate kept, but no more for the time it takes. Never more

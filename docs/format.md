@@ -334,7 +334,7 @@ for columns of at least 65,536 rows, and can be left out at any time.
 Then a center of 32 `f32` for each region, and a `u16` for each document: the region whose center is
 nearest to what the levels of the row's heads stand for, `(h - 7.5) * step[j]`. A query is compared with the
 centers by its `dot(q, axis[j])`, where `q` is the query less the mean. Any centers would do, since a search only takes the
-regions in the order of their centers' distance until they hold as many rows as it wants.
+regions in the order of their centers' distance until it has seen enough rows.
 
 ## Graph (*built*)
 
