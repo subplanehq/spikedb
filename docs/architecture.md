@@ -51,6 +51,11 @@ would otherwise blur the bits. `Codes.query` gives a `Scorer` over it by the
 column's own metric, and `Codes.query_row` one for a stored row. Its distances are estimates: use them
 to find candidates, then score those with `Vectors.query`. `codes_help` says which columns gain.
 
+`artery.graph.build` links every row twice, quickly and then with care in the finished graph, and gives rows that few
+others link to more links from the free cells of others. `artery.vector.Rounding` decides how a segment
+rounds new `I8` rows. The browser package does neither, to stay small: its files are as valid, and find a
+little less.
+
 Indexes see `u32` document numbers inside one segment. Only the engine and fusion see `RowId`.
 
 ## Conventions
