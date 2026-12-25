@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING, Any
 
 import pyarrow as pa
 
-from . import _arrow, _handles, _native
+from . import _arrow, _handles, _native, _threads
 from .exceptions import InvalidInputError, NotFoundError
 from .index import FTS, IndexConfig, text_rules
 from .merge import MergeInsertBuilder, MergeResult
@@ -482,15 +482,21 @@ class Table:
     def to_pandas(self) -> Any:
         return self.to_arrow().to_pandas()
 
-    def _search(self, query: bytes, vector: array | None) -> pa.Table:
+    def _search(self, query: bytes, vector: array | None, row_id: bool) -> pa.Table:
         with self._shared.use() as table:
-            if vector is None:
-                result = _native.call_out("artery_table_search", table, query, len(query))
-            else:
-                result = _native.call_out(
-                    "artery_table_search_vector", table, query, len(query), *vector.buffer_info()
-                )
-        return _native.take_table(result)
+            return _native.search(table, query, vector, row_id)
+
+    def _search_many(self, query: bytes, vectors: list[array]) -> pa.Table:
+        """The rows found for each vector, looked for on all cores, as one chunk for each."""
+
+        def run(part: list[array]) -> pa.Table:
+            together = array("f")
+            for vector in part:
+                together += vector
+            with self._shared.use() as table:
+                return _native.search_many(table, query, together, len(part[0]))
+
+        return pa.concat_tables(_threads.in_parts(run, vectors))
 
     def __len__(self) -> int:
         return self.count_rows()

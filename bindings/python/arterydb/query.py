@@ -255,27 +255,35 @@ class QueryBuilder:
 
     def to_arrow(self) -> pa.Table:
         query = self._query()
-        if self._vectors:
+        if not self._vectors:
+            return self._run(query, self._vector)
+        dim = len(self._vectors[0])
+        if self._range == (None, None) and not self._offset and dim and all(len(v) == dim for v in self._vectors):
+            rows = self._table._search_many(json.dumps(query).encode(), self._vectors)
+            names = [name for name in rows.column_names if name != _ROW_ID]
+            rows = rows.select([*names, _ROW_ID] if self._row_id else names)
+            found = [len(chunk) for chunk in rows.column(0).chunks]
+        else:
             tables = [self._run(query, vector) for vector in self._vectors]
-            numbers = [pa.array([i] * len(rows), pa.int32()) for i, rows in enumerate(tables)]
-            return pa.concat_tables(rows.add_column(0, "query_index", n) for rows, n in zip(tables, numbers))
-        return self._run(query, self._vector)
+            rows, found = pa.concat_tables(tables), [len(table) for table in tables]
+        numbers = array("i")
+        for i, count in enumerate(found):
+            numbers.extend([i] * count)
+        index = pa.Array.from_buffers(pa.int32(), len(numbers), [None, pa.py_buffer(numbers)])
+        return rows.add_column(0, "query_index", index)
 
     def _run(self, query: dict[str, Any], vector: array | None) -> pa.Table:
         if self._range == (None, None):
-            rows = self._table._search(json.dumps(query).encode(), vector)
+            rows = self._table._search(json.dumps(query).encode(), vector, self._row_id)
         else:
             rows = self._in_range(query, vector)
-        # LanceDB's order: the table's columns, the score, and the row id if it was asked for.
-        names = [name for name in rows.column_names if name != _ROW_ID]
-        rows = rows.select([*names, _ROW_ID] if self._row_id else names)
         return rows.slice(self._offset, self._limit) if self._offset else rows
 
     def _in_range(self, query: dict[str, Any], vector: array | None) -> pa.Table:
         lower, upper = self._range
         wanted = query["limit"]
         while True:
-            found = self._table._search(json.dumps(query).encode(), vector)
+            found = self._table._search(json.dumps(query).encode(), vector, self._row_id)
             distances = found.column("_distance").to_pylist()  # nearest first
             start = 0 if lower is None else bisect_left(distances, lower)
             stop = len(distances) if upper is None else bisect_left(distances, upper)
