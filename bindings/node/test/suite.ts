@@ -2,8 +2,8 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
-  type DataType, DateDay, DateMillisecond, Decimal, DurationMillisecond, Field, FixedSizeBinary, FixedSizeList, Float16, Float32,
-  Int32, Int64, Int8, makeData, Null, RecordBatch, Schema, Struct, Table, tableFromArrays, TimeMicrosecond, TimeSecond,
+  Binary, type DataType, DateDay, DateMillisecond, Decimal, DurationMillisecond, Field, FixedSizeBinary, FixedSizeList, Float16, Float32,
+  Int32, Int64, Int8, List as ArrowList, makeData, Null, RecordBatch, Schema, Struct, Table, tableFromArrays, TimeMicrosecond, TimeSecond,
   TimestampMicrosecond, TimestampNanosecond, TimestampSecond, Uint32, Uint8, Utf8,
 } from "apache-arrow";
 import type * as arterydb from "arterydb";
@@ -611,5 +611,148 @@ export function suite({
     await assert.rejects(table.search([]).toArray(), { kind: "Invalid" });
     await assert.rejects(table.search(["a"] as never).toArray(), { kind: "Invalid" });
     assert.equal(await table.countRows(), 3, "a failed call leaves the table usable");
+  });
+
+  test("postfilter, fastSearch, and bypassVectorIndex on vector, fts, and hybrid", async () => {
+    const { table } = await withDocs();
+    // Vector: top-1 for [1, 0] is id=1 (systems), so postfilter tag='storage' yields 0 matches while prefilter yields id=2.
+    assert.deepEqual(await table.search([1, 0]).limit(1).where("tag = 'storage'").postfilter().toArray(), []);
+    assert.deepEqual((await table.search([1, 0]).limit(2).where("tag = 'storage'").postfilter().toArray()).map((r) => r.id), []);
+    assert.deepEqual((await table.search([1, 0]).limit(3).where("tag = 'storage'").postfilter().toArray()).map((r) => r.id), [2]);
+    assert.deepEqual((await table.search([1, 0]).limit(1).fastSearch().bypassVectorIndex().toArray()).map((r) => r.id), [1]);
+    // FTS: "memory" matches id=1 and id=2; postfilter narrows after ranking.
+    assert.deepEqual(await table.search("memory").limit(2).where("id = 3").postfilter().toArray(), []);
+    assert.deepEqual((await table.search("memory").limit(2).where("tag = 'storage'").postfilter().toArray()).map((r) => r.id), [2]);
+    // Hybrid: top-1 for ([1, 0], "memory") is id=1 (systems).
+    assert.deepEqual(await table.query().nearestTo([1, 0]).fullTextSearch("memory").limit(1).where("tag = 'storage'").postfilter().toArray(), []);
+    assert.deepEqual((await table.query().nearestTo([1, 0]).fullTextSearch("memory").limit(3).where("tag = 'storage'").postfilter().toArray()).map((r) => r.id), [2]);
+  });
+
+  test("distanceRange filters inclusively below and exclusively above and expands limit", async () => {
+    const table = await (await fresh()).createTable("range", Array.from({ length: 30 }, (_, id) => ({ id, vector: [id, 0] })));
+    // Distances from [0, 0] are id^2: 0, 1, 4, 9, 16, 25, 36, 49, 64, 81, 100, ...
+    const got = await table.search([0, 0]).distanceRange(25, 100).limit(3).toArray();
+    assert.deepEqual(got.map((r) => [r.id, r._distance]), [[5, 25], [6, 36], [7, 49]]);
+    // Window expansion when fewer than limit match in range (only 4, 9, 16 exist in [4, 25)).
+    assert.deepEqual((await table.search([0, 0]).distanceRange(4, 25).limit(5).toArray()).map((r) => r.id), [2, 3, 4]);
+    assert.deepEqual((await table.search([0, 0]).distanceRange(4, 25).offset(1).limit(2).toArray()).map((r) => r.id), [3, 4]);
+    assert.deepEqual((await table.search([0, 0]).distanceRange(undefined, 9).limit(10).toArray()).map((r) => r.id), [0, 1, 2]);
+    assert.deepEqual(await table.search([0, 0]).distanceRange(10000).limit(3).toArray(), []);
+    assert.deepEqual(await table.search([0, 0]).distanceRange(4, 4).limit(3).toArray(), []);
+    assert.deepEqual((await table.search([0, 0]).distanceRange(25, 100).limit(3).toArrow()).getChild("id")!.toArray(), Float64Array.of(5, 6, 7));
+    assert.throws(() => table.query().fullTextSearch("x").nearestTo([0, 0]).distanceRange(0, 10), { kind: "Invalid" });
+  });
+
+  test("add with mode overwrite atomically replaces rows", async () => {
+    const { db, table } = await withDocs();
+    const res = await table.add(DOCS.slice(2), { mode: "overwrite" });
+    assert.equal(res.numRows, 1);
+    assert.equal(typeof res.version, "number");
+    assert.deepEqual((await table.query().select(["id"]).toArray()).map((r) => r.id), [3]);
+    assert.equal(await (await db.openTable("docs")).countRows(), 1);
+    await assert.rejects(table.add(DOCS, { mode: "bad" as never }), { kind: "Invalid" });
+    const empty = await table.add([], { mode: "overwrite" });
+    assert.equal(empty.numRows, 0);
+    assert.equal(await table.countRows(), 0);
+  });
+
+  test("listIndices, waitForIndex, and Index.labelList", async () => {
+    const schema = new Schema([
+      new Field("id", new Int32(), true),
+      new Field("text", new Utf8(), true),
+      new Field("vec", new FixedSizeList(2, new Field("item", new Float32(), true)), true),
+      new Field("tags", new ArrowList(new Field("item", new Utf8(), true)), true),
+      new Field("raw", new Binary(), true),
+      new Field("fix", new FixedSizeBinary(4), true),
+      new Field("dec", new Decimal(10, 2, 128), true),
+      new Field("nil", new Null(), true),
+      new Field("meta", new Struct([new Field("a", new Int32(), true)]), true),
+      new Field("floats", new ArrowList(new Field("item", new Float32(), true)), true),
+      new Field("nested", new ArrowList(new Field("item", new ArrowList(new Field("item", new Int32(), true)), true)), true),
+      new Field("vecs", new ArrowList(new Field("item", new FixedSizeList(2, new Field("item", new Float32(), true)), true)), true),
+      new Field("blobs", new ArrowList(new Field("item", new Binary(), true)), true),
+      new Field("structs", new ArrowList(new Field("item", new Struct([new Field("a", new Int32(), true)]), true)), true),
+    ]);
+    const table = await (await fresh()).createEmptyTable("idx", schema);
+    await table.createIndex("tags", { config: Index.labelList() });
+    await table.waitForIndex();
+    assert.deepEqual(await table.listIndices(), [
+      { name: "id_idx", indexType: "BTree", columns: ["id"] },
+      { name: "text_idx", indexType: "FTS", columns: ["text"] },
+      { name: "vec_idx", indexType: "Graph", columns: ["vec"] },
+      { name: "tags_idx", indexType: "LabelList", columns: ["tags"] },
+    ]);
+  });
+
+  test("returnScore all returns _rowid, nullable _distance and _score, and _relevance_score", async () => {
+    const { table } = await withDocs();
+    for (const r of [await rerankers.RRFReranker.create(60, "all"), await rerankers.LinearCombinationReranker.create(0.7, "all")]) {
+      const rows = await table.query().nearestTo([1, 0]).fullTextSearch("memory").select(["id"]).rerank(r).toArray();
+      const byId = new Map(rows.map((row) => [row.id, row]));
+      const both = byId.get(1)!;
+      assert.equal(typeof both._rowid, "bigint");
+      assert.equal(both._distance, 0);
+      assert.ok(typeof both._score === "number" && both._score > 0);
+      assert.equal(typeof both._relevance_score, "number");
+      // id=3 matches vector only, so _score is null.
+      const vecOnly = byId.get(3)!;
+      assert.equal(typeof vecOnly._rowid, "bigint");
+      assert.equal(vecOnly._distance, 1);
+      assert.equal(vecOnly._score, null);
+      assert.equal(typeof vecOnly._relevance_score, "number");
+    }
+    // Verify null _distance when a row only matches FTS.
+    const ftsOnlyTable = await (await fresh()).createTable("ftsonly", [
+      { id: 1, text: "alpha target", vector: [100, 100] },
+      { id: 2, text: "beta", vector: [1, 0] },
+      { id: 3, text: "gamma", vector: [1, 0.1] },
+    ]);
+    const rows = await ftsOnlyTable.query().nearestTo([1, 0]).fullTextSearch("target").limit(1).ef(1).rerank(await rerankers.RRFReranker.create(60, "all")).toArray();
+    const ftsOnly = rows.find((r) => r.id === 1);
+    if (ftsOnly) {
+      assert.equal(ftsOnly._distance, null);
+      assert.ok(typeof ftsOnly._score === "number" && ftsOnly._score > 0);
+    }
+    await assert.rejects(rerankers.RRFReranker.create(60, "bad" as never), { kind: "Invalid" });
+    await assert.rejects(rerankers.LinearCombinationReranker.create(0.7, "bad" as never), { kind: "Invalid" });
+  });
+
+  test("custom JS rerankers on hybrid, vector, and fts", async () => {
+    const { table } = await withDocs();
+    const calls: unknown[] = [];
+    const custom = {
+      async rerankHybrid(query: string, vec: any[], fts: any[]) {
+        calls.push(["hybrid", query, vec, fts]);
+        return [...fts].sort((a, b) => b.id - a.id).map((r) => ({ ...r, _relevance_score: r._score * 2 }));
+      },
+      rerankVector(query: string, vec: any[]) {
+        calls.push(["vector", query, vec]);
+        return [...vec].reverse();
+      },
+      rerankFts(query: string, fts: any[]) {
+        calls.push(["fts", query, fts]);
+        return [...fts].sort((a, b) => a.id - b.id);
+      },
+    };
+    const hybrid = await table.query().nearestTo([1, 0]).fullTextSearch("memory").select(["id"]).limit(1).offset(1).rerank(custom).toArray();
+    assert.deepEqual(hybrid.map((r) => r.id), [1]);
+    assert.equal(calls[0] && (calls[0] as any)[0], "hybrid");
+    assert.equal((calls[0] as any)[1], "memory");
+    assert.ok((calls[0] as any)[2].every((r: any) => typeof r._rowid === "bigint" && typeof r._distance === "number"));
+    assert.ok((calls[0] as any)[3].every((r: any) => typeof r._rowid === "bigint" && typeof r._score === "number"));
+
+    const vec = await table.search([1, 0]).limit(2).offset(0).rerank(custom, "q").toArray();
+    assert.deepEqual(vec.map((r) => r.id), [3, 1]);
+    assert.equal((calls[1] as any)[1], "q");
+    assert.ok((calls[1] as any)[2].every((r: any) => typeof r._rowid === "bigint"));
+    await assert.rejects(table.search([1, 0]).rerank(custom).toArray(), { kind: "Invalid" });
+
+    const fts = await table.search("memory").limit(1).offset(1).rerank(custom).toArray();
+    assert.deepEqual(fts.map((r) => r.id), [2]);
+    assert.equal((calls[2] as any)[1], "memory");
+    assert.ok((calls[2] as any)[2].every((r: any) => typeof r._rowid === "bigint" && typeof r._score === "number"));
+
+    await assert.rejects(table.search([1, 0]).rerank({ rerankFts: custom.rerankFts }, "q").toArray(), { kind: "Unsupported" });
+    await assert.rejects(table.search([1, 0]).rerank(custom, "q").toArrow(), { kind: "Unsupported" });
   });
 }

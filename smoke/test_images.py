@@ -60,10 +60,6 @@ def caption_recall(vectors, search):
     return recall(found, exact)
 
 
-@pytest.mark.gap(
-    "the default ef of 64 finds fewer than 9 in 10 of the nearest rows when queries lie far from the data",
-    raises=AssertionError,
-)
 def test_a_caption_finds_pictures(table, pictures):
     assert caption_recall(pictures, table.search) >= 0.9
 

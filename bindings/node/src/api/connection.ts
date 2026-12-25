@@ -155,11 +155,12 @@ export class Connection implements AsyncDisposable {
   /** The open table called `name`, or the one `open` makes. */
   private async share(name: string, open: () => Promise<bigint>): Promise<Table> {
     const key = this.key(name);
+    const wrap = (shared: Shared): Table => new Table(name, this.driver, shared, (arrow) => this.replace(this.live(), name, arrow));
     for (;;) {
       const current = this.tables.get(key);
       if (!current) break;
       const shared = await current.catch(() => null);
-      if (shared?.open) return new Table(name, this.driver, shared);
+      if (shared?.open) return wrap(shared);
       // It is closing, or never opened. Wait for it to be out of the way.
       await shared?.close().catch(() => {});
       if (this.tables.get(key) === current) this.tables.delete(key);
@@ -177,7 +178,7 @@ export class Connection implements AsyncDisposable {
     });
     this.tables.set(key, opening);
     try {
-      return new Table(name, this.driver, await opening);
+      return wrap(await opening);
     } catch (error) {
       if (this.tables.get(key) === opening) this.tables.delete(key);
       throw error;

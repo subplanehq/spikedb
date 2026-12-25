@@ -99,8 +99,6 @@ def test_hybrid_needs_both_halves(table):
 
 
 def test_refuses_what_it_would_get_wrong(table):
-    with pytest.raises(NotImplementedError):
-        table.search([1.0, 1.0]).where("id = 1", prefilter=False)
     with pytest.raises(NotImplementedError, match="one vector"):
         table.search([[1.0, 1.0], [2.0, 1.0]], query_type="hybrid")
     with pytest.raises(ValueError, match="one dimension"):
@@ -111,8 +109,8 @@ def test_refuses_what_it_would_get_wrong(table):
         table.search([1.0, 1.0]).select({"_distance": "id"})
     with pytest.raises(ValueError, match="neither a column nor a metric"):
         table.create_index("nope")
-    with pytest.raises(NotImplementedError, match="relevance score"):
-        RRFReranker(return_score="all")
+    with pytest.raises(ValueError, match="relevance"):
+        RRFReranker(return_score="bogus")
     with pytest.warns(UserWarning, match="no 'jieba/default' tokenizer"):
         table.create_fts_index("text", base_tokenizer="jieba/default")
     with pytest.raises(InvalidInputError, match="'m' has type"):

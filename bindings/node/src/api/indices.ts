@@ -122,6 +122,9 @@ export class Index {
   static bitmap(): Index {
     return new Index();
   }
+  static labelList(): Index {
+    return new Index();
+  }
 }
 
 export interface IndexOptions {

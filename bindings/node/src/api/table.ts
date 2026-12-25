@@ -4,7 +4,7 @@ import type { Driver } from "./driver.js";
 import { ArteryError } from "./errors.js";
 import { FullTextQuery } from "./fulltext.js";
 import type { IndexOptions } from "./indices.js";
-import { type ColumnField, decode, encode } from "./ipc.js";
+import { type ColumnField, decode, encode, type Kind } from "./ipc.js";
 import { MergeInsertBuilder } from "./merge.js";
 import { type IntoVector, Query, type VectorQuery } from "./query.js";
 import type { History, OptimizeOptions, Tags, Version, WriteResult } from "./versions.js";
@@ -107,6 +107,11 @@ function sameFields(a: ColumnField[], b: ColumnField[]): boolean {
   return text(a) === text(b);
 }
 
+const unindexed = (k: Kind): boolean =>
+  k.type === "list"
+    ? /float|list|vector/.test(k.item.kind.type) || unindexed(k.item.kind)
+    : /bytes|fixed|decimal|null|struct/.test(k.type);
+
 export class Table implements AsyncDisposable {
   private isClosed = false;
   /** The version checked out, if any. */
@@ -116,7 +121,8 @@ export class Table implements AsyncDisposable {
   constructor(
     readonly name: string,
     private readonly driver: Driver,
-    private readonly shared: Shared,
+    private shared: Shared,
+    private readonly overwrite?: (arrow: Uint8Array) => Promise<Table>,
   ) {
     shared.use();
     dropped.register(this, shared, this);
@@ -148,17 +154,28 @@ export class Table implements AsyncDisposable {
     return (await toArrow({ fields, batches: [] }, fields.map(({ name }, from) => ({ from, name })))).schema;
   }
 
-  /** Adds rows. They are on disk, and searchable, when this resolves. */
-  async add(data: Data, options?: { mode?: "append" }): Promise<WriteResult & { numRows: number }> {
+  /** Adds rows, or replaces every row with `mode: "overwrite"`. They are on disk, and searchable, when this resolves. */
+  async add(data: Data, options?: { mode?: "append" | "overwrite" }): Promise<WriteResult & { numRows: number }> {
     const { handle } = this.live();
-    if (options?.mode && options.mode !== "append") {
-      throw new ArteryError("Unsupported", 'To replace every row, use createTable with mode "overwrite"');
-    }
+    const mode = options?.mode ?? "append";
+    if (!["append", "overwrite"].includes(mode)) throw new ArteryError("Invalid", `mode: ${mode}`);
+    if (mode === "overwrite" && this.old) throw new ArteryError("Invalid", "checked out");
     return this.withFields(async (fields) => {
       const rows = moreRows(data, fields);
-      if (rows.batches.length === 0) throw new ArteryError("Invalid", "There are no rows to add");
-      const version = await this.driver.add(handle, encode(rows));
-      return { version, numRows: rows.batches[0]!.rows };
+      const numRows = rows.batches.reduce((n, b) => n + b.rows, 0);
+      if (mode === "append") {
+        if (!numRows) throw new ArteryError("Invalid", "No rows");
+        return { version: await this.driver.add(handle, encode(rows)), numRows };
+      }
+      const next = await this.overwrite!(encode(rows));
+      const version = await next.version();
+      if (next.shared !== this.shared) {
+        dropped.unregister(this);
+        (this.shared = next.shared).use();
+        dropped.register(this, this.shared, this);
+      }
+      await next.close();
+      return { version, numRows };
     });
   }
 
@@ -191,7 +208,7 @@ export class Table implements AsyncDisposable {
   /** Deletes the rows matching a `where` expression. */
   async delete(predicate: string): Promise<WriteResult & { numDeletedRows: number }> {
     const { handle } = this.live();
-    if (typeof predicate !== "string" || predicate.trim() === "") throw new ArteryError("Invalid", "delete needs an expression; \"true\" matches every row");
+    if (typeof predicate !== "string" || predicate.trim() === "") throw new ArteryError("Invalid", "Empty filter");
     const { deleted, version } = await this.driver.delete(handle, predicate);
     return { version, numDeletedRows: deleted };
   }
@@ -205,13 +222,13 @@ export class Table implements AsyncDisposable {
   update(valuesSql: Map<string, string> | Record<string, string>, options?: { where?: string }): Promise<UpdateResult>;
   async update(first: UpdateOptions | Map<string, string> | Record<string, string>, second?: { where?: string }): Promise<UpdateResult> {
     const { handle } = this.live();
-    if (typeof first !== "object" || first === null) throw new ArteryError("Invalid", "update takes { values, where } or { valuesSql, where }");
+    if (typeof first !== "object" || first === null) throw new ArteryError("Invalid", "Bad update");
     const named = !(first instanceof Map) && [first.values, first.valuesSql].some((v) => typeof v === "object");
     const { values, valuesSql, where } = (named ? first : { valuesSql: first, ...second }) as { [key: string]: unknown };
-    if (values && valuesSql) throw new ArteryError("Invalid", "update takes values or valuesSql, not both");
+    if (values && valuesSql) throw new ArteryError("Invalid", "values or valuesSql");
     const given = values ?? valuesSql;
     const sets = given instanceof Map ? Object.fromEntries(given) : { ...(given as object) };
-    if (Object.keys(sets).length === 0) throw new ArteryError("Invalid", "update needs at least one column to set");
+    if (Object.keys(sets).length === 0) throw new ArteryError("Invalid", "Empty update");
     const { updated, version } = values
       ? await this.withFields((fields) => this.driver.update(handle, JSON.stringify({ where }), encode(someRows([sets], fields))))
       : await this.driver.update(handle, JSON.stringify({ where, set: sets }), new Uint8Array(0));
@@ -238,9 +255,9 @@ export class Table implements AsyncDisposable {
     const given = Array.isArray(columns) ? columns : "fields" in columns ? columns.fields : [columns];
     const sql = given.filter((c): c is AddColumnsSql => "valueSql" in c);
     if (sql.length === 0) return this.changeColumns("", { fields: given } as Schema);
-    if (sql.length < given.length) throw new ArteryError("Invalid", "addColumns takes expressions or fields, not both");
+    if (sql.length < given.length) throw new ArteryError("Invalid", "Mixed columns");
     const add = Object.fromEntries(sql.map((c) => [c.name, c.valueSql]));
-    if (Object.keys(add).length < sql.length) throw new ArteryError("Invalid", "Two of the new columns have the same name");
+    if (Object.keys(add).length < sql.length) throw new ArteryError("Invalid", "Duplicate column");
     return this.changeColumns({ add });
   }
 
@@ -249,7 +266,7 @@ export class Table implements AsyncDisposable {
     const types: { name: string; type: DataType; nullable: boolean; metadata: Map<string, string> }[] = [];
     const alter = alterations.map(({ path, rename, nullable, dataType }, i) => {
       if (!dataType) return { path, rename, nullable };
-      if (typeof dataType !== "object") throw new ArteryError("Unsupported", "dataType has to be an Arrow type, not its name");
+      if (typeof dataType !== "object") throw new ArteryError("Unsupported", "Need Arrow type");
       const [items] = (dataType.children ?? []) as { type: { typeId: number; precision?: number } }[];
       const half = items?.type.typeId === 3 && items.type.precision === 0;
       types.push({ name: String(i), type: dataType, nullable: true, metadata: new Map(half ? [["artery.encoding", "f16"]] : []) });
@@ -316,7 +333,7 @@ export class Table implements AsyncDisposable {
 
   private history(): History {
     this.live();
-    if (!this.driver.history) throw new ArteryError("Unsupported", "Only the newest version of a table is kept here");
+    if (!this.driver.history) throw new ArteryError("Unsupported", "No history");
     return this.driver.history;
   }
 
@@ -330,13 +347,10 @@ export class Table implements AsyncDisposable {
   search(query: IntoVector, queryType?: "auto" | "vector"): VectorQuery;
   search(query: string | FullTextQuery | IntoVector, queryType = "auto", ftsColumns?: string | string[]): Query | VectorQuery {
     if (typeof query !== "string" && !(query instanceof FullTextQuery)) {
-      if (queryType === "fts") throw new ArteryError("Invalid", "Cannot perform full text search on a vector query");
+      if (queryType === "fts") throw new ArteryError("Invalid", "Vector query with fts");
       return this.vectorSearch(query);
     }
-    if (queryType !== "auto" && queryType !== "fts") {
-      const instead = "embed the text yourself, then use query().nearestTo(vector).fullTextSearch(text)";
-      throw new ArteryError("Unsupported", `ArteryDB does not turn text into vectors; ${instead}`);
-    }
+    if (queryType !== "auto" && queryType !== "fts") throw new ArteryError("Unsupported", "No embedding");
     return this.query().fullTextSearch(query, { columns: ftsColumns });
   }
 
@@ -351,7 +365,7 @@ export class Table implements AsyncDisposable {
   async createIndex(column: string, options?: Partial<IndexOptions>): Promise<void> {
     const { fields, handle } = await this.reload();
     const field = fields.find((f) => f.name === column);
-    if (!field) throw new ArteryError("NotFound", `There is no column '${column}'`);
+    if (!field) throw new ArteryError("NotFound", `No column '${column}'`);
     if (field.kind.type === "vector") {
       const { metric, encoding, filterColumn } = options?.config ?? {};
       await this.driver.createIndex(handle, JSON.stringify({ column, metric, encoding, filter_column: filterColumn }));
@@ -362,6 +376,19 @@ export class Table implements AsyncDisposable {
       else await this.driver.optimize(handle);
     }
   }
+
+  /** One entry for each indexed column. */
+  async listIndices(): Promise<{ name: string; indexType: string; columns: string[] }[]> {
+    const { fields } = await this.reload();
+    return fields.filter((f) => !unindexed(f.kind)).map(({ name, kind: k }) => ({
+      name: `${name}_idx`,
+      indexType: k.type === "vector" ? "Graph" : k.type === "text" ? "FTS" : k.type === "list" ? "LabelList" : "BTree",
+      columns: [name],
+    }));
+  }
+
+  /** Resolves immediately; indexes are ready when created. */
+  async waitForIndex(): Promise<void> {}
 
   /**
    * Indexes rows added since the last time and drops deleted ones. Also removes the versions older than 7

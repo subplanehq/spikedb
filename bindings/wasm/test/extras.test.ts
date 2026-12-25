@@ -136,6 +136,16 @@ const RARE: Record<string, Step> = {
   "a table with lists": async (db) => rows(await db.createTable("lists", HARD)),
   "opening a table with lists": on("hard", rows),
   "adding dates": async (db) => rows(await db.createTable("dates", [{ at: new Date(7) }])),
+  "postfilter": on("indexed", async (t) => [
+    await t.search([1, 0]).limit(1).where("tag = 'storage'").postfilter().toArray(),
+    (await t.search("memory").limit(2).where("tag = 'storage'").postfilter().toArray()).map((r) => r.id),
+    await t.query().nearestTo([1, 0]).fullTextSearch("memory").limit(1).where("tag = 'storage'").postfilter().toArray(),
+  ]),
+  "returnScore all": on("indexed", async (t) => {
+    const r = await arterydb.rerankers.RRFReranker.create(60, "all");
+    return (await t.query().nearestTo([1, 0]).fullTextSearch("memory").select(["id"]).rerank(r).toArray())
+      .map((row) => [row.id, typeof row._rowid, row._distance, row._score === null, typeof row._relevance_score]);
+  }),
 };
 
 /** Calls that need the file for regular expressions. */

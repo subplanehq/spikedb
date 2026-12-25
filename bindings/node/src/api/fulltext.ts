@@ -91,7 +91,7 @@ export class MultiMatchQuery extends FullTextQuery {
   constructor(query: string, columns: string[], options: { boosts?: number[]; operator?: Operator } = {}) {
     super();
     const { boosts, operator } = options;
-    if (boosts && boosts.length !== columns.length) throw new ArteryError("Invalid", "boosts needs one number for each column");
+    if (boosts && boosts.length !== columns.length) throw new ArteryError("Invalid", "boosts mismatch");
     this.inner = { best_of: columns.map((column, i) => match(query, column, { boost: boosts?.[i], operator })) };
   }
   queryType(): FullTextQueryType {
@@ -106,7 +106,7 @@ export class BooleanQuery extends FullTextQuery {
   constructor(queries: [Occur, FullTextQuery][]) {
     super();
     const odd = queries.find(([occur]) => !Object.values(Occur).includes(occur));
-    if (odd) throw new ArteryError("Invalid", `'${odd[0]}' is not one of Occur`);
+    if (odd) throw new ArteryError("Invalid", `Bad Occur: ${odd[0]}`);
     const of = (occur: Occur) => queries.filter((q) => q[0] === occur).map((q) => q[1].inner);
     this.inner = { must: of(Occur.Must), should: of(Occur.Should), must_not: of(Occur.MustNot) };
   }
@@ -124,7 +124,7 @@ function match(query: string, column: string, options: MatchOptions): object {
 /** The `text` of a query, and its `text_column` if that is one. */
 export function textFor(query: string | FullTextQuery, columns: string[]): { text: unknown; text_column?: string } {
   if (query instanceof FullTextQuery) return { text: query.inner, text_column: columns.length === 1 ? columns[0] : undefined };
-  if (typeof query !== "string") throw new ArteryError("Invalid", "Text search takes a string or a full-text query");
+  if (typeof query !== "string") throw new ArteryError("Invalid", "Bad text query");
   if (columns.length < 2) return { text: query, text_column: columns[0] };
   const quoted = query.length > 1 && query.startsWith('"') && query.endsWith('"');
   return { text: { best_of: columns.map((column) => (quoted ? { phrase: query.slice(1, -1), column } : { match: query, column })) } };

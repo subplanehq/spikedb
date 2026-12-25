@@ -177,9 +177,21 @@ class AsyncTable:
         *,
         operator: str | None = None,
     ) -> "AsyncQuery":
-        """Takes what `Table.search` takes, except that a hybrid search starts from `query()`."""
+        """Takes what `Table.search` takes."""
         if query_type == "hybrid":
-            raise NotImplementedError("use query().nearest_to(vector).nearest_to_text(words) for a hybrid search")
+            if query is None:
+                self._table.search(None, vector_column_name, query_type, fts_columns, operator=operator)
+                found = self.query()
+                if vector_column_name is not None:
+                    found.column(vector_column_name)
+                if fts_columns is not None:
+                    found._text_column = fts_columns
+                return found
+            if isinstance(query, (str, FullTextQuery)):
+                column = vector_column_name if vector_column_name is not None else "vector"
+                raise ValueError(f"Column '{column}' has no registered embedding function.")
+            self._table.search(query, vector_column_name, query_type, fts_columns, operator=operator)
+            raise ValueError("Hybrid search requires a text query")
         self._table.search(query, vector_column_name, query_type, fts_columns, operator=operator)  # refuses bad arguments
         found = self.query()
         if query is None:
@@ -230,11 +242,15 @@ class AsyncQuery:
         self._operator: str | None = None
         self._vector_column: str | None = None
         self._text_column: str | list[str] | None = None
-        self._steps: list[tuple[str, tuple]] = []
+        self._postfilter = False
+        self._steps: list[tuple[str, tuple, dict[str, Any]]] = []
 
     def nearest_to(self, query_vector: Any) -> "AsyncQuery":
         self._vector = query_vector
         return self
+
+    def vector(self, vector: Any) -> "AsyncQuery":
+        return self.nearest_to(vector)
 
     def nearest_to_text(
         self, query: str | FullTextQuery, columns: str | list[str] | None = None, *, operator: str | None = None
@@ -242,18 +258,25 @@ class AsyncQuery:
         self._text, self._text_column, self._operator = query, columns, operator
         return self
 
+    def text(self, text: str | FullTextQuery) -> "AsyncQuery":
+        return self.nearest_to_text(text, self._text_column, operator=self._operator)
+
     def column(self, column: str) -> "AsyncQuery":
         """The vector column to search."""
         self._vector_column = column
         return self
 
-    def _step(self, method: str, *arguments: Any) -> "AsyncQuery":
-        self._steps.append((method, arguments))
+    def _step(self, method: str, *arguments: Any, **options: Any) -> "AsyncQuery":
+        self._steps.append((method, arguments, options))
         return self
 
     # These are the methods of `QueryBuilder`, which checks the arguments when the query runs.
     def where(self, predicate: str) -> "AsyncQuery":
         return self._step("where", predicate)
+
+    def postfilter(self) -> "AsyncQuery":
+        self._postfilter = True
+        return self
 
     def limit(self, limit: int) -> "AsyncQuery":
         return self._step("limit", limit)
@@ -282,8 +305,14 @@ class AsyncQuery:
     def refine_factor(self, refine_factor: int) -> "AsyncQuery":
         return self._step("refine_factor", refine_factor)
 
-    def rerank(self, *reranker: Any) -> "AsyncQuery":
-        return self._step("rerank", *reranker)
+    def fast_search(self) -> "AsyncQuery":
+        return self
+
+    def bypass_vector_index(self) -> "AsyncQuery":
+        return self
+
+    def rerank(self, reranker: Any = None, *, query_string: str | None = None) -> "AsyncQuery":
+        return self._step("rerank", reranker, query_string=query_string)
 
     def _build(self) -> QueryBuilder:
         if self._vector is not None and self._text is not None:
@@ -297,8 +326,11 @@ class AsyncQuery:
             query = self._table.search(self._text, None, "fts", self._text_column, operator=self._operator)
         else:
             query = self._table.search()
-        for method, arguments in self._steps:
-            getattr(query, method)(*arguments)
+        for method, arguments, options in self._steps:
+            if method == "where" and self._postfilter:
+                query.where(*arguments, prefilter=False)
+            else:
+                getattr(query, method)(*arguments, **options)
         return query
 
     async def _run(self, method: str, *arguments: Any) -> Any:

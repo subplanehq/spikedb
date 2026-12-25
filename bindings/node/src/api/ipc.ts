@@ -228,7 +228,7 @@ export function decode(bytes: Uint8Array): Rows {
   let at = 0;
   while (at + 8 <= bytes.length) {
     const length = view.getInt32(at + 4, true);
-    if (view.getInt32(at, true) !== -1) throw new ArteryError("Corrupt", "the engine returned a damaged result");
+    if (view.getInt32(at, true) !== -1) throw new ArteryError("Corrupt", "Damaged result");
     if (length === 0) break;
     const head = Reader.root(view, at + 8);
     const body = at + 8 + length;
@@ -271,7 +271,7 @@ function readKind(f: Reader, inList: boolean): Kind {
       return { type: "list", size, item };
     }
   }
-  throw new ArteryError("Unsupported", `the engine returned a type this package does not know in '${f.string(0)}'`);
+  throw new ArteryError("Unsupported", `Unknown type '${f.string(0)}'`);
 }
 
 function readBatch(fields: ColumnField[], head: Reader, bytes: Uint8Array, body: number): Batch {

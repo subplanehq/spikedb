@@ -135,7 +135,7 @@ function kindOf(name: string, type: ArrowType, metadata: Map<string, string>, in
       return { type: "vector", dim: type.listSize!, bytes: false };
     }
   }
-  throw new ArteryError("Unsupported", `Column '${name}' has type ${String(type)}, which ArteryDB cannot store`);
+  throw new ArteryError("Unsupported", `Unsupported type ${String(type)} in '${name}'`);
 }
 
 /**
@@ -151,10 +151,7 @@ function inferField(name: string, path: string, values: unknown[], inList: boole
   const at = values.findIndex((value) => value !== null && value !== undefined);
   // Values of other types are found, and reported better, when the column is filled.
   const kind = at < 0 ? null : inferKind(path, values, at, inList);
-  if (!kind) {
-    const why = `Failed to infer data type for field ${path}: every value is null or an empty list`;
-    throw new ArteryError("Invalid", `${why}. Consider providing an explicit schema.`);
-  }
+  if (!kind) throw new ArteryError("Invalid", `Cannot infer data type for field ${path}`);
   return { name, kind, nullable: true, metadata: new Map() };
 }
 
@@ -185,7 +182,7 @@ function inferKind(path: string, values: unknown[], at: number, inList: boolean)
     const names = new Set(records.flatMap((one) => Object.keys(one)));
     return { type: "struct", fields: [...names].map((name) => inferField(name, `${path}.${name}`, records.map((one) => one[name]), inList)) };
   }
-  throw new ArteryError("Unsupported", `Failed to infer data type for field ${path} at row ${at}. It is not a value ArteryDB can store.`);
+  throw new ArteryError("Unsupported", `Cannot infer data type for field ${path} at row ${at}`);
 }
 
 /** Whether `value` can be a struct: an object with fields, and not one that means something else. */
@@ -218,22 +215,22 @@ function numbers(value: unknown): ArrayLike<number> | null {
 /** A query vector as the engine takes it. Always a copy, so the caller may reuse theirs. */
 export function queryVector(value: unknown): Float32Array {
   const list = numbers(value);
-  if (!list || list.length === 0) throw new ArteryError("Invalid", "The query vector must be a non-empty list of numbers");
+  if (!list || list.length === 0) throw new ArteryError("Invalid", "Empty vector");
   const out = new Float32Array(list.length);
-  for (let i = 0; i < list.length; i++) out[i] = element(list[i], "The query vector");
+  for (let i = 0; i < list.length; i++) out[i] = element(list[i], "vector");
   return out;
 }
 
 function element(value: unknown, what: string): number {
-  if (typeof value !== "number") throw new ArteryError("Invalid", `${what} holds ${String(value)}, which is not a number`);
+  if (typeof value !== "number") throw new ArteryError("Invalid", `${what}: ${String(value)}`);
   return value;
 }
 
 /** Refuses what TypeScript would: otherwise `[5]` is a row in which every column is missing. */
 function checkRows(rows: unknown): void {
-  if (!Array.isArray(rows)) throw new ArteryError("Invalid", "Rows must be an array of objects or an Arrow table");
+  if (!Array.isArray(rows)) throw new ArteryError("Invalid", "Expected rows");
   const at = rows.findIndex((row) => typeof row !== "object" || row === null || Array.isArray(row));
-  if (at >= 0) throw new ArteryError("Invalid", `Row ${at} is not an object`);
+  if (at >= 0) throw new ArteryError("Invalid", `Bad row ${at}`);
 }
 
 function fromObjects(rows: Record<string, unknown>[], fields: ColumnField[]): Rows {
@@ -253,9 +250,10 @@ function fromArrow(table: ArrowTable, fields: ColumnField[]): Rows {
   const extra = names.find((name) => !fields.some((f) => f.name === name));
   if (extra !== undefined) throw new ArteryError("Invalid", `Found field not in schema: ${extra}`);
   const twice = names.find((name, i) => names.indexOf(name) !== i);
-  if (twice !== undefined) throw new ArteryError("Invalid", `Field ${twice} is there twice`);
+  if (twice !== undefined) throw new ArteryError("Invalid", `Duplicate field ${twice}`);
   const columns = fields.map((f) => {
-    const source = names.includes(f.name) ? table.getChildAt(names.indexOf(f.name)) : null;
+    const i = names.indexOf(f.name);
+    const source = i < 0 ? null : table.getChildAt(i);
     return fill(f, table.numRows, (at) => source?.get(at));
   });
   return { fields, batches: table.numRows === 0 ? [] : [{ rows: table.numRows, columns }] };
@@ -325,7 +323,7 @@ function fill({ name, kind }: ColumnField, rows: number, get: (row: number) => u
         }
         if (bytes) values.set(bytes, used);
         used += bytes ? bytes.length : encoder.encodeInto(value as string, values.subarray(used)).written;
-        if (used > 0x7fffffff) throw new ArteryError("Invalid", `Column '${path}' has over 2 GB of text; add it in parts`);
+        if (used > 0x7fffffff) throw new ArteryError("Invalid", `${path}: over 2 GB`);
         ends[row] = used;
         return true;
       });
@@ -350,13 +348,12 @@ function fill({ name, kind }: ColumnField, rows: number, get: (row: number) => u
         const list = numbers(value);
         if (!list) return false;
         if (list.length !== kind.dim) {
-          const why = `Column '${path}' holds vectors of ${kind.dim}, but row ${row} has ${list.length}`;
-          throw new ArteryError("Dimension", why);
+          throw new ArteryError("Dimension", `${path}[${row}]: expected ${kind.dim}, got ${list.length}`);
         }
-        if (Array.isArray(list)) for (const n of list) element(n, `Column '${path}', row ${row},`);
+        if (Array.isArray(list)) for (const n of list) element(n, path);
         // A byte array would keep the low bits of any other number.
         if (kind.bytes && Array.prototype.some.call(list, (n: number) => !(n >= 0 && n <= 255 && Number.isInteger(n)))) {
-          throw new ArteryError("Invalid", `Column '${path}', row ${row}, holds a number that is not a whole one from 0 to 255`);
+          throw new ArteryError("Invalid", `${path}[${row}]: must be 0 to 255`);
         }
         values.set(list, row * kind.dim);
         return true;
@@ -393,7 +390,7 @@ function fill({ name, kind }: ColumnField, rows: number, get: (row: number) => u
       return done({ values: new Uint8Array(0), offsets, inside });
     }
   }
-  throw new ArteryError("Unsupported", `Column '${path}' cannot be written`);
+  throw new ArteryError("Unsupported", `Column '${path}'`);
 }
 
 /** `ends` has -1 for a null, which ends where the value before it does. */
@@ -480,25 +477,8 @@ function fromDecimal({ bits, scale }: Kind & { type: "decimal" }, bytes: Uint8Ar
   return `${value < 0n ? "-" : ""}${digits.slice(0, -scale)}.${digits.slice(-scale)}`;
 }
 
-function describe(kind: Kind): string {
-  switch (kind.type) {
-    case "null": return "only nulls";
-    case "bool": return "true or false";
-    case "int": return `${kind.bits}-bit ${kind.signed ? "" : "unsigned "}integers`;
-    case "float": return "numbers";
-    case "text": return "strings";
-    case "bytes": return "bytes";
-    case "fixed": return `${kind.size} bytes`;
-    case "decimal": return `decimals of ${kind.precision} digits, ${kind.scale} after the point`;
-    case "date": return "dates";
-    case "time": return "times of day, as whole numbers";
-    case "timestamp": return "dates with a time";
-    case "duration": return "durations, as whole numbers";
-    case "struct": return "objects";
-    case "list": return kind.size > 0 ? `lists of ${kind.size}` : "lists";
-    case "vector": return "vectors";
-  }
-}
+const DESCRIBE: Record<string, string> = { float: "numbers", text: "strings", list: "lists" };
+const describe = (k: Kind): string => DESCRIBE[k.type] ?? k.type;
 
 /** One column to return: where it is in the result, and what to call it. */
 export interface Pick {
@@ -507,11 +487,11 @@ export interface Pick {
 }
 
 /** Plain objects, one a row. */
-export function toObjects(rows: Rows, picks: Pick[], skip = 0): Record<string, unknown>[] {
+export function toObjects(rows: Rows, picks: Pick[], skip = 0, take = Infinity): Record<string, unknown>[] {
   const out: Record<string, unknown>[] = [];
   for (const batch of rows.batches) {
     const getters = picks.map(({ from }) => getter(rows.fields[from]!.kind, batch.columns[from]!));
-    for (let row = 0; row < batch.rows; row++) {
+    for (let row = 0; row < batch.rows && out.length < take; row++) {
       if (skip > 0) {
         skip--;
         continue;
@@ -583,18 +563,17 @@ function reader(kind: Kind, { values, offsets, inside }: Column): (row: number) 
 }
 
 /** The same rows as an Arrow table. Needs the optional `apache-arrow` package. */
-export async function toArrow(rows: Rows, picks: Pick[], skip = 0): Promise<ArrowTable> {
+export async function toArrow(rows: Rows, picks: Pick[], skip = 0, take?: number): Promise<ArrowTable> {
   const fields = picks.map(({ from, name }) => ({ ...rows.fields[from]!, name }));
   const batches = rows.batches.map((batch): Batch => ({ rows: batch.rows, columns: picks.map(({ from }) => batch.columns[from]!) }));
   const table = (await arrow()).tableFromIPC(encode({ fields, batches }));
-  return skip > 0 ? table.slice(skip) : table;
+  return skip > 0 || take !== undefined ? table.slice(skip, take === undefined ? undefined : skip + take) : table;
 }
 
 async function arrow(): Promise<typeof import("apache-arrow")> {
   try {
     return await import("apache-arrow");
   } catch (cause) {
-    const why = "This call returns an Arrow object, so it needs the apache-arrow package: npm install apache-arrow";
-    throw Object.assign(new ArteryError("Unsupported", why), { cause });
+    throw Object.assign(new ArteryError("Unsupported", "Needs apache-arrow"), { cause });
   }
 }
