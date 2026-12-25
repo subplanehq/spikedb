@@ -118,10 +118,19 @@ pub fn search_coarse<C: artery.core.Scorer, S: artery.core.Scorer, D: artery.cor
     let enough = if passing >= LONG_SCAN { std.num.clamp(keep * 4, ENOUGH_TO_JUDGE, WIDE_COARSE) } else { ENOUGH_TO_JUDGE }
     let _ = collect(g, coarse, docs, std.num.min(std.num.max(enough, keep), passing.to_u64()), keep, COARSE_WALK, COARSE_GROUP, mut scratch)?
     let guide = rescore(exact, g.proportional, mut scratch)
+    let bottom = stored_layer(g, 0)
+    let around = if bottom.alike > 0 { COARSE_GROUP } else { COARSE_WALK }
     for wide in [ENOUGH_TO_JUDGE, 192, WIDE_COARSE] {
         let had = scratch.found.len()
         if !(guide is .Vague) || had >= wide || passing.to_u64() <= had { continue }
-        let _ = collect(g, coarse, docs, std.num.min(wide, passing.to_u64()), wide, COARSE_WALK, COARSE_GROUP, mut scratch)?
+        // Mostly the first of these settles it, but seldom when nothing near the query passes.
+        let last = wide > ENOUGH_TO_JUDGE || (should_pass(scratch, passing, g.docs, 3) && none_near(bottom, docs, mut scratch))
+        if last && scan_is_cheaper(passing.to_u64(), g.docs.to_u64(), std.num.max(wide, 192), 256, around) {
+            // Scoring all that pass costs less than a wider search, and leaves enough for the widest.
+            scan(coarse, docs, std.num.min(WIDE_COARSE, passing.to_u64()), mut scratch)
+        } else {
+            let _ = collect(g, coarse, docs, std.num.min(wide, passing.to_u64()), wide, COARSE_WALK, COARSE_GROUP, mut scratch)?
+        }
         guide = rescore(exact, g.proportional, mut scratch)
     }
     if guide is .Wrong && passing >= LONG_SCAN && passing < g.docs / PAST_BELOW {
@@ -177,8 +186,8 @@ priv fn collect<S: artery.core.Scorer, D: artery.core.DocSet>(g: Graph, scorer: 
     let limit = passing.to_u64()
     if passing < g.docs / PAST_BELOW {
         let _ = beam(scorer, bottom, docs, [slot, root], keep, .Past { near: std.num.min(keep / 2, MOST_NEAR) }, mut t)?
-        // It may have filled up on the first of them it came by. A scan of this many costs little more.
-        if !(std.os.target() is .Wasm) && passing < LONG_SCAN * 2 && none_near(bottom, docs, passing, mut t) {
+        // It may have filled up on the first of them it came by.
+        if !(std.os.target() is .Wasm) && passing.to_u64() <= keep * SCAN_AFTER && should_pass(t, passing, g.docs, 10) && none_near(bottom, docs, mut t) {
             scan(scorer, docs, want, mut t)
             return false
         }
@@ -190,11 +199,24 @@ priv fn collect<S: artery.core.Scorer, D: artery.core.DocSet>(g: Graph, scorer: 
     false
 }
 
-/// Whether none of the documents nearest to the query that a walk went through pass, when several would if
-/// those that pass were spread evenly. Then the filter goes for something else than the query does.
-priv fn none_near<D: artery.core.DocSet>(l: StoredLayer, docs: D, passing: u32, mut t: Scratch) -> bool {
-    if t.near.len() * passing.to_u64() < l.count.to_u64() * 3 { return false }
-    while t.near.pop() is .Some(key) { if docs.contains(l.doc(key_slot(key))) { return false } }
+/// A walk that seems to have gone astray gives way to a scan when no more documents pass than this many for each
+/// one it keeps. More would take several times as long as the walk did.
+priv const SCAN_AFTER: u64 = 160
+
+/// Whether at least `halves` halves of a document would pass of the nearest that a walk went through, if those
+/// that pass were spread evenly. The more would, the less likely that chance left none.
+priv fn should_pass(t: Scratch, passing: u32, all: u32, halves: u64) -> bool { t.near.len() * passing.to_u64() * 2 >= all.to_u64() * halves }
+
+/// Whether a walk looking past documents went through some near the query and none of the nearest pass. Then
+/// the filter may go for something else than the query does. Can be asked once.
+priv fn none_near<D: artery.core.DocSet>(l: StoredLayer, docs: D, mut t: Scratch) -> bool {
+    if t.near.is_empty() { return false }
+    while t.near.pop() is .Some(key) {
+        if docs.contains(l.doc(key_slot(key))) {
+            t.near.clear()
+            return false
+        }
+    }
     true
 }
 
