@@ -7,6 +7,7 @@ import subprocess
 import sys
 import threading
 import time
+from datetime import timedelta
 from pathlib import Path
 
 import arterydb
@@ -171,3 +172,15 @@ def test_optimize_does_not_wait_for_the_slow_kind(tmp_path):
     table.optimize()
     assert len(segments(tmp_path)) == 1
     assert ids(table) == list(range(20_000))
+
+
+def test_cleaning_up_does_not_wait_for_a_build(tmp_path):
+    table = arterydb.connect(tmp_path).create_table("t", rows(0, 40_000, 128))
+    took = []
+    while not segments(tmp_path):
+        start = time.monotonic()
+        table.cleanup_old_versions(timedelta(0))
+        took.append(time.monotonic() - start)
+        time.sleep(0.05)
+    assert len(took) > 5 and sorted(took)[len(took) // 2] < 0.2
+    assert ids(table) == list(range(40_000))
