@@ -160,7 +160,7 @@ class ArteryDB:
         encoding = {"artery.encoding": "i8", "artery.metric": "cosine"}
         fields = [("id", pa.int64()), pa.field("vector", pa.list_(pa.float32(), dim), metadata=encoding)]
         fields += [(name, pa.string()) for name in columns] + [("price", pa.int64()), ("text", pa.string())]
-        self.table = arterydb.connect(path).create_table("bench", schema=pa.schema(fields))
+        self.table = arterydb.connect(path, auto_optimize=False).create_table("bench", schema=pa.schema(fields))
         # The same words as Qdrant Edge gets: no stemming, no stop words.
         self.table.create_fts_index("text", stem=False, remove_stop_words=False)
 
@@ -182,7 +182,7 @@ class ArteryDB:
     def open(self, path: Path) -> None:
         import arterydb
 
-        self.table = arterydb.connect(path).open_table("bench")
+        self.table = arterydb.connect(path, auto_optimize=False).open_table("bench")
 
     def close(self) -> None:
         self.table = None
@@ -330,7 +330,7 @@ def disk(path: Path) -> int:
     return sum(p.stat().st_size for p in path.rglob("*") if p.is_file())
 
 
-def build(directory: Path, tables: Path, name: str) -> dict:
+def build(directory: Path, tables: Path, name: str, index_every: int) -> dict:
     labels = Labels(directory)
     engine = engine_named(name)
     peak = [0]
@@ -344,14 +344,23 @@ def build(directory: Path, tables: Path, name: str) -> dict:
     path = tables / engine.folder
     shutil.rmtree(path, ignore_errors=True)
     engine.create(path, labels.data.dim)
-    adding = 0.0
+    adding = indexing = 0.0
+    waiting = 0
     for batch in labels.batches():
+        if index_every and waiting >= index_every:
+            start, waiting = time.perf_counter(), 0
+            engine.index()
+            engine.clean()
+            indexing += time.perf_counter() - start
+            print(f"{batch[0]:,} rows, {adding + indexing:.0f} s, {peak[0] / 1e9:.1f} GB", flush=True)
         start = time.perf_counter()
         engine.add(*batch)
         adding += time.perf_counter() - start
+        waiting += len(batch[3])
     start = time.perf_counter()
     engine.index()
-    done = {"engine": engine.name, "add_seconds": adding, "index_seconds": time.perf_counter() - start, "disk_bytes": disk(path)}
+    indexing += time.perf_counter() - start
+    done = {"engine": engine.name, "add_seconds": adding, "index_seconds": indexing, "disk_bytes": disk(path)}
     done["peak_anonymous_bytes"] = peak[0]
     engine.clean()
     engine.close()
@@ -657,6 +666,7 @@ def main() -> None:
     parser.add_argument("--data", type=Path)
     parser.add_argument("--tables", type=Path)
     parser.add_argument("--engines", default="arterydb,arterydb:tag,arterydb:subject,qdrant", help="comma-separated, see engine_named")
+    parser.add_argument("--index-every", type=int, default=0, help="for build: rows to add before indexing, for what does not fit in memory")
     parser.add_argument("--cases", help="for turns, separated by ';', such as 'vector;filtered: 1 in 10;hybrid'")
     parser.add_argument("--passes", type=int, default=9)
     parser.add_argument("--again", action="store_true", help="for turns: another run at the settings the first one in --out chose")
@@ -676,7 +686,7 @@ def main() -> None:
         done = json.loads(options.out.read_text()) if options.out and options.out.exists() else []
         for name in names:
             with ProcessPoolExecutor(1, multiprocessing.get_context("spawn")) as pool:
-                done.append(pool.submit(build, options.data, options.tables, name).result())
+                done.append(pool.submit(build, options.data, options.tables, name, options.index_every).result())
             print(done[-1], flush=True)
             if options.out:
                 options.out.write_text(json.dumps(done, indent=1) + "\n")

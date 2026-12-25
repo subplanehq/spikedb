@@ -35,7 +35,7 @@ class ArteryDB:
             "vector", pa.list_(pa.float32(), data.dim), metadata={"artery.encoding": "i8", "artery.metric": "cosine"}
         )
         schema = pa.schema([("id", pa.int64()), vector, ("tag", pa.string()), ("text", pa.string())])
-        table = arterydb.connect(path).create_table("bench", schema=schema)
+        table = arterydb.connect(path, auto_optimize=False).create_table("bench", schema=schema)
         # Every engine splits the text into the same words: no stemming, no stop words.
         table.create_fts_index("text", stem=False, remove_stop_words=False)
         for rows in _arrow_batches(data):
@@ -49,12 +49,12 @@ class ArteryDB:
         """Removes the versions before the last, which are otherwise kept for a week."""
         import arterydb
 
-        arterydb.connect(path).open_table("bench").cleanup_old_versions(timedelta(0))
+        arterydb.connect(path, auto_optimize=False).open_table("bench").cleanup_old_versions(timedelta(0))
 
     def open(self, path: Path) -> None:
         import arterydb
 
-        self.table = arterydb.connect(path).open_table("bench")
+        self.table = arterydb.connect(path, auto_optimize=False).open_table("bench")
 
     def search(self, k, effort, vector, where=None, text=None) -> list[int]:
         if text is None:
