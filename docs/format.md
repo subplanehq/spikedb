@@ -78,6 +78,7 @@ was written, then does so again after `optimize` and after rebuilding all indexe
   wal-<n>.log         log frames
   wal-<n>.end         how much of that log there was when it was closed, optional
   seg-<id>.art        segments, immutable
+  .seg-<id>.new       a segment that is written before its publish takes the lock
   LOCK                locked with flock by whoever is writing
 ```
 
@@ -86,7 +87,8 @@ changes the table. Numbers and segment ids are never used again, and segment `0x
 exists: row ids of logged rows use it.
 
 The live manifest lists the older ones that are kept, with their logs and segments. Whoever holds the lock
-removes files that it does not name. When one was there, or `.CURRENT.mark`, the last writer may have died
+removes files that it does not name, and a `.seg-<id>.new` unless someone has the live log locked, which
+is how a program says that it is building segments. When one was there, or `.CURRENT.mark`, the last writer may have died
 between renaming `CURRENT` and flushing the directory, so the directory is flushed before anything is written.
 The mark is written, and its name flushed, before `CURRENT` is renamed. What is in it does not matter.
 
@@ -242,6 +244,11 @@ then to elements `n - m..n` with `r = 1`, counting `i` from the start of each ra
    is `z ^ (z >> 31)`.
 2. Replace element `i` by the sum over `j` of element `j`, negated if `i & j` has an odd number of bits set,
    divided by `sqrt(m)`: the Walsh-Hadamard transform.
+
+A reader must not count on `round` in the table: an element may hold any whole number from -127 to 127 near
+`x / scale`. When a segment takes enough new rows, each element is rounded to the step that makes up for the
+errors of the others along the directions in which the rows are longest (`pkg/vector/rounding.blood`), so that the errors
+do less to a distance. `norm2` is that of the row as stored, as always.
 
 A segment may hold rows from before version 3, which are not turned. Its header says so, and they are read
 and searched as they are. Writing such rows into a new segment turns them, which rounds them once more; turned

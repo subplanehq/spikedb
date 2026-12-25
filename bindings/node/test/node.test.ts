@@ -243,6 +243,21 @@ test("a process or worker may end in the middle of calls", async () => {
   await worker.terminate();
 });
 
+test("tables run optimize by themselves, unless told not to", { skip: process.platform === "win32" }, async () => {
+  const rows = Array.from({ length: 10_000 }, (_, id) => ({ id, vector: [Math.sin(id), Math.cos(id)] }));
+  const versions = [];
+  for (const autoOptimize of [undefined, false]) {
+    const db = await arterydb.connect(join(root, `tidy-${autoOptimize}`), { autoOptimize });
+    const table = await db.createTable("t", rows.slice(0, 10));
+    await table.add(rows.slice(10));
+    const end = Date.now() + (autoOptimize === false ? 1500 : 30_000);
+    while ((await table.version()) === 2 && Date.now() < end) await new Promise((next) => setTimeout(next, 20));
+    versions.push(await table.version());
+    assert.equal(await table.countRows(), 10_000);
+  }
+  assert.deepEqual(versions, [3, 2]);
+});
+
 test("only opens directories on this machine", async () => {
   await assert.rejects(arterydb.connect("s3://bucket/db"), { kind: "Unsupported" });
 });

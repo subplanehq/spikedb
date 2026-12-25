@@ -51,6 +51,10 @@ would otherwise blur the bits. `Codes.query` gives a `Scorer` over it by the
 column's own metric, and `Codes.query_row` one for a stored row. Its distances are estimates: use them
 to find candidates, then score those with `Vectors.query`. `codes_help` says which columns gain.
 
+`artery.graph.build` links every row twice, quickly and then with care in the finished graph, and gives rows that few
+others link to more links from the free cells of others. `artery.vector.Rounding` decides how a segment
+rounds new `I8` rows. The browser package does both too.
+
 Indexes see `u32` document numbers inside one segment. Only the engine and fusion see `RowId`.
 
 ## Conventions
@@ -159,6 +163,15 @@ a shared file lock on the log (`Table.begin_build`). Naming a version and removi
 but leave log and segments as they are, which `refresh` notices (`Table.take_over`): what was built still
 fits. `restore` and changes of the columns do cost a build.
 
+A segment is written and flushed before the lock is taken (`Table.save_ahead`), so that writers only wait
+while it is renamed and the log copied.
+
+Tables run `optimize` by themselves. After each write `is_worn` in `pool.blood` looks whether enough rows
+wait for it. If so, `shim.c` starts a thread that takes the place of a build, with `Tasks.width` at 1 until
+a call waits for that place. The build writes nothing, and what does, `Table.publish`, has a gate of its
+own (`Lane.Publish`), so closing a handle never waits for a build and nothing is written afterwards. A thread
+that is stopped by a bug stays noted as running, so the same bug is not hit again and again.
+
 An engine `Table` does one thing at a time, so behind each handle `artery.capi` keeps a few
 (`pool.blood`): one a core for searches, one for writes and one for builds. Each holds its own copy of
 the logged rows, so a large log takes that much more memory while many search it. WebAssembly and
@@ -193,6 +206,11 @@ pool of threads, which `BLOOD_THREADS` limits; WebAssembly runs the same code on
 `artery.capi` keeps open databases, tables and results in `std.hot`, whose handles are checked, so a
 stale or mistyped one is an error rather than a crash. Every call that uses files goes through `run`,
 and its export chooses the file system. `shim.c` holds the last error of each thread.
+
+Python reads one result at a time, so with several threads most of the time once went into waking them up.
+`shim.c` therefore lets no more threads search than there are cores, each for a few milliseconds before the
+next (`artery_shim_enter`), and lets a search return only when its thread may read the result at once
+(`artery_shim_take_turn`). Both only save time: a thread that waits long goes ahead anyway.
 
 ## Platforms
 

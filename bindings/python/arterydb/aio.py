@@ -29,9 +29,9 @@ from .versions import (
 )
 
 
-async def connect_async(uri: str | os.PathLike) -> "AsyncConnection":
-    """Opens the database directory at `uri`, creating it if needed."""
-    return AsyncConnection(await asyncio.to_thread(connect, uri))
+async def connect_async(uri: str | os.PathLike, *, auto_optimize: bool = True) -> "AsyncConnection":
+    """Takes what `connect` takes."""
+    return AsyncConnection(await asyncio.to_thread(connect, uri, auto_optimize=auto_optimize))
 
 
 class AsyncConnection:

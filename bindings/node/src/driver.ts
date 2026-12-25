@@ -25,7 +25,7 @@ const Op = {
   connect: 0, disconnect: 1, tableNames: 2, createTable: 3, openTable: 4, dropTable: 5, closeTable: 6,
   schema: 7, add: 8, delete: 9, count: 10, optimize: 11, createIndex: 12, search: 13, searchVector: 14,
   verify: 15, replaceTable: 16, update: 17, merge: 18, changeColumns: 19,
-  optimizeOnly: 20, clean: 21, version: 22, versions: 23, openVersion: 24, restore: 25, tag: 26,
+  optimizeOnly: 20, clean: 21, version: 22, versions: 23, openVersion: 24, restore: 25, tag: 26, setAutoOptimize: 27,
 } as const;
 
 const here = (path: string): string => fileURLToPath(new URL(path, import.meta.url));
@@ -120,6 +120,9 @@ export class NativeDriver implements Driver, HistoryDriver {
 
   connect(path: string): Promise<bigint> {
     return this.number(Op.connect, 0n, utf8(path));
+  }
+  async setAutoOptimize(db: bigint, on: boolean): Promise<void> {
+    await this.run(Op.setAutoOptimize, db, eight(Number(on)));
   }
   async disconnect(db: bigint): Promise<void> {
     await this.run(Op.disconnect, db);

@@ -20,13 +20,15 @@ class Database:
     """A connected database. A forked child connects again, because a thread it does not have may have
     been using the parent's handle, which then stays in use there."""
 
-    def __init__(self, path: str):
-        self.path = path
+    def __init__(self, path: str, auto_optimize: bool = True):
+        self.path, self._auto_optimize = path, auto_optimize
         self._connect()
 
     def _connect(self) -> None:
         self._process = os.getpid()
         self._raw = _native.call_out("artery_connect", *_native.text(self.path))
+        if not self._auto_optimize:
+            _native.call("artery_set_auto_optimize", self._raw, 0)
         self.close = weakref.finalize(self, _native.call, "artery_disconnect", self._raw)
 
     @property

@@ -71,6 +71,7 @@ WORKLOADS = {
     "steady": Workload("adds and deletes at a constant size, optimized now and then", 20_000),
     "codes": Workload("the same with int8 cosine vectors, and the index rebuilt now and then", 10_000, dim=256, encoding="i8", metric="cosine", index_every=700),
     "never": Workload("the same without ever calling optimize", 2_000, batch=20, optimize_every=None, reopen_every=5_000),
+    "alone": Workload("large enough to optimize itself, searched meanwhile", 25_000, batch=200, optimize_every=None, reopen_every=700, threads=True, pool=2),
     "small": Workload("one row at a time, optimized often", 3_000, batch=1, dim=32, optimize_every=50, searches=1),
     "grow": Workload("adds only, up to a size, then the table is dropped", 60_000, batch=500, dim=32, grow=True),
     "reopen": Workload("opened anew at every step, beside short-lived tables", 2_000, optimize_every=7, reopen_every=1, side_tables=True),
@@ -516,11 +517,14 @@ class Soak:
 
         self.write(op, act)
 
-    def query(self):
-        """A vector near some row that was in the table lately."""
+    def query(self, stored: bool = False):
+        """A vector near some row that was in the table lately, or with `stored` near one that is."""
         import numpy as np
 
-        slot = self.random.randrange(max(self.model.next - self.w.rows, 0), self.model.next) % self.model.pool
+        if stored:
+            slot = np.random.choice(self.model.live.nonzero()[0])
+        else:
+            slot = self.random.randrange(max(self.model.next - self.w.rows, 0), self.model.next) % self.model.pool
         return self.model.vectors[slot] + np.random.normal(size=self.w.dim).astype("float32") * 0.3
 
     def search(self) -> None:
@@ -655,7 +659,9 @@ class Soak:
         for kind in ("vector", "filtered"):
             hits = wanted = 0
             for _ in range(RECALL_QUERIES):
-                q, tag = self.query(), self.random.randrange(TAGS)
+                # Restoring an old version takes away the newest rows, and graphs find less of what is
+                # far from every row: that would pass for decay.
+                q, tag = self.query(stored=True), self.random.randrange(TAGS)
                 mask = m.tags == tag if kind == "filtered" else np.ones(m.pool, bool)
                 search = self.table.search(q).limit(10).select(["id"])
                 if kind == "filtered":
@@ -796,9 +802,13 @@ def main() -> int:
     parser.add_argument("--kill-minutes", type=float, help="kill each workload about this often, and start it again")
     parser.add_argument("--fresh", action="store_true", help="forget earlier runs of these workloads")
     parser.add_argument("--report", action="store_true", help="only print what was found so far")
+    parser.add_argument("--alone", action="store_true", help="never call optimize, with tables large enough to do it by themselves")
     parser.add_argument("--child", help=argparse.SUPPRESS)
     args = parser.parse_args()
     args.dir.mkdir(parents=True, exist_ok=True)
+    if args.alone:
+        for name, w in WORKLOADS.items():
+            WORKLOADS[name] = dataclasses.replace(w, optimize_every=None, rows=max(w.rows, 25_000))
     if args.child:
         return child(args.child, args.dir, args.minutes)
     if not args.report:
@@ -809,7 +819,7 @@ def main() -> int:
             shutil.rmtree(args.dir / name, ignore_errors=True)
             for end in ("jsonl", "state", "journal"):
                 (args.dir / f"{name}.{end}").unlink(missing_ok=True)
-        command = [sys.executable, __file__, "--dir", str(args.dir), "--minutes", str(args.minutes), "--child"]
+        command = [sys.executable, __file__, "--dir", str(args.dir), "--minutes", str(args.minutes), *(["--alone"] if args.alone else []), "--child"]
         keepers = [threading.Thread(target=keep_running, args=([*command, n], WORKLOADS[n].pool, args.kill_minutes)) for n in names]
         for k in keepers:
             k.start()

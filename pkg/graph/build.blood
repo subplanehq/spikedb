@@ -16,7 +16,7 @@ pub struct BuildOptions {
     /// Candidates kept while inserting: higher builds a better graph, slower.
     pub ef: u32 = 200
     /// Pruning slack, at least 1: above 1 keeps some longer edges, so searches take fewer hops.
-    pub alpha: f32 = 1.2
+    pub alpha: f32 = 1.1
     pub seed: u64 = 0
     pub layout: Layout = .Hnsw
 }
@@ -249,13 +249,13 @@ priv fn shuffled(n: u32, seed: u64) -> Vec<u32> {
     order
 }
 
+priv fn new_worker() -> Worker { Worker { scratch: Scratch.new(), found: [], chosen: [], docs: [], dists: [], links: [] } }
+
 /// Builds the layers from the top down. Each starts as a copy of the one above, which holds some of
 /// its documents already linked, and the rest are then inserted.
 priv fn Builder.run<P: artery.core.Points + std.Shareable, S: artery.core.Scorer, Q: Probes<S> + std.Shareable>(mut b: Builder, points: P, probes: Q) needs { std.tasks.Tasks } {
     if b.layers[0].count == 0 { return }
-    // Asking WebAssembly, whose answer is one, would bring in the code that starts threads.
-    let width = if std.os.target() is .Wasm { 1 } else { std.num.max(std.tasks.Tasks.width(), 1) }
-    let workers: Vec<Worker> = [Worker { scratch: Scratch.new(), found: [], chosen: [], docs: [], dists: [], links: [] } for _ in 0..width]
+    let workers: Vec<Worker> = [new_worker()]
     let at = b.layers.len()
     while at > 0 {
         at -= 1
@@ -275,11 +275,22 @@ priv fn Builder.run<P: artery.core.Points + std.Shareable, S: artery.core.Scorer
             // The first pass prunes hard to get a graph worth searching; the second adds long edges.
             b.insert_all<P, S, Q>(points, probes, at, order, linked, 1.0, mut workers)
             b.insert_all<P, S, Q>(points, probes, at, order, order.len(), b.options.alpha, mut workers)
-        } else { b.insert_all<P, S, Q>(points, probes, at, order, linked, b.options.alpha, mut workers) }
+        } else if at > 0 || !b.layers[0].docs.is_empty() {
+            b.insert_all<P, S, Q>(points, probes, at, order, linked, b.options.alpha, mut workers)
+        } else {
+            // Documents linked early had few others to choose from. So the first pass is a quick one, and
+            // the second looks again for all of them, in a graph that holds everything.
+            let ef = b.options.ef
+            b.options.ef = std.num.max(ef / 2, 1)
+            b.insert_all<P, S, Q>(points, probes, at, order, linked, b.options.alpha, mut workers)
+            b.options.ef = ef
+            b.insert_all<P, S, Q>(points, probes, at, order, order.len(), b.options.alpha, mut workers)
+        }
         let width = b.layers[at].width
         b.layers[at].add_links(points, [], width, b.options.alpha)
     }
     b.connect(points, mut workers[0])
+    if b.layers[0].docs.is_empty() { b.lead_to_rare(points) }
 }
 
 /// Gives the documents of layer `at + 1` the same links in layer `at`.
@@ -323,7 +334,11 @@ priv fn Builder.insert_all<P: artery.core.Points + std.Shareable, S: artery.core
         let batch = order[from..std.num.min(from + size, order.len())]
         let next = std.sync.Atomic.new(0u64)
         let built: view Builder = b
-        in_chunks(mut workers, 1) { (_i: u64, mut one: [Worker]) -> () =>
+        // Asked each time, since it may change on the way. Asking WebAssembly, whose answer is one, would
+        // bring in the code that starts threads.
+        let width = if std.os.target() is .Wasm { 1 } else { std.num.max(std.tasks.Tasks.width(), 1) }
+        while workers.len() < width { workers.push(new_worker()) }
+        in_chunks(mut workers[0..width], 1) { (_i: u64, mut one: [Worker]) -> () =>
             loop {
                 let start = next.fetch_add(GRAIN, .Relaxed)
                 if start >= batch.len() { break }
@@ -368,9 +383,10 @@ priv fn Builder.find_links<P: artery.core.Points, S: artery.core.Scorer>(b: Buil
         w.found.append_copy(w.scratch.trail)
     }
     w.measure(points, layer, slot)
+    // A second pass finds the document itself.
+    w.found.retain { key => key_slot(key) != slot }
     if b.options.layout is .Vamana {
         for key in layer.row(slot) { w.found.push(key) }
-        w.found.retain { key => key_slot(key) != slot }
         artery.core.sort(mut w.found)
         w.found.dedup()
     }
@@ -517,6 +533,65 @@ priv fn Builder.connect<P: artery.core.Points>(mut b: Builder, points: P, mut w:
         queue.push(slot)
         b.layers[0].walk(mut queue, mut parent)
     }
+}
+
+/// Gives documents that fewer than `m` others link to more such links, from the nearest that have room in their
+/// rows. Pruning leaves some documents with one or two, and those are what a search misses most, however many
+/// candidates it keeps.
+priv fn Builder.lead_to_rare<P: artery.core.Points + std.Shareable>(mut b: Builder, points: P) needs { std.tasks.Tasks } {
+    let sought = b.options.m.to_u64()
+    let links: Vec<u32> = Vec.filled(b.layers[0].count.to_u64(), 0)
+    for slot in 0..b.layers[0].count { for key in b.layers[0].row(slot) { links[key_slot(key).to_u64()] += 1 } }
+    let rare = [slot for slot in 0..b.layers[0].count if links[slot.to_u64()].to_u64() < sought]
+    // For each of `rare`, the best to link it from, as keys. More than it needs, since rows fill up.
+    let offers: Vec<u64> = Vec.filled(rare.len() * sought, FREE)
+    let bottom: view Layer = b.layers[0]
+    // A second use of `in_chunks` with these types would put more of this into the browser's first download.
+    if std.os.target() is .Wasm { bottom.offer_all(points, rare, sought, mut offers) } else {
+        in_chunks(mut offers, GRAIN * sought) { (chunk: u64, mut out: [u64]) -> () => bottom.offer_all(points, rare[chunk * GRAIN..], sought, mut out) }
+    }
+    let (room, width) = (b.layers[0].room, b.layers[0].width)
+    for r in 0..rare.len() {
+        let has = links[rare[r].to_u64()].to_u64()
+        for key in offers[r * sought..(r + 1) * sought] {
+            if has >= sought || key == FREE { break }
+            let held = b.layers[0].row(key_slot(key)).len()
+            if held >= width { continue }
+            b.layers[0].cells[key_slot(key).to_u64() * room + held] = pack(key_dist(key), rare[r])
+            has += 1
+        }
+    }
+}
+
+/// Writes to `out`, for each of the first of `rare` it has room for, the `sought` best documents to link it from.
+priv fn Layer.offer_all<P: artery.core.Points>(l: Layer, points: P, rare: [u32], sought: u64, mut out: [u64]) {
+    let w = new_worker()
+    for r in 0..out.len() / sought {
+        l.offers(points, rare[r], mut w)
+        for i in 0..std.num.min(w.found.len(), sought) { out[r * sought + i] = w.found[i] }
+    }
+}
+
+/// Leaves in `w.found` the neighbors of `slot`, and theirs, that have room for a link to it and none yet, as
+/// keys, nearest first.
+priv fn Layer.offers<P: artery.core.Points>(l: Layer, points: P, slot: u32, mut w: Worker) {
+    w.found.clear()
+    for key in l.row(slot) {
+        w.found.push(key_slot(key).to_u64())
+        for next in l.row(key_slot(key)) { w.found.push(key_slot(next).to_u64()) }
+    }
+    artery.core.sort(mut w.found)
+    w.found.dedup()
+    w.found.retain { from => from != slot.to_u64() && l.takes(from.to_u32(), slot) }
+    w.measure(points, l, slot)
+}
+
+/// Whether `from` has room for a link to `slot`, and none yet.
+priv fn Layer.takes(l: Layer, from: u32, slot: u32) -> bool {
+    let row = l.row(from)
+    if row.len() >= l.width { return false }
+    for key in row { if key_slot(key) == slot { return false } }
+    true
 }
 
 /// Follows every link from `queue`, noting where each new document was reached from.

@@ -16,18 +16,22 @@ if TYPE_CHECKING:
     from .pydantic import LanceModel
 
 
-def connect(uri: str | os.PathLike) -> "DBConnection":
-    """Opens the database directory at `uri`, creating it if needed."""
+def connect(uri: str | os.PathLike, *, auto_optimize: bool = True) -> "DBConnection":
+    """Opens the database directory at `uri`, creating it if needed.
+
+    Tables run `optimize` by themselves, on one thread in the background, once 10,000 new rows wait for it.
+    `auto_optimize=False` leaves that to you. It counts for a table that is not open in this process yet.
+    """
     text = os.fspath(uri)
     if "://" in text:
         raise ValueError(f"ArteryDB is embedded and opens local directories only, not {text!r}")
-    return DBConnection(text)
+    return DBConnection(text, auto_optimize)
 
 
 class DBConnection:
-    def __init__(self, uri: str):
+    def __init__(self, uri: str, auto_optimize: bool = True):
         self.uri = uri
-        self._db = _handles.Database(str(Path(uri).expanduser().resolve()))
+        self._db = _handles.Database(str(Path(uri).expanduser().resolve()), auto_optimize)
 
     def table_names(self, page_token: str | None = None, limit: int | None = None) -> list[str]:
         """Table names, sorted: all of them, or the first `limit` after `page_token`."""

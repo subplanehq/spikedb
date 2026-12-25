@@ -6,12 +6,20 @@ export * from "./api/index.js";
 export interface ConnectOptions {
   /** The directory that holds the tables. */
   uri: string;
+  /**
+   * Whether tables run `optimize` by themselves, on one thread in the background, once 10,000 new rows wait
+   * for it. On by default. It counts for a table that is not open in this process yet.
+   */
+  autoOptimize?: boolean;
 }
 
 let driver: NativeDriver | undefined;
 
 /** Opens a directory of tables, creating it if it is missing. */
-export async function connect(uri: string | ConnectOptions): Promise<Connection> {
+export async function connect(uri: string | ConnectOptions, more: Omit<ConnectOptions, "uri"> = {}): Promise<Connection> {
   driver ??= new NativeDriver();
-  return connectWith(driver, typeof uri === "string" ? uri : uri.uri);
+  const options = typeof uri === "string" ? { ...more, uri } : uri;
+  return connectWith(driver, options.uri, async (db) => {
+    if (options.autoOptimize === false) await driver!.setAutoOptimize(db, false);
+  });
 }

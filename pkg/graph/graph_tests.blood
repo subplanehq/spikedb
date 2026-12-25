@@ -277,6 +277,30 @@ test "every document can be reached, and a search that keeps enough is exact" {
     }
 }
 
+/// How many documents fewer than `few` others link to.
+priv fn rarely_linked(section: [u8], few: u32) -> u64 {
+    let (docs, width) = (std.bytes.load_u32_le(section, 4).to_u64(), std.bytes.load_u32_le(section, 8).to_u64() * 2)
+    let row = (width * std.bytes.load_u32_le(section, 20).to_u64() + 7) / 8
+    let links: Vec<u32> = Vec.filled(docs, 0)
+    for doc in 0..docs {
+        for i in 0..width {
+            let .Some(next) = packed(section, 64 + doc * row, i) else { break }
+            links[next.to_u64()] += 1
+        }
+    }
+    let n: u64 = 0
+    for has in links { if has < few { n += 1 } }
+    n
+}
+
+/// Pruning alone leaves many documents with one or two links to them, which searches then miss however many
+/// candidates they keep.
+test "nearly every document has links from several others" {
+    let cloud = clustered(12, 5000, 24, 5000)
+    let section = provide { std.tasks.PoolTasks } { artery.graph.build(cloud, artery.graph.BuildOptions { ef: 60 })? }
+    assert rarely_linked(section, 8) <= 50
+}
+
 /// The document at the entry slot of the top layer.
 priv fn entry(section: [u8]) -> u32 {
     let (m, upper) = (std.bytes.load_u32_le(section, 8).to_u64(), std.bytes.load_u32_le(section, 16).to_u64())
@@ -362,6 +386,43 @@ test "links within groups serve a filter on one group and leave other searches a
             .Ok(hits) => { for near in hits { assert one.contains(near.doc) } }
             .Err(e) => assert e is .Corrupt { .. }
         }
+    }
+}
+
+/// Counts the distances asked for.
+priv struct Counted { cloud: view Cloud, query: Vec<f32>, asked: std.sync.Atomic<u64> }
+
+impl artery.core.Scorer for Counted {
+    fn len(s: Self) -> u32 { s.cloud.count() }
+    fn dist(s: Self, doc: u32) -> f32 {
+        let _ = s.asked.fetch_add(1, .Relaxed)
+        squared(s.query, s.cloud.row(doc))
+    }
+}
+
+/// Each group is a cluster far from the others, so no walk that starts near the query meets the group.
+test "a search of one group for something unlike it does not score the whole group" {
+    let cloud = clustered(17, 20_000, 8, 10)
+    for i in 0..cloud.rows.len() { cloud.rows[i] += (i / cloud.dim / 2000 * 20).to_f32() }
+    let n: u32 = 20_000
+    let groups = [doc / 2000 for doc in 0..n]
+    let section = provide { std.tasks.PoolTasks } { build_groups(cloud, groups)? }
+    let g = artery.graph.Graph.open(section, n)?.in_one_group()
+    let lent: view Cloud = cloud
+    let scratch = artery.graph.Scratch.new()
+    for group in 1..10u32 {
+        let docs = artery.core.DocBits.none(n)
+        for doc in group * 2000..(group + 1) * 2000 { docs.insert(doc) }
+        let (hit, asked): (u64, u64) = (0, 0)
+        for i in 0..20u32 {
+            let query = cloud.row(i * 80).to_vec()
+            let want = artery.core.flat_search(FromPoint { cloud: lent, query: query.clone() }, docs, 10)
+            let scorer = Counted { cloud: lent, query: move query, asked: std.sync.Atomic.new(0) }
+            for near in artery.graph.search(g, scorer, docs, 10, 32, mut scratch)? { if want.contains(near) { hit += 1 } }
+            asked += scorer.asked.load(.Relaxed)
+        }
+        assert hit >= 180
+        assert asked < 20 * 600
     }
 }
 

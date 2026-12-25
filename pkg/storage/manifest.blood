@@ -157,6 +157,8 @@ priv fn seal_path(dir: str, number: u64) -> str { "$dir/wal-$number.end" }
 /// There from before `CURRENT` is renamed until that is flushed. See [[sweep]].
 priv fn mark_path(dir: str) -> str { "$dir/.CURRENT.mark" }
 priv fn segment_path(dir: str, id: u32) -> str { "$dir/seg-$id.art" }
+/// Segment `id` before its publish has the lock.
+priv fn ahead_path(dir: str, id: u32) -> str { "$dir/.seg-$id.new" }
 
 /// The manifest `CURRENT` names.
 priv fn read_manifest(dir: str) -> Manifest needs { std.sys.Fs } fails { artery.core.Error } {
@@ -206,9 +208,11 @@ priv fn live_files(m: Manifest) -> Vec<str> {
 /// Those files also mean the last publish may have stopped between renaming `CURRENT` and flushing
 /// that name. Writes made on top would vanish with the name in a power loss, so it is flushed first.
 /// Creating a table leaves no such trace, which is why `is_new` flushes regardless.
-priv fn sweep(dir: str, live: Vec<str>, is_new: bool) needs { std.sys.Fs } fails { artery.core.Error } {
+///
+/// With `building`, someone may still need what [[Table.save_ahead]] wrote.
+priv fn sweep(dir: str, live: Vec<str>, is_new: bool, building: bool) needs { std.sys.Fs } fails { artery.core.Error } {
     let entries = try { std.sys.Fs.list(dir)? } catch { e => fail io_error(e, dir) }
-    let stale = [e.name.clone() for e in entries if is_table_file(e.name) && !has(live, e.name)]
+    let stale = [e.name.clone() for e in entries if (is_table_file(e.name) && !has(live, e.name)) || (CAN_SHARE && !building && e.name.starts_with(".seg-"))]
     if is_new || !stale.is_empty() { sync_dir(dir)? }
     for name in stale { discard_file("$dir/$name") }
 }

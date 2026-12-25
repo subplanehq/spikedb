@@ -246,3 +246,40 @@ test "naming a version and removing old ones cost neither a build nor a reload" 
         assert all_ids(mut a)? == want
     }
 }
+
+test "optimize in two halves, with others writing in between" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("artery")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let db = connect(dir.join("db"))?
+        let a = db.create_table("docs", sample(0, 40))?
+        defer a.close()?
+        let b = db.open_table("docs")?
+        defer b.close()?
+        assert a.wants_optimize(40) && !a.wants_optimize(41)
+        let .Some(built) = a.build()? else { fail std.NotFound {} }
+        // One at a time.
+        assert b.build()? is .None
+        b.add(sample(40, 50))?
+        assert b.delete("id < 2")? == 2
+        assert a.publish(move built)?
+        assert all_ids(mut a)? == span(2, 50) && all_ids(mut b)? == span(2, 50)
+        assert !b.store.is_building() && b.wants_optimize(10) && !b.wants_optimize(11)
+        // Thrown away, or too late, it changes nothing.
+        let .Some(_) = b.build()? else { fail std.NotFound {} }
+        b.discard()
+        let before = a.generation()
+        assert !a.store.is_building() && a.generation() == before
+        let .Some(late) = a.build()? else { fail std.NotFound {} }
+        b.optimize()?
+        assert !a.publish(move late)?
+        assert all_ids(mut a)? == span(2, 50) && a.build()? is .None
+        // Deleted rows count once they are a fifth of a segment.
+        assert b.delete("id < 6")? == 4 && !b.wants_optimize(1)
+        assert b.delete("id < 14")? == 8 && b.wants_optimize(12)
+        b.optimize()?
+        assert !b.wants_optimize(1)
+        a.verify()?
+        for entry in std.sys.Fs.list(dir.join("db/docs.artery"))? { assert !entry.name.ends_with(".new") }
+    }
+}
