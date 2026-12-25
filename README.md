@@ -17,7 +17,7 @@ Modern local AI—agents, desktop apps, CLI tools, and edge RAG pipelines—shou
 
 *(Measured on [999,000 passages of Wikipedia](benchmarks/results/wiki-1m.md), 768 dimensions, top 10, one query at a time, on a 4-core 2.1 GHz Xeon. Each engine ran at its cheapest setting that reached 95% recall@10. LanceDB 0.42.1, Qdrant Edge 0.10.0; Milvus Lite was not measured.)*
 
-On the same rows, ArteryDB's p99 is 0.2 ms for vector search and 2.1 ms for filtered hybrid search, and the table opens in 2.4 ms. At equal recall it is about twice as fast as Qdrant Edge at vector search, from 95 to 99%. It does not win everywhere: Qdrant Edge is faster with a filter that keeps 1 row in 100 when 97% recall is enough and the column has no `filter_column`, it needs less than half the memory to build an index, and on 3,000,000 harder rows only it reached 99% recall. [The rematch](benchmarks/results/rematch.md) lists both sides.
+On the same rows, ArteryDB's p99 is 0.2 ms for vector search and 2.1 ms for filtered hybrid search, and the table opens in 2.4 ms. At equal recall it is about twice as fast as Qdrant Edge at vector search, from 95 to 99%. It does not win everywhere: on 3,000,000 harder rows Qdrant Edge is faster with a filter that keeps 1 row in 100, and only it reached 99% recall with int8 vectors. It also needs less memory to build an index. [The rematch](benchmarks/results/rematch.md) lists both sides.
 
 **ArteryDB eliminates the trade-off.** It strips away the lakehouse bloat and server tax to give you **SQLite-like embedded simplicity with hardware-limit HNSW/Vamana speed.**
 
