@@ -254,3 +254,60 @@ test "nullable Float32 score columns preserve validity bitmap through Arrow IPC"
     assert artery.core.Columns.float_at(got, 2, 1) == 2.5 && artery.core.Columns.float_at(got, 2, 2) == 3.0
     assert artery.core.Columns.float_at(got, 3, 1) == 0.75
 }
+
+test "index stats JSON encodes found, nulls, and escapes strings" {
+    assert json_of_index_stats(.None).view_of() == std.bytes.of_str(r#"{"found":false}"#)
+    let g = json_of_index_stats(.Some(artery.engine.IndexStats {
+        name: "v_\"idx\""
+        column: "v"
+        index_type: "Graph"
+        distance_type: .Some("cosine")
+        encoding: .Some("i8")
+        num_indexed_rows: 10
+        num_unindexed_rows: 2
+        num_indices: 1
+    }))
+    assert g.view_of() == std.bytes.of_str(r#"{"found":true,"name":"v_\"idx\"","column":"v","index_type":"Graph","distance_type":"cosine","encoding":"i8","num_indexed_rows":10,"num_unindexed_rows":2,"num_indices":1}"#)
+    let b = json_of_index_stats(.Some(artery.engine.IndexStats {
+        name: "id_idx"
+        column: "id"
+        index_type: "BTree"
+        distance_type: .None
+        encoding: .None
+        num_indexed_rows: 0
+        num_unindexed_rows: 5
+        num_indices: 0
+    }))
+    assert b.view_of() == std.bytes.of_str(r#"{"found":true,"name":"id_idx","column":"id","index_type":"BTree","distance_type":null,"encoding":null,"num_indexed_rows":0,"num_unindexed_rows":5,"num_indices":0}"#)
+}
+
+test "order_by and combined text options are parsed and validated" {
+    let q = read_query(std.bytes.of_str(r#"{"order_by": ["a", {"column": "b", "ascending": false, "nulls_first": true}]}"#), .None)?
+    assert q.order_by == [
+        artery.core.OrderTerm { sql: "a", ascending: true, nulls_first: false }
+        artery.core.OrderTerm { sql: "b", ascending: false, nulls_first: true }
+    ]
+    for bad in [
+        r#"{"order_by": "a"}"#
+        r#"{"order_by": [123]}"#
+        r#"{"order_by": [{}]}"#
+        r#"{"order_by": [{"column": "a", "desc": true}]}"#
+        r#"{"order_by": [{"column": "a", "ascending": 1}]}"#
+    ] {
+        assert (try read_query(std.bytes.of_str(bad), .None)) is .Err(.Invalid { .. })
+    }
+    let c1 = read_query(std.bytes.of_str(r#"{"text": {"combined": "alpha beta", "columns": ["title", "body"]}}"#), .None)?
+    assert c1.text == .Some(.Combined { text: "alpha beta", columns: ["title", "body"], boosts: [1.0, 1.0], all: false })
+    let c2 = read_query(std.bytes.of_str(r#"{"text": {"combined": "alpha", "columns": ["t", "b"], "boosts": [2, 1.5], "operator": "and"}}"#), .None)?
+    assert c2.text == .Some(.Combined { text: "alpha", columns: ["t", "b"], boosts: [2.0, 1.5], all: true })
+    for bad in [
+        r#"{"text": {"combined": "a"}}"#
+        r#"{"text": {"combined": "a", "columns": []}}"#
+        r#"{"text": {"combined": "a", "columns": ["t", "b"], "boosts": [2]}}"#
+        r#"{"text": {"combined": "a", "columns": ["t"], "boosts": [0.5]}}"#
+        r#"{"text": {"combined": "a", "columns": ["t"], "match": "a"}}"#
+        r#"{"text": {"combined": "a", "columns": ["t"], "operator": "xor"}}"#
+    ] {
+        assert (try read_query(std.bytes.of_str(bad), .None)) is .Err(.Invalid { .. })
+    }
+}

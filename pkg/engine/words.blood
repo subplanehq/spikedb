@@ -3,7 +3,7 @@
 namespace artery.engine
 
 /// A text index over documents `from..from + docs` of source `source`, as [[allowed_rows]] orders them.
-priv struct TextPart { field: u64, source: u64, segment: u32, from: u32, docs: u32, index: artery.text.Index }
+priv struct TextPart { field: u64, source: u64, segment: u32, from: u32, docs: u32, non_null: u32, index: artery.text.Index }
 
 /// Everything a text search reads.
 struct TextSearch {
@@ -54,6 +54,28 @@ priv fn is_plain(words: artery.core.Words) -> bool { words is .Match { all, fuzz
             for part in should { add_rare_fields(schema, part, column, mut out)? }
             for part in never { add_rare_fields(schema, part, column, mut out)? }
         }
+        .Combined { columns, boosts, .. } => {
+            if columns.is_empty() { fail .Invalid { what: "a combined text search needs at least one column" } }
+            if !boosts.is_empty() && boosts.len() != columns.len() {
+                fail .Invalid { what: "combined text search boosts must match the number of columns" }
+            }
+            for w in boosts {
+                if !(w >= 1.0 && w <= std.f32.MAX) { fail .Invalid { what: "combined text search boosts must be at least 1" } }
+            }
+            let first_rules: Option<artery.core.TextRules> = .None
+            for name in columns {
+                let f = field_named(schema, name)?
+                if !(schema.fields[f].kind is .Str) { fail .Invalid { what: "'$name' is not a string column" } }
+                let norm_rules = artery.core.TextRules { picked: false, positions: false, ..schema.fields[f].text.clone() }
+                match first_rules {
+                    .None => { first_rules = .Some(move norm_rules) }
+                    .Some(want) => if want != norm_rules {
+                        fail .Invalid { what: "combined text search columns must share the same tokenizer rules" }
+                    }
+                }
+                if !out.contains(f) { out.push(f) }
+            }
+        }
     }
 }
 
@@ -66,6 +88,15 @@ priv fn open_text(m: artery.storage.Mapped, field: u32) -> artery.text.Index fro
     )?
 }
 
+priv fn logged_non_null(l: Logged, field: u64, from: u32, docs: u32) -> u32 {
+    if l.rows.columns[field].missing.is_empty() { return docs }
+    let count: u32 = 0
+    for doc in from..from + docs {
+        if !is_missing(l.rows.columns[field], doc) { count += 1 }
+    }
+    count
+}
+
 /// Every text index of `fields`, field by field.
 @inline(never) fn text_parts(t: Table, fields: [u64]) -> Vec<TextPart> from { t } fails { artery.core.Error } {
     let segments = t.store.segments()
@@ -73,11 +104,16 @@ priv fn open_text(m: artery.storage.Mapped, field: u32) -> artery.text.Index fro
     for field in fields {
         for i in 0..segments.len() {
             let docs = segments[i].head.docs
-            out.push(TextPart { field, source: i, segment: segments[i].id, from: 0, docs, index: open_text(segments[i], field.to_u32())? })
+            let non_null = match stored_present(segments[i], field.to_u32())? {
+                .Some(bits) => artery.core.DocBits.count(bits)
+                .None => docs
+            }
+            out.push(TextPart { field, source: i, segment: segments[i].id, from: 0, docs, non_null, index: open_text(segments[i], field.to_u32())? })
         }
         for run in t.logged.texts[field] {
             let index = artery.text.Index.open(run.index.terms, run.index.postings, run.index.norms, run.docs)?
-            out.push(TextPart { field, source: segments.len(), segment: artery.storage.LOG_SEGMENT, from: run.from, docs: run.docs, index })
+            let non_null = logged_non_null(t.logged, field, run.from, run.docs)
+            out.push(TextPart { field, source: segments.len(), segment: artery.storage.LOG_SEGMENT, from: run.from, docs: run.docs, non_null, index })
         }
     }
     out
@@ -119,7 +155,141 @@ priv enum Join {
             for part in never { out = join(out, s.combine(part)?, .Never) }
             out
         }
+        .Combined { text, columns, boosts, all } => s.combined(text, columns, boosts, all)?
     }
+}
+
+@derive(Copy)
+priv struct CombinedHit { row: artery.core.RowId, term: u32, tf: f64 }
+
+/// Scores `columns` as a single BM25F virtual field matching LanceDB 0.42.1:
+/// - `N = max_f(non_null_docs_f)`
+/// - `avg_dl = sum_f(boost_f * total_tokens_f) / N`
+/// - `df(t) = max_f(df_{f,t})`, `idf(t) = ln(1 + (N - df(t) + 0.5) / (df(t) + 0.5))`
+/// - `dl(d) = sum_f(boost_f * len_{f,d})`, `tf(d, t) = sum_f(boost_f * tf_{f,d,t})`
+/// - `score(d) = sum_{t in unique(query)} idf(t) * (k1 + 1) * tf(d, t) / (tf(d, t) + k1 * (1 - b + b * dl(d) / avg_dl))`
+/// with `k1 = 1.2`, `b = 0.75`. Returns hits sorted by `RowId`.
+@inline(never) priv fn TextSearch.combined(s: TextSearch, text: str, columns: [str], boosts: [f32], all: bool) -> Vec<artery.core.Scored> fails { artery.core.Error } {
+    if columns.is_empty() { fail .Invalid { what: "a combined text search needs at least one column" } }
+    let weights: Vec<f32> = if boosts.is_empty() { Vec.filled(columns.len(), 1.0f32) } else { boosts.to_vec() }
+    if weights.len() != columns.len() { fail .Invalid { what: "combined text search boosts must match the number of columns" } }
+    for w in weights { if !(w >= 1.0 && w <= std.f32.MAX) { fail .Invalid { what: "combined text search boosts must be at least 1" } } }
+    let fields: Vec<u64> = []
+    for name in columns { fields.push(field_named(s.schema, name)?) }
+    let raw_terms = artery.text.tokenize(text, s.schema.fields[fields[0]].text, s.text_data)?
+    let terms: Vec<str> = []
+    for term in raw_terms {
+        if !terms.any({ have => have == term }) { terms.push(term.clone()) }
+    }
+    if terms.is_empty() { return [] }
+
+    let n_max: u64 = 0
+    let weighted_tokens = 0.0f64
+    for ci in 0..fields.len() {
+        let f = fields[ci]
+        let (col_docs, col_tokens): (u64, u64) = (0, 0)
+        for part in s.parts {
+            if part.field != f { continue }
+            col_docs += part.non_null.to_u64()
+            col_tokens = col_tokens.saturating_add(part.index.total_tokens())
+        }
+        n_max = std.num.max(n_max, col_docs)
+        weighted_tokens += weights[ci].to_f64() * col_tokens.to_f64()
+    }
+    if n_max == 0 || weighted_tokens == 0.0 { return [] }
+    let avg_dl = weighted_tokens / n_max.to_f64()
+
+    let idfs: Vec<f64> = []
+    for term in terms {
+        let df_max: u64 = 0
+        for f in fields {
+            let col_df: u64 = 0
+            for part in s.parts {
+                if part.field == f { col_df += part.index.term_df(term)?.to_u64() }
+            }
+            df_max = std.num.max(df_max, col_df)
+        }
+        if all && df_max == 0 { return [] }
+        let idf = if df_max == 0 { 0.0 } else {
+            std.f64.ln(1.0 + (n_max.to_f64() - df_max.to_f64() + 0.5) / (df_max.to_f64() + 0.5))
+        }
+        idfs.push(idf)
+    }
+
+    let entries: Vec<CombinedHit> = []
+    let postings: Vec<(u32, u32)> = []
+    for ci in 0..fields.len() {
+        let f = fields[ci]
+        let w = weights[ci].to_f64()
+        for part in s.parts {
+            if part.field != f { continue }
+            for ti in 0..terms.len() {
+                if idfs[ti] == 0.0 { continue }
+                postings.clear()
+                part.index.term_postings(terms[ti], mut postings)?
+                for (local_doc, tf) in postings {
+                    let doc = part.from + local_doc
+                    let keep = match s.allowed[part.source] {
+                        .Some(bits) => bits.contains(doc)
+                        .None => true
+                    }
+                    if keep {
+                        entries.push(CombinedHit { row: artery.core.RowId { segment: part.segment, doc }, term: ti.to_u32(), tf: w * tf.to_f64() })
+                    }
+                }
+            }
+        }
+    }
+    if entries.is_empty() { return [] }
+    artery.core.sort_by(mut entries) { a, b =>
+        let by = a.row.cmp(b.row)
+        if by is .Equal { a.term.cmp(b.term) } else { by }
+    }
+
+    let k1 = 1.2f64
+    let b = 0.75f64
+    let out: Vec<artery.core.Scored> = []
+    let i: u64 = 0
+    while i < entries.len() {
+        let row = entries[i].row
+        let end = i
+        while end < entries.len() && entries[end].row == row { end += 1 }
+        let matched: u64 = 0
+        let j = i
+        while j < end {
+            let term = entries[j].term
+            while j < end && entries[j].term == term { j += 1 }
+            matched += 1
+        }
+        if !all || matched == terms.len() {
+            let dl = 0.0f64
+            for ci in 0..fields.len() {
+                let f = fields[ci]
+                let w = weights[ci].to_f64()
+                for part in s.parts {
+                    if part.field == f && part.segment == row.segment && row.doc >= part.from && row.doc < part.from + part.docs {
+                        dl += w * part.index.doc_len(row.doc - part.from).to_f64()
+                        break
+                    }
+                }
+            }
+            let norm = k1 * (1.0 - b + b * dl / avg_dl)
+            let score = 0.0f64
+            let j2 = i
+            while j2 < end {
+                let term = entries[j2].term
+                let tf = 0.0f64
+                while j2 < end && entries[j2].term == term {
+                    tf += entries[j2].tf
+                    j2 += 1
+                }
+                score += idfs[term.to_u64()] * (k1 + 1.0) * tf / (tf + norm)
+            }
+            out.push(artery.core.Scored { row, score: score.to_f32() })
+        }
+        i = end
+    }
+    out
 }
 
 priv fn TextSearch.fold(s: TextSearch, of: Vec<artery.core.Words>, how: Join) -> Vec<artery.core.Scored> fails { artery.core.Error } {

@@ -334,3 +334,24 @@ priv fn gaps_between(docs: [u64], places: [u32], mut at: u64, mut values: Vec<u3
     }
     out.push_u64_le(start - head)
 }
+
+/// Appends every `(doc, tf)` posting of `term` in ascending document order.
+@inline(never)
+pub fn Index.term_postings(index: Index, term: str, mut out: Vec<(u32, u32)>) fails { artery.core.Error } {
+    let .Some(found) = index.find(term)? else { return }
+    let scale = Scale { norm: [0.0; 256], unit: 1.0, round: 0.0, inverse: [0.0; 256] }
+    let c = Cursor.open(index, found, 1.0, scale)?
+    if c.dense {
+        for doc in 0..index.docs {
+            let tf = c.count_in(doc)?
+            if tf > 0 { out.push((doc, tf)) }
+        }
+        return
+    }
+    for block in 0..c.blocks {
+        c.unpack(block)?
+        c.count()?
+        let n = std.num.min(c.df - block * BLOCK, BLOCK)
+        for i in 0..n { out.push((c.docs[i], c.tfs[i].saturating_add(1))) }
+    }
+}

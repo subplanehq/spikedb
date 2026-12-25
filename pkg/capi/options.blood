@@ -190,14 +190,15 @@ priv const MAX_WORDS_DEPTH: u32 = 32
 
 @inline(never) priv fn Json.words_object(mut j: Json, depth: u32) -> artery.core.Words fails { artery.core.Error } {
     if depth == MAX_WORDS_DEPTH { fail .Invalid { what: "a text search nested more than $MAX_WORDS_DEPTH deep" } }
-    let (match_text, phrase, column): (Option<str>, Option<str>, Option<str>) = (.None, .None, .None)
+    let (match_text, phrase, column, combined_text): (Option<str>, Option<str>, Option<str>, Option<str>) = (.None, .None, .None, .None)
     let fuzzy = artery.core.Fuzzy {}
     let (boost, all, slop, by) = (1.0f32, false, 0u32, 0.5f32)
     let best: Option<Vec<artery.core.Words>> = .None
+    let (columns, boosts): (Option<Vec<str>>, Option<Vec<f32>>) = (.None, .None)
     let (yes, less): (Option<artery.core.Words>, Option<artery.core.Words>) = (.None, .None)
     let (must, should, never): (Vec<artery.core.Words>, Vec<artery.core.Words>, Vec<artery.core.Words>) = ([], [], [])
-    // Which kinds of search the keys belong to: a bit each for match, phrase, best_of, positive and must.
-    let kinds: u32 = 31
+    // Which kinds of search the keys belong to: a bit each for match, phrase, best_of, positive, must and combined.
+    let kinds: u32 = 63
     let first = true
     while j.key(mut first)? is .Some(key) {
         let of: u32 = 1
@@ -210,6 +211,7 @@ priv const MAX_WORDS_DEPTH: u32 = 32
             let name = j.text()?
             all = name == "and"
             if !all && name != "or" { fail .Invalid { what: "unknown operator '$name'; there are and and or" } }
+            of = 33
         } else if key == "column" {
             j.text_to(mut column)?
             of = 3
@@ -226,6 +228,9 @@ priv const MAX_WORDS_DEPTH: u32 = 32
             let some = j.several_words(depth + 1)?
             if key == "must" { must = some } else if key == "should" { should = some } else { never = some }
             of = 16
+        } else if key == "combined" || key == "columns" || key == "boosts" {
+            if key == "combined" { j.text_to(mut combined_text)? } else if key == "columns" { columns = .Some(j.texts()?) } else { boosts = .Some(j.numbers()?) }
+            of = 32
         } else { fail unknown(j, key) }
         kinds &= of
     }
@@ -234,7 +239,20 @@ priv const MAX_WORDS_DEPTH: u32 = 32
     if kinds == 4 && best is .Some(of) { return .Best(of) }
     if kinds == 8 && yes is .Some(yes) && less is .Some(less) { return .Less { yes, less, by } }
     if kinds == 16 { return .Boolean { must, should, never } }
-    fail .Invalid { what: "a text search needs match, phrase, best_of, both positive and negative, or must, should and must_not, and only what goes with that" }
+    if kinds == 32 && combined_text is .Some(text) {
+        let .Some(cols) = columns else { fail .Invalid { what: "a combined text search needs columns" } }
+        if cols.is_empty() { fail .Invalid { what: "a combined text search needs at least one column" } }
+        let weights: Vec<f32> = match boosts { .Some(bs) => bs, .None => [] }
+        if !weights.is_empty() && weights.len() != cols.len() {
+            fail .Invalid { what: "combined text search boosts must match the number of columns" }
+        }
+        if weights.is_empty() { weights = Vec.filled(cols.len(), 1.0f32) }
+        for w in weights {
+            if !(w >= 1.0 && w <= std.f32.MAX) { fail .Invalid { what: "combined text search boosts must be at least 1" } }
+        }
+        return .Combined { text: text.clone(), columns: cols, boosts: weights, all }
+    }
+    fail .Invalid { what: "a text search needs match, phrase, best_of, combined, both positive and negative, or must, should and must_not, and only what goes with that" }
 }
 
 priv fn Json.several_words(mut j: Json, depth: u32) -> Vec<artery.core.Words> fails { artery.core.Error } {
@@ -293,21 +311,53 @@ priv fn read_tag_options(json: [u8]) -> TableCall fails { artery.core.Error } {
     .Tag { name, version, move_it }
 }
 
+priv fn push_json_str(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte('"')
+    for b in std.bytes.of_str(s) {
+        if b == '"' || b == '\\' { out.push_byte('\\') }
+        if b >= ' ' { out.push_byte(b) } else {
+            out.push_str("\\u00")
+            out.push_byte('0' + b / 16)
+            out.push_byte(if b % 16 < 10 { '0' + b % 16 } else { 'a' + b % 16 - 10 })
+        }
+    }
+    out.push_byte('"')
+}
+
+priv fn push_json_opt_str(mut out: std.bytes.Bytes, s: Option<str>) {
+    match s {
+        .Some(v) => push_json_str(mut out, v)
+        .None => out.push_str("null")
+    }
+}
+
+@inline(never) priv fn json_of_index_stats(stats: Option<artery.engine.IndexStats>) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    let .Some(s) = stats else {
+        out.push_str("{\"found\":false}")
+        return out
+    }
+    out.push_str("{\"found\":true,\"name\":")
+    push_json_str(mut out, s.name)
+    out.push_str(",\"column\":")
+    push_json_str(mut out, s.column)
+    out.push_str(",\"index_type\":")
+    push_json_str(mut out, s.index_type)
+    out.push_str(",\"distance_type\":")
+    push_json_opt_str(mut out, s.distance_type)
+    out.push_str(",\"encoding\":")
+    push_json_opt_str(mut out, s.encoding)
+    out.push_str(",\"num_indexed_rows\":${s.num_indexed_rows},\"num_unindexed_rows\":${s.num_unindexed_rows},\"num_indices\":${s.num_indices}}")
+    out
+}
+
 /// `names` as an array of strings.
 priv fn json_of(names: [str]) -> std.bytes.Bytes {
     let out = std.bytes.Bytes.new()
     out.push_str("[")
     for i in 0..names.len() {
-        out.push_str(if i == 0 { "\"" } else { ",\"" })
-        for b in std.bytes.of_str(names[i]) {
-            if b == '"' || b == '\\' { out.push_byte('\\') }
-            if b >= ' ' { out.push_byte(b) } else {
-                out.push_str("\\u00")
-                out.push_byte('0' + b / 16)
-                out.push_byte(if b % 16 < 10 { '0' + b % 16 } else { 'a' + b % 16 - 10 })
-            }
-        }
-        out.push_str("\"")
+        if i > 0 { out.push_byte(',') }
+        push_json_str(mut out, names[i])
     }
     out.push_str("]")
     out
@@ -353,6 +403,28 @@ priv fn read_query(json: [u8], move vector: Option<Vec<f32>>) -> artery.core.Que
         if mode == "all" { q.all_scores = true } else if mode == "relevance" { q.all_scores = false } else {
             fail .Invalid { what: "unknown return_score '$mode'; there are relevance and all" }
         }
+    } else if key == "order_by" {
+        let terms: Vec<artery.core.OrderTerm> = []
+        let start = true
+        while j.more(mut start, '[', ']')? {
+            if j.peek() == '"' {
+                terms.push(artery.core.OrderTerm { sql: j.text()? })
+            } else {
+                let col: Option<str> = .None
+                let ascending = true
+                let nulls_first = false
+                let obj = true
+                while j.key(mut obj)? is .Some(k) {
+                    if k == "column" { j.text_to(mut col)?
+                    } else if k == "ascending" { ascending = j.flag()?
+                    } else if k == "nulls_first" { nulls_first = j.flag()?
+                    } else { fail unknown(j, k) }
+                }
+                let .Some(sql) = col else { fail .Invalid { what: "an order_by object needs a column" } }
+                terms.push(artery.core.OrderTerm { sql, ascending, nulls_first })
+            }
+        }
+        q.order_by = move terms
     } else { fail unknown(j, key) }
 }
 

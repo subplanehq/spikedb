@@ -123,14 +123,14 @@ priv const KEEP: u64 = 604_800_000_000
 priv enum Op {
     Connect, TableNames, CreateTable, ReplaceTable, OpenTable, DropTable
     Close, Add, Delete, Update, Merge, Optimize, Verify, CreateIndex, Count, Schema, Search, SearchVector, Columns
-    Version, Versions, OpenVersion, Restore, Tag, Clean, OptimizeOnly, Tidy, SearchMany
+    Version, Versions, OpenVersion, Restore, Tag, Clean, OptimizeOnly, Tidy, SearchMany, IndexStats
 }
 
 /// An operation crosses `shim.c` as its position here.
-priv const OPS: [Op; 28] = [
+priv const OPS: [Op; 29] = [
     .Connect, .TableNames, .CreateTable, .ReplaceTable, .OpenTable, .DropTable
     .Close, .Add, .Delete, .Update, .Merge, .Optimize, .Verify, .CreateIndex, .Count, .Schema, .Search, .SearchVector, .Columns
-    .Version, .Versions, .OpenVersion, .Restore, .Tag, .Clean, .OptimizeOnly, .Tidy, .SearchMany
+    .Version, .Versions, .OpenVersion, .Restore, .Tag, .Clean, .OptimizeOnly, .Tidy, .SearchMany, .IndexStats
 ]
 
 /// An operation with its handle and its arguments, those it has.
@@ -231,7 +231,10 @@ priv fn library_dir() -> str needs { Shim } {
 
 priv fn perform(call: Call) -> u64 needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, Shim } fails { artery.core.Error, BadHandle } {
     let h = call.handle
-    if call.op is .ReplaceTable | .Update | .Merge | .Optimize | .OptimizeOnly | .CreateIndex | .Columns | .DropTable { artery.core.need_extras()? }
+    if call.op is .ReplaceTable | .Update | .Merge | .Optimize | .OptimizeOnly | .CreateIndex | .Columns | .DropTable | .IndexStats {
+        artery.core.need_extras()?
+        return perform_extra(call)?
+    }
     match call.op {
         .Connect => {
             let opened = artery.engine.connect(text(call.a, "path")?)?.with_data(library_dir())
@@ -246,18 +249,9 @@ priv fn perform(call: Call) -> u64 needs { std.sys.Fs, std.sys.Clock, std.tasks.
             db.set_time(time())
             new_pool(db, name, .None, tidies, db.create_table(name, read_arrow(call.b)?)?)?
         }
-        .ReplaceTable => {
-            let (Connection { db, tidies }, name) = (connection(h)?, text(call.a, "table name")?)
-            db.set_time(time())
-            new_pool(db, name, .None, tidies, db.replace_table(name, read_arrow(call.b)?)?)?
-        }
         .OpenTable => {
             let (Connection { db, tidies }, name) = (connection(h)?, text(call.a, "table name")?)
             new_pool(db, name, .None, tidies, db.open_table(name)?)?
-        }
-        .DropTable => {
-            database(h)?.drop_table(text(call.a, "table name")?)?
-            0
         }
         .Close => {
             close_pool(h)?
@@ -265,15 +259,10 @@ priv fn perform(call: Call) -> u64 needs { std.sys.Fs, std.sys.Clock, std.tasks.
         }
         .Add => with_table(h, .Write, .Add(read_arrow(call.a)?))?
         .Delete => with_table(h, .Write, .Delete(text(call.a, "filter")?))?
-        .Update => with_table(h, .Write, read_update(call.a, call.b)?)?
-        .Merge => with_table(h, .Write, .Merge { how: read_merge_options(call.a)?, rows: read_arrow(call.b)? })?
-        .Columns => with_table(h, .Write, .Columns(read_columns(call.a, call.b)?))?
-        .Optimize => with_table(h, .Build, .Optimize)?
         .Version => with_table(h, .Read, .Version)?
         // In a browser no old versions are kept, and the exports for them say so themselves.
-        .Versions | .OpenVersion | .Restore | .Tag | .Clean | .OptimizeOnly if ONE_THREAD => fail .Unsupported { what: "" }
+        .Versions | .OpenVersion | .Restore | .Tag | .Clean if ONE_THREAD => fail .Unsupported { what: "" }
         .Tidy => 0
-        .OptimizeOnly => with_table(h, .Build, .OptimizeOnly)?
         .Versions => with_table(h, .Read, .Versions)?
         .OpenVersion => {
             let (db, name) = with_table_name(h)?
@@ -284,7 +273,6 @@ priv fn perform(call: Call) -> u64 needs { std.sys.Fs, std.sys.Clock, std.tasks.
         .Tag => with_table(h, .Write, read_tag_options(call.a)?)?
         .Clean => with_table(h, .Write, .Clean(std.bytes.load_u64_le(call.a, 0)))?
         .Verify => with_table(h, .Build, .Verify)?
-        .CreateIndex => with_table(h, .Build, .Index(read_index_options(call.a)?))?
         .Count => with_table(h, .Read, .Count(if call.a.len() == 0 { .None } else { .Some(text(call.a, "filter")?) }))?
         .Schema => with_table(h, .Read, .Schema)?
         .Search => with_table(h, .Read, .Search(read_query(call.a, .None)?))?
@@ -294,6 +282,39 @@ priv fn perform(call: Call) -> u64 needs { std.sys.Fs, std.sys.Clock, std.tasks.
             let dim = std.bytes.load_u64_le(call.b, 0)
             if dim == 0 || call.vector.len() == 0 || call.vector.len() % dim != 0 { fail .Invalid { what: "the query vectors have no common length" } }
             with_table(h, .Read, .SearchMany { query: read_query(call.a, .Some([]))?, vectors: call.vector.to_vec(), dim })?
+        }
+        _ => {
+            assert false
+            0
+        }
+    }
+}
+
+@inline(never) priv fn perform_extra(call: Call) -> u64 needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, Shim } fails { artery.core.Error, BadHandle } {
+    let h = call.handle
+    match call.op {
+        .ReplaceTable => {
+            let (Connection { db, tidies }, name) = (connection(h)?, text(call.a, "table name")?)
+            db.set_time(time())
+            new_pool(db, name, .None, tidies, db.replace_table(name, read_arrow(call.b)?)?)?
+        }
+        .DropTable => {
+            database(h)?.drop_table(text(call.a, "table name")?)?
+            0
+        }
+        .Update => with_table(h, .Write, read_update(call.a, call.b)?)?
+        .Merge => with_table(h, .Write, .Merge { how: read_merge_options(call.a)?, rows: read_arrow(call.b)? })?
+        .Columns => with_table(h, .Write, .Columns(read_columns(call.a, call.b)?))?
+        .Optimize => with_table(h, .Build, .Optimize)?
+        .OptimizeOnly => {
+            if ONE_THREAD { fail .Unsupported { what: "" } }
+            with_table(h, .Build, .OptimizeOnly)?
+        }
+        .CreateIndex => with_table(h, .Build, .Index(read_index_options(call.a)?))?
+        .IndexStats => with_table(h, .Read, .IndexStats(text(call.a, "index name")?))?
+        _ => {
+            assert false
+            0
         }
     }
 }
@@ -377,6 +398,7 @@ priv enum TableCall {
     Tidy
     Verify
     Index(IndexOptions)
+    IndexStats(str)
 }
 
 /// What `artery_table_change_columns` is asked for.
@@ -408,24 +430,15 @@ priv fn read_update(options: [u8], arrow: [u8]) -> TableCall fails { artery.core
 /// first; whatever writes does so by itself.
 priv fn run_on(mut t: artery.engine.Table, move call: TableCall) -> u64 needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { artery.core.Error } {
     t.set_time(time())
+    if call is .Update { .. } | .Merge { .. } | .Columns(_) | .Optimize | .OptimizeOnly | .Index(_) | .IndexStats(_) {
+        return run_on_extra(mut t, move call)?
+    }
     match move call {
         .Add(rows) => {
             t.add(move rows)?
             0
         }
         .Delete(filter) => t.delete(filter)?
-        .Update { filter, values, sets } => {
-            let updated = t.update(filter, move values, sets)?
-            new_result(bytes_of("{\"updated\":$updated}"))?
-        }
-        .Merge { how, rows } => {
-            let done = t.merge(how, move rows)?
-            new_result(bytes_of("{\"updated\":${done.updated},\"inserted\":${done.inserted},\"deleted\":${done.deleted}}"))?
-        }
-        .Columns(change) => {
-            change_columns(mut t, change)?
-            0
-        }
         .Version => {
             t.refresh()?
             t.version()
@@ -463,6 +476,33 @@ priv fn run_on(mut t: artery.engine.Table, move call: TableCall) -> u64 needs { 
             t.refresh()?
             new_result(search_many(mut t, move query, vectors, dim)?)?
         }
+        .Tidy => 0
+        .Verify => {
+            t.refresh()?
+            t.verify()?
+            0
+        }
+        _ => {
+            assert false
+            0
+        }
+    }
+}
+
+@inline(never) priv fn run_on_extra(mut t: artery.engine.Table, move call: TableCall) -> u64 needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { artery.core.Error } {
+    match move call {
+        .Update { filter, values, sets } => {
+            let updated = t.update(filter, move values, sets)?
+            new_result(bytes_of("{\"updated\":$updated}"))?
+        }
+        .Merge { how, rows } => {
+            let done = t.merge(how, move rows)?
+            new_result(bytes_of("{\"updated\":${done.updated},\"inserted\":${done.inserted},\"deleted\":${done.deleted}}"))?
+        }
+        .Columns(change) => {
+            change_columns(mut t, change)?
+            0
+        }
         .Optimize => {
             // First, since that makes room.
             if !ONE_THREAD { let _ = t.clean(std.u64.saturating_sub(time(), KEEP))? }
@@ -473,14 +513,13 @@ priv fn run_on(mut t: artery.engine.Table, move call: TableCall) -> u64 needs { 
             t.optimize()?
             0
         }
-        .Tidy => 0
-        .Verify => {
-            t.refresh()?
-            t.verify()?
-            0
-        }
         .Index(IndexOptions { column, metric, encoding, filter_column, text }) => {
             if text is .Some(rules) { t.create_text_index(column ?? "", rules)? } else { t.create_index(column, metric, encoding, filter_column)? }
+            0
+        }
+        .IndexStats(name) => new_result(json_of_index_stats(t.index_stats(name)?))?
+        _ => {
+            assert false
             0
         }
     }
@@ -616,6 +655,12 @@ pub fn table_verify(table: u64) -> i32 {
 pub fn table_create_index(table: u64, options: [u8]) -> i32 {
     let none: u64 = 0
     provide { std.tasks.PoolTasks, Shim } { guarded(.CreateIndex, table, options, [], [], mut none) }
+}
+
+/// Statistics for the index named `name` (or its column), as JSON.
+@export("artery_table_index_stats")
+pub fn table_index_stats(table: u64, name: [u8], mut result: u64) -> i32 {
+    provide { std.tasks.PoolTasks, Shim } { guarded(.IndexStats, table, name, [], [], mut result) }
 }
 
 @export("artery_table_search")

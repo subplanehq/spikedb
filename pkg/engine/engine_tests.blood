@@ -707,3 +707,278 @@ test "hybrid all_scores emits nullable _distance and _score alongside _relevance
         assert saw_vec_only && saw_text_only
     }
 }
+
+priv fn approx(a: f64, b: f64) -> bool { (a - b).abs() < 1.0e-4 }
+
+priv fn dec128(lo: u64, hi: u64) -> [u8; 16] {
+    let out: [u8; 16] = [0; 16]
+    std.bytes.store_u64_le_slice(mut out, 0, lo)
+    std.bytes.store_u64_le_slice(mut out, 8, hi)
+    out
+}
+
+priv fn bytes_col(items: [[u8; 16]]) -> artery.core.Column {
+    let ends: Vec<u32> = []
+    let bytes: Vec<u8> = []
+    for item in items {
+        bytes.push_bytes(item)
+        ends.push(bytes.len().to_u32())
+    }
+    artery.core.Column { data: .Str { ends, bytes } }
+}
+
+priv fn make_list_str_col(rows: [Vec<str>]) -> artery.core.Column {
+    let ends: Vec<u32> = []
+    let bytes: Vec<u8> = []
+    for list in rows {
+        bytes.push_u32_le(list.len().to_u32())
+        bytes.push_byte(0)
+        for s in list {
+            bytes.push_u32_le(s.len().to_u32())
+            bytes.push_bytes(std.bytes.of_str(s))
+        }
+        ends.push(bytes.len().to_u32())
+    }
+    artery.core.Column { data: .Str { ends, bytes } }
+}
+
+priv fn idx_test_batch(schema: artery.core.Schema, start: i64, count: u32) -> artery.core.Batch {
+    let ids_v: Vec<i64> = [start + i.to_i64() for i in 0..count]
+    let texts_v: Vec<str> = ["doc $i" for i in 0..count]
+    let vecs_v: Vec<f32> = []
+    for i in 0..count { vecs_v.push(i.to_f32()); vecs_v.push(1.0) }
+    let tags_v: Vec<Vec<str>> = [["a"] for _ in 0..count]
+    let f_ends: Vec<u32> = []
+    let f_bytes: Vec<u8> = []
+    for _ in 0..count { f_bytes.push_u32_le(0); f_bytes.push_byte(0); f_ends.push(f_bytes.len().to_u32()) }
+    let r_ends: Vec<u32> = []
+    let r_bytes: Vec<u8> = []
+    for _ in 0..count { r_bytes.push_byte(1); r_ends.push(r_bytes.len().to_u32()) }
+    let fx_ends: Vec<u32> = []
+    let fx_bytes: Vec<u8> = []
+    for _ in 0..count { fx_bytes.push_byte(1); fx_bytes.push_byte(2); fx_ends.push(fx_bytes.len().to_u32()) }
+    let dec_v: Vec<[u8; 16]> = [dec128(1, 0) for _ in 0..count]
+    artery.core.Batch {
+        schema: schema.clone()
+        rows: count
+        columns: [
+            artery.core.Column { data: .I64(ids_v) }
+            strings(texts_v)
+            artery.core.Column { data: .Vector { dim: 2, values: vecs_v } }
+            make_list_str_col(tags_v)
+            artery.core.Column { data: .Str { ends: f_ends, bytes: f_bytes } }
+            artery.core.Column { data: .Str { ends: r_ends, bytes: r_bytes } }
+            artery.core.Column { data: .Str { ends: fx_ends, bytes: fx_bytes } }
+            bytes_col(dec_v)
+            artery.core.Column { data: .Bool(Vec.filled(count.to_u64(), false)), valid: .Some(artery.core.DocBits.none(count)) }
+            artery.core.Column { data: .Bool(Vec.filled(count.to_u64(), true)) }
+            artery.core.Column { data: .I64(Vec.filled(count.to_u64(), 7)) }
+        ]
+    }
+}
+
+test "index_stats classifies columns and tracks indexed vs unindexed live rows" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("artery")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let db = connect(dir.join("db"))?
+        let schema = artery.core.Schema {
+            fields: [
+                artery.core.Field { name: "id", kind: .I64 }
+                artery.core.Field { name: "text", kind: .Str }
+                artery.core.Field { name: "v", kind: .Vector { dim: 2, encoding: .I8, metric: .Cosine } }
+                artery.core.Field { name: "tags", kind: .Bytes, meaning: .Some(.List { size: 0, items: [artery.core.Field { name: "item", kind: .Str }] }) }
+                artery.core.Field { name: "floats", kind: .Bytes, meaning: .Some(.List { size: 0, items: [artery.core.Field { name: "item", kind: .F64 }] }) }
+                artery.core.Field { name: "raw", kind: .Bytes }
+                artery.core.Field { name: "fix", kind: .Bytes, meaning: .Some(.Fixed { size: 2 }) }
+                artery.core.Field { name: "dec", kind: .Bytes, meaning: .Some(.Decimal { bits: 128, precision: 10, scale: 2 }) }
+                artery.core.Field { name: "nil", kind: .Bool, nullable: true, meaning: .Some(.Null) }
+                artery.core.Field { name: "st", kind: .Bool, meaning: .Some(.Struct { fields: 1 }) }
+                artery.core.Field { name: "st.a", kind: .I64 }
+            ]
+        }
+        let t = db.create_table("idx", idx_test_batch(schema, 0, 4))?
+        defer t.close()?
+        let before = t.index_stats("v")?
+        assert before.is_some()
+        let b = before ?? fail artery.core.Error.Poisoned
+        assert b.name == "v_idx" && b.column == "v" && b.index_type == "Graph"
+        assert b.distance_type == .Some("cosine") && b.encoding == .Some("i8")
+        assert b.num_indexed_rows == 0 && b.num_unindexed_rows == 4 && b.num_indices == 0
+        t.optimize()?
+        t.add(idx_test_batch(schema, 10, 2))?
+        assert t.delete("id = 0")? == 1
+        let vs = t.index_stats("v_idx")? ?? fail artery.core.Error.Poisoned
+        assert vs.num_indexed_rows == 3 && vs.num_unindexed_rows == 2 && vs.num_indices == 1
+        assert vs.num_indexed_rows + vs.num_unindexed_rows == t.count_rows(.None)?
+        assert (t.index_stats("id")? ?? fail artery.core.Error.Poisoned).index_type == "BTree"
+        assert (t.index_stats("id")? ?? fail artery.core.Error.Poisoned).distance_type is .None
+        assert (t.index_stats("text_idx")? ?? fail artery.core.Error.Poisoned).index_type == "FTS"
+        assert (t.index_stats("tags")? ?? fail artery.core.Error.Poisoned).index_type == "LabelList"
+        assert (t.index_stats("st.a")? ?? fail artery.core.Error.Poisoned).index_type == "BTree"
+        for unindexed in ["missing", "floats", "raw", "fix", "dec", "nil", "st"] {
+            assert t.index_stats(unindexed)? is .None
+        }
+    }
+}
+
+test "order_by sorts scans, hidden columns, nulls, NaN, decimal, and ranked results" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("artery")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let db = connect(dir.join("db"))?
+        let schema = artery.core.Schema {
+            fields: [
+                artery.core.Field { name: "id", kind: .I64 }
+                artery.core.Field { name: "grp", kind: .I64 }
+                artery.core.Field { name: "val", kind: .F64, nullable: true }
+                artery.core.Field { name: "dec", kind: .Bytes, meaning: .Some(.Decimal { bits: 128, precision: 18, scale: 2 }) }
+                artery.core.Field { name: "v", kind: .Vector { dim: 2, encoding: .F32, metric: .L2 } }
+            ]
+        }
+        let nan = 0.0 / 0.0
+        let valid = artery.core.DocBits.all(12)
+        valid.remove(2)
+        let vals: Vec<f64> = [10.0, 30.0, 0.0, nan, 20.0, 5.0, 15.0, 25.0, 35.0, 1.0, 2.0, 3.0]
+        let grps: Vec<i64> = [2, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2]
+        let decs: Vec<[u8; 16]> = [
+            dec128(5, 0), dec128(std.u64.MAX - 4, std.u64.MAX), dec128(0, 0), dec128(100, 0)
+            dec128(std.u64.MAX, std.u64.MAX), dec128(1, 0), dec128(2, 0), dec128(3, 0)
+            dec128(4, 0), dec128(6, 0), dec128(7, 0), dec128(8, 0)
+        ]
+        let vecs: Vec<f32> = []
+        for i in 0..12u32 { vecs.push(i.to_f32()); vecs.push(0.0) }
+        let batch = artery.core.Batch {
+            schema
+            rows: 12
+            columns: [
+                artery.core.Column { data: .I64([i.to_i64() for i in 0..12u32]) }
+                artery.core.Column { data: .I64(grps) }
+                artery.core.Column { data: .F64(vals), valid: .Some(move valid) }
+                bytes_col(decs)
+                artery.core.Column { data: .Vector { dim: 2, values: vecs } }
+            ]
+        }
+        let t = db.create_table("ord", move batch)?
+        defer t.close()?
+        t.optimize()?
+        // Unranked scan with limit smaller than row count MUST sort all rows before truncating.
+        let top3 = t.search(artery.core.Query {
+            select: .Some(["id"])
+            limit: 3
+            order_by: [artery.core.OrderTerm { sql: "val", ascending: false, nulls_first: false }]
+        })?
+        assert [f.name.clone() for f in top3.schema.fields] == ["id", "_rowid"]
+        assert ids(top3) == [8, 1, 7]
+        // Multi-column sort with group asc, val desc, nulls_first true (NaN stays last).
+        let g1 = t.search(artery.core.Query {
+            filter: .Some("grp = 1")
+            limit: 10
+            order_by: [
+                artery.core.OrderTerm { sql: "grp", ascending: true }
+                artery.core.OrderTerm { sql: "val", ascending: false, nulls_first: true }
+            ]
+        })?
+        assert ids(g1) == [2, 1, 4, 3]
+        // nulls_first false puts null after NaN (both after valid numbers).
+        let g1_last = t.search(artery.core.Query {
+            filter: .Some("grp = 1")
+            limit: 10
+            order_by: [artery.core.OrderTerm { sql: "val", ascending: true, nulls_first: false }]
+        })?
+        assert ids(g1_last) == [4, 1, 3, 2]
+        // Signed 128-bit decimal ordering: -5 (id=1), -1 (id=4), 0 (id=2).
+        let d_res = t.search(artery.core.Query {
+            select: .Some(["id"])
+            limit: 3
+            order_by: [artery.core.OrderTerm { sql: "dec", ascending: true }]
+        })?
+        assert ids(d_res) == [1, 4, 2]
+        // Ranked vector search ordered by _distance descending and computed expression.
+        let r_res = t.search(artery.core.Query {
+            vector: .Some([0.0, 0.0])
+            limit: 4
+            order_by: [artery.core.OrderTerm { sql: "_distance", ascending: false }]
+        })?
+        assert ids(r_res) == [3, 2, 1, 0]
+        let expr_res = t.search(artery.core.Query {
+            vector: .Some([0.0, 0.0])
+            limit: 3
+            order_by: [artery.core.OrderTerm { sql: "id * -1", ascending: true }]
+        })?
+        assert ids(expr_res) == [2, 1, 0]
+        // Ordering by a vector column fails Invalid, including when limit=0.
+        assert (try t.search(artery.core.Query { limit: 0, order_by: [artery.core.OrderTerm { sql: "v" }] })) is .Err(.Invalid { .. })
+    }
+}
+
+test "combined text query matches LanceDB BM25F scores across boosts, AND, nulls, and segments" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("artery")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let db = connect(dir.join("db"))?
+        let schema = artery.core.Schema {
+            fields: [
+                artery.core.Field { name: "id", kind: .I64 }
+                artery.core.Field { name: "title", kind: .Str, nullable: true }
+                artery.core.Field { name: "body", kind: .Str, nullable: true }
+            ]
+        }
+        let batch = artery.core.Batch {
+            schema: schema.clone()
+            rows: 4
+            columns: [
+                artery.core.Column { data: .I64([0, 1, 2, 3]) }
+                strings(["alpha beta", "alpha", "beta", "unrelated"])
+                strings(["gamma delta", "alpha alpha beta", "alpha", "nothing here"])
+            ]
+        }
+        let t = db.create_table("bm25f", move batch)?
+        defer t.close()?
+        t.optimize()?
+        let res_def = t.search(artery.core.Query {
+            text: .Some(.Combined { text: "alpha beta", columns: ["title", "body"], boosts: [], all: false })
+            limit: 10
+        })?
+        assert ids(res_def) == [1, 2, 0]
+        let sc_def = res_def.schema.index_of("_score") ?? 0
+        assert approx(artery.core.Columns.float_at(res_def, sc_def, 0), 1.626585)
+        assert approx(artery.core.Columns.float_at(res_def, sc_def, 1), 1.605183)
+        assert approx(artery.core.Columns.float_at(res_def, sc_def, 2), 1.219939)
+        let res_b = t.search(artery.core.Query {
+            text: .Some(.Combined { text: "alpha beta", columns: ["title", "body"], boosts: [2.0, 1.0], all: false })
+            limit: 10
+        })?
+        assert ids(res_b) == [2, 1, 0]
+        assert approx(artery.core.Columns.float_at(res_b, sc_def, 0), 1.826981)
+        assert approx(artery.core.Columns.float_at(res_b, sc_def, 1), 1.784729)
+        assert approx(artery.core.Columns.float_at(res_b, sc_def, 2), 1.708317)
+        let res_and = t.search(artery.core.Query {
+            text: .Some(.Combined { text: "alpha beta", columns: ["title", "body"], boosts: [1.0, 1.0], all: true })
+            limit: 10
+        })?
+        assert ids(res_and) == [1, 2, 0]
+        // Logged rows combine with segment rows seamlessly.
+        let extra = artery.core.Batch {
+            schema: schema.clone()
+            rows: 1
+            columns: [
+                artery.core.Column { data: .I64([4]) }
+                strings(["alpha"])
+                strings(["beta"])
+            ]
+        }
+        t.add(move extra)?
+        let res_mix = t.search(artery.core.Query {
+            text: .Some(.Combined { text: "alpha beta", columns: ["title", "body"], boosts: [1.0, 1.0], all: true })
+            limit: 10
+        })?
+        assert res_mix.rows == 4
+        // Validation: non-string, empty columns, bad boost, mismatched tokenizer rules.
+        assert (try t.search(artery.core.Query { text: .Some(.Combined { text: "a", columns: ["id"], boosts: [], all: false }) })) is .Err(.Invalid { .. })
+        assert (try t.search(artery.core.Query { text: .Some(.Combined { text: "a", columns: [], boosts: [], all: false }) })) is .Err(.Invalid { .. })
+        assert (try t.search(artery.core.Query { text: .Some(.Combined { text: "a", columns: ["title", "body"], boosts: [0.5, 1.0], all: false }) })) is .Err(.Invalid { .. })
+        t.create_text_index("title", artery.core.TextRules { stem: false })?
+        assert (try t.search(artery.core.Query { text: .Some(.Combined { text: "a", columns: ["title", "body"], boosts: [], all: false }) })) is .Err(.Invalid { .. })
+    }
+}

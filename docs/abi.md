@@ -270,6 +270,13 @@ words that differ only in case, until this call. It takes empty tables too, and 
 `{}` rebuilds every index from the stored rows, also in a table without a vector column. It does not
 read the old indexes, so it repairs a damaged one.
 
+`artery_table_index_stats` looks up an index by column name or `<column>_idx` and returns JSON:
+`{"found":false}` if no indexed column matches (including bytes, fixed-size binary, decimal, null, struct,
+and unindexed lists), or
+`{"found":true,"name":"v_idx","column":"v","index_type":"Graph","distance_type":"cosine","encoding":"i8","num_indexed_rows":10,"num_unindexed_rows":2,"num_indices":1}`.
+`index_type` is `"Graph"` (vectors), `"FTS"` (strings), `"LabelList"` (indexed lists), or `"BTree"`
+(other scalars). `distance_type` and `encoding` are set for `"Graph"` and `null` otherwise.
+
 ## Damage
 
 Opening a table checks its log, its manifest and the header of every segment, but not the rows and
@@ -307,7 +314,8 @@ The fields of `artery.core.Query`, all optional:
   "select": ["id", "text"],
   "compute": {"days": "hours / 24", "closeness": "1 - _distance"},
   "postfilter": false,
-  "return_score": "relevance"
+  "return_score": "relevance",
+  "order_by": ["id", {"column": "days", "ascending": false, "nulls_first": false}]
 }
 ```
 
@@ -318,6 +326,11 @@ all live rows first and then keep only matching results.
 `return_score` is `"relevance"` (default) or `"all"`. With `"all"` on a hybrid query, results carry
 nullable `_distance` and `_score` (`Float32`, null when a row came from only one leg) alongside
 `_relevance_score`, and computed columns may reference any of the three.
+`order_by` is an array of column names or expressions, each either a string (ascending, nulls last) or
+`{"column": "...", "ascending": true, "nulls_first": false}`. It may reference `_rowid`, score columns,
+computed columns, SQL expressions, or table columns omitted from `select`. For unranked scans all
+matching rows are sorted before `limit` is applied; for ranked searches the top `limit` results are
+re-ordered. Floats sort `NaN` last; vectors, structs and lists are refused with `1`.
 Without `text_column` the string columns picked by a `text` index are searched, or all when none is, and a row gets its best column's score.
 
 `text` may also be one of these, each with an optional `"column"`:
@@ -330,6 +343,11 @@ Without `text_column` the string columns picked by a `text` index are searched, 
 - `{"phrase": "quick fox", "slop": 0}`: rows where the words follow each other, each with up to `slop` more before
   it. A stop word stands for any word. The column needs `positions`, or the call fails `1`. A string in double
   quotes, `"\"quick fox\""`, is a phrase too.
+- `{"combined": "quick fox", "columns": ["title", "body"], "boosts": [1, 1], "operator": "or"}`:
+  scores `columns` as a single BM25F virtual field (`k1 = 1.2`, `b = 0.75`), with `boosts` optional
+  (defaulting to `1` per column; every boost must be at least `1`). `"and"` requires each unique query
+  term to appear in at least one listed column of the row. All listed columns must be strings sharing the
+  same tokenizer rules (ignoring `picked` and `positions`).
 
 or put several of them, or strings, together:
 
@@ -340,7 +358,7 @@ or put several of them, or strings, together:
   score that `negative` gives them.
 
 `"select": []` returns no table columns, and a query with neither `vector` nor `text` returns rows in
-storage order. Results carry the selected columns, then the computed ones in the order given, then `_rowid`,
+storage order unless `order_by` is given. Results carry the selected columns, then the computed ones in the order given, then `_rowid`,
 then `_distance`, `_score` or `_relevance_score` (or all three, in that order, for a hybrid query with
 `"return_score": "all"`). A computed column is an expression, or the exact name of a
 column to give it another one, and may use what the search adds. With only `compute` wanted, pass `"select": []`.

@@ -133,7 +133,8 @@ pub fn Table.search(mut t: Table, query: artery.core.Query) -> artery.core.Batch
     let hybrid = query.vector is .Some(_) && query.text is .Some(_)
     let post = query.postfilter && query.filter is .Some(_)
     let all_scores = hybrid && query.all_scores
-    if post || all_scores { artery.core.need_extras()? }
+    let ordered = !query.order_by.is_empty()
+    if post || all_scores || ordered { artery.core.need_extras()? }
     let allowed = allowed_rows(t, query.filter)?
     let live_only: Vec<Option<artery.core.DocBits>> = if post { allowed_rows(t, .None)? } else { [] }
     let search_allowed: view Vec<Option<artery.core.DocBits>> = if post { live_only } else { allowed }
@@ -193,34 +194,43 @@ pub fn Table.search(mut t: Table, query: artery.core.Query) -> artery.core.Batch
             let merged = artery.fusion.fuse_all(near, matches, query.fusion, query.limit)?
             if post { merged = postfilter_fused(t, allowed, move merged) }
             if cold && !(std.os.target() is .Wasm) { warm_values(t, plan.read, [s.row for s in merged])? }
-            return gather_all_scores(t, plan, merged)?
+            let batch = gather_all_scores(t, plan, merged)?
+            return if ordered { order_results(t, move batch, [s.row for s in merged], query.order_by, query.limit)? } else { move batch }
         }
         let merged = artery.fusion.fuse(near, matches, query.fusion, query.limit)?
         let hits = [(s.row, s.score) for s in merged]
         if post { hits = postfilter_hits(t, allowed, move hits) }
         if cold && !(std.os.target() is .Wasm) { warm_values(t, plan.read, [h.0 for h in hits])? }
-        return gather(t, plan, hits)?
+        let batch = gather(t, plan, hits)?
+        return if ordered { order_results(t, move batch, [h.0 for h in hits], query.order_by, query.limit)? } else { move batch }
     }
     if query.vector is .Some(_) {
         if post { near = postfilter_hits(t, allowed, move near) }
         if cold && !(std.os.target() is .Wasm) { warm_values(t, plan.read, [hit.0 for hit in near])? }
-        return gather(t, plan, near)?
+        let batch = gather(t, plan, near)?
+        return if ordered { order_results(t, move batch, [hit.0 for hit in near], query.order_by, query.limit)? } else { move batch }
     }
     if query.text is .Some(_) {
         if post { matches = postfilter_hits(t, allowed, move matches) }
-        return gather(t, plan, matches)?
+        let batch = gather(t, plan, matches)?
+        return if ordered { order_results(t, move batch, [hit.0 for hit in matches], query.order_by, query.limit)? } else { move batch }
     }
     let hits: Vec<(artery.core.RowId, f32)> = []
     for i in 0..allowed.len() {
         let segment = source_id(t, i)
-        let room = query.limit.to_u64() - hits.len()
-        let docs = match allowed[i] {
-            .Some(bits) => first_docs(bits, room)
-            .None => [doc for doc in 0..std.num.min(source_docs(t, i).to_u64(), room).to_u32()]
+        let docs = if ordered {
+            live_docs(allowed[i], source_docs(t, i))
+        } else {
+            let room = query.limit.to_u64() - hits.len()
+            match allowed[i] {
+                .Some(bits) => first_docs(bits, room)
+                .None => [doc for doc in 0..std.num.min(source_docs(t, i).to_u64(), room).to_u32()]
+            }
         }
         for doc in docs { hits.push((artery.core.RowId { segment, doc }, 0.0)) }
     }
-    gather(t, plan, hits)?
+    let batch = gather(t, plan, hits)?
+    if ordered { order_results(t, move batch, [hit.0 for hit in hits], query.order_by, query.limit)? } else { move batch }
 }
 
 priv fn search_vectors(
@@ -459,4 +469,223 @@ priv fn gather_rows(t: Table, picked: [u64], ids: [artery.core.RowId], mut rows:
         }
         rows.len += docs.len().to_u32()
     }
+}
+
+@derive(Copy)
+priv enum KeySrc { Existing(u64), Computed(u64) }
+
+priv fn flip_ord(ord: Ordering) -> Ordering {
+    match ord { .Less => .Greater, .Greater => .Less, .Equal => .Equal }
+}
+
+priv fn cmp_bytes(a: [u8], b: [u8]) -> Ordering {
+    let n = std.num.min(a.len(), b.len())
+    for i in 0..n {
+        let ord = a[i].cmp(b[i])
+        if !(ord is .Equal) { return ord }
+    }
+    a.len().cmp(b.len())
+}
+
+priv fn cmp_decimal(a: [u8], b: [u8]) -> Ordering {
+    if a.len() != b.len() { return cmp_bytes(a, b) }
+    if a.is_empty() { return .Equal }
+    let i = a.len() - 1
+    let top = (a[i] ^ 0x80).cmp(b[i] ^ 0x80)
+    if !(top is .Equal) { return top }
+    while i > 0 {
+        i -= 1
+        let ord = a[i].cmp(b[i])
+        if !(ord is .Equal) { return ord }
+    }
+    .Equal
+}
+
+priv fn cmp_key_row(
+    col: artery.core.Column,
+    field: artery.core.Field,
+    ascending: bool,
+    nulls_first: bool,
+    a: u32,
+    b: u32,
+) -> Ordering {
+    let null_a = col.valid is .Some(v) && !v.contains(a)
+    let null_b = col.valid is .Some(v) && !v.contains(b)
+    if null_a || null_b {
+        if null_a && null_b { return .Equal }
+        return if null_a == nulls_first { .Less } else { .Greater }
+    }
+    if field.meaning is .Some(.Null) { return .Equal }
+    let ai = a.to_u64()
+    let bi = b.to_u64()
+    match col.data {
+        .Bool(v) => {
+            let ord = v[ai].cmp(v[bi])
+            if ascending { ord } else { flip_ord(ord) }
+        }
+        .I64(v) => {
+            let ord = v[ai].cmp(v[bi])
+            if ascending { ord } else { flip_ord(ord) }
+        }
+        .F64(v) => {
+            let (x, y) = (v[ai], v[bi])
+            if x.is_nan() && y.is_nan() { return .Equal }
+            if x.is_nan() { return .Greater }
+            if y.is_nan() { return .Less }
+            let ord: Ordering = if x < y { .Less } else if x > y { .Greater } else { .Equal }
+            if ascending { ord } else { flip_ord(ord) }
+        }
+        .Str { ends, bytes } => {
+            let sa = if ai == 0 { 0 } else { ends[ai - 1].to_u64() }
+            let sb = if bi == 0 { 0 } else { ends[bi - 1].to_u64() }
+            let xa = bytes.view_of()[sa..ends[ai].to_u64()]
+            let xb = bytes.view_of()[sb..ends[bi].to_u64()]
+            let ord = if field.meaning is .Some(.Decimal { .. }) { cmp_decimal(xa, xb) } else { cmp_bytes(xa, xb) }
+            if ascending { ord } else { flip_ord(ord) }
+        }
+        .Vector { .. } => .Equal
+    }
+}
+
+priv fn check_orderable(field: artery.core.Field, label: str) fails { artery.core.Error } {
+    if field.kind is .Vector { .. } {
+        fail .Invalid { what: "cannot order by vector expression '$label'" }
+    }
+    if field.meaning is .Some(.Struct { .. } | .List { .. }) {
+        fail .Invalid { what: "cannot order by nested expression '$label'" }
+    }
+}
+
+priv fn reorder_column(move col: artery.core.Column, take: [u32]) -> artery.core.Column {
+    let artery.core.Column { data, valid } = move col
+    let out_data: artery.core.ColumnData = match data {
+        .Bool(v) => .Bool([v[i.to_u64()] for i in take])
+        .I64(v) => .I64([v[i.to_u64()] for i in take])
+        .F64(v) => .F64([v[i.to_u64()] for i in take])
+        .Str { ends, bytes } => {
+            let out_ends: Vec<u32> = Vec.with_capacity(take.len())
+            let out_bytes: Vec<u8> = []
+            for i in take {
+                let row = i.to_u64()
+                let from = if row == 0 { 0 } else { ends[row - 1].to_u64() }
+                let to = ends[row].to_u64()
+                out_bytes.push_bytes(bytes.view_of()[from..to])
+                out_ends.push(out_bytes.len().to_u32())
+            }
+            .Str { ends: out_ends, bytes: out_bytes }
+        }
+        .Vector { dim, values } => {
+            let d = dim.to_u64()
+            let out_vals: Vec<f32> = Vec.with_capacity(take.len() * d)
+            for i in take {
+                let from = i.to_u64() * d
+                for k in 0..d { out_vals.push(values[from + k]) }
+            }
+            .Vector { dim, values: out_vals }
+        }
+    }
+    let out_valid: Option<artery.core.DocBits> = match valid {
+        .None => .None
+        .Some(v) => {
+            let bits = artery.core.DocBits.all(take.len().to_u32())
+            for j in 0..take.len() {
+                if !v.contains(take[j]) { bits.remove(j.to_u32()) }
+            }
+            .Some(move bits)
+        }
+    }
+    artery.core.Column { data: move out_data, valid: move out_valid }
+}
+
+/// Resolves any table columns referenced by `terms` that are absent from `b`, sorts `b`, and drops those
+/// temporary columns before returning.
+@inline(never) priv fn order_results(
+    t: Table,
+    move b: artery.core.Batch,
+    ids: [artery.core.RowId],
+    terms: [artery.core.OrderTerm],
+    limit: u32,
+) -> artery.core.Batch fails { artery.core.Error } {
+    let base_len = b.schema.fields.len()
+    let all_fit = true
+    for term in terms {
+        if (try expression(term.sql, b.schema)) is .Err(_) { all_fit = false }
+    }
+    if all_fit { return sort_batch(move b, terms, limit)? }
+
+    let full = artery.core.Schema { fields: [f.clone() for f in b.schema.fields] }
+    let table_at: Vec<u64> = []
+    for f in 0..t.schema.fields.len() {
+        if b.schema.index_of(t.schema.fields[f].name) is .None {
+            full.fields.push(t.schema.fields[f].clone())
+            table_at.push(f)
+        }
+    }
+    let used: Vec<u32> = []
+    for term in terms { expression(term.sql, full)?.add_columns(mut used) }
+    let extra_fields: Vec<u64> = []
+    for u in used {
+        if u.to_u64() >= base_len {
+            let tf = table_at[u.to_u64() - base_len]
+            if !extra_fields.contains(tf) { extra_fields.push(tf) }
+        }
+    }
+    let extra_schema = artery.core.Schema { fields: [t.schema.fields[f].clone() for f in extra_fields] }
+    let extra_rows = new_rows(extra_schema)
+    gather_rows(t, extra_fields, ids, mut extra_rows)?
+    let extra_batch = into_batch(move extra_rows)
+    for f in extra_batch.schema.fields { b.schema.fields.push(f.clone()) }
+    for col in move extra_batch.columns { b.columns.push(move col) }
+    let sorted = sort_batch(move b, terms, limit)?
+    sorted.schema.fields.truncate(base_len)
+    sorted.columns.truncate(base_len)
+    sorted
+}
+
+/// Sorts `b` by `terms` using `artery.core.sort_by` and keeps at most `limit` rows.
+@inline(never) priv fn sort_batch(move b: artery.core.Batch, terms: [artery.core.OrderTerm], limit: u32) -> artery.core.Batch fails { artery.core.Error } {
+    let docs: Vec<u32> = [doc for doc in 0..b.rows]
+    let computed: Vec<artery.core.Column> = []
+    let key_src: Vec<KeySrc> = []
+    let key_fields: Vec<artery.core.Field> = []
+    for term in terms {
+        let val = expression(term.sql, b.schema)?
+        if val.column() is .Some(f) {
+            let field = b.schema.fields[f.to_u64()].clone()
+            check_orderable(field, term.sql)?
+            key_src.push(.Existing(f.to_u64()))
+            key_fields.push(move field)
+        } else {
+            let field = val.field(term.sql)
+            check_orderable(field, term.sql)?
+            let col = if SINGLE { val.eval(AnyColumns.Given { batch: b }, docs)? } else { val.eval(b, docs)? }
+            key_src.push(.Computed(computed.len()))
+            computed.push(move col)
+            key_fields.push(move field)
+        }
+    }
+    if b.rows == 0 || limit == 0 {
+        let artery.core.Batch { schema, columns, .. } = move b
+        let empty: Vec<artery.core.Column> = []
+        for col in move columns { empty.push(reorder_column(move col, [])) }
+        return artery.core.Batch { schema, rows: 0, columns: empty }
+    }
+    let order = docs
+    artery.core.sort_by(mut order) { a, b_row =>
+        for ti in 0..terms.len() {
+            let col: view artery.core.Column = match key_src[ti] {
+                .Existing(fi) => b.columns[fi]
+                .Computed(ci) => computed[ci]
+            }
+            let ord = cmp_key_row(col, key_fields[ti], terms[ti].ascending, terms[ti].nulls_first, a, b_row)
+            if !(ord is .Equal) { return ord }
+        }
+        a.cmp(b_row)
+    }
+    let keep = std.num.min(order.len(), limit.to_u64())
+    let take = order.view_of()[0..keep]
+    let artery.core.Batch { schema, columns, .. } = move b
+    let out_cols: Vec<artery.core.Column> = []
+    for col in move columns { out_cols.push(reorder_column(move col, take)) }
+    artery.core.Batch { schema, rows: keep.to_u32(), columns: out_cols }
 }

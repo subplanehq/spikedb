@@ -881,3 +881,79 @@ pub fn Table.abandon(move t: Table) needs { std.sys.Fs } {
     artery.storage.DataFile.close(move icu)
     artery.storage.Table.abandon(move store)
 }
+
+/// Statistics for a column's index.
+pub struct IndexStats {
+    pub name: str
+    pub column: str
+    pub index_type: str
+    pub distance_type: Option<str>
+    pub encoding: Option<str>
+    pub num_indexed_rows: u64
+    pub num_unindexed_rows: u64
+    pub num_indices: u64
+}
+
+priv fn is_label_list_item(item: artery.core.Field) -> bool {
+    match item.meaning {
+        .Some(.Date { .. } | .Time { .. } | .Timestamp { .. } | .Duration { .. }) => true
+        .None | .Some(.Int { .. }) => item.kind is .Bool | .I64 | .Str
+        _ => false
+    }
+}
+
+priv fn index_metric_name(m: artery.core.Metric) -> str {
+    match m { .L2 => "l2", .Cosine => "cosine", .Dot => "dot", .Hamming => "hamming" }
+}
+
+priv fn index_encoding_name(e: artery.core.Encoding) -> str {
+    match e { .F32 => "f32", .F16 => "f16", .I8 => "i8", .Bit => "bit", .U8 => "u8" }
+}
+
+/// Returns index statistics for `name` (either a column name or `<column>_idx`), or `.None` if no
+/// indexed column matches.
+pub fn Table.index_stats(mut t: Table, name: str) -> Option<IndexStats> needs { std.sys.Fs } fails { artery.core.Error } {
+    t.refresh()?
+    let idx: Option<u64> = match t.schema.index_of(name) {
+        .Some(i) => .Some(i.to_u64())
+        .None => if name.ends_with("_idx") {
+            match t.schema.index_of(name[0..name.len() - 4]) {
+                .Some(i) => .Some(i.to_u64())
+                .None => .None
+            }
+        } else { .None }
+    }
+    let .Some(f) = idx else { return .None }
+    let field = t.schema.fields[f]
+    let (index_type, distance_type, encoding): (str, Option<str>, Option<str>) = match field.kind {
+        .Vector { encoding: enc, metric, .. } => ("Graph", .Some(index_metric_name(metric)), .Some(index_encoding_name(enc)))
+        .Str => ("FTS", .None, .None)
+        .Bytes => match field.meaning {
+            .Some(.List { items, .. }) if !items.is_empty() && is_label_list_item(items[0]) => ("LabelList", .None, .None)
+            _ => return .None
+        }
+        .Bool | .I64 | .F64 => match field.meaning {
+            .Some(.Null | .Struct { .. }) => return .None
+            _ => ("BTree", .None, .None)
+        }
+    }
+    let segments = t.store.segments()
+    let indexed: u64 = 0
+    for i in 0..segments.len() {
+        indexed += match t.live[i] {
+            .Some(bits) => artery.core.DocBits.count(bits).to_u64()
+            .None => segments[i].head.docs.to_u64()
+        }
+    }
+    let unindexed = t.logged.rows.len.to_u64() - t.logged.gone.len()
+    .Some(IndexStats {
+        name: "${field.name}_idx"
+        column: field.name.clone()
+        index_type
+        distance_type
+        encoding
+        num_indexed_rows: indexed
+        num_unindexed_rows: unindexed
+        num_indices: segments.len()
+    })
+}

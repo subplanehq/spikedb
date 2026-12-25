@@ -32,6 +32,8 @@ pub enum Words {
     /// Rows that all of `must` find, or any of `should` if there is no `must`, and none of `never`. The scores
     /// of the first two are added up.
     Boolean { must: Vec<Words>, should: Vec<Words>, never: Vec<Words> }
+    /// Rows matched across `columns` treated as one virtual field scored by BM25F.
+    Combined { text: str, columns: Vec<str>, boosts: Vec<f32>, all: bool }
 }
 
 /// Which words count as a word looked for. The defaults are LanceDB's.
@@ -51,6 +53,14 @@ pub struct Fuzzy {
 
 /// The words of `text`, any of them and as they are.
 pub fn Words.any(text: str) -> Words { .Match { text: text.clone(), column: .None, boost: 1.0, all: false, fuzzy: Fuzzy {} } }
+
+/// One term of [[Query.order_by]].
+@derive(Eq, Show)
+pub struct OrderTerm {
+    pub sql: str
+    pub ascending: bool = true
+    pub nulls_first: bool = false
+}
 
 /// One search. `vector` alone is a vector search, `text` alone is BM25, both together are hybrid,
 /// and neither scans the rows `filter` keeps.
@@ -76,6 +86,8 @@ pub struct Query {
     pub postfilter: bool = false
     /// For hybrid queries, return `_distance`, `_score` and `_relevance_score` instead of `_relevance_score` alone.
     pub all_scores: bool = false
+    /// Terms to sort results by, in priority order. Empty keeps the default order.
+    pub order_by: Vec<OrderTerm> = []
 }
 
 /// A column of a result: a SQL expression, or the exact name of a stored column. It may use `_rowid`, and
