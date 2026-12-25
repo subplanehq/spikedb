@@ -516,11 +516,14 @@ class Soak:
 
         self.write(op, act)
 
-    def query(self):
-        """A vector near some row that was in the table lately."""
+    def query(self, stored: bool = False):
+        """A vector near some row that was in the table lately, or with `stored` near one that is."""
         import numpy as np
 
-        slot = self.random.randrange(max(self.model.next - self.w.rows, 0), self.model.next) % self.model.pool
+        if stored:
+            slot = np.random.choice(self.model.live.nonzero()[0])
+        else:
+            slot = self.random.randrange(max(self.model.next - self.w.rows, 0), self.model.next) % self.model.pool
         return self.model.vectors[slot] + np.random.normal(size=self.w.dim).astype("float32") * 0.3
 
     def search(self) -> None:
@@ -655,7 +658,9 @@ class Soak:
         for kind in ("vector", "filtered"):
             hits = wanted = 0
             for _ in range(RECALL_QUERIES):
-                q, tag = self.query(), self.random.randrange(TAGS)
+                # Restoring an old version takes away the newest rows, and graphs find less of what is
+                # far from every row: that would pass for decay.
+                q, tag = self.query(stored=True), self.random.randrange(TAGS)
                 mask = m.tags == tag if kind == "filtered" else np.ones(m.pool, bool)
                 search = self.table.search(q).limit(10).select(["id"])
                 if kind == "filtered":
