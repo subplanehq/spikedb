@@ -21,6 +21,10 @@ priv shareable extern service Shim {
     fn note_version(version: u64) = "artery_shim_note_version"
     fn last_version() -> u64 = "artery_shim_last_version"
     fn can_run() -> i32 = "artery_shim_can_run"
+    fn array(bytes: [u8], columns: [u8], out: u64) -> i32 = "artery_shim_array"
+    fn enter(most: u64) = "artery_shim_enter"
+    fn take_turn() = "artery_shim_take_turn"
+    fn end_turn() = "artery_shim_end_turn"
     fn library_dir(mut out: [u8]) -> std.ffi.CSize = "artery_shim_library_dir"
 }
 
@@ -119,14 +123,14 @@ priv const KEEP: u64 = 604_800_000_000
 priv enum Op {
     Connect, TableNames, CreateTable, ReplaceTable, OpenTable, DropTable
     Close, Add, Delete, Update, Merge, Optimize, Verify, CreateIndex, Count, Schema, Search, SearchVector, Columns
-    Version, Versions, OpenVersion, Restore, Tag, Clean, OptimizeOnly, Tidy
+    Version, Versions, OpenVersion, Restore, Tag, Clean, OptimizeOnly, Tidy, SearchMany
 }
 
 /// An operation crosses `shim.c` as its position here.
-priv const OPS: [Op; 27] = [
+priv const OPS: [Op; 28] = [
     .Connect, .TableNames, .CreateTable, .ReplaceTable, .OpenTable, .DropTable
     .Close, .Add, .Delete, .Update, .Merge, .Optimize, .Verify, .CreateIndex, .Count, .Schema, .Search, .SearchVector, .Columns
-    .Version, .Versions, .OpenVersion, .Restore, .Tag, .Clean, .OptimizeOnly, .Tidy
+    .Version, .Versions, .OpenVersion, .Restore, .Tag, .Clean, .OptimizeOnly, .Tidy, .SearchMany
 ]
 
 /// An operation with its handle and its arguments, those it has.
@@ -285,6 +289,12 @@ priv fn perform(call: Call) -> u64 needs { std.sys.Fs, std.sys.Clock, std.tasks.
         .Schema => with_table(h, .Read, .Schema)?
         .Search => with_table(h, .Read, .Search(read_query(call.a, .None)?))?
         .SearchVector => with_table(h, .Read, .Search(read_query(call.a, .Some(call.vector.to_vec()))?))?
+        .SearchMany if ONE_THREAD => fail .Unsupported { what: "" }
+        .SearchMany => {
+            let dim = std.bytes.load_u64_le(call.b, 0)
+            if dim == 0 || call.vector.len() == 0 || call.vector.len() % dim != 0 { fail .Invalid { what: "the query vectors have no common length" } }
+            with_table(h, .Read, .SearchMany { query: read_query(call.a, .Some([]))?, vectors: call.vector.to_vec(), dim })?
+        }
     }
 }
 
@@ -360,6 +370,8 @@ priv enum TableCall {
     Count(Option<str>)
     Schema
     Search(artery.core.Query)
+    /// For each `dim` of the vectors, one after another.
+    SearchMany { query: artery.core.Query, vectors: Vec<f32>, dim: u64 }
     Optimize
     OptimizeOnly
     Tidy
@@ -446,6 +458,11 @@ priv fn run_on(mut t: artery.engine.Table, move call: TableCall) -> u64 needs { 
             t.refresh()?
             new_result(batch_stream(t.search(query)?)?)?
         }
+        .SearchMany { query, vectors, dim } => {
+            if ONE_THREAD { return 0 }
+            t.refresh()?
+            new_result(search_many(mut t, move query, vectors, dim)?)?
+        }
         .Optimize => {
             // First, since that makes room.
             if !ONE_THREAD { let _ = t.clean(std.u64.saturating_sub(time(), KEEP))? }
@@ -467,6 +484,21 @@ priv fn run_on(mut t: artery.engine.Table, move call: TableCall) -> u64 needs { 
             0
         }
     }
+}
+
+/// A stream with a batch for each vector.
+priv fn search_many(mut t: artery.engine.Table, move query: artery.core.Query, vectors: [f32], dim: u64) -> std.bytes.Bytes needs { std.sys.Fs, std.tasks.Tasks } fails { artery.core.Error } {
+    let out = std.bytes.Bytes.new()
+    let at: u64 = 0
+    while at < vectors.len() {
+        query.vector = .Some(vectors[at..at + dim].to_vec())
+        let found = t.search(query)?
+        if at == 0 { put_schema(mut out, found.schema) }
+        put_batch(mut out, found)?
+        at += dim
+    }
+    put_end(mut out)
+    out
 }
 
 @export("artery_table_close")
@@ -594,6 +626,54 @@ pub fn table_search(table: u64, query: [u8], mut result: u64) -> i32 {
 @export("artery_table_search_vector")
 pub fn table_search_vector(table: u64, query: [u8], vector: [f32], mut result: u64) -> i32 {
     provide { std.tasks.PoolTasks, Shim } { guarded(.SearchVector, table, query, [], vector, mut result) }
+}
+
+/// [[table_search_vector]] for several vectors of `dim` numbers, which lie one after another. The result has a
+/// batch of rows for each, in their order, and all of them see the same rows.
+@export("artery_table_search_many")
+pub fn table_search_many(table: u64, query: [u8], vectors: [f32], dim: u64, mut result: u64) -> i32 {
+    if ONE_THREAD { return UNSUPPORTED }
+    provide { std.tasks.PoolTasks, Shim } { guarded(.SearchMany, table, query, eight(dim), vectors, mut result) }
+}
+
+/// A search, with a vector or without, that returns when it is this thread's turn to read a result. For
+/// languages that run one thread at a time: see docs/abi.md. After it, [[end_turn]] has to be called.
+@export("artery_table_search_turn")
+pub fn table_search_turn(table: u64, query: [u8], vector: [f32], mut result: u64) -> i32 {
+    if ONE_THREAD { return UNSUPPORTED }
+    provide { std.tasks.PoolTasks, Shim } {
+        Shim.end_turn()
+        Shim.enter(std.num.max(std.tasks.Tasks.width(), 2))
+        let status = guarded(if vector.len() == 0 { .Search } else { .SearchVector }, table, query, [], vector, mut result)
+        Shim.take_turn()
+        status
+    }
+}
+
+/// Ends this thread's turn, if it has it.
+@export("artery_end_turn")
+pub fn end_turn() { if !ONE_THREAD { provide { Shim } { Shim.end_turn() } } }
+
+/// Copies a result with one batch to the `ArrowArray` at address `out`, a struct of the columns whose places
+/// are in `columns`, 4 bytes each. The result stays as it is.
+@export("artery_result_array")
+pub fn result_array(result: u64, columns: [u8], out: u64) -> i32 {
+    if ONE_THREAD { return UNSUPPORTED }
+    provide { Shim } {
+        match move std.hot.try_box_lease(result, RESULT) {
+            .Claimed(held) => {
+                let (lease, r) = move held
+                let made = Shim.array(r.bytes, columns, out)
+                std.hot.box_restore(move lease, move r)
+                if made == 0 {
+                    remember("the result has no such columns, or there is no memory for them")
+                    return 1
+                }
+                0
+            }
+            .Invalid | .Busy => bad_handle()
+        }
+    }
 }
 
 /// The result's bytes, valid until it is freed. Null for a bad handle.

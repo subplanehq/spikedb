@@ -86,10 +86,39 @@ int32_t artery_table_search(uint64_t table, const uint8_t *query, size_t query_l
 /* The same, with the query vector as `dim` floats in place of the JSON's "vector". */
 int32_t artery_table_search_vector(uint64_t table, const uint8_t *query, size_t query_len,
                                    const float *vector, size_t dim, uint64_t *result);
+/* The same for several vectors of `dim` floats, one after another. `floats` is how many in all. */
+int32_t artery_table_search_many(uint64_t table, const uint8_t *query, size_t query_len,
+                                 const float *vectors, size_t floats, uint64_t dim, uint64_t *result);
+/* For languages that run one thread at a time. See below. */
+int32_t artery_table_search_turn(uint64_t table, const uint8_t *query, size_t query_len,
+                                 const float *vector, size_t dim, uint64_t *result);
+void    artery_end_turn(void);
+int32_t artery_result_array(uint64_t result, const uint8_t *columns, size_t columns_len, uint64_t out);
 
 const uint8_t *artery_result_data(uint64_t result, uint64_t *len);
 int32_t artery_result_free(uint64_t result);
 ```
+
+## Many searches
+
+`artery_table_search_many` answers with a stream that has a batch of rows for each vector, in their order. All of
+them see the same rows. It runs on the calling thread, so a large list is best divided over a few.
+
+A search takes about as long as Python takes to read its result, and only one of its threads can do that at a
+time, so with several most of the time went into waking each other up. Three functions are for that, and for any language that runs one thread at a time:
+
+- `artery_table_search_turn` is `artery_table_search_vector`, or `artery_table_search` if `dim` is 0. It lets
+  no more threads search at once than there are cores, each for a few milliseconds if more want to, and
+  returns when it is this thread's turn to read. Call it without the language's lock.
+- `artery_end_turn` ends the turn. Call it on the same thread once the result is read, and also after a failure. A turn that
+  lasts over a millisecond no longer holds up others, so nothing hangs if this is never called.
+- `artery_result_array` copies a result of either search function that takes one vector or none to an `ArrowArray`
+  of [Arrow's C data interface](https://arrow.apache.org/docs/format/CDataInterface.html), whose address is
+  `out`: a struct of the result's columns at the places in `columns`, each 4 bytes, little-endian, and none twice. It fails `1` for
+  other places. The array outlives the result, which still has to be freed, and its schema is the first message
+  of `artery_result_data`.
+
+In the WebAssembly module, `artery_end_turn` does nothing and the others fail `11`.
 
 ## Arrow types
 
