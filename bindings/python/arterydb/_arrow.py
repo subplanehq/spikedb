@@ -31,8 +31,15 @@ def is_unindexed(kind: pa.DataType) -> bool:
     """Whether filters have to read the column."""
     if is_list(kind) and not is_vector(kind):
         item = kind.value_type
-        return pa.types.is_floating(item) or is_list(item) or is_unindexed(item)
-    plain = pa.types.is_binary(kind) or pa.types.is_fixed_size_binary(kind) or pa.types.is_decimal(kind) or pa.types.is_null(kind)
+        return pa.types.is_floating(item) or is_list(item) or (is_unindexed(item) and not pa.types.is_uint64(item))
+    plain = (
+        pa.types.is_uint64(kind)
+        or pa.types.is_binary(kind)
+        or pa.types.is_fixed_size_binary(kind)
+        or pa.types.is_decimal(kind)
+        or pa.types.is_null(kind)
+        or pa.types.is_map(kind)
+    )
     return plain or (pa.types.is_nested(kind) and not is_vector(kind))
 
 
@@ -52,21 +59,25 @@ def _suggests_vector(name: str) -> bool:
 
 def stored_type(kind: pa.DataType, name: str) -> pa.DataType:
     """The type a column or anything in it is stored as: the same but for the layouts of one type that
-    Arrow has several of, and unsigned 64-bit integers, which become signed."""
+    Arrow has several of."""
     types = pa.types
     if isinstance(kind, pa.BaseExtensionType):
         storage = stored_type(kind.storage_type, name)
         return kind if storage == kind.storage_type and not is_vector(storage) else storage
     if types.is_dictionary(kind):
         return stored_type(kind.value_type, name)
-    if types.is_uint64(kind):
-        return pa.int64()
     if types.is_string(kind) or types.is_large_string(kind) or types.is_string_view(kind):
         return pa.string()
     if types.is_binary(kind) or types.is_large_binary(kind) or types.is_binary_view(kind):
         return pa.binary()
     if types.is_struct(kind):
         return pa.struct([field.with_type(stored_type(field.type, f"{name}.{field.name}")) for field in kind])
+    if types.is_map(kind):
+        return pa.map_(
+            kind.key_field.with_type(stored_type(kind.key_type, f"{name}.key")),
+            kind.item_field.with_type(stored_type(kind.item_type, f"{name}.value")),
+            keys_sorted=kind.keys_sorted,
+        )
     if types.is_fixed_size_list(kind):
         return pa.list_(kind.value_field.with_type(stored_type(kind.value_type, name)), kind.list_size)
     if types.is_list(kind) or types.is_large_list(kind) or types.is_list_view(kind) or types.is_large_list_view(kind):
@@ -374,6 +385,9 @@ def _check_names(given: pa.DataType, wanted: pa.DataType, name: str) -> None:
             _check_names(field.type, wanted.field(field.name).type, f"{name}.{field.name}")
     elif is_list(given) and is_list(wanted):
         _check_names(given.value_type, wanted.value_type, name)
+    elif pa.types.is_map(given) and pa.types.is_map(wanted):
+        _check_names(given.key_type, wanted.key_type, f"{name}.key")
+        _check_names(given.item_type, wanted.item_type, f"{name}.value")
 
 
 def _check_vectors(column: pa.ChunkedArray, field: pa.Field) -> None:

@@ -2,6 +2,7 @@
 import assert from "node:assert/strict";
 import { readdir, readFile } from "node:fs/promises";
 import { test } from "node:test";
+import { Binary, Decimal, Field, FixedSizeBinary, Map_ as ArrowMap, Schema, Struct, Uint64, Utf8, Int64 } from "apache-arrow";
 import * as arterydb from "arterydb-wasm";
 import { suite } from "../../node/test/suite.ts";
 
@@ -52,6 +53,21 @@ const made = new arterydb.MemoryStorage();
   const placed = await db.createTable("placed", DOCS);
   await placed.createIndex("text", { config: arterydb.Index.fts({ withPosition: true, customStopWords: ["crash"] }) });
   await placed.close();
+  const extraSchema = new Schema([
+    new Field("id", new Int64(), false),
+    new Field("u", new Uint64(), true),
+    new Field("d", new Decimal(2, 10, 128), true),
+    new Field("b", new Binary(), true),
+    new Field("f", new FixedSizeBinary(2), true),
+    new Field("m", new ArrowMap(new Field("entries", new Struct<{ key: Utf8; value: Int64 }>([
+      new Field("key", new Utf8(), false),
+      new Field("value", new Int64(), true),
+    ]), false), false), true),
+  ]);
+  await (await db.createTable("extra", [
+    { id: 1n, u: 18446744073709551615n, d: "1.50", b: Uint8Array.of(0x01, 0x02), f: Uint8Array.of(0x0a, 0x0b), m: new Map([["a", 7n]]) },
+    { id: 2n, u: 42n, d: "-2.75", b: Uint8Array.of(), f: Uint8Array.of(0x00, 0x01), m: new Map([["b", 9n]]) },
+  ], { schema: extraSchema })).close();
 }
 
 type Step = (db: arterydb.Connection) => Promise<unknown>;
@@ -150,6 +166,17 @@ const RARE: Record<string, Step> = {
   "combined fields": on("indexed", async (t) =>
     (await t.search(new arterydb.CombinedFieldsQuery("memory storage", ["text", "tag"], { operator: arterydb.Operator.And })).select(["id"]).toArray()).map((r) => r.id)),
   "indexStats": on("indexed", (t) => t.indexStats("vector_idx")),
+  "UInt64 filter and orderBy": on("extra", async (t) => [
+    await t.countRows("u = 18446744073709551615"),
+    (await t.query().orderBy("u").select(["id"]).toArray()).map((r) => r.id),
+  ]),
+  "Map element_at": on("extra", (t) => t.countRows("element_at(m, 'a')[1] = 7")),
+  "Decimal and Binary filters": on("extra", async (t) => [
+    await t.countRows("d = CAST('1.50' AS DECIMAL(10, 2))"),
+    await t.countRows("b = X'0102'"),
+    await t.countRows("f = X'0a0b'"),
+  ]),
+  "array_element": on("hard", (t) => t.countRows("array_element(tags, 1) = 'a'")),
 };
 
 /** Calls that need the file for regular expressions. */
@@ -201,7 +228,7 @@ for (const [what, [source, why]] of Object.entries(BAD)) {
             error.kind === "Io" && error.message.includes(`arterydb-${name}.wasm`) && why.test(error.message), call);
           // These add rows first, which works without the files.
           if (!["optimizing again", "text search in new rows", ANEW].includes(call)) assert.deepEqual(storage.entries(), before, call);
-          assert.deepEqual(await db.tableNames(), ["docs", "hard", "indexed", "placed"], call);
+          assert.deepEqual(await db.tableNames(), ["docs", "extra", "hard", "indexed", "placed"], call);
         }
         // Once it can be loaded, the same engine goes on with it.
         const table = await (await started()).openTable("docs");

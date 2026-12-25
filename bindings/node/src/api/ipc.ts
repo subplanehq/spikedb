@@ -17,7 +17,7 @@ export type Kind =
   /** Of 32-bit floats, or of bytes that are compared bit by bit. */
   | { type: "vector"; dim: number; bytes: boolean }
   | { type: "struct"; fields: ColumnField[] }
-  | { type: "list"; size: number; item: ColumnField };
+  | { type: "list"; size: number; item: ColumnField; sorted?: boolean };
 
 export interface ColumnField {
   name: string;
@@ -77,6 +77,7 @@ const LIST = 12;
 const STRUCT = 13;
 const FIXED_SIZE_BINARY = 15;
 const FIXED_SIZE_LIST = 16;
+const MAP = 17;
 const DURATION = 18;
 
 /** How a column's numbers are held, for the kinds that hold numbers. */
@@ -216,7 +217,7 @@ function typeRef(b: Builder, kind: Kind): [number, Ref] {
     case "decimal": return [DECIMAL, b.table([b.i32(kind.precision), b.i32(kind.scale), b.i32(kind.bits)])];
     case "fixed": return [FIXED_SIZE_BINARY, b.table([b.i32(kind.size)])];
     case "struct": return [STRUCT, b.table([])];
-    case "list": return kind.size > 0 ? [FIXED_SIZE_LIST, b.table([b.i32(kind.size)])] : [LIST, b.table([])];
+    case "list": return kind.sorted !== undefined ? [MAP, b.table([b.i8(kind.sorted ? 1 : 0)])] : kind.size > 0 ? [FIXED_SIZE_LIST, b.table([b.i32(kind.size)])] : [LIST, b.table([])];
     case "vector": return [FIXED_SIZE_LIST, b.table([b.i32(kind.dim)])];
   }
 }
@@ -263,6 +264,7 @@ function readKind(f: Reader, inList: boolean): Kind {
     case FIXED_SIZE_BINARY: return { type: "fixed", size: type.i32(0) };
     case STRUCT: return { type: "struct", fields: f.tables(5).map((child) => readField(child, inList)) };
     case LIST: return { type: "list", size: 0, item: readField(f.tables(5)[0]!, true) };
+    case MAP: return { type: "list", size: 0, sorted: type.i8(0) !== 0, item: readField(f.tables(5)[0]!, true) };
     case FIXED_SIZE_LIST: {
       const item = readField(f.tables(5)[0]!, true);
       const size = type.i32(0);

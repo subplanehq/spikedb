@@ -462,8 +462,8 @@ class Table:
         )
 
     def list_indices(self) -> list[IndexConfig]:
-        """One index for each column but bytes, structs, and lists of those or of fractions: a column is indexed
-        whether asked for or not."""
+        """One index for each column but uint64, bytes, structs, maps, and lists of those or of fractions: a column
+        is indexed whether asked for or not."""
 
         def kind(type: pa.DataType) -> str:
             return "Graph" if _arrow.is_vector(type) else "FTS" if pa.types.is_string(type) else "LabelList" if _arrow.is_list(type) else "BTree"

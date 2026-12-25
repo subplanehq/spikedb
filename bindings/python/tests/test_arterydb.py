@@ -113,8 +113,11 @@ def test_refuses_what_it_would_get_wrong(table):
         RRFReranker(return_score="bogus")
     with pytest.warns(UserWarning, match="no 'jieba/default' tokenizer"):
         table.create_fts_index("text", base_tokenizer="jieba/default")
-    with pytest.raises(InvalidInputError, match="'m' has type"):
-        table._db.create_table("u", data=pa.table({"m": pa.array([[("k", 1)]], pa.map_(pa.string(), pa.int64()))}))
+    with pytest.raises(InvalidInputError, match="'u' has type"):
+        union_col = pa.UnionArray.from_sparse(
+            pa.array([0], pa.int8()), [pa.array([1], pa.int32()), pa.array([None], pa.string())]
+        )
+        table._db.create_table("u", data=pa.table({"u": union_col}))
 
 
 def test_keeps_types_but_for_layouts_and_vectors(db):

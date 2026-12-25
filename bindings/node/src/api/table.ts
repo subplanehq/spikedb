@@ -124,8 +124,8 @@ function sameFields(a: ColumnField[], b: ColumnField[]): boolean {
 
 const unindexed = (k: Kind): boolean =>
   k.type === "list"
-    ? /float|list|vector/.test(k.item.kind.type) || unindexed(k.item.kind)
-    : /bytes|fixed|decimal|null|struct/.test(k.type);
+    ? k.sorted !== undefined || /float|list|vector/.test(k.item.kind.type) || unindexed(k.item.kind)
+    : k.type === "int" ? k.bits === 64 && !k.signed : /bytes|fixed|decimal|null|struct/.test(k.type);
 
 export class Table implements AsyncDisposable {
   private isClosed = false;

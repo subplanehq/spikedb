@@ -71,7 +71,7 @@ export function noRows(schema: SchemaLike): Rows {
 // Arrow's type ids, spelled out so that a table made by another copy of apache-arrow works too.
 const ARROW = {
   dictionary: -1, null: 1, int: 2, float: 3, binary: 4, text: 5, bool: 6, decimal: 7, date: 8, time: 9, timestamp: 10,
-  list: 12, struct: 13, fixedBinary: 15, fixedList: 16, duration: 18, longBinary: 19, longText: 20,
+  list: 12, struct: 13, fixedBinary: 15, fixedList: 16, map: 17, duration: 18, longBinary: 19, longText: 20,
 };
 
 interface ArrowType {
@@ -84,6 +84,7 @@ interface ArrowType {
   unit?: number;
   timezone?: string | null;
   listSize?: number;
+  keysSorted?: boolean;
   children?: ArrowField[] | null;
   dictionary?: ArrowType;
 }
@@ -115,9 +116,7 @@ function kindOf(name: string, type: ArrowType, metadata: Map<string, string>, in
     case ARROW.binary:
     case ARROW.longBinary: return { type: "bytes" };
     case ARROW.float: return { type: "float", bits: [16, 32, 64][type.precision!]! };
-    case ARROW.int:
-      if (type.isSigned === false && type.bitWidth === 64) break;
-      return { type: "int", bits: type.bitWidth!, signed: type.isSigned! };
+    case ARROW.int: return { type: "int", bits: type.bitWidth!, signed: type.isSigned! };
     case ARROW.date: return { type: "date", bits: type.unit === 0 ? 32 : 64 };
     case ARROW.time: return { type: "time", unit: type.unit as Unit };
     case ARROW.timestamp: return { type: "timestamp", unit: type.unit as Unit, zone: type.timezone ?? "" };
@@ -126,6 +125,7 @@ function kindOf(name: string, type: ArrowType, metadata: Map<string, string>, in
     case ARROW.fixedBinary: return { type: "fixed", size: type.byteWidth! };
     case ARROW.struct: return { type: "struct", fields: type.children!.map((f) => fieldOf(f, `${name}.${f.name}`, inList)) };
     case ARROW.list: return { type: "list", size: 0, item: fieldOf(type.children![0]!, name, true) };
+    case ARROW.map: return { type: "list", size: 0, sorted: !!type.keysSorted, item: fieldOf(type.children![0]!, name, true) };
     case ARROW.fixedList: {
       const item = type.children![0]!;
       const ofBytes = item.type.typeId === ARROW.int && item.type.bitWidth === 8 && item.type.isSigned === false;
@@ -374,11 +374,15 @@ function fill({ name, kind }: ColumnField, rows: number, get: (row: number) => u
     case "list": {
       const all: unknown[] = [];
       const ends = new Int32Array(rows).fill(-1);
+      const pair = kind.sorted !== undefined && kind.item.kind.type === "struct" ? kind.item.kind.fields.map((f) => f.name) : null;
       each((value, row) => {
-        const list = items(value);
+        const list = items(value) ?? (pair && value && typeof value === "object" && typeof (value as Iterable<unknown>)[Symbol.iterator] === "function" ? Array.from(value as Iterable<unknown>) : null);
         if (!list || (kind.size > 0 && list.length !== kind.size)) return false;
         if (kind.size > 0) all.length = row * kind.size;
-        for (let i = 0; i < list.length; i++) all.push(list[i]);
+        for (let i = 0; i < list.length; i++) {
+          const entry = list[i];
+          all.push(pair && Array.isArray(entry) ? { [pair[0]!]: entry[0], [pair[1]!]: entry[1] } : entry);
+        }
         ends[row] = all.length;
         return true;
       });
@@ -412,7 +416,8 @@ function toNumber(kind: Kind, value: unknown): number | bigint | null {
     if (typeof value !== "number") return null;
     return kind.bits === 16 ? toHalf(value) : value;
   }
-  const wide = (kind.type !== "int" || kind.bits === 64) && numbersOf(kind) === BigInt64Array;
+  const array = numbersOf(kind);
+  const wide = array === BigInt64Array || array === BigUint64Array;
   let number = value instanceof Date ? value.getTime() : value;
   if (typeof number === "number" && kind.type === "date" && kind.bits === 32) number = Math.floor(number / DAY);
   if (typeof number === "number" && kind.type === "timestamp") {
