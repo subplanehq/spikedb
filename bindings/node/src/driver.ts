@@ -27,6 +27,7 @@ const Op = {
   verify: 15, replaceTable: 16, update: 17, merge: 18, changeColumns: 19,
   optimizeOnly: 20, clean: 21, version: 22, versions: 23, openVersion: 24, restore: 25, tag: 26, setAutoOptimize: 27, indexStats: 28,
   currentBranch: 29, branches: 30, createBranch: 31, checkoutBranch: 32, deleteBranch: 33, branchDiff: 34, branchCherryPick: 35,
+  setVerifyOnOpen: 36,
 } as const;
 
 const here = (path: string): string => fileURLToPath(new URL(path, import.meta.url));
@@ -125,6 +126,9 @@ export class NativeDriver implements Driver, HistoryDriver {
   }
   async setAutoOptimize(db: bigint, on: boolean): Promise<void> {
     await this.run(Op.setAutoOptimize, db, eight(Number(on)));
+  }
+  async setVerifyOnOpen(db: bigint, on: boolean): Promise<void> {
+    await this.run(Op.setVerifyOnOpen, db, eight(Number(on)));
   }
   async disconnect(db: bigint): Promise<void> {
     await this.run(Op.disconnect, db);

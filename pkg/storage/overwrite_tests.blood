@@ -8,7 +8,7 @@ priv fn numbers(values: [i64]) -> artery.storage.Op {
 }
 
 /// A table with a segment, a deleted row and a log.
-priv fn old_table() needs { std.sys.Fs } fails { artery.core.Error } {
+priv fn old_table() needs { std.sys.Fs, std.tasks.Tasks } fails { artery.core.Error } {
     let t = artery.storage.Table.create(DIR, schema(), SHARED)?
     defer t.close()?
     let _ = t.begin()?
@@ -20,12 +20,12 @@ priv fn old_table() needs { std.sys.Fs } fails { artery.core.Error } {
     t.end()
 }
 
-priv fn replace_it(options: artery.storage.Options) needs { std.sys.Fs } fails { artery.core.Error } {
+priv fn replace_it(options: artery.storage.Options) needs { std.sys.Fs, std.tasks.Tasks } fails { artery.core.Error } {
     artery.storage.Table.close(artery.storage.replace_table("/db", "docs", OTHER, [numbers([5, 6, 7])], options)?)?
 }
 
 /// Whether the table is the one [[replace_it]] makes. If not it has to be the one of [[old_table]].
-priv fn is_replaced() -> bool needs { std.sys.Fs } fails { artery.core.Error } {
+priv fn is_replaced() -> bool needs { std.sys.Fs, std.tasks.Tasks } fails { artery.core.Error } {
     let t = artery.storage.Table.open(DIR, SHARED)?
     defer t.close()?
     t.verify()?
@@ -38,7 +38,7 @@ priv fn is_replaced() -> bool needs { std.sys.Fs } fails { artery.core.Error } {
 }
 
 test "replacing a table leaves the old one or the new one, whatever goes wrong when" {
-    provide { std.sim.SimDisk, std.sys.SimFs } {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.tasks.PoolTasks } {
         old_table()?
         let _ = std.sim.Disk.run(.Cut { at: 0, before: false })?
         replace_it(SHARED)?
@@ -78,7 +78,7 @@ test "replacing a table leaves the old one or the new one, whatever goes wrong w
 }
 
 test "a table that cannot be opened is replaced too, and one that is not there is made" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
         for damage in 0..6u32 {
             if damage > 0 { old_table()? }
             match damage {
@@ -100,7 +100,7 @@ test "a table that cannot be opened is replaced too, and one that is not there i
 }
 
 test "other open tables find a replaced one, and go on writing to it" {
-    provide { std.sim.SimDisk, std.sys.SimFs } {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.tasks.PoolTasks } {
         old_table()?
         let a = artery.storage.Table.open(DIR, SHARED)?
         defer a.close()?

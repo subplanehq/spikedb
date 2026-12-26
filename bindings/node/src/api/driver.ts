@@ -38,6 +38,7 @@ export interface Driver {
   verify(table: bigint): Promise<void>;
   createIndex(table: bigint, options: string): Promise<void>;
   indexStats?(table: bigint, name: string): Promise<string>;
+  setVerifyOnOpen?(db: bigint, on: boolean): Promise<void>;
   /** Table branches. Absent where the engine does not build them, as in WebAssembly. */
   currentBranch?(table: bigint): Promise<string | null>;
   branches?(table: bigint): Promise<Record<string, { parent_branch: string | null; parent_version: number; manifest_size: number }>>;

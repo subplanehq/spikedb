@@ -30,6 +30,7 @@ _STATUS_FUNCTIONS = {
     "artery_connect": (*_TEXT, _OUT),
     "artery_disconnect": (_U64,),
     "artery_set_auto_optimize": (_U64, ctypes.c_uint32),
+    "artery_set_verify_on_open": (_U64, ctypes.c_uint32),
     "artery_table_names": (_U64, _OUT),
     "artery_create_table": (_U64, *_TEXT, *_ROWS, _OUT),
     "artery_replace_table": (_U64, *_TEXT, *_ROWS, _OUT),

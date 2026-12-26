@@ -14,7 +14,7 @@ priv const NOTE: u64 = 24
 
 priv fn log_file() -> str { "$DIR/wal-1.log" }
 
-priv fn logged() -> Vec<i64> needs { std.sys.Fs } fails { artery.core.Error } {
+priv fn logged() -> Vec<i64> needs { std.sys.Fs, std.tasks.Tasks } fails { artery.core.Error } {
     let t = artery.storage.Table.open(DIR, .{})?
     defer t.close()?
     log_of(mut t)?
@@ -30,7 +30,7 @@ priv fn leave(log: [u8], seal: Vec<u8>) needs { std.sys.Fs } fails { std.sys.IoE
 }
 
 test "a log cut short anywhere keeps the operations before the cut" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
         let whole = three_inserts()?
         let kept: u64 = 0
         for len in 40..=whole.len() {
@@ -46,7 +46,7 @@ test "a log cut short anywhere keeps the operations before the cut" {
 }
 
 test "a closed log that was cut short does not open" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
         let whole = three_inserts()?
         let seal = std.sys.Fs.read(seal_file())?
         for len in 0..whole.len() {
@@ -67,7 +67,7 @@ test "a closed log that was cut short does not open" {
 
 /// Flips a bit in every byte in turn, and checks that this goes unreported only from `last` on, where
 /// it may lose the third operation if `loses`.
-priv fn flip_all(whole: [u8], seal: Vec<u8>, last: u64, loses: bool) needs { std.sys.Fs } fails { artery.core.Error, std.sys.IoError } {
+priv fn flip_all(whole: [u8], seal: Vec<u8>, last: u64, loses: bool) needs { std.sys.Fs, std.tasks.Tasks } fails { artery.core.Error, std.sys.IoError } {
     for at in 0..whole.len() {
         let bad = whole.to_vec()
         bad[at] ^= 0x10
@@ -84,7 +84,7 @@ priv fn flip_all(whole: [u8], seal: Vec<u8>, last: u64, loses: bool) needs { std
 }
 
 test "damage to flushed operations is reported, never dropped" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
         let whole = three_inserts()?
         let seal = std.sys.Fs.read(seal_file())?
         let noted = whole.len() - NOTE
@@ -99,7 +99,7 @@ test "damage to flushed operations is reported, never dropped" {
 }
 
 test "a table made with rows has them or does not exist" {
-    provide { std.sim.SimDisk, std.sys.SimFs } {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.tasks.PoolTasks } {
         let first = [artery.storage.Op.Insert(rows(1, 40))]
         let _ = std.sim.Disk.run(.Cut { at: 0, before: false })?
         artery.storage.Table.close(artery.storage.Table.create_with(DIR, schema(), first, .{})?)?
@@ -134,7 +134,7 @@ test "a table made with rows has them or does not exist" {
 }
 
 test "what an unfinished write left does not mix with later writes" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
         let whole = three_inserts()?
         let size = (whole.len() - 40 - NOTE) / 3
         // A lazy log can lose the sector where the second operation starts and keep the third, which
@@ -163,7 +163,7 @@ test "what an unfinished write left does not mix with later writes" {
 }
 
 test "a write whose first sector never landed is unfinished, wherever it starts" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
         let seen = artery.core.DocBits.none(64)
         for size in 1..=64u32 {
             let logs: Vec<Vec<u8>> = []
@@ -212,7 +212,7 @@ priv fn as_version_1(log: [u8]) -> std.bytes.Bytes {
 }
 
 test "a log of version 1 is read, and written anew before anything is added" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
         for shared in [false, true] {
             let whole = three_inserts()?
             leave(as_version_1(whole), [])?

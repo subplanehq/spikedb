@@ -1053,3 +1053,52 @@ test "UInt64 orders unsigned, skips ColumnIndex, and UInt64/Map have no index_st
     }
 }
 
+test "verify_on_open catches damaged rows while default open does not" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("artery")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.join("db")?
+        let db = connect(dir)?
+        {
+            let t = db.create_table("docs", sample(0, 1000))?
+            defer t.close()?
+            t.optimize()?
+            let _ = t.add(sample(1000, 1010))?
+            t.optimize()?
+            t.verify()?
+        }
+        // Without verify_on_open, opening succeeds and verify catches the damaged section.
+        damage("$dir/docs.artery", .ColumnData, 0)?
+        let lazy = db.open_table("docs")?
+        assert (try lazy.verify()) is .Err(.Corrupt { .. })
+        lazy.close()?
+        // With verify_on_open, opening fails Corrupt as soon as the segment is mapped and checked.
+        db.set_verify_on_open(true)
+        match move (try db.open_table("docs")) {
+            .Ok(bad) => {
+                bad.close()?
+                assert false
+            }
+            .Err(e) => assert e is .Corrupt { .. }
+        }
+    }
+}
+
+test "verify_on_open accepts a valid multi-segment table" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("artery")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let db = connect(tmp.join("db"))?
+        {
+            let t = db.create_table("docs", sample(0, 1000))?
+            defer t.close()?
+            t.optimize()?
+            t.add(sample(1000, 1030))?
+            t.optimize()?
+        }
+        db.set_verify_on_open(true)
+        let t = db.open_table("docs")?
+        defer t.close()?
+        t.verify()?
+    }
+}

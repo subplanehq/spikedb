@@ -17,11 +17,31 @@ priv fn skips_graph(u: Upgrade, field: u32) -> bool { is_outdated(u) && u.no_gra
 
 priv fn find_upgrades(store: artery.storage.Table, schema: artery.core.Schema) -> Vec<Upgrade> fails { artery.core.Error } {
     let out: Vec<Upgrade> = []
-    for m in store.segments() { out.push(find_upgrade(m, schema)?) }
+    for m in store.segments() {
+        if needs_upgrade(m, schema)? {
+            artery.core.need_extras()?
+            out.push(find_upgrade(m, schema)?)
+        } else { out.push(Upgrade { sides: [], no_graph: [] }) }
+    }
     out
 }
 
-priv fn find_upgrade(m: artery.storage.Mapped, schema: artery.core.Schema) -> Upgrade fails { artery.core.Error } {
+/// Whether `m` may hold a vector written by an older layout. The check is cheap on current segments
+/// so opening them does not load the extras file that holds [[find_upgrade]].
+priv fn needs_upgrade(m: artery.storage.Mapped, schema: artery.core.Schema) -> bool fails { artery.core.Error } {
+    for f in 0..schema.fields.len().to_u32() {
+        if schema.fields[f.to_u64()].kind is .Vector { .. } {
+            if m.head.version == 1 { return true }
+            if m.has(.Graph, f) {
+                let graph = m.part(.Graph, f)?
+                if graph.len() >= 64 && std.bytes.load_u32_le(graph, 56) > 1 { return true }
+            }
+        }
+    }
+    false
+}
+
+@inline(never) priv fn find_upgrade(m: artery.storage.Mapped, schema: artery.core.Schema) -> Upgrade fails { artery.core.Error } {
     let sides: Vec<Option<std.bytes.Bytes>> = []
     let no_graph: Vec<bool> = []
     for f in 0..schema.fields.len().to_u32() {

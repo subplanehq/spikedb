@@ -147,10 +147,15 @@ priv fn own_files(t: Table) -> Vec<u32> {
 /// the files of every branch, still has them. Returns their size.
 priv fn remove_forgotten(dir: str, old: Line, m: Manifest, live: Vec<str>) -> u64 needs { std.sys.Fs } {
     let bytes: u64 = 0
-    for id in old.kept { if !has(live, "seg-$id.art") { bytes += discard_counted(segment_path(dir, id)) } }
+    for id in old.kept {
+        let keep = if CAN_BRANCH { has(live, "seg-$id.art") } else { uses_file(m, id) || m.line.kept.contains(id) }
+        if !keep { bytes += discard_counted(segment_path(dir, id)) }
+    }
     for o in old.old {
-        if !has(live, "wal-${o.log}.log") { bytes += discard_counted(log_path(dir, o.log)) }
-        if !has(live, "MANIFEST-${o.manifest}") { bytes += discard_counted(manifest_path(dir, o.manifest)) }
+        let keep_log = if CAN_BRANCH { has(live, "wal-${o.log}.log") } else { o.log == m.log || m.line.old.any { x => x.log == o.log } }
+        if !keep_log { bytes += discard_counted(log_path(dir, o.log)) }
+        let keep_manifest = if CAN_BRANCH { has(live, "MANIFEST-${o.manifest}") } else { m.line.old.any { x => x.manifest == o.manifest } }
+        if !keep_manifest { bytes += discard_counted(manifest_path(dir, o.manifest)) }
     }
     bytes
 }
@@ -223,13 +228,18 @@ priv fn read_some(fd: std.os.Fd, at: u64, len: u64, mut out: std.bytes.Bytes, pa
 
 /// Opens version `v`, read-only. It stays readable while it is open, also if it is cleaned up meanwhile.
 /// Fails `NotFound` if there is no such version, or no longer.
-pub fn Table.open_version(dir: str, v: u64) -> Table needs { std.sys.Fs } fails { artery.core.Error } {
+pub fn Table.open_version(dir: str, v: u64) -> Table needs { std.sys.Fs, std.tasks.Tasks } fails { artery.core.Error } {
+    Table.open_version_with(dir, v, .{ read_only: true })?
+}
+
+/// [[Table.open_version]] with options: only `verify_on_open` is used, and it is always read-only.
+pub fn Table.open_version_with(dir: str, v: u64, options: Options) -> Table needs { std.sys.Fs, std.tasks.Tasks } fails { artery.core.Error } {
     for _ in 0..READER_TRIES {
-        let before = read_head_file(dir, .None)?
-        let opened = try open_files(dir, .{ read_only: true }, .None, .Some(v))
+        let before = read_current(dir)?
+        let opened = try open_files(dir, .{ read_only: true, verify_on_open: options.verify_on_open }, .None, .Some(v))
         match move opened {
             .Ok(t) => return t
-            .Err(e) => if read_head_file(dir, .None)?.view_of() == before.view_of() { fail e }
+            .Err(e) => if read_current(dir)?.view_of() == before.view_of() { fail e }
         }
     }
     fail .Io { path: dir.clone(), what: "republished faster than it can be opened" }
@@ -259,7 +269,8 @@ priv fn cut_at(mut log: std.bytes.Bytes, scan: LogScan, line: Line, v: u64) -> L
 pub fn Table.restore(mut t: Table, v: u64) needs { std.sys.Fs } fails { artery.core.Error } {
     check_writable(t)?
     if !has_version(t, v) { fail gone(v) }
-    let m = manifest_with(t.dir, read_head_manifest(t.dir, t.branch)?, v)?
+    let head = if CAN_BRANCH { read_head_manifest(t.dir, t.branch)? } else { read_manifest(t.dir)? }
+    let m = manifest_with(t.dir, head, v)?
     let path = log_path(t.dir, m.log)
     let log = open_file(path, .Read)?
     defer std.sys.Fs.close_quiet(move log)
@@ -269,10 +280,14 @@ pub fn Table.restore(mut t: Table, v: u64) needs { std.sys.Fs } fails { artery.c
     let r = LogReader { log: move bytes, at: LOG_HEADER, version: cut.version, schema: m.schema.clone(), scanned: true }
     let ops: Vec<Op> = []
     while r.next()? is .Some(op) { ops.push(move op) }
-    let got = if CAN_BRANCH && exists("${t.dir}/COUNTERS")? {
-        allocate_counted(t.dir, t.manifest + 1, t.log_number + 1, t.next_segment.to_u64(), true, 0)?
-    } else { legacy_numbers(t, true, 0)? }
-    let next = Manifest { number: got.manifest, log: got.log, published: t.last_seq(), next_segment: std.num.max(std.num.max(t.next_segment, got.next_segment), m.next_segment), first_new_segment: got.seg_start, line: Line {}, ..m.clone() }
+    let next = if CAN_BRANCH {
+        let got = if exists("${t.dir}/COUNTERS")? {
+            allocate_counted(t.dir, t.manifest + 1, t.log_number + 1, t.next_segment.to_u64(), true, 0)?
+        } else { legacy_numbers(t, true, 0)? }
+        Manifest { number: got.manifest, log: got.log, published: t.last_seq(), next_segment: std.num.max(std.num.max(t.next_segment, got.next_segment), m.next_segment), first_new_segment: got.seg_start, line: Line {}, ..m.clone() }
+    } else {
+        Manifest { number: t.manifest + 1, log: t.log_number + 1, published: t.last_seq(), next_segment: t.next_segment, line: Line {}, ..m.clone() }
+    }
     let _ = commit(mut t, next, [], ops, [], Turn { counts: true })?
 }
 

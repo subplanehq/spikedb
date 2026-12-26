@@ -23,14 +23,21 @@ const opened = new WeakMap<Driver, Map<string, Promise<Shared>>>();
 /** The last replacement under way of a table. They take turns, since each may have to close what the last one opened. */
 const replacing = new Map<string, Promise<unknown>>();
 
+export interface ConnectOptions {
+  /** Whether tables opened from this connection check every segment's sections while opening. */
+  verifyOnOpen?: boolean;
+}
+
 export async function connectWith(
   driver: Driver,
   uri: string,
   setUp?: (db: bigint) => Promise<void>,
   embed?: EmbedHook,
+  options: ConnectOptions = {},
 ): Promise<Connection> {
   const path = driver.resolve(uri);
   const db = await driver.connect(path);
+  if (options.verifyOnOpen === true) await driver.setVerifyOnOpen?.(db, true);
   await setUp?.(db);
   return new Connection(driver, path, db, embed);
 }

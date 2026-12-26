@@ -46,6 +46,7 @@ const DOORS = {
     "artery.engine.TextSearch.combined",
     "artery.engine.TextSearch.rare_terms_of",
     "artery.engine.add_rare_fields",
+    "artery.engine.find_upgrade",
     "artery.engine.fit_uint64",
     "artery.engine.gather_all_scores",
     "artery.engine.logged_as",

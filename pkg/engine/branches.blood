@@ -40,19 +40,20 @@ pub struct CherryPickResult {
 pub fn Table.current_branch(t: Table) -> Option<str> { t.store.branch() }
 
 /// Opens branch `branch` of table `name`, writable (tracks the branch's head) unless read-only below.
-pub fn Database.open_branch(db: Database, name: str, branch: str) -> Table needs { std.sys.Fs } fails { artery.core.Error } {
+pub fn Database.open_branch(db: Database, name: str, branch: str) -> Table needs { std.sys.Fs, std.tasks.Tasks } fails { artery.core.Error } {
     check_name(name)?
     if branch == "main" { return db.open_table(name)? }
-    let options = artery.storage.Options { shared: !SINGLE, keep_old: !SINGLE, now: db.now }
+    let options = artery.storage.Options { shared: !SINGLE, keep_old: !SINGLE, now: db.now, verify_on_open: db.verify_on_open }
     let store = artery.storage.Table.open_branch(artery.storage.table_dir(db.dir, name)?, branch, options)?
     load_table(move store, [], db.data_dir)?
 }
 
 /// Opens version `v` of branch `branch`, read-only. `main` opens an old version of the table itself.
-pub fn Database.open_branch_version(db: Database, name: str, branch: str, v: u64) -> Table needs { std.sys.Fs } fails { artery.core.Error } {
+pub fn Database.open_branch_version(db: Database, name: str, branch: str, v: u64) -> Table needs { std.sys.Fs, std.tasks.Tasks } fails { artery.core.Error } {
     check_name(name)?
     if branch == "main" { return db.open_version(name, v)? }
-    let store = artery.storage.Table.open_branch_version(artery.storage.table_dir(db.dir, name)?, branch, v)?
+    let options = artery.storage.Options { read_only: true, verify_on_open: db.verify_on_open }
+    let store = artery.storage.Table.open_branch_version_with(artery.storage.table_dir(db.dir, name)?, branch, v, options)?
     load_table(move store, [], db.data_dir)?
 }
 
@@ -63,7 +64,7 @@ pub fn Table.create_branch(
     from_ref: Option<str>,
     from_version: Option<u64>,
     from_tag: Option<str>,
-) -> artery.storage.BranchInfo needs { std.sys.Fs } fails { artery.core.Error } {
+) -> artery.storage.BranchInfo needs { std.sys.Fs, std.tasks.Tasks } fails { artery.core.Error } {
     let _ = begin_write(mut t)?
     let made: Result<artery.storage.BranchInfo, artery.core.Error> = try { t.store.create_branch(name, from_ref, from_version, from_tag)? }
     let out = match move made {
@@ -78,13 +79,13 @@ pub fn Table.create_branch(
 }
 
 /// Branches of the table, sorted by name. Main is not listed.
-pub fn Table.list_branches(mut t: Table) -> Vec<artery.storage.BranchInfo> needs { std.sys.Fs } fails { artery.core.Error } {
+pub fn Table.list_branches(mut t: Table) -> Vec<artery.storage.BranchInfo> needs { std.sys.Fs, std.tasks.Tasks } fails { artery.core.Error } {
     t.refresh()?
     t.store.list_branches()?
 }
 
 /// Deletes branch `name` and the files only it used.
-pub fn Table.delete_branch(mut t: Table, name: str) needs { std.sys.Fs } fails { artery.core.Error } {
+pub fn Table.delete_branch(mut t: Table, name: str) needs { std.sys.Fs, std.tasks.Tasks } fails { artery.core.Error } {
     let _ = begin_write(mut t)?
     let done = try { t.store.delete_branch(name)? }
     t.store.end()
@@ -228,7 +229,7 @@ priv fn take_matching(target: Vec<Keyed>, needed: [u64], mut out: Vec<u32>) -> b
     true
 }
 
-priv fn open_snapshot(dir: str, move branch: Option<str>, version: u64, data_dir: str) -> Table needs { std.sys.Fs } fails { artery.core.Error } {
+priv fn open_snapshot(dir: str, move branch: Option<str>, version: u64, data_dir: str) -> Table needs { std.sys.Fs, std.tasks.Tasks } fails { artery.core.Error } {
     let store = match branch {
         .Some(name) => artery.storage.Table.open_branch_version(dir, name, version)?,
         .None => artery.storage.Table.open_version(dir, version)?
@@ -236,7 +237,7 @@ priv fn open_snapshot(dir: str, move branch: Option<str>, version: u64, data_dir
     load_table(move store, [], data_dir)?
 }
 
-priv fn open_head_snapshot(dir: str, move branch: Option<str>, data_dir: str) -> Table needs { std.sys.Fs } fails { artery.core.Error } {
+priv fn open_head_snapshot(dir: str, move branch: Option<str>, data_dir: str) -> Table needs { std.sys.Fs, std.tasks.Tasks } fails { artery.core.Error } {
     let store = match branch {
         .Some(name) => artery.storage.Table.open_branch(dir, name, .{ read_only: true })?,
         .None => artery.storage.Table.open(dir, .{ read_only: true })?
@@ -260,7 +261,7 @@ priv struct Analysis {
     deleted_hashes: Vec<u64>
 }
 
-priv fn analyze(t: Table, from_branch: str) -> Analysis needs { std.sys.Fs } fails { artery.core.Error } {
+priv fn analyze(t: Table, from_branch: str) -> Analysis needs { std.sys.Fs, std.tasks.Tasks } fails { artery.core.Error } {
     let dir = t.store.directory()
     let info = artery.storage.branch_info(dir, from_branch)?
     let base = open_snapshot(dir, .Some(from_branch.clone()), info.parent_version, t.data_dir)?
@@ -323,7 +324,7 @@ priv fn analyze(t: Table, from_branch: str) -> Analysis needs { std.sys.Fs } fai
 }
 
 /// Compares `from_branch` with its fork point, and with main's head.
-pub fn Table.diff_branch(mut t: Table, from_branch: str) -> BranchDiff needs { std.sys.Fs } fails { artery.core.Error } {
+pub fn Table.diff_branch(mut t: Table, from_branch: str) -> BranchDiff needs { std.sys.Fs, std.tasks.Tasks } fails { artery.core.Error } {
     t.refresh()?
     let a = analyze(t, from_branch)?
     BranchDiff {
@@ -342,7 +343,7 @@ pub fn Table.diff_branch(mut t: Table, from_branch: str) -> BranchDiff needs { s
 
 /// Applies the branch's changes since its fork point onto main, atomically, or previews them when
 /// `dry_run` is true. A conflict returns status `"failed"` rather than failing.
-pub fn Table.cherry_pick_branch(mut t: Table, from_branch: str, dry_run: bool) -> CherryPickResult needs { std.sys.Fs } fails { artery.core.Error } {
+pub fn Table.cherry_pick_branch(mut t: Table, from_branch: str, dry_run: bool) -> CherryPickResult needs { std.sys.Fs, std.tasks.Tasks } fails { artery.core.Error } {
     if t.current_branch() is .Some(_) { fail .Invalid { what: "cherry-pick must be applied on the main branch" } }
     let _ = begin_write(mut t)?
     let done = try { t.cherry_pick_locked(from_branch, dry_run)? }
@@ -350,7 +351,7 @@ pub fn Table.cherry_pick_branch(mut t: Table, from_branch: str, dry_run: bool) -
     done?
 }
 
-@inline(never) priv fn Table.cherry_pick_locked(mut t: Table, from_branch: str, dry_run: bool) -> CherryPickResult needs { std.sys.Fs } fails { artery.core.Error } {
+@inline(never) priv fn Table.cherry_pick_locked(mut t: Table, from_branch: str, dry_run: bool) -> CherryPickResult needs { std.sys.Fs, std.tasks.Tasks } fails { artery.core.Error } {
     let current_version = t.version()
     let a = analyze(t, from_branch)?
     let base_info = (a.branch.clone(), a.parent_branch.clone(), a.base_version, a.branch_version, a.main_version)

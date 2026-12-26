@@ -16,22 +16,27 @@ if TYPE_CHECKING:
     from .pydantic import LanceModel
 
 
-def connect(uri: str | os.PathLike, *, auto_optimize: bool = True) -> "DBConnection":
+def connect(
+    uri: str | os.PathLike, *, auto_optimize: bool = True, verify_on_open: bool = False
+) -> "DBConnection":
     """Opens the database directory at `uri`, creating it if needed.
 
     Tables run `optimize` by themselves, on one thread in the background, once 10,000 new rows wait for it.
     `auto_optimize=False` leaves that to you. It counts for a table that is not open in this process yet.
+    `verify_on_open=True` reads every live segment and checks every section checksum while opening each table,
+    failing immediately with a corrupt error if any byte is damaged; by default opening checks only the log,
+    manifest and segment headers.
     """
     text = os.fspath(uri)
     if "://" in text:
         raise ValueError(f"ArteryDB is embedded and opens local directories only, not {text!r}")
-    return DBConnection(text, auto_optimize)
+    return DBConnection(text, auto_optimize, verify_on_open)
 
 
 class DBConnection:
-    def __init__(self, uri: str, auto_optimize: bool = True):
+    def __init__(self, uri: str, auto_optimize: bool = True, verify_on_open: bool = False):
         self.uri = uri
-        self._db = _handles.Database(str(Path(uri).expanduser().resolve()), auto_optimize)
+        self._db = _handles.Database(str(Path(uri).expanduser().resolve()), auto_optimize, verify_on_open)
 
     def table_names(self, page_token: str | None = None, limit: int | None = None) -> list[str]:
         """Table names, sorted: all of them, or the first `limit` after `page_token`."""

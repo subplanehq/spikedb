@@ -32,6 +32,11 @@ The contract `artery.capi` exports and every binding calls.
   Opening a table and reading it removes no versions. After a failure, as on a full disk, it tries again when twice as many rows wait. `artery_set_auto_optimize`
   with 0 turns this off for tables that are created or opened through `db` afterwards. Tables on Windows and
   in browsers never do it, and in browsers the function fails `11`.
+- Opening a table checks the log, manifest and segment headers but not each segment's sections. `artery_set_verify_on_open`
+  with a non-zero value makes tables opened through `db` afterwards read every live segment and check every section
+  checksum during `artery_open_table` (and old versions or branches opened from them), failing `6` (`Corrupt`) at once if
+  any section is damaged. It is off by default so opening stays fast; `artery_table_verify` checks a table that is
+  already open, with the same result. In browsers the function fails `11`.
 - After `fork`, a table the parent opened fails `1` in the child, for everything but
   `artery_table_close`, which frees it there and leaves the parent's table and lock alone.
 - An empty filter counts every row in `artery_table_count`, and an empty query or options string means
@@ -46,6 +51,7 @@ size_t  artery_last_error(uint8_t *out, size_t cap);
 int32_t artery_connect(const uint8_t *path, size_t path_len, uint64_t *db);
 int32_t artery_disconnect(uint64_t db);
 int32_t artery_set_auto_optimize(uint64_t db, uint32_t on);
+int32_t artery_set_verify_on_open(uint64_t db, uint32_t on);
 int32_t artery_table_names(uint64_t db, uint64_t *result);            /* JSON array */
 int32_t artery_create_table(uint64_t db, const uint8_t *name, size_t name_len,
                             const uint8_t *arrow, size_t arrow_len, uint64_t *table);

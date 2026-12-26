@@ -436,7 +436,7 @@ pub fn Table.list_branches(t: Table) -> Vec<BranchInfo> needs { std.sys.Fs } fai
 
 
 /// Opens a branch's head, log and segments. Mirrors `open_files` for a branch head file.
-priv fn open_branch_files(dir: str, options: Options, move lock: Option<std.os.Fd>, version: Option<u64>, branch: str) -> Table needs { std.sys.Fs } fails { artery.core.Error } {
+priv fn open_branch_files(dir: str, options: Options, move lock: Option<std.os.Fd>, version: Option<u64>, branch: str) -> Table needs { std.sys.Fs, std.tasks.Tasks } fails { artery.core.Error } {
     errdefer unlock(move lock)
     let repair = lock is .Some(_)
     let head_path = head_path_of(dir, .Some(branch.clone()))
@@ -447,6 +447,7 @@ priv fn open_branch_files(dir: str, options: Options, move lock: Option<std.os.F
     let m = if version is .Some(v) { manifest_with(dir, live_m, v)? } else { live_m }
     let segments = map_segments(dir, m)?
     errdefer { let _ = unmap_all(move segments) }
+    if !(std.os.target() is .Wasm) && options.verify_on_open { verify_segments(segments.view_linear())? }
     let log = open_file(log_path(dir, m.log), if options.read_only { .Read } else { .ReadWrite })?
     errdefer std.sys.Fs.close_quiet(move log)
     let bytes = std.bytes.Bytes.new()
@@ -488,7 +489,7 @@ priv fn open_branch_files(dir: str, options: Options, move lock: Option<std.os.F
 }
 
 /// Opens the live state of a branch as a reader, starting over if it changes while opening.
-priv fn open_reader_branch(dir: str, options: Options, branch: str) -> Table needs { std.sys.Fs } fails { artery.core.Error } {
+priv fn open_reader_branch(dir: str, options: Options, branch: str) -> Table needs { std.sys.Fs, std.tasks.Tasks } fails { artery.core.Error } {
     let damaged: u32 = 0
     for _ in 0..READER_TRIES {
         let before = read_head_file(dir, .Some(branch.clone()))?
@@ -506,7 +507,7 @@ priv fn open_reader_branch(dir: str, options: Options, branch: str) -> Table nee
 }
 
 /// Opens branch `branch` of the table at `dir`, writable unless `options.read_only`.
-pub fn Table.open_branch(dir: str, branch: str, options: Options) -> Table needs { std.sys.Fs } fails { artery.core.Error } {
+pub fn Table.open_branch(dir: str, branch: str, options: Options) -> Table needs { std.sys.Fs, std.tasks.Tasks } fails { artery.core.Error } {
     if !CAN_BRANCH { fail .Unsupported { what: "branches" } }
     check_branch_name(branch)?
     if !exists(branch_path(dir, branch))? { fail .NotFound { what: "branch '$branch'" } }
@@ -516,12 +517,17 @@ pub fn Table.open_branch(dir: str, branch: str, options: Options) -> Table needs
 }
 
 /// Opens version `v` of branch `branch`, read-only. It stays readable while open.
-pub fn Table.open_branch_version(dir: str, branch: str, v: u64) -> Table needs { std.sys.Fs } fails { artery.core.Error } {
+pub fn Table.open_branch_version(dir: str, branch: str, v: u64) -> Table needs { std.sys.Fs, std.tasks.Tasks } fails { artery.core.Error } {
+    Table.open_branch_version_with(dir, branch, v, .{ read_only: true })?
+}
+
+/// [[Table.open_branch_version]] with options: only `verify_on_open` is used, and it is always read-only.
+pub fn Table.open_branch_version_with(dir: str, branch: str, v: u64, options: Options) -> Table needs { std.sys.Fs, std.tasks.Tasks } fails { artery.core.Error } {
     if !CAN_BRANCH { fail .Unsupported { what: "branches" } }
     check_branch_name(branch)?
     for _ in 0..READER_TRIES {
         let before = read_head_file(dir, .Some(branch.clone()))?
-        let opened = try open_branch_files(dir, .{ read_only: true }, .None, .Some(v), branch)
+        let opened = try open_branch_files(dir, .{ read_only: true, verify_on_open: options.verify_on_open }, .None, .Some(v), branch)
         match move opened {
             .Ok(t) => return t
             .Err(e) => if read_head_file(dir, .Some(branch.clone()))?.view_of() == before.view_of() { fail e }
