@@ -46,9 +46,13 @@ priv linear struct Pool {
 priv struct Lanes {
     db: artery.engine.Database
     name: str
+    /// The branch that this shows, `.None` for main.
+    branch: Option<str>
     /// The old version that this shows, if it does.
     version: Option<u64>
-    /// Whether the table tidies itself.
+    /// Whether the table tidies itself. `auto` is the connection's setting; `tidies` is whether this
+    /// handle may tidy now (pinned old versions may not).
+    auto: bool
     tidies: bool
     read: std.sync.Semaphore
     write: std.sync.Semaphore
@@ -72,7 +76,7 @@ priv fn this_process() -> u32 { if ONE_THREAD { 0 } else { std.os.current_pid() 
 /// Whether `process` is another than this one. WebAssembly has no others.
 priv fn is_other(process: u32) -> bool { !ONE_THREAD && process != this_process() }
 
-priv fn new_pool(db: artery.engine.Database, name: str, version: Option<u64>, tidies: bool, move t: artery.engine.Table) -> u64 needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, Shim } fails { artery.core.Error } {
+priv fn new_pool(db: artery.engine.Database, name: str, branch: Option<str>, version: Option<u64>, tidies: bool, move t: artery.engine.Table) -> u64 needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, Shim } fails { artery.core.Error } {
     let idle: Vec<artery.engine.Table> = Vec.new_linear()
     // Room for all there can be: running out of memory with the handle claimed would lose it.
     // Where tables are not shared there is one, which every call waits for.
@@ -84,7 +88,9 @@ priv fn new_pool(db: artery.engine.Database, name: str, version: Option<u64>, ti
     let lanes = std.sync.Shared.new(Lanes {
         db: db.clone()
         name: name.clone()
+        branch: branch.clone()
         version
+        auto: tidies
         tidies: may_tidy
         // At least two, or one slow search would hold up all the others.
         read: std.sync.Semaphore.new(most)
@@ -287,17 +293,28 @@ priv fn end_publishing(lanes: std.sync.Shared<Lanes>) needs { Shim } {
     std.sync.Shared.with(lanes, { l => l.publish.release(1) })
 }
 
-/// What handle `h` is of.
-priv fn with_table_name(h: u64) -> (artery.engine.Database, str) needs { std.tasks.Tasks } fails { BadHandle } {
+/// What handle `h` is of: its database, table name, branch and whether new tables from it tidy.
+priv fn with_table_context(h: u64) -> (artery.engine.Database, str, Option<str>, bool) needs { std.tasks.Tasks } fails { BadHandle } {
     let (lease, p) = claim(h, TABLE)?
-    let out = std.sync.Shared.with(p.shared, { l => (l.db.clone(), l.name.clone()) })
+    let out = std.sync.Shared.with(p.shared, { l => (l.db.clone(), l.name.clone(), l.branch.clone(), l.auto) })
     std.hot.box_restore(move lease, move p)
     out
 }
 
 priv fn open_another(lanes: std.sync.Shared<Lanes>) -> artery.engine.Table needs { std.sys.Fs } fails { artery.core.Error } {
-    let (db, name, version) = std.sync.Shared.with(lanes, { l => (l.db.clone(), l.name.clone(), l.version) })
-    if !ONE_THREAD && version is .Some(v) { db.open_version(name, v)? } else { db.open_table(name)? }
+    let (db, name, branch, version) = std.sync.Shared.with(lanes, { l => (l.db.clone(), l.name.clone(), l.branch.clone(), l.version) })
+    if ONE_THREAD { return db.open_table(name)? }
+    if version is .Some(v) {
+        match branch {
+            .Some(b) => db.open_branch_version(name, b, v)?
+            .None => db.open_version(name, v)?
+        }
+    } else {
+        match branch {
+            .Some(b) => db.open_branch(name, b)?
+            .None => db.open_table(name)?
+        }
+    }
 }
 
 /// Ends a call's use of its lane, if the call was stopped before it could.

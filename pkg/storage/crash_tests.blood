@@ -556,3 +556,263 @@ test "random sessions, crashes and disk errors never lose or invent anything" (s
     }
     assert cuts > 10 && errors > 10
 }
+
+
+/// Rows in a table, for tables with no deletes in their log: segments and logged inserts.
+priv fn live_rows(mut t: artery.storage.Table) -> u64 needs { std.sys.Fs } fails { artery.core.Error } {
+    let n: u64 = 0
+    for s in t.segments() {
+        n += s.head.docs.to_u64()
+        if s.deleted is .Some(bits) { n -= bits.count().to_u64() }
+    }
+    for op in t.replay()? {
+        match op {
+            .Insert(b) => n += b.rows.to_u64()
+            .Delete(ids) => n = std.u64.saturating_sub(n, ids.len())
+            .Change { gone, rows } => n = std.u64.saturating_sub(n, gone.len()) + rows.rows.to_u64()
+        }
+    }
+    n
+}
+
+priv fn main_is(rows_wanted: u64) -> bool needs { std.sys.Fs } fails { artery.core.Error } {
+    let t = artery.storage.Table.open(DIR, .{ keep_old: true })?
+    defer t.close()?
+    t.verify()?
+    live_rows(mut t)? == rows_wanted
+}
+
+priv fn make_branch_base() needs { std.sys.Fs } fails { artery.core.Error } {
+    let t = artery.storage.Table.create(DIR, schema(), .{ keep_old: true })?
+    defer t.close()?
+    let _ = t.append(.Insert(rows(0, 3)))?
+    let _ = t.create_branch("dev", .None, .None, .None)?
+}
+
+/// A branch create, cut at every write.
+priv layer BranchCreate(): std.sim.CutSweepTarget needs { std.sys.Fs } {
+    fn setup() fails { std.sys.IoError } {
+        try {
+            let t = artery.storage.Table.create(DIR, schema(), .{ keep_old: true })?
+            defer t.close()?
+            let _ = t.append(.Insert(rows(0, 3)))?
+        } catch { _ => fail std.sys.io_of(std.os.EIO, DIR) }
+    }
+    fn run() fails { std.sys.IoError } {
+        try {
+            let t = artery.storage.Table.open(DIR, .{ keep_old: true })?
+            defer t.close()?
+            let _ = t.create_branch("dev", .None, .None, .None)?
+        } catch { _ => fail std.sys.io_of(std.os.EIO, DIR) }
+    }
+    fn verify() -> bool fails { std.sys.IoError } {
+        try {
+            if !main_is(3)? { return false }
+            match (try artery.storage.Table.open_branch(DIR, "dev", .{ keep_old: true })) {
+                .Ok(dev) => {
+                    defer dev.close()?
+                    dev.verify()?
+                    live_rows(mut dev)? == 3
+                }
+                .Err(.NotFound { .. }) => {
+                    for e in std.sys.Fs.list(DIR)? { if e.name == "BRANCH-dev" { return false } }
+                    true
+                }
+                .Err(_) => false
+            }
+        } catch { _ => fail std.sys.io_of(std.os.EIO, DIR) }
+    }
+}
+
+test "a branch create is whole or absent after a power loss at any write" {
+    let sweep = provide { std.sim.SimDisk, std.sys.SimFs, BranchCreate } { std.sim.sim_fs_cut_sweep()? }
+    assert sweep.baseline()
+    assert sweep.edges() > 5
+    assert sweep.passed()
+}
+
+/// A write on a branch, cut at every write.
+priv layer BranchWrite(): std.sim.CutSweepTarget needs { std.sys.Fs } {
+    fn setup() fails { std.sys.IoError } {
+        try { make_branch_base()? } catch { _ => fail std.sys.io_of(std.os.EIO, DIR) }
+    }
+    fn run() fails { std.sys.IoError } {
+        try {
+            let dev = artery.storage.Table.open_branch(DIR, "dev", .{ keep_old: true })?
+            defer dev.close()?
+            let _ = dev.append(.Insert(rows(3, 2)))?
+        } catch { _ => fail std.sys.io_of(std.os.EIO, DIR) }
+    }
+    fn verify() -> bool fails { std.sys.IoError } {
+        try {
+            if !main_is(3)? { return false }
+            let dev = artery.storage.Table.open_branch(DIR, "dev", .{ keep_old: true })?
+            defer dev.close()?
+            dev.verify()?
+            let n = live_rows(mut dev)?
+            n == 3 || n == 5
+        } catch { _ => fail std.sys.io_of(std.os.EIO, DIR) }
+    }
+}
+
+test "a write on a branch is the old rows or the new rows after a power loss at any write" {
+    let sweep = provide { std.sim.SimDisk, std.sys.SimFs, BranchWrite } { std.sim.sim_fs_cut_sweep()? }
+    assert sweep.baseline()
+    assert sweep.edges() > 5
+    assert sweep.passed()
+}
+
+/// An optimize on a branch, cut at every write.
+priv layer BranchOptimize(): std.sim.CutSweepTarget needs { std.sys.Fs } {
+    fn setup() fails { std.sys.IoError } {
+        try {
+            make_branch_base()?
+            let dev = artery.storage.Table.open_branch(DIR, "dev", .{ keep_old: true })?
+            defer dev.close()?
+            let _ = dev.append(.Insert(rows(3, 2)))?
+        } catch { _ => fail std.sys.io_of(std.os.EIO, DIR) }
+    }
+    fn run() fails { std.sys.IoError } {
+        try {
+            let dev = artery.storage.Table.open_branch(DIR, "dev", .{ keep_old: true })?
+            defer dev.close()?
+            let seg = segment(0, 5)?
+            dev.publish([seg], [], [], dev.last_seq())?
+        } catch { _ => fail std.sys.io_of(std.os.EIO, DIR) }
+    }
+    fn verify() -> bool fails { std.sys.IoError } {
+        try {
+            if !main_is(3)? { return false }
+            let dev = artery.storage.Table.open_branch(DIR, "dev", .{ keep_old: true })?
+            defer dev.close()?
+            dev.verify()?
+            let v = dev.version()
+            live_rows(mut dev)? == 5 && (v == 3 || v == 4)
+        } catch { _ => fail std.sys.io_of(std.os.EIO, DIR) }
+    }
+}
+
+test "an optimize on a branch is whole after a power loss at any write" {
+    let sweep = provide { std.sim.SimDisk, std.sys.SimFs, BranchOptimize } { std.sim.sim_fs_cut_sweep()? }
+    assert sweep.baseline()
+    assert sweep.edges() > 5
+    assert sweep.passed()
+}
+
+/// Deleting a branch that has its own segment, cut at every write.
+priv layer BranchDelete(): std.sim.CutSweepTarget needs { std.sys.Fs } {
+    fn setup() fails { std.sys.IoError } {
+        try {
+            make_branch_base()?
+            let dev = artery.storage.Table.open_branch(DIR, "dev", .{ keep_old: true })?
+            defer dev.close()?
+            let _ = dev.append(.Insert(rows(3, 2)))?
+            let seg = segment(0, 5)?
+            dev.publish([seg], [], [], dev.last_seq())?
+        } catch { _ => fail std.sys.io_of(std.os.EIO, DIR) }
+    }
+    fn run() fails { std.sys.IoError } {
+        try {
+            let t = artery.storage.Table.open(DIR, .{ keep_old: true })?
+            defer t.close()?
+            t.delete_branch("dev")?
+        } catch { _ => fail std.sys.io_of(std.os.EIO, DIR) }
+    }
+    fn verify() -> bool fails { std.sys.IoError } {
+        try {
+            if !main_is(3)? { return false }
+            match (try artery.storage.Table.open_branch(DIR, "dev", .{ keep_old: true })) {
+                .Ok(dev) => {
+                    defer dev.close()?
+                    dev.verify()?
+                    live_rows(mut dev)? == 5
+                }
+                .Err(.NotFound { .. }) => {
+                    for e in std.sys.Fs.list(DIR)? { if e.name.starts_with("BRANCH-") { return false } }
+                    true
+                }
+                .Err(_) => false
+            }
+        } catch { _ => fail std.sys.io_of(std.os.EIO, DIR) }
+    }
+}
+
+test "deleting a branch is whole or absent after a power loss at any write" {
+    let sweep = provide { std.sim.SimDisk, std.sys.SimFs, BranchDelete } { std.sim.sim_fs_cut_sweep()? }
+    assert sweep.baseline()
+    assert sweep.edges() > 5
+    assert sweep.passed()
+}
+
+/// A table and branch with segments shared between them and old versions on both.
+priv fn branch_gc_setup() needs { std.sys.Fs } fails { artery.core.Error } {
+    {
+        let t = artery.storage.Table.create(DIR, schema(), .{ keep_old: true })?
+        defer t.close()?
+        let _ = t.append(.Insert(rows(0, 3)))?
+        let _ = t.publish([segment(0, 3)?], [], [], 1)?
+        let _ = t.create_branch("dev", .None, .None, .None)?
+    }
+    let dev = artery.storage.Table.open_branch(DIR, "dev", .{ keep_old: true })?
+    defer dev.close()?
+    let _ = dev.append(.Insert(rows(3, 2)))?
+    let _ = dev.publish([segment(0, 5)?], [0], [], dev.last_seq())?
+    let _ = dev.append(.Insert(rows(5, 2)))?
+}
+
+priv fn branch_is_open(rows_wanted: u64) -> bool needs { std.sys.Fs } fails { artery.core.Error } {
+    let dev = artery.storage.Table.open_branch(DIR, "dev", .{ keep_old: true })?
+    defer dev.close()?
+    dev.verify()?
+    live_rows(mut dev)? == rows_wanted
+}
+
+priv layer BranchGcBranch(): std.sim.CutSweepTarget needs { std.sys.Fs } {
+    fn setup() fails { std.sys.IoError } {
+        try { branch_gc_setup()? } catch { _ => fail std.sys.io_of(std.os.EIO, DIR) }
+    }
+    fn run() fails { std.sys.IoError } {
+        try {
+            let dev = artery.storage.Table.open_branch(DIR, "dev", .{ keep_old: true })?
+            defer dev.close()?
+            let _ = dev.forget(1 << 62)?
+        } catch { _ => fail std.sys.io_of(std.os.EIO, DIR) }
+    }
+    fn verify() -> bool fails { std.sys.IoError } {
+        try {
+            main_is(3)? && branch_is_open(7)?
+        } catch { _ => fail std.sys.io_of(std.os.EIO, DIR) }
+    }
+}
+
+test "cleaning a branch's old versions never deletes files that main or the branch uses" {
+    let sweep = provide { std.sim.SimDisk, std.sys.SimFs, BranchGcBranch } { std.sim.sim_fs_cut_sweep()? }
+    assert sweep.baseline()
+    assert sweep.edges() > 5
+    assert sweep.passed()
+}
+
+priv layer BranchGcMain(): std.sim.CutSweepTarget needs { std.sys.Fs } {
+    fn setup() fails { std.sys.IoError } {
+        try { branch_gc_setup()? } catch { _ => fail std.sys.io_of(std.os.EIO, DIR) }
+    }
+    fn run() fails { std.sys.IoError } {
+        try {
+            let t = artery.storage.Table.open(DIR, .{ keep_old: true })?
+            defer t.close()?
+            let _ = t.forget(1 << 62)?
+        } catch { _ => fail std.sys.io_of(std.os.EIO, DIR) }
+    }
+    fn verify() -> bool fails { std.sys.IoError } {
+        try {
+            main_is(3)? && branch_is_open(7)?
+        } catch { _ => fail std.sys.io_of(std.os.EIO, DIR) }
+    }
+}
+
+test "cleaning main's old versions never deletes files that a branch uses" {
+    let sweep = provide { std.sim.SimDisk, std.sys.SimFs, BranchGcMain } { std.sim.sim_fs_cut_sweep()? }
+    assert sweep.baseline()
+    assert sweep.edges() > 5
+    assert sweep.passed()
+}

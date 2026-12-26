@@ -25,6 +25,7 @@ export class Shared {
     private readonly driver: Driver,
     readonly handle: bigint,
     private readonly forget: () => void,
+    readonly branch: string | null = null,
   ) {}
 
   async load(): Promise<this> {
@@ -38,7 +39,7 @@ export class Shared {
 
   /** Takes the handle of an old version, for the one `Table` that checks it out. */
   async withOld(handle: bigint): Promise<Shared> {
-    const shared: Shared = new Shared(this.driver, handle, () => this.old.delete(shared));
+    const shared: Shared = new Shared(this.driver, handle, () => this.old.delete(shared), this.branch);
     this.old.add(shared);
     return shared.load();
   }
@@ -313,6 +314,41 @@ export class Table implements AsyncDisposable {
     return this.driver.version(this.live().handle);
   }
 
+  /** The branch this handle is scoped to, or `null` for `main`. */
+  currentBranch(): string | null {
+    this.live();
+    return this.shared.branch;
+  }
+
+  /** Branches of this table: `const branches = await table.branches(); await branches.create("dev")`. */
+  async branches(): Promise<Branches> {
+    this.live();
+    if (!this.driver.branches) throw new ArteryError("Unsupported", "Branches are not supported by this engine");
+    return new Branches(this);
+  }
+
+  /** @internal */
+  branchDriver(): Driver {
+    return this.driver;
+  }
+
+  /** @internal */
+  branchHandle(): bigint {
+    return this.shared.handle;
+  }
+
+  /** @internal */
+  async wrapBranch(branch: string | null, handle: bigint): Promise<Table> {
+    const shared = new Shared(this.driver, handle, () => {}, branch);
+    try {
+      await shared.load();
+    } catch (error) {
+      await shared.close().catch(() => {});
+      throw error;
+    }
+    return new Table(this.name, this.driver, shared, undefined, this.embed);
+  }
+
   /** Every version there still is, oldest first. */
   async listVersions(): Promise<Version[]> {
     return this.history().list(this.shared.handle);
@@ -460,5 +496,157 @@ export class Table implements AsyncDisposable {
   private live(): Shared {
     if (!this.isOpen()) throw new ArteryError("Closed", `Table ${this.name} is closed`);
     return this.old ?? this.shared;
+  }
+}
+
+
+/** What a branch fork records. */
+export interface BranchMetadata {
+  /** Source branch, omitted for `main`. */
+  parentBranch?: string;
+  parentVersion: number;
+  manifestSize: number;
+}
+
+export interface CreateBranchOptions {
+  fromTag: string;
+  fromRef?: string;
+  fromVersion?: number;
+}
+
+export interface BranchDiff {
+  branch: string;
+  parentBranch: string | null;
+  baseVersion: number;
+  branchVersion: number;
+  mainVersion: number;
+  schemaChanged: boolean;
+  rowsAdded: number;
+  rowsDeleted: number;
+  conflict: boolean;
+  reason: string | null;
+}
+
+export interface CherryPickResult {
+  status: "applied" | "dry_run" | "failed" | string;
+  reason: string | null;
+  branch: string;
+  parentBranch: string | null;
+  baseVersion: number;
+  branchVersion: number;
+  mainVersion: number;
+  version: number;
+  schemaChanged: boolean;
+  rowsAdded: number;
+  rowsDeleted: number;
+  rowsUpdated: number;
+  conflict: boolean;
+}
+
+/** Branch manager for a {@link Table}. */
+export class Branches {
+  constructor(private readonly table: Table) {}
+
+  private driver(): Driver {
+    const d = this.table.branchDriver();
+    if (!d.branches || !d.createBranch || !d.checkoutBranch || !d.deleteBranch || !d.branchDiff || !d.branchCherryPick) {
+      throw new ArteryError("Unsupported", "Branches are not supported by this engine");
+    }
+    return d;
+  }
+
+  /** Every branch but main, mapping name to its metadata. */
+  async list(): Promise<Record<string, BranchMetadata>> {
+    const d = this.driver();
+    const raw = await d.branches!(this.table.branchHandle());
+    const out: Record<string, BranchMetadata> = {};
+    for (const [name, b] of Object.entries(raw)) {
+      const meta: BranchMetadata = { parentVersion: b.parent_version, manifestSize: b.manifest_size };
+      if (b.parent_branch !== null && b.parent_branch !== undefined) meta.parentBranch = b.parent_branch;
+      out[name] = meta;
+    }
+    return out;
+  }
+
+  /** Creates a branch and returns a handle scoped to it. */
+  async create(name: string, options: CreateBranchOptions): Promise<Table>;
+  async create(name: string, fromRef?: string, fromVersion?: number): Promise<Table>;
+  async create(
+    name: string,
+    fromRefOrOptions?: string | CreateBranchOptions,
+    fromVersion?: number,
+  ): Promise<Table> {
+    let fromRef: string | undefined;
+    let version: number | undefined = fromVersion;
+    let fromTag: string | undefined;
+    if (typeof fromRefOrOptions === "object" && fromRefOrOptions !== null) {
+      fromRef = fromRefOrOptions.fromRef;
+      version = fromRefOrOptions.fromVersion ?? fromVersion;
+      fromTag = fromRefOrOptions.fromTag;
+      if (typeof fromTag !== "string") throw new ArteryError("Invalid", "branch source options must include fromTag");
+    } else {
+      fromRef = fromRefOrOptions;
+    }
+    if (fromTag !== undefined && (fromRef !== undefined || version !== undefined)) {
+      throw new ArteryError("Invalid", "fromTag cannot be combined with fromRef or fromVersion; pass only one source");
+    }
+    if (fromRef === "main") fromRef = undefined;
+    const d = this.driver();
+    const options: Record<string, unknown> = { name };
+    if (fromRef !== undefined) options.from_ref = fromRef;
+    if (version !== undefined) options.from_version = version;
+    if (fromTag !== undefined) options.from_tag = fromTag;
+    const handle = await d.createBranch!(this.table.branchHandle(), JSON.stringify(options));
+    return this.table.wrapBranch(name, handle);
+  }
+
+  /** Opens a branch handle, or a pinned read-only handle at `version`. */
+  async checkout(name: string, version?: number): Promise<Table> {
+    const d = this.driver();
+    const options: Record<string, unknown> = { name };
+    if (version !== undefined) options.version = version;
+    const handle = await d.checkoutBranch!(this.table.branchHandle(), JSON.stringify(options));
+    return this.table.wrapBranch(name === "main" ? null : name, handle);
+  }
+
+  async delete(name: string): Promise<void> {
+    await this.driver().deleteBranch!(this.table.branchHandle(), name);
+  }
+
+  /** Compares a branch with its fork point and main. */
+  async diff(fromBranch: string): Promise<BranchDiff> {
+    const raw = await this.driver().branchDiff!(this.table.branchHandle(), fromBranch);
+    return {
+      branch: raw.branch as string,
+      parentBranch: (raw.parent_branch as string | null) ?? null,
+      baseVersion: raw.base_version as number,
+      branchVersion: raw.branch_version as number,
+      mainVersion: raw.main_version as number,
+      schemaChanged: raw.schema_changed as boolean,
+      rowsAdded: raw.rows_added as number,
+      rowsDeleted: raw.rows_deleted as number,
+      conflict: raw.conflict as boolean,
+      reason: (raw.reason as string | null) ?? null,
+    };
+  }
+
+  /** Cherry-picks a branch onto main, or previews it with `dryRun`. */
+  async cherryPick(fromBranch: string, dryRun = false): Promise<CherryPickResult> {
+    const raw = await this.driver().branchCherryPick!(this.table.branchHandle(), fromBranch, dryRun);
+    return {
+      status: raw.status as string,
+      reason: (raw.reason as string | null) ?? null,
+      branch: raw.branch as string,
+      parentBranch: (raw.parent_branch as string | null) ?? null,
+      baseVersion: raw.base_version as number,
+      branchVersion: raw.branch_version as number,
+      mainVersion: raw.main_version as number,
+      version: raw.version as number,
+      schemaChanged: raw.schema_changed as boolean,
+      rowsAdded: raw.rows_added as number,
+      rowsDeleted: raw.rows_deleted as number,
+      rowsUpdated: raw.rows_updated as number,
+      conflict: raw.conflict as boolean,
+    };
   }
 }

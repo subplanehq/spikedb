@@ -271,3 +271,203 @@ test "verify: the model catches each flush left out" {
         verify.breaks("$mistake", found.verdict, op: .Some("crash"), kind: .Some(.Custom("$kind"))).assert_caught()
     }
 }
+
+/// A model of branch heads, their files and collection: create, write/optimize, delete and forget.
+@derive(Copy, Eq, Hash, Show)
+priv enum BranchPhase {
+    Idle
+    /// New files were written; their bytes are not flushed yet.
+    Wrote
+    /// Files are flushed; the branch head has not moved yet.
+    Flushed
+    /// The head was replaced, and its directory name is not flushed yet.
+    Renamed
+    /// A branch head was removed, and that removal is not flushed yet.
+    Removed
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv enum BranchAct {
+    Next
+    Create
+    Write
+    Optimize
+    Delete
+    Forget
+    PowerLoss { files: bool, names: bool }
+}
+
+/// The operation the model's `explicit` flags say to get wrong.
+@derive(Copy, Eq, Show)
+priv enum BranchMistake {
+    None
+    /// Replace the head before the new files are flushed.
+    RenameUnflushed
+    /// Collect files that a live branch uses.
+    CollectLive
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv enum BranchBroken { No, MissingFiles, LostLive }
+
+@derive(Copy, Eq, Hash, Show)
+priv struct BranchState {
+    phase: BranchPhase
+    /// A durable branch head exists.
+    present: bool
+    /// Its current files exist and are flushed.
+    files: bool
+    /// Files only an old branch version uses exist.
+    old: bool
+    creating: bool
+    flushed: bool
+    /// Durable state before the operation in progress.
+    back_present: bool
+    back_files: bool
+    back_old: bool
+    broken: BranchBroken
+}
+
+@derive(Copy)
+priv struct BranchProtocol { mistake: BranchMistake }
+
+impl verify.Named<BranchAct> for BranchProtocol {
+    fn action_name(_m: Self, a: BranchAct) -> str { "$a" }
+}
+
+impl verify.Model<BranchState, BranchAct> for BranchProtocol {
+    fn init(_m: Self, mut out: Vec<BranchState>) {
+        out.push(BranchState {
+            phase: .Idle, present: false, files: false, old: false, creating: false, flushed: false
+            back_present: false, back_files: false, back_old: false, broken: .No
+        })
+    }
+
+    fn actions(m: Self, s: BranchState, mut out: Vec<BranchAct>) {
+        if s.broken != .No { return }
+        match s.phase {
+            .Idle => {
+                if !s.present { out.push(.Create) }
+                if s.present && s.files {
+                    out.push(.Write)
+                    out.push(.Optimize)
+                    out.push(.Delete)
+                }
+                if s.old || (m.mistake == .CollectLive && s.present && s.files) { out.push(.Forget) }
+            }
+            _ => out.push(.Next)
+        }
+        for files in [false, true] {
+            for names in [false, true] { out.push(.PowerLoss { files, names }) }
+        }
+    }
+
+    fn step(m: Self, s: BranchState, a: BranchAct) -> Option<BranchState> {
+        match a {
+            .Create => if s.phase is .Idle && !s.present {
+                .Some(BranchState {
+                    phase: .Wrote, creating: true, flushed: false
+                    back_present: s.present, back_files: s.files, back_old: s.old, ..s
+                })
+            } else { .None }
+            .Write | .Optimize => if s.phase is .Idle && s.present && s.files {
+                .Some(BranchState {
+                    phase: .Wrote, creating: false, flushed: false
+                    back_present: s.present, back_files: s.files, back_old: s.old, ..s
+                })
+            } else { .None }
+            .Delete => if s.phase is .Idle && s.present {
+                .Some(BranchState {
+                    phase: .Removed, creating: false, flushed: false
+                    back_present: s.present, back_files: s.files, back_old: s.old, ..s
+                })
+            } else { .None }
+            .Forget => if s.phase is .Idle && (s.old || (m.mistake == .CollectLive && s.present && s.files)) {
+                if m.mistake == .CollectLive && s.present && s.files {
+                    .Some(BranchState { files: false, old: false, broken: .LostLive, ..s })
+                } else {
+                    .Some(BranchState { old: false, ..s })
+                }
+            } else { .None }
+            .Next => match s.phase {
+                .Wrote => if m.mistake == .RenameUnflushed {
+                    .Some(BranchState { phase: .Renamed, present: true, files: false, old: !s.creating, flushed: false, ..s })
+                } else {
+                    .Some(BranchState { phase: .Flushed, flushed: true, ..s })
+                }
+                .Flushed => .Some(BranchState { phase: .Renamed, present: true, files: true, old: !s.creating, flushed: true, ..s })
+                .Renamed => .Some(BranchState { phase: .Idle, creating: false, ..s })
+                .Removed => .Some(BranchState { phase: .Idle, present: false, files: false, old: false, creating: false, ..s })
+                .Idle => .None
+            }
+            .PowerLoss { files, names } => .Some(power_loss_branch(s, files, names))
+        }
+    }
+
+    fn check(_m: Self, s: BranchState, mut broken: Vec<verify.FailureId>) {
+        let bad = s.broken
+        if bad is .No && s.phase is .Idle && s.present && !s.files { bad = .MissingFiles }
+        if !(bad is .No) { broken.push(verify.FailureId.invariant("crash", .Custom("$bad"))) }
+    }
+}
+
+priv fn power_loss_branch(s: BranchState, files: bool, names: bool) -> BranchState {
+    let next = s
+    match next.phase {
+        .Idle => ()
+        .Wrote | .Flushed => {
+            next.phase = .Idle
+            next.creating = false
+            next.flushed = false
+            next.present = next.back_present
+            next.files = next.back_files
+            next.old = next.back_old
+        }
+        .Renamed => {
+            next.phase = .Idle
+            let was_creating = next.creating
+            next.creating = false
+            if names {
+                let new_files = next.flushed || files
+                next.present = true
+                next.files = new_files
+                next.old = !was_creating && next.old
+                if !new_files { next.broken = .MissingFiles }
+            } else {
+                next.present = next.back_present
+                next.files = next.back_files
+                next.old = next.back_old
+            }
+        }
+        .Removed => {
+            next.phase = .Idle
+            if names {
+                next.present = false
+                next.files = false
+                next.old = false
+            } else {
+                next.present = next.back_present
+                next.files = next.back_files
+                next.old = next.back_old
+            }
+        }
+    }
+    next
+}
+
+test "verify: branch create, writes, delete and collection keep live files" {
+    let model = verify.spec<BranchProtocol, BranchState, BranchAct>(BranchProtocol { mistake: .None })
+    let space = model.explore(.{ name: "branch_protocol", deadlock: true })
+    assert space.states_len() > 20
+}
+
+test "verify: the branch model catches unflushed heads and collecting live files" {
+    for (mistake, kind) in [
+        (BranchMistake.RenameUnflushed, BranchBroken.MissingFiles)
+        (BranchMistake.CollectLive, BranchBroken.LostLive)
+    ] {
+        let found = verify.spec<BranchProtocol, BranchState, BranchAct>(BranchProtocol { mistake })
+            .try_explore(.{ name: "branch_protocol", deadlock: false })
+        verify.breaks("$mistake", found.verdict, op: .Some("crash"), kind: .Some(.Custom("$kind"))).assert_caught()
+    }
+}

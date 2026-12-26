@@ -26,6 +26,7 @@ const Op = {
   schema: 7, add: 8, delete: 9, count: 10, optimize: 11, createIndex: 12, search: 13, searchVector: 14,
   verify: 15, replaceTable: 16, update: 17, merge: 18, changeColumns: 19,
   optimizeOnly: 20, clean: 21, version: 22, versions: 23, openVersion: 24, restore: 25, tag: 26, setAutoOptimize: 27, indexStats: 28,
+  currentBranch: 29, branches: 30, createBranch: 31, checkoutBranch: 32, deleteBranch: 33, branchDiff: 34, branchCherryPick: 35,
 } as const;
 
 const here = (path: string): string => fileURLToPath(new URL(path, import.meta.url));
@@ -57,6 +58,7 @@ interface Queue {
 /** Ops that change nothing a later call could see, so nothing waits for them. */
 const FREE: ReadonlySet<number> = new Set([
   Op.schema, Op.count, Op.search, Op.searchVector, Op.optimize, Op.optimizeOnly, Op.verify, Op.version, Op.versions, Op.openVersion, Op.indexStats,
+  Op.currentBranch, Op.branches, Op.branchDiff,
 ]);
 
 /**
@@ -201,6 +203,27 @@ export class NativeDriver implements Driver, HistoryDriver {
   }
   async indexStats(table: bigint, name: string): Promise<string> {
     return new TextDecoder().decode(await this.bytes(Op.indexStats, table, utf8(name)));
+  }
+  async currentBranch(table: bigint): Promise<string | null> {
+    return json(await this.bytes(Op.currentBranch, table));
+  }
+  async branches(table: bigint) {
+    return json(await this.bytes(Op.branches, table));
+  }
+  createBranch(table: bigint, options: string): Promise<bigint> {
+    return this.number(Op.createBranch, table, utf8(options));
+  }
+  checkoutBranch(table: bigint, options: string): Promise<bigint> {
+    return this.number(Op.checkoutBranch, table, utf8(options));
+  }
+  async deleteBranch(table: bigint, name: string): Promise<void> {
+    await this.run(Op.deleteBranch, table, utf8(name));
+  }
+  async branchDiff(table: bigint, branch: string): Promise<Record<string, unknown>> {
+    return json(await this.bytes(Op.branchDiff, table, utf8(JSON.stringify({ branch }))));
+  }
+  async branchCherryPick(table: bigint, branch: string, dryRun: boolean): Promise<Record<string, unknown>> {
+    return json(await this.bytes(Op.branchCherryPick, table, utf8(JSON.stringify({ branch, dry_run: dryRun }))));
   }
   search(table: bigint, query: string, vector: Float32Array | null): Promise<Uint8Array> {
     if (!vector) return this.bytes(Op.search, table, utf8(query));

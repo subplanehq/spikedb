@@ -626,3 +626,124 @@ priv fn read_text_rules(mut j: Json) -> artery.core.TextRules fails { artery.cor
     r.validate()?
     r
 }
+
+/// A whole number that fits `u64`, read from the current position.
+priv fn Json.uint(mut j: Json) -> u64 fails { artery.core.Error } {
+    let _ = j.peek()
+    let from = j.at
+    let digits = j.digits()
+    if digits == 0 || digits > 19 { fail j.expected("a whole number") }
+    let .Some(n) = artery.core.parse_u64(j.src[from..j.at]) else { fail j.expected("a whole number") }
+    n
+}
+
+/// `{"name": "dev", "from_ref": "main", "from_version": 2, "from_tag": "old"}`.
+priv struct BranchCreate { name: str, from_ref: Option<str>, from_version: Option<u64>, from_tag: Option<str> }
+
+priv fn read_branch_create(json: [u8]) -> BranchCreate fails { artery.core.Error } {
+    let name: Option<str> = .None
+    let from_ref: Option<str> = .None
+    let from_version: Option<u64> = .None
+    let from_tag: Option<str> = .None
+    let j = Json.new(json, "branch options")
+    let first = true
+    while j.key(mut first)? is .Some(key) {
+        if key == "name" { name = .Some(j.text()?)
+        } else if key == "from_ref" { from_ref = .Some(j.text()?)
+        } else if key == "from_version" { from_version = .Some(j.uint()?)
+        } else if key == "from_tag" { from_tag = .Some(j.text()?)
+        } else { fail unknown(j, key) }
+    }
+    j.end()?
+    let .Some(name) = name else { fail .Invalid { what: "branch options need a name" } }
+    BranchCreate { name, from_ref, from_version, from_tag }
+}
+
+/// `{"name": "dev", "version": 3}`.
+priv struct BranchCheckout { name: str, version: Option<u64> }
+
+priv fn read_branch_checkout(json: [u8]) -> BranchCheckout fails { artery.core.Error } {
+    let name: Option<str> = .None
+    let version: Option<u64> = .None
+    let j = Json.new(json, "checkout options")
+    let first = true
+    while j.key(mut first)? is .Some(key) {
+        if key == "name" { name = .Some(j.text()?)
+        } else if key == "version" { version = .Some(j.uint()?)
+        } else { fail unknown(j, key) }
+    }
+    j.end()?
+    let .Some(name) = name else { fail .Invalid { what: "checkout options need a name" } }
+    BranchCheckout { name, version }
+}
+
+/// `{"branch": "dev", "dry_run": true}`. For diff, only `branch` is read.
+priv struct BranchPick { branch: str, dry_run: bool }
+
+priv fn read_branch_pick(json: [u8], allow_dry_run: bool) -> BranchPick fails { artery.core.Error } {
+    let branch: Option<str> = .None
+    let dry_run = false
+    let j = Json.new(json, "branch options")
+    let first = true
+    while j.key(mut first)? is .Some(key) {
+        if key == "branch" { branch = .Some(j.text()?)
+        } else if key == "dry_run" && allow_dry_run { dry_run = j.flag()?
+        } else { fail unknown(j, key) }
+    }
+    j.end()?
+    let .Some(branch) = branch else { fail .Invalid { what: "branch options need a branch" } }
+    BranchPick { branch, dry_run }
+}
+
+priv fn json_of_current_branch(branch: Option<str>) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    match branch {
+        .Some(name) => push_json_str(mut out, name)
+        .None => out.push_str("null")
+    }
+    out
+}
+
+priv fn json_of_branches(branches: [artery.storage.BranchInfo]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{")
+    for i in 0..branches.len() {
+        if i > 0 { out.push_byte(',') }
+        let b = branches[i]
+        push_json_str(mut out, b.name)
+        out.push_str(":{\"parent_branch\":")
+        push_json_opt_str(mut out, b.parent_branch)
+        out.push_str(",\"parent_version\":${b.parent_version},\"manifest_size\":${b.manifest_size}}")
+    }
+    out.push_str("}")
+    out
+}
+
+priv fn json_of_branch_diff(d: artery.engine.BranchDiff) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"branch\":")
+    push_json_str(mut out, d.branch)
+    out.push_str(",\"parent_branch\":")
+    push_json_opt_str(mut out, d.parent_branch)
+    out.push_str(",\"base_version\":${d.base_version},\"branch_version\":${d.branch_version},\"main_version\":${d.main_version}")
+    out.push_str(",\"schema_changed\":${d.schema_changed},\"rows_added\":${d.rows_added},\"rows_deleted\":${d.rows_deleted}")
+    out.push_str(",\"conflict\":${d.conflict},\"reason\":")
+    push_json_opt_str(mut out, d.reason)
+    out.push_byte('}')
+    out
+}
+
+priv fn json_of_cherry_pick(r: artery.engine.CherryPickResult) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"status\":")
+    push_json_str(mut out, r.status)
+    out.push_str(",\"reason\":")
+    push_json_opt_str(mut out, r.reason)
+    out.push_str(",\"branch\":")
+    push_json_str(mut out, r.branch)
+    out.push_str(",\"parent_branch\":")
+    push_json_opt_str(mut out, r.parent_branch)
+    out.push_str(",\"base_version\":${r.base_version},\"branch_version\":${r.branch_version},\"main_version\":${r.main_version},\"version\":${r.version}")
+    out.push_str(",\"schema_changed\":${r.schema_changed},\"rows_added\":${r.rows_added},\"rows_deleted\":${r.rows_deleted},\"rows_updated\":${r.rows_updated},\"conflict\":${r.conflict}}")
+    out
+}

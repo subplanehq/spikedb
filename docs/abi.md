@@ -80,6 +80,19 @@ int32_t artery_table_tag(uint64_t table, const uint8_t *options, size_t options_
 int32_t artery_table_clean(uint64_t table, uint64_t age, uint64_t *result);                 /* JSON */
 int32_t artery_table_optimize_only(uint64_t table);
 
+/* Branches. Handles are scoped to a branch; see below. */
+int32_t artery_table_current_branch(uint64_t table, uint64_t *result);              /* JSON */
+int32_t artery_table_branches(uint64_t table, uint64_t *result);                    /* JSON */
+int32_t artery_table_create_branch(uint64_t table, const uint8_t *options, size_t options_len,
+                                   uint64_t *branch);
+int32_t artery_table_checkout_branch(uint64_t table, const uint8_t *options, size_t options_len,
+                                     uint64_t *branch);
+int32_t artery_table_delete_branch(uint64_t table, const uint8_t *name, size_t name_len);
+int32_t artery_table_branch_diff(uint64_t table, const uint8_t *options, size_t options_len,
+                                 uint64_t *result);                                 /* JSON */
+int32_t artery_table_branch_cherry_pick(uint64_t table, const uint8_t *options, size_t options_len,
+                                        uint64_t *result);                          /* JSON */
+
 int32_t artery_table_create_index(uint64_t table, const uint8_t *options, size_t options_len);
 int32_t artery_table_search(uint64_t table, const uint8_t *query, size_t query_len,
                             uint64_t *result);                        /* Arrow */
@@ -235,6 +248,41 @@ and after it.
 
 In the WebAssembly module only the newest version is kept, and its number can be asked. The rest fails `Unsupported`.
 The history of a table that was copied there from elsewhere goes with the next publish.
+
+## Branches
+
+A branch is a copy-on-write fork of a table. Its handle is a table handle scoped to that branch:
+reads and writes through it see and change only that branch's head, while segments are shared with
+main and other branches. Main is the default branch; `artery_table_current_branch` answers its name
+as JSON (`null` for main, or `"name"` for a branch).
+
+- `artery_table_branches` answers a JSON object mapping branch name to
+  `{"parent_branch": null|"name", "parent_version": 1, "manifest_size": 123}`. Main is not listed.
+- `artery_table_create_branch` takes `{"name": "dev", "from_ref": "main", "from_version": 2,
+  "from_tag": "tag"}`; all but `name` may be left out. `from_ref` defaults to main, `from_version`
+  to its latest version, and `from_tag` cannot be combined with the other two. It answers a new
+  writable handle scoped to the branch, initially at the fork version.
+- `artery_table_checkout_branch` takes `{"name": "dev", "version": 3}` and answers a new handle
+  scoped to that branch. With `version`, the handle is pinned read-only to that version, like an old
+  version of the branch; without it, it tracks the branch head and is writable. `"main"` checks out
+  the main branch.
+- `artery_table_delete_branch` deletes a branch by name. `"main"` and a branch still referenced as
+  another branch's parent fail `1`; a missing branch fails `4`.
+- `artery_table_branch_diff` takes `{"branch": "dev"}` and answers JSON with `branch`,
+  `parent_branch`, `base_version`, `branch_version`, `main_version`, `schema_changed`, `rows_added`,
+  `rows_deleted`, `conflict` and `reason` (`null` when there is none). It compares the branch's
+  changes since its fork point with main's head; a schema divergence or a deleted row main no longer
+  has is a conflict.
+- `artery_table_branch_cherry_pick` takes `{"branch": "dev", "dry_run": false}` and applies the
+  branch's delta to main in one step, or previews it with `dry_run`. It answers JSON with `status`
+  (`"applied"`, `"dry_run"` or `"failed"`), `reason`, `branch`, `parent_branch`, `base_version`,
+  `branch_version`, `main_version`, `version`, `schema_changed`, `rows_added`, `rows_deleted`,
+  `rows_updated` and `conflict`. A conflicting cherry-pick resolves with `status: "failed"` rather
+  than failing the call. `artery_table_version` and `artery_table_versions` on a branch handle
+  describe that branch's history; `artery_table_open_version`, restore, tags and cleaning stay on
+  the branch the handle is scoped to.
+
+In the WebAssembly module branches are not built: these functions fail `11` (`Unsupported`).
 
 ## Index options
 

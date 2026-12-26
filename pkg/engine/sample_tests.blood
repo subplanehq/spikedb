@@ -816,3 +816,127 @@ test "saved tables of extra v8 types still pass" {
     }
 }
 
+
+
+/// Rows with an `id`, a `text` and a small vector, for the branch format sample.
+priv fn branch_rows(from: i64, to: i64) -> artery.core.Batch {
+  let (ends, bytes): (Vec<u32>, Vec<u8>) = ([], [])
+  for i in from..to {
+    bytes.push_str("branch row $i")
+    ends.push(bytes.len().to_u32())
+  }
+  let values: Vec<f32> = []
+  for i in from..to {
+    for j in 0..4i64 { values.push((i + j).to_f32()) }
+  }
+  artery.core.Batch {
+    schema: artery.core.Schema { fields: [
+      artery.core.Field { name: "id", kind: .I64 }
+      artery.core.Field { name: "text", kind: .Str }
+      artery.core.Field { name: "vector", kind: .Vector { dim: 4, encoding: .F32 } }
+    ] }
+    rows: (to - from).to_u32()
+    columns: [
+      artery.core.Column { data: .I64([i for i in from..to]) }
+      artery.core.Column { data: .Str { ends, bytes } }
+      artery.core.Column { data: .Vector { dim: 4, values } }
+    ]
+  }
+}
+
+priv fn branch_write_sample(db: Database) needs { std.sys.Fs, std.tasks.Tasks } fails { artery.core.Error } {
+  let t = db.create_table("sample", branch_rows(0, 12))?
+  defer t.close()?
+  t.optimize()?
+  t.set_tag("base", .Some(2), false)?
+  let _ = t.create_branch("dev", .None, .None, .None)?
+  let _ = t.create_branch("tagged", .None, .None, .Some("base"))?
+  let dev = db.open_branch("sample", "dev")?
+  defer dev.close()?
+  dev.add(branch_rows(12, 15))?
+  let _ = dev.delete("id = 1")?
+  dev.optimize()?
+  t.add(branch_rows(20, 22))?
+}
+
+priv fn branch_ids(mut t: Table) -> Vec<i64> needs { std.sys.Fs, std.tasks.Tasks } fails { artery.core.Error } {
+  let all = t.search(artery.core.Query { limit: 1000 })?
+  [artery.core.Columns.int_at(all, 0, row) for row in 0..all.rows]
+}
+
+priv fn check_branches(db: Database) needs { std.sys.Fs, std.tasks.Tasks } fails { artery.core.Error } {
+  let t = db.open_table("sample")?
+  defer t.close()?
+  let infos = t.list_branches()?
+  let names = [i.name.clone() for i in infos]
+  assert names == ["dev", "tagged"]
+  for info in infos {
+    assert info.parent_branch is .None && info.parent_version == 2 && info.manifest_size > 0
+  }
+  assert branch_ids(mut t)? == [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 20, 21]
+  let dev = db.open_branch("sample", "dev")?
+  defer dev.close()?
+  assert dev.current_branch() is .Some("dev")
+  assert branch_ids(mut dev)? == [0, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]
+  assert dev.version() == 5
+  let old = db.open_branch_version("sample", "dev", 2)?
+  defer old.close()?
+  assert branch_ids(mut old)? == [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
+  assert (try old.add(branch_rows(100, 101))) is .Err(.Invalid { .. })
+  let tagged = db.open_branch("sample", "tagged")?
+  defer tagged.close()?
+  assert tagged.version() == 2 && branch_ids(mut tagged)? == [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
+  let diff = t.diff_branch("dev")?
+  assert diff.branch_version == 5 && !diff.schema_changed && diff.rows_added == 3 && diff.rows_deleted == 1 && !diff.conflict
+  t.store.verify()?
+  dev.store.verify()?
+}
+
+/// Set `ARTERY_BRANCHES_SAMPLE` to a new directory to have this leave a sample there.
+test "a table with branches passes the check that saved ones have to" {
+  provide { std.sys.Host, std.tasks.PoolTasks } {
+    let dir = std.r#test.TempDir.with_prefix("artery")?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let db = connect(std.sys.Env.var_non_empty("ARTERY_BRANCHES_SAMPLE") ?? dir.join("db")?)?
+    branch_write_sample(db)?
+    check_branches(db)?
+  }
+}
+
+test "saved tables with branches still pass" {
+  provide { std.sys.Host, std.tasks.PoolTasks } {
+    let seen: u32 = 0
+    for writer in std.sys.Fs.list(SAMPLES)? {
+      if !writer.name.starts_with("branches-") { continue }
+      seen += 1
+      let dir = std.r#test.TempDir.with_prefix("artery")?
+      defer std.r#test.TempDir.close_quiet(move dir)
+      copy_table("$SAMPLES/${writer.name}/sample.artery", dir.join("sample.artery")?)?
+      let db = connect(dir.path())?
+      check_branches(db)?
+      let t = db.open_table("sample")?
+      defer t.close()?
+      t.optimize()?
+      check_branches(db)?
+      let dev = db.open_branch("sample", "dev")?
+      defer dev.close()?
+      dev.add(branch_rows(30, 32))?
+      dev.optimize()?
+      assert dev.version() == 7
+      dev.delete_branch("tagged")?
+      check_branches_after(db)?
+    }
+    assert seen >= 1
+  }
+}
+
+priv fn check_branches_after(db: Database) needs { std.sys.Fs, std.tasks.Tasks } fails { artery.core.Error } {
+  let t = db.open_table("sample")?
+  defer t.close()?
+  assert t.version() == 4
+  assert branch_ids(mut t)? == [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 20, 21]
+  let dev = db.open_branch("sample", "dev")?
+  defer dev.close()?
+  assert branch_ids(mut dev)? == [0, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 30, 31]
+  assert [i.name.clone() for i in t.list_branches()?] == ["dev"]
+}

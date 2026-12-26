@@ -365,3 +365,82 @@ test("embedding registry persists metadata, auto-embeds on write, reopens, and s
   await assert.rejects(reopened.add([{ id: 6, text: "cat" }]), { kind: "NotFound" });
   await assert.rejects(reopened.search("cat", "vector").toArray(), { kind: "NotFound" });
 });
+
+test("branches fork copy-on-write, diff and cherry-pick", async () => {
+  const db = await arterydb.connect(join(root, "branches"));
+  const table = await db.createTable("t", [1, 2, 3].map((id) => ({ id, text: `row ${id}`, vector: [id, 1] })));
+  assert.equal(table.currentBranch(), null);
+  const branches = await table.branches();
+  assert.deepEqual(await branches.list(), {});
+
+  const dev = await branches.create("dev");
+  assert.equal(dev.currentBranch(), "dev");
+  await dev.add([{ id: 4, text: "row 4", vector: [4, 1] }]);
+  await dev.delete("id = 2");
+  await dev.optimize();
+  const ids = async (t: typeof table) => (await t.query().select(["id"]).toArray()).map((row) => row.id as number).sort((a, b) => a - b);
+  assert.deepEqual(await ids(dev), [1, 3, 4]);
+  assert.deepEqual(await ids(table), [1, 2, 3]);
+  assert.equal(dev.currentBranch(), "dev");
+
+  const listed = await branches.list();
+  assert.deepEqual(Object.keys(listed), ["dev"]);
+  assert.equal(listed.dev!.parentVersion, 1);
+  assert.equal(listed.dev!.parentBranch, undefined);
+  assert.ok(listed.dev!.manifestSize > 0);
+
+  const diff = await branches.diff("dev");
+  assert.deepEqual(
+    [diff.branch, diff.parentBranch, diff.baseVersion, diff.mainVersion, diff.schemaChanged, diff.rowsAdded, diff.rowsDeleted, diff.conflict],
+    ["dev", null, 1, 1, false, 1, 1, false],
+  );
+  const preview = await branches.cherryPick("dev", true);
+  assert.equal(preview.status, "dry_run");
+  assert.deepEqual(await ids(table), [1, 2, 3]);
+  const applied = await branches.cherryPick("dev");
+  assert.equal(applied.status, "applied");
+  assert.equal(applied.rowsAdded, 1);
+  assert.equal(applied.rowsDeleted, 1);
+  assert.deepEqual(await ids(table), [1, 3, 4]);
+
+  const pinned = await branches.checkout("dev", 1);
+  assert.equal(pinned.currentBranch(), "dev");
+  assert.equal(await pinned.version(), 1);
+  await assert.rejects(pinned.add([{ id: 9, text: "x", vector: [9, 1] }]), /cannot be modified when a specific version is checked out/);
+  assert.deepEqual(await ids(pinned), [1, 2, 3]);
+
+  const main = await branches.checkout("main");
+  assert.equal(main.currentBranch(), null);
+  assert.deepEqual(await ids(main), [1, 3, 4]);
+
+  const child = await branches.create("child", "dev");
+  assert.equal(child.currentBranch(), "child");
+  await assert.rejects(branches.delete("dev"), { kind: "Invalid" });
+  await branches.delete("child");
+  await branches.delete("dev");
+  assert.deepEqual(await branches.list(), {});
+  await assert.rejects(branches.checkout("dev"), { kind: "NotFound" });
+
+  // Conflict returns status failed instead of throwing, and leaves main alone.
+  const changed = await branches.create("schema");
+  await changed.addColumns([{ name: "twice", valueSql: "id * 2" }]);
+  const conflicted = await branches.diff("schema");
+  assert.equal(conflicted.schemaChanged, true);
+  assert.equal(conflicted.conflict, true);
+  const failed = await branches.cherryPick("schema");
+  assert.equal(failed.status, "failed");
+  assert.ok(failed.reason);
+
+  // forking from a tag and from an older version
+  const table2 = await db.createTable("tags", [{ id: 1, vector: [1, 0] }]);
+  await table2.add([{ id: 2, vector: [0, 1] }]);
+  const tags = await table2.tags();
+  await tags.create("first", 1);
+  const b2 = await table2.branches();
+  const fromTag = await b2.create("fromTag", { fromTag: "first" });
+  assert.deepEqual(await ids(fromTag), [1]);
+  const fromVersion = await b2.create("fromVersion", "main", 1);
+  assert.deepEqual(await ids(fromVersion), [1]);
+  await assert.rejects(b2.create("bad", { fromTag: "first", fromRef: "main" } as never), { kind: "Invalid" });
+  await assert.rejects(b2.create("main"), { kind: "Invalid" });
+});
