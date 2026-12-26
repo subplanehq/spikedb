@@ -72,22 +72,31 @@ priv fn log_of(mut t: artery.storage.Table) -> Vec<i64> needs { std.sys.Fs } fai
 }
 
 /// Why the table cannot be opened, or `.None` if it can.
-priv fn open_error(dir: str) -> Option<artery.core.Error> needs { std.sys.Fs, artery.storage.StoreOps } {
+priv fn open_error(dir: str) -> Option<artery.core.Error> needs { std.sys.Fs, std.tasks.Tasks, artery.storage.StoreOps } {
     try {
         artery.storage.Table.close(artery.storage.Table.open(dir, .{})?)?
         .None
     } catch { e => .Some(e) }
 }
 
-priv fn create_error(dir: str) -> Option<artery.core.Error> needs { std.sys.Fs, artery.storage.StoreOps } {
+priv fn create_error(dir: str) -> Option<artery.core.Error> needs { std.sys.Fs, artery.storage.StoreOps, std.tasks.Tasks } {
     try {
         artery.storage.Table.close(artery.storage.Table.create(dir, schema(), .{})?)?
         .None
     } catch { e => .Some(e) }
 }
 
+/// Flips a bit in the middle of a section of segment file `name`.
+priv fn damage_value(dir: str, name: str, kind: artery.format.SectionKind, field: u32) needs { std.sys.Fs } fails { artery.core.Error, std.sys.IoError } {
+    let path = "$dir/$name"
+    let file = std.sys.Fs.read(path)?
+    let .Some(s) = artery.format.Segment.open(file)?.find(kind, field) else { fail .NotFound { what: "section" } }
+    file[s.offset + s.len / 2] ^= 0x10
+    std.sys.Fs.write(path, file)?
+}
+
 test "logged operations come back after reopening" { provide { std.sys.Env.Empty, artery.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } { provide { std.sys.Clock.Live } {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
         {
             let t = artery.storage.Table.create(DIR, schema(), .{})?
             defer t.close()?
@@ -109,7 +118,7 @@ test "logged operations come back after reopening" { provide { std.sys.Env.Empty
  } } }}
 
 test "a log can be replaced by a shorter one" { provide { std.sys.Env.Empty, artery.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } { provide { std.sys.Clock.Live } {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
         {
             let t = artery.storage.Table.create(DIR, schema(), .{})?
             defer t.close()?
@@ -134,7 +143,7 @@ test "a log can be replaced by a shorter one" { provide { std.sys.Env.Empty, art
  } } }}
 
 test "publishing swaps segments and trims the log" { provide { std.sys.Env.Empty, artery.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } { provide { std.sys.Clock.Live } {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
         {
             let t = artery.storage.Table.create(DIR, schema(), .{})?
             defer t.close()?
@@ -166,7 +175,7 @@ test "publishing swaps segments and trims the log" { provide { std.sys.Env.Empty
  } } }}
 
 test "everything can be dropped, and ids are not used again" { provide { std.sys.Env.Empty, artery.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } { provide { std.sys.Clock.Live } {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
         let t = artery.storage.Table.create(DIR, schema(), .{})?
         defer t.close()?
         t.publish([segment(0, 5)?], [], [], 0)?
@@ -178,7 +187,7 @@ test "everything can be dropped, and ids are not used again" { provide { std.sys
  } } }}
 
 test "bad arguments fail and change nothing" { provide { std.sys.Env.Empty, artery.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } { provide { std.sys.Clock.Live } {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
         let t = artery.storage.Table.create(DIR, schema(), .{})?
         defer t.close()?
         t.publish([segment(0, 5)?], [], [], 0)?
@@ -195,13 +204,13 @@ test "bad arguments fail and change nothing" { provide { std.sys.Env.Empty, arte
         assert t.segments().len() == 1 && t.append(.Insert(rows(0, 1)))? == 1
         assert create_error(DIR) is .Some(.Exists { .. })
     }
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
         assert open_error(DIR) is .Some(.NotFound { .. })
     }
  } } }}
 
 test "one writer at a time, and readers keep the state they opened" { provide { std.sys.Env.Empty, artery.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } { provide { std.sys.Clock.Live } {
-    provide { std.sim.SimDisk, std.sys.SimFs } {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.tasks.PoolTasks } {
         let t = artery.storage.Table.create(DIR, schema(), .{})?
         defer t.close()?
         t.publish([segment(0, 5)?], [], [], 0)?
@@ -217,7 +226,7 @@ test "one writer at a time, and readers keep the state they opened" { provide { 
  } } }}
 
 test "tables are listed, dropped and made again" { provide { std.sys.Env.Empty, artery.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } { provide { std.sys.Clock.Live } {
-    provide { std.sim.SimDisk, std.sys.SimFs } {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.tasks.PoolTasks } {
         for name in ["b", "a.1"] {
             let t = artery.storage.Table.create(artery.storage.table_dir("/x/db", name)?, schema(), .{})?
             defer t.close()?
@@ -240,7 +249,7 @@ test "tables are listed, dropped and made again" { provide { std.sys.Env.Empty, 
  } } }}
 
 test "tables work on the real file system" { provide { artery.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let tmp = std.r#test.TempDir.with_prefix("artery")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let dir = artery.storage.table_dir(tmp.join("new"), "docs")?
@@ -268,7 +277,7 @@ test "numbers come back whatever the length of the batch" { provide { std.sys.En
             b.columns[0].data = .I64([(i * 0x9e37_79b9_7f4a % 0xffff_ffff_ffff).to_i64() - 77 for i in 0..n])
             b.columns[2].data = .F64([(if i % 9 == 0 { odd } else { i.to_f64() / 3.0 }) for i in 0..n])
         }
-        provide { std.sys.MemFs } {
+        provide { std.sys.MemFs, std.tasks.PoolTasks } {
             {
                 let t = artery.storage.Table.create(DIR, schema(), .{})?
                 defer t.close()?
@@ -327,7 +336,7 @@ test "vector columns may leave out their values when columns are encoded" { prov
  }}
 
 test "the log is handed over one operation at a time, and again from the file" { provide { std.sys.Env.Empty, artery.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } { provide { std.sys.Clock.Live } {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
         {
             let t = artery.storage.Table.create(DIR, schema(), .{})?
             defer t.close()?
@@ -349,7 +358,7 @@ test "the log is handed over one operation at a time, and again from the file" {
         let _ = t.append(.Insert(rows(4, 4)))?
         assert log_of(mut t)? == [1, 2, 3, 4]
     }
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
         {
             let t = artery.storage.Table.create(DIR, schema(), .{})?
             defer t.close()?
@@ -366,7 +375,7 @@ test "the log is handed over one operation at a time, and again from the file" {
  } } }}
 
 test "reading ahead is only a hint, whatever is asked for" { provide { artery.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let root = std.r#test.TempDir.with_prefix("artery")?
         defer std.r#test.TempDir.close_quiet(move root)
         let t = artery.storage.Table.create(root.join("docs.artery"), schema(), .{})?
@@ -382,3 +391,35 @@ test "reading ahead is only a hint, whatever is asked for" { provide { artery.st
         }
     }
  } }}
+
+test "verify_on_open checks segment sections that opening skips" { provide { std.sys.Env.Empty, artery.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } { provide { std.sys.Clock.Live } {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        {
+            let t = artery.storage.Table.create(DIR, schema(), .{})?
+            defer t.close()?
+            t.publish([segment(0, 5)?, segment(50, 70)?], [], [], 0)?
+        }
+        // A valid multi-segment table passes both the checking open and the parallel verify.
+        {
+            let good = artery.storage.Table.open(DIR, .{ verify_on_open: true })?
+            defer good.close()?
+            assert good.segments().len() == 2
+            good.verify()?
+        }
+
+        damage_value(DIR, "seg-0.art", .ColumnData, 0)?
+        // Opening without the option skips the sections; verify catches the damaged one.
+        let lazy = artery.storage.Table.open(DIR, .{})?
+        assert lazy.segments().len() == 2
+        assert (try lazy.verify()) is .Err(.Corrupt { .. })
+        lazy.close()?
+
+        match move (try artery.storage.Table.open(DIR, .{ verify_on_open: true })) {
+            .Ok(bad) => {
+                bad.close()?
+                assert false
+            }
+            .Err(e) => assert e is .Corrupt { .. }
+        }
+    }
+ } } }}

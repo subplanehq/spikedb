@@ -203,8 +203,6 @@ priv layer MemS3(): http.Client, MemS3Ctrl {
         let dropped = false
         let detail = ""
         let status: u16 = 200
-        let etag = ""
-        let body: Vec<u8> = []
         let slot: u32 = 0
         let headers_out = http.ClientHeaders.new()
         std.sync.Shared.with_mutex<MemState, ()>(store, |mut st: MemState| {
@@ -213,8 +211,6 @@ priv layer MemS3(): http.Client, MemS3Ctrl {
                 MemAnswer.Drop { detail: d } => { dropped = true; detail = d.clone() }
                 MemAnswer.Reply { status: s, etag: e, body: b } => {
                     status = s
-                    etag = e.clone()
-                    body = b.clone()
                     if !e.is_empty() { let _ = headers_out.set("etag", e) ?? () }
                     let _ = headers_out.set("content-length", "${b.len()}") ?? ()
                     let idx = st.slots.len().to_u32()
@@ -368,7 +364,7 @@ priv fn mem_ids(move t: artery.storage.Table) -> Vec<i64> needs { std.sys.Fs, ar
 }
 
 test "S3 mid-upload connection drop leaves the table intact" {
-    provide { std.sys.Host, MemS3, artery.storage.StoreOps.Live } {
+    provide { std.sys.Host, MemS3, artery.storage.StoreOps.Live, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("artery-s3-drop")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let opts = mem_options(dir)
@@ -396,7 +392,7 @@ test "S3 mid-upload connection drop leaves the table intact" {
 }
 
 test "S3 412 on the head CAS refreshes and retries without losing writes" {
-    provide { std.sys.Host, MemS3, artery.storage.StoreOps.Live } {
+    provide { std.sys.Host, MemS3, artery.storage.StoreOps.Live, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("artery-s3-cas")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let opts = mem_options(dir)
@@ -426,7 +422,7 @@ test "S3 412 on the head CAS refreshes and retries without losing writes" {
 }
 
 test "S3 sweep removes orphan uploads and keeps live files" {
-    provide { std.sys.Host, MemS3, artery.storage.StoreOps.Live } {
+    provide { std.sys.Host, MemS3, artery.storage.StoreOps.Live, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("artery-s3-sweep")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let opts = mem_options(dir)

@@ -201,6 +201,52 @@ priv fn with_table(h: u64, lane: Lane, move call: TableCall) -> u64 needs { std.
     done?
 }
 
+/// Runs a branch `call` on a table of handle `h`, like [[with_table]] but for [[BranchCall]].
+priv fn with_branch_table(h: u64, lane: Lane, move call: BranchCall) -> u64 needs { std.sys.Fs, artery.storage.StoreOps, std.sys.Clock, std.tasks.Tasks, Shim } fails { artery.core.Error, BadHandle } {
+    let (lease, p) = claim(h, TABLE)?
+    if is_other(p.process) {
+        std.hot.box_restore(move lease, move p)
+        fail .Invalid { what: "the table was opened before this process was forked: open it again here" }
+    }
+    let lanes = p.shared.share()
+    let tidy_rows = p.tidy_rows
+    let at_once = ONE_THREAD || std.sync.Shared.with(lanes, { l => l.of(lane).try_acquire_one() })
+    let found: Option<artery.engine.Table> = if at_once { last(mut p.idle) } else { .None }
+    std.hot.box_restore(move lease, move p)
+    defer std.sync.Shared.release(move lanes)
+    if !ONE_THREAD && !at_once {
+        if lane is .Build { Shim.wait_for_build() }
+        std.sync.Shared.with(lanes, { l => l.of(lane).acquire(1) })
+        if lane is .Build { Shim.end_wait() }
+    }
+    if !ONE_THREAD { Shim.note_lane(lane_number(lane)) }
+    defer {
+        if !ONE_THREAD {
+            let _ = Shim.take_lane()
+            std.sync.Shared.with(lanes, { l => l.of(lane).release(1) })
+        }
+    }
+
+    let t = match move found {
+        .Some(t) => move t
+        .None => {
+            let waited: Option<artery.engine.Table> = if ONE_THREAD || at_once { .None } else { take_idle(h)? }
+            match move waited { .Some(t) => move t, .None => open_another(lanes)? }
+        }
+    }
+    let done = try { run_on_branch(mut t, move call)? }
+    let worn = !ONE_THREAD && lane is .Write && std.sync.Shared.with(lanes, { l => l.tidies }) && done is .Ok(_) && is_worn(t, tidy_rows)
+    if !ONE_THREAD && done is .Ok(_) { Shim.note_version(t.version()) }
+    if done is .Err(.Poisoned) {
+        match move (try t.close()) {
+            .Ok(_) => ()
+            .Err(_) => ()
+        }
+    } else { give_back(h, move t) }
+    if worn { ask_to_tidy(h, true) }
+    done?
+}
+
 /// Whether a table has reason to tidy itself: `rows` rows that wait for `optimize`, or versions past their time.
 priv fn is_worn(t: artery.engine.Table, rows: u64) -> bool needs { std.sys.Clock } {
     t.wants_optimize(rows) || t.has_versions_before(std.u64.saturating_sub(time(), KEEP + SLACK))
@@ -301,9 +347,12 @@ priv fn with_table_context(h: u64) -> (artery.engine.Database, str, Option<str>,
     out
 }
 
-priv fn open_another(lanes: std.sync.Shared<Lanes>) -> artery.engine.Table needs {std.sys.Fs, artery.storage.StoreOps} fails { artery.core.Error } {
+priv fn open_another(lanes: std.sync.Shared<Lanes>) -> artery.engine.Table needs { std.sys.Fs, artery.storage.StoreOps, std.tasks.Tasks } fails { artery.core.Error } {
+    if ONE_THREAD {
+        let (db, name) = std.sync.Shared.with(lanes, { l => (l.db.clone(), l.name.clone()) })
+        return db.open_table(name)?
+    }
     let (db, name, branch, version) = std.sync.Shared.with(lanes, { l => (l.db.clone(), l.name.clone(), l.branch.clone(), l.version) })
-    if ONE_THREAD { return db.open_table(name)? }
     if version is .Some(v) {
         match branch {
             .Some(b) => db.open_branch_version(name, b, v)?

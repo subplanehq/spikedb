@@ -24,7 +24,7 @@ priv fn news(move change: artery.storage.Change) -> Option<Vec<i64>> fails { art
 }
 
 /// One whole write, as the engine makes them.
-priv fn write(mut t: artery.storage.Table, start: i64, n: u32) needs { std.sys.Fs, artery.storage.StoreOps } fails { artery.core.Error } {
+priv fn write(mut t: artery.storage.Table, start: i64, n: u32) needs { std.sys.Fs, std.tasks.Tasks, artery.storage.StoreOps } fails { artery.core.Error } {
     let _ = t.begin()?
     let done = try { t.append(.Insert(rows(start, n)))? }
     t.end()
@@ -32,7 +32,7 @@ priv fn write(mut t: artery.storage.Table, start: i64, n: u32) needs { std.sys.F
 }
 
 test "writers of a shared table see each other's writes and take turns" { provide { std.sys.Env.Empty, artery.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } { provide { std.sys.Clock.Live } {
-    provide { std.sim.SimDisk, std.sys.SimFs } {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.tasks.PoolTasks } {
         let a = artery.storage.Table.create(DIR, schema(), SHARED)?
         defer a.close()?
         let b = artery.storage.Table.open(DIR, SHARED)?
@@ -59,7 +59,7 @@ test "writers of a shared table see each other's writes and take turns" { provid
  } } }}
 
 test "deletes logged while a segment was built follow their rows into it" { provide { std.sys.Env.Empty, artery.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } { provide { std.sys.Clock.Live } {
-    provide { std.sim.SimDisk, std.sys.SimFs } {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.tasks.PoolTasks } {
         let a = artery.storage.Table.create(DIR, schema(), SHARED)?
         defer a.close()?
         write(mut a, 10, 5)?
@@ -83,7 +83,7 @@ test "deletes logged while a segment was built follow their rows into it" { prov
  } } }}
 
 test "a table that was dropped, or dropped and made again, is noticed" { provide { std.sys.Env.Empty, artery.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } { provide { std.sys.Clock.Live } {
-    provide { std.sim.SimDisk, std.sys.SimFs } {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.tasks.PoolTasks } {
         let a = artery.storage.Table.create("/x/db/b.artery", schema(), SHARED)?
         defer a.close()?
         write(mut a, 1, 1)?
@@ -100,7 +100,7 @@ test "a table that was dropped, or dropped and made again, is noticed" { provide
  } } }}
 
 test "a write that was read and then cut off again is taken back" { provide { std.sys.Env.Empty, artery.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } { provide { std.sys.Clock.Live } {
-    provide { std.sim.SimDisk, std.sys.SimFs } {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.tasks.PoolTasks } {
         let b = artery.storage.Table.create(DIR, schema(), SHARED)?
         defer b.close()?
         write_once(1, 1)?
@@ -122,7 +122,7 @@ test "a write that was read and then cut off again is taken back" { provide { st
     }
  } } }}
 
-priv fn write_once(start: i64, n: u32) needs { std.sys.Fs, artery.storage.StoreOps } fails { artery.core.Error } {
+priv fn write_once(start: i64, n: u32) needs { std.sys.Fs, std.tasks.Tasks, artery.storage.StoreOps } fails { artery.core.Error } {
     let t = artery.storage.Table.open(DIR, SHARED)?
     defer t.close()?
     write(mut t, start, n)?
@@ -137,7 +137,7 @@ priv fn cut_log(len: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
 }
 
 test "whoever closes a shared table seals the live log only" { provide { std.sys.Env.Empty, artery.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } { provide { std.sys.Clock.Live } {
-    provide { std.sim.SimDisk, std.sys.SimFs } {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.tasks.PoolTasks } {
         let sealed: Vec<u8> = []
         {
             let a = artery.storage.Table.create(DIR, schema(), SHARED)?
@@ -169,7 +169,7 @@ test "whoever closes a shared table seals the live log only" { provide { std.sys
  } } }}
 
 test "the next writer clears away what one that died left behind" { provide { std.sys.Env.Empty, artery.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } { provide { std.sys.Clock.Live } {
-    provide { std.sim.SimDisk, std.sys.SimFs } {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.tasks.PoolTasks } {
         let a = artery.storage.Table.create(DIR, schema(), SHARED)?
         defer a.close()?
         write(mut a, 1, 1)?
@@ -191,7 +191,7 @@ test "the next writer clears away what one that died left behind" { provide { st
 
 /// Two processes take turns. After each step the other reads too. Answers what was acknowledged, and
 /// what the failed step, if any, may have left.
-priv fn take_turns(mut done: Vec<i64>, mut maybe: Option<i64>) needs { std.sys.Fs, artery.storage.StoreOps } fails { artery.core.Error } {
+priv fn take_turns(mut done: Vec<i64>, mut maybe: Option<i64>) needs { std.sys.Fs, std.tasks.Tasks, artery.storage.StoreOps } fails { artery.core.Error } {
     let a = match (try artery.storage.Table.open(DIR, SHARED)) {
         .Ok(t) => t
         .Err(e) => if e is .NotFound { .. } { artery.storage.Table.create(DIR, schema(), SHARED)? } else { fail e }
@@ -217,7 +217,7 @@ priv fn take_turns(mut done: Vec<i64>, mut maybe: Option<i64>) needs { std.sys.F
 }
 
 test "a power loss at any write of two alternating processes keeps every acknowledged write" (seed: u64) { provide { std.sys.Env.Empty, artery.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } { provide { std.sys.Clock.Live } {
-    provide { std.sim.SimDisk, std.sys.SimFs } {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.tasks.PoolTasks } {
         let _ = std.sim.Disk.run(.Cut { at: 0, before: false })?
         take_turns(mut [], mut .None)?
         let edges = match std.sim.Disk.run(.CutState)? { .Cut { edges, .. } => edges, _ => 0 }
@@ -265,7 +265,7 @@ test "a power loss at any write of two alternating processes keeps every acknowl
  } } }}
 
 test "whoever stops while dropping a table has kept others out until its files were gone" { provide { std.sys.Env.Empty, artery.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } { provide { std.sys.Clock.Live } {
-    provide { std.sim.SimDisk, std.sys.SimFs } {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.tasks.PoolTasks } {
         let at: u64 = 0
         let whole = false
         while !whole {
@@ -290,7 +290,7 @@ test "whoever stops while dropping a table has kept others out until its files w
  } } }}
 
 /// Publishes a segment as a build does that others may write next to.
-priv fn publish_ahead(mut t: artery.storage.Table, add: [std.bytes.Bytes], through: u64) needs { std.sys.Fs, artery.storage.StoreOps } fails { artery.core.Error } {
+priv fn publish_ahead(mut t: artery.storage.Table, add: [std.bytes.Bytes], through: u64) needs { std.sys.Fs, std.tasks.Tasks, artery.storage.StoreOps } fails { artery.core.Error } {
     t.begin_build()
     let done = try {
         t.save_ahead(add)?
@@ -308,7 +308,7 @@ priv fn new_files() -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
 }
 
 test "a segment is written before its publish has the lock, and what a crash leaves of it is removed" { provide { std.sys.Env.Empty, artery.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } { provide { std.sys.Clock.Live } {
-    provide { std.sim.SimDisk, std.sys.SimFs } {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.tasks.PoolTasks } {
         let a = artery.storage.Table.create(DIR, schema(), SHARED)?
         defer a.close()?
         write(mut a, 1, 5)?
@@ -339,7 +339,7 @@ test "a segment is written before its publish has the lock, and what a crash lea
  } } }}
 
 test "a table dropped while a segment is built is not found, and nothing is left of it" { provide { std.sys.Env.Empty, artery.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } { provide { std.sys.Clock.Live } {
-    provide { std.sim.SimDisk, std.sys.SimFs } {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.tasks.PoolTasks } {
         let a = artery.storage.Table.create("/x/db/b.artery", schema(), SHARED)?
         defer a.close()?
         write(mut a, 1, 5)?
@@ -358,7 +358,7 @@ test "a table dropped while a segment is built is not found, and nothing is left
  } } }}
 
 /// [[publish_ahead]], cut at every write, sync and rename.
-priv layer SavedAhead(): std.sim.CutSweepTarget needs { std.sys.Fs, artery.storage.StoreOps } {
+priv layer SavedAhead(): std.sim.CutSweepTarget needs { std.sys.Fs, std.tasks.Tasks, artery.storage.StoreOps } {
     fn setup() fails { std.sys.IoError } {
         try {
             let a = artery.storage.Table.create(DIR, schema(), SHARED)?
@@ -385,7 +385,7 @@ priv layer SavedAhead(): std.sim.CutSweepTarget needs { std.sys.Fs, artery.stora
 }
 
 test "a power loss while a segment is written ahead leaves the table before or after its publish" { provide { std.sys.Env.Empty } {
-    let sweep = provide { artery.storage.StoreOps.Off, std.sys.Clock.Live, http.Client.Stub(http.ClientStubConfig.empty()), std.sim.SimDisk, std.sys.SimFs, SavedAhead } { std.sim.sim_fs_cut_sweep()? }
+    let sweep = provide { artery.storage.StoreOps.Off, std.sys.Clock.Live, http.Client.Stub(http.ClientStubConfig.empty()), std.sim.SimDisk, std.sys.SimFs, SavedAhead, std.tasks.PoolTasks } { std.sim.sim_fs_cut_sweep()? }
     assert sweep.baseline() && sweep.edges() > 5
     assert sweep.passed()
  }}

@@ -34,11 +34,16 @@ async def connect_async(
     *,
     auto_optimize: bool = True,
     storage_options: dict[str, str] | None = None,
+    verify_on_open: bool = False,
 ) -> "AsyncConnection":
     """Takes what `connect` takes."""
     return AsyncConnection(
         await asyncio.to_thread(
-            connect, uri, auto_optimize=auto_optimize, storage_options=storage_options
+            connect,
+            uri,
+            auto_optimize=auto_optimize,
+            storage_options=storage_options,
+            verify_on_open=verify_on_open,
         )
     )
 

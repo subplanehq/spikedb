@@ -37,22 +37,30 @@ def connect(
     *,
     auto_optimize: bool = True,
     storage_options: dict[str, str] | None = None,
+    verify_on_open: bool = False,
 ) -> "DBConnection":
     """Opens a local directory, `file://` URI or `s3://bucket/prefix` database.
 
     `storage_options` passes S3 credentials, endpoint, `allow_http`, `cache_dir` and other options.
     Tables run `optimize` by themselves, on one thread in the background, once 10,000 new rows wait for it.
     `auto_optimize=False` leaves that to you. It counts for a table that is not open in this process yet.
+    `verify_on_open=True` reads every live segment and checks every section checksum while opening each table,
+    failing immediately with a corrupt error if any byte is damaged; by default opening checks only the log,
+    manifest and segment headers.
     """
-    return DBConnection(_normalize_uri(uri), auto_optimize, storage_options)
+    return DBConnection(_normalize_uri(uri), auto_optimize, storage_options, verify_on_open)
 
 
 class DBConnection:
     def __init__(
-        self, uri: str, auto_optimize: bool = True, storage_options: dict[str, str] | None = None
+        self,
+        uri: str,
+        auto_optimize: bool = True,
+        storage_options: dict[str, str] | None = None,
+        verify_on_open: bool = False,
     ):
         self.uri = uri
-        self._db = _handles.Database(uri, auto_optimize, storage_options)
+        self._db = _handles.Database(uri, auto_optimize, storage_options, verify_on_open)
 
     def table_names(self, page_token: str | None = None, limit: int | None = None) -> list[str]:
         """Table names, sorted: all of them, or the first `limit` after `page_token`."""

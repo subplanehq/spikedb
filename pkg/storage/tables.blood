@@ -61,7 +61,7 @@ priv const REPLACE_TRIES: u32 = 100
 /// new one, and so does failing. One that cannot be opened because it is damaged, or because a later
 /// version wrote it, is dropped first, so then a crash or a failure may leave none.
 @inline(never)
-pub fn replace_table(database: str, name: str, schema: artery.core.Schema, ops: [Op], options: Options) -> Table needs { std.sys.Fs, StoreOps } fails { artery.core.Error } {
+pub fn replace_table(database: str, name: str, schema: artery.core.Schema, ops: [Op], options: Options) -> Table needs { std.sys.Fs, std.tasks.Tasks, StoreOps } fails { artery.core.Error } {
     let dir = table_dir(database, name)?
     for _ in 0..REPLACE_TRIES {
         let created = try Table.create_with(dir, schema, ops, options)
@@ -105,11 +105,12 @@ pub fn list_tables_remote(database_uri: str, options_json: str) -> Vec<str>
 }
 
 priv fn remote_copy(t: Table) -> Option<Remote> {
-    match t.remote { .Some(x) => .Some(x.view().to_owned()), .None => .None }
+    if t.remote == 0 { return .None }
+    .Some(std.hot.with_box<Remote, Remote>(t.remote, { r => r.clone() }))
 }
 
 priv fn attach_remote(mut t: Table, r: Remote, etag: str, sweep: bool) needs { std.sys.Fs } {
-    t.remote = .Some(Box.new(r.clone()))
+    t.remote = std.hot.box_new_shared<Remote>(r.clone())
     t.head_etag = etag.clone()
     t.lock_token = ""
     close_some(std.mem.replace(mut t.lock, .None))
@@ -129,7 +130,7 @@ pub fn create_table_remote(
     schema: artery.core.Schema,
     ops: [Op],
     options: Options,
-) -> Table needs { std.sys.Fs, StoreOps } fails { artery.core.Error } {
+) -> Table needs { std.sys.Fs, StoreOps, std.tasks.Tasks } fails { artery.core.Error } {
     if std.os.target() is .Wasm { fail .Unsupported { what: "S3 storage is not supported on WebAssembly" } }
     if options.read_only { fail .Invalid { what: "a new table cannot be read-only" } }
     schema.validate()?
@@ -179,7 +180,7 @@ pub fn create_table_remote(
 
 /// Opens the live state of a table in the S3 database as a shared writer handle.
 pub fn open_table_remote(database_uri: str, options_json: str, name: str, options: Options) -> Table
-    needs { std.sys.Fs, StoreOps } fails { artery.core.Error } {
+    needs { std.sys.Fs, StoreOps, std.tasks.Tasks } fails { artery.core.Error } {
     if std.os.target() is .Wasm { fail .Unsupported { what: "S3 storage is not supported on WebAssembly" } }
     let r = StoreOps.open_remote(database_uri, options_json, name)?
     let head = match (try { StoreOps.fetch_head(r, .None, "")? }) {
@@ -195,7 +196,7 @@ pub fn open_table_remote(database_uri: str, options_json: str, name: str, option
 
 /// Opens version `v` of a table in the S3 database, read-only.
 pub fn open_version_remote(database_uri: str, options_json: str, name: str, v: u64) -> Table
-    needs { std.sys.Fs, StoreOps } fails { artery.core.Error } {
+    needs { std.sys.Fs, StoreOps, std.tasks.Tasks } fails { artery.core.Error } {
     if std.os.target() is .Wasm { fail .Unsupported { what: "S3 storage is not supported on WebAssembly" } }
     let r = StoreOps.open_remote(database_uri, options_json, name)?
     let head = match (try { StoreOps.fetch_head(r, .None, "")? }) {
@@ -240,7 +241,7 @@ pub fn replace_table_remote(
     schema: artery.core.Schema,
     ops: [Op],
     options: Options,
-) -> Table needs { std.sys.Fs, StoreOps } fails { artery.core.Error } {
+) -> Table needs { std.sys.Fs, StoreOps, std.tasks.Tasks } fails { artery.core.Error } {
     let r = StoreOps.open_remote(database_uri, options_json, name)?
     let cache_dir = r.cache_dir.clone()
     for _ in 0..REPLACE_TRIES {
@@ -255,7 +256,7 @@ pub fn replace_table_remote(
             .Ok(t) => {
                 let done = try {
                     let _ = t.begin()?
-                    t.replace_all(schema.clone(), ops, true)?
+                    t.replace_all(schema, ops, true)?
                 }
                 t.end()
                 t.sweep_needed = false

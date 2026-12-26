@@ -1,6 +1,6 @@
 namespace artery.storage
 
-priv layer SmallReplace(): std.sim.CutSweepTarget needs { std.sys.Fs } {
+priv layer SmallReplace(): std.sim.CutSweepTarget needs { std.sys.Fs, std.tasks.Tasks } {
     fn setup() fails { std.sys.IoError } {
         std.sys.Fs.make_dir_all("/db")?
         put_small(b"old")?
@@ -17,7 +17,7 @@ priv fn put_small(bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
 }
 
 test "the small way to replace a file survives a power loss at every step too" { provide { std.sys.Clock.Live, std.sys.Env.Empty, http.Client.Stub(http.ClientStubConfig.empty()), artery.storage.StoreOps.Off } {
-    let sweep = provide { std.sim.SimDisk, std.sys.SimFs, SmallReplace } { std.sim.sim_fs_cut_sweep()? }
+    let sweep = provide { std.sim.SimDisk, std.sys.SimFs, SmallReplace, std.tasks.PoolTasks } { std.sim.sim_fs_cut_sweep()? }
     assert sweep.baseline() && sweep.edges() > 0
     assert sweep.passed()
  }}

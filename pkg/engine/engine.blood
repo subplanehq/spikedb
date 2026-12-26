@@ -23,11 +23,20 @@ pub struct Database {
     /// The directory of the files that come with ArteryDB. Empty if there are none.
     priv data_dir: str
     priv now: u64 = 0
+    /// Whether tables opened from this database check every segment on open.
+    priv verify_on_open: bool = false
 }
 
 /// Opens the database at `path`, creating the directory if it is missing.
 pub fn connect(path: str) -> Database
     needs { std.sys.Fs, artery.storage.StoreOps } fails { artery.core.Error } {
+    if std.os.target() is .Wasm {
+        if path.is_empty() { fail .Invalid { what: "the database path is empty" } }
+        try { std.sys.Fs.make_dir_all(path)? } catch {
+            std.sys.IoError { kind, .. } => fail .Io { path: path.clone(), what: artery.storage.reason(kind) }
+        }
+        return Database { dir: path.clone(), options_json: "", remote: false, data_dir: "", now: 0 }
+    }
     open_with(path, "")?
 }
 
@@ -35,12 +44,13 @@ pub fn connect(path: str) -> Database
 pub fn open_with(uri: str, options_json: str) -> Database
     needs { std.sys.Fs, artery.storage.StoreOps } fails { artery.core.Error } {
     if uri.is_empty() { fail .Invalid { what: "the database path is empty" } }
-    if artery.storage.is_s3_uri(uri) {
-        if std.os.target() is .Wasm { fail .Unsupported { what: "S3 storage is not supported on WebAssembly" } }
-        let _ = artery.storage.StoreOps.open_remote_at(uri, options_json, "")?
-        return Database { dir: uri.clone(), options_json: options_json.clone(), remote: true, data_dir: "", now: 0 }
+    if !(std.os.target() is .Wasm) {
+        if artery.storage.is_s3_uri(uri) {
+            let _ = artery.storage.StoreOps.open_remote_at(uri, options_json, "")?
+            return Database { dir: uri.clone(), options_json: options_json.clone(), remote: true, data_dir: "", now: 0 }
+        }
     }
-    let path = artery.storage.local_database_path(uri)?
+    let path = if std.os.target() is .Wasm { uri.clone() } else { artery.storage.local_database_path(uri)? }
     try { std.sys.Fs.make_dir_all(path)? } catch {
         std.sys.IoError { kind, .. } => fail .Io { path: path.clone(), what: artery.storage.reason(kind) }
     }
@@ -50,11 +60,15 @@ pub fn open_with(uri: str, options_json: str) -> Database
 /// The time that tables are created with from now on, as in [[Table.set_time]].
 pub fn Database.set_time(mut db: Database, now: u64) { db.now = now }
 
-priv fn Database.options(db: Database) -> artery.storage.Options { artery.storage.Options { now: db.now, ..OPEN } }
+/// Whether tables opened from `db` from now on read every segment and check every section checksum while
+/// opening. Off by default.
+pub fn Database.set_verify_on_open(mut db: Database, on: bool) { db.verify_on_open = on }
+
+priv fn Database.options(db: Database) -> artery.storage.Options { artery.storage.Options { now: db.now, verify_on_open: db.verify_on_open, ..OPEN } }
 
 /// The same database, with the directory of the files that come with ArteryDB, now only `artery.text.ICU_DATA`.
 /// A table reads them when it first needs them, and only then does it matter if one is missing.
-pub fn Database.with_data(db: Database, dir: str) -> Database { Database { dir: db.dir.clone(), options_json: db.options_json.clone(), remote: db.remote, data_dir: dir.clone(), now: db.now } }
+pub fn Database.with_data(db: Database, dir: str) -> Database { Database { dir: db.dir.clone(), options_json: db.options_json.clone(), remote: db.remote, data_dir: dir.clone(), now: db.now, verify_on_open: db.verify_on_open } }
 
 /// Table names, sorted.
 pub fn Database.table_names(db: Database) -> Vec<str>
@@ -66,7 +80,7 @@ pub fn Database.table_names(db: Database) -> Vec<str>
 /// Creates a table holding `rows`, which may be empty: its schema is the table's. After a crash there is
 /// a table with all of them or no table.
 pub fn Database.create_table(db: Database, name: str, move rows: artery.core.Batch) -> Table
-    needs { std.sys.Fs, artery.storage.StoreOps } fails { artery.core.Error } {
+    needs { std.sys.Fs, artery.storage.StoreOps, std.tasks.Tasks } fails { artery.core.Error } {
     let (schema, ops) = first_rows(name, move rows)?
     let store = if CAN_REMOTE && db.remote {
         artery.storage.create_table_remote(db.dir, db.options_json, name, schema, ops, db.options())?
@@ -80,7 +94,7 @@ pub fn Database.create_table(db: Database, name: str, move rows: artery.core.Bat
 /// if this fails, there is the old table or the new one, except that a table too damaged to open is
 /// dropped first. Tables already open show the new one from their next call on.
 pub fn Database.replace_table(db: Database, name: str, move rows: artery.core.Batch) -> Table
-    needs { std.sys.Fs, artery.storage.StoreOps } fails { artery.core.Error } {
+    needs { std.sys.Fs, artery.storage.StoreOps, std.tasks.Tasks } fails { artery.core.Error } {
     let (schema, ops) = first_rows(name, move rows)?
     let store = if CAN_REMOTE && db.remote {
         artery.storage.replace_table_remote(db.dir, db.options_json, name, schema, ops, db.options())?
@@ -109,12 +123,13 @@ priv fn first_rows(name: str, move rows: artery.core.Batch) -> (artery.core.Sche
 
 /// Opens a table and replays its log.
 pub fn Database.open_table(db: Database, name: str) -> Table
-    needs { std.sys.Fs, artery.storage.StoreOps } fails { artery.core.Error } {
+    needs { std.sys.Fs, artery.storage.StoreOps, std.tasks.Tasks } fails { artery.core.Error } {
     check_name(name)?
     let store = if CAN_REMOTE && db.remote {
-        artery.storage.open_table_remote(db.dir, db.options_json, name, OPEN)?
+        artery.storage.open_table_remote(db.dir, db.options_json, name, db.options())?
     } else {
-        artery.storage.Table.open(artery.storage.table_dir(db.dir, name), OPEN)?
+        let options = if std.os.target() is .Wasm { OPEN } else { db.options() }
+        artery.storage.Table.open(artery.storage.table_dir(db.dir, name), options)?
     }
     load_table(move store, [], db.data_dir)?
 }
@@ -294,7 +309,7 @@ priv fn Table.replay(mut t: Table, mut log: artery.storage.LogReader) -> Vec<Vec
 /// Brings in what other processes, and other `Table`s in this one, have written since the last call.
 /// The functions that write do so themselves. The ones that only read answer from the state as of
 /// the last call, so that several of them can be made on one state.
-pub fn Table.refresh(mut t: Table) needs { std.sys.Fs, artery.storage.StoreOps } fails { artery.core.Error } {
+pub fn Table.refresh(mut t: Table) needs { std.sys.Fs, std.tasks.Tasks, artery.storage.StoreOps } fails { artery.core.Error } {
     let change = t.store.refresh()?
     let _ = t.take_in(move change)?
 }
@@ -319,7 +334,7 @@ priv fn Table.take_in(mut t: Table, move change: artery.storage.Change) -> Optio
 }
 
 /// Takes the table's lock and catches up, so that what follows is based on what everyone wrote.
-priv fn begin_write(mut t: Table) -> Option<Vec<Vec<artery.core.RowId>>> needs { std.sys.Fs, artery.storage.StoreOps } fails { artery.core.Error } {
+priv fn begin_write(mut t: Table) -> Option<Vec<Vec<artery.core.RowId>>> needs { std.sys.Fs, std.tasks.Tasks, artery.storage.StoreOps } fails { artery.core.Error } {
     if t.store.is_read_only() { fail old_version() }
     let change = t.store.begin()?
     let deletes = try {
@@ -439,7 +454,7 @@ pub fn Table.count_rows(t: Table, filter: Option<str>) -> u64 fails { artery.cor
     n
 }
 
-pub fn Table.add(mut t: Table, move rows: artery.core.Batch) needs { std.sys.Fs, artery.storage.StoreOps } fails { artery.core.Error } {
+pub fn Table.add(mut t: Table, move rows: artery.core.Batch) needs { std.sys.Fs, std.tasks.Tasks, artery.storage.StoreOps } fails { artery.core.Error } {
     let _ = begin_write(mut t)?
     let done = try {
         // Under the lock, since the table may have been replaced by one with other columns.
@@ -499,7 +514,7 @@ priv fn check_texts(b: artery.core.Batch, most: u64) fails { artery.core.Error }
 }
 
 /// Deletes the rows matching `filter` and returns how many there were.
-pub fn Table.delete(mut t: Table, filter: str) -> u64 needs { std.sys.Fs, artery.storage.StoreOps } fails { artery.core.Error } {
+pub fn Table.delete(mut t: Table, filter: str) -> u64 needs { std.sys.Fs, std.tasks.Tasks, artery.storage.StoreOps } fails { artery.core.Error } {
     let _ = begin_write(mut t)?
     let done = try {
         let ids = matching_rows(t, .Some(filter.clone()))?
@@ -752,7 +767,7 @@ pub fn Table.build(mut t: Table) -> Option<Built> needs { std.sys.Fs, std.tasks.
 }
 
 /// The second half. False if someone else published meanwhile, and then nothing has changed.
-pub fn Table.publish(mut t: Table, move built: Built) -> bool needs { std.sys.Fs, artery.storage.StoreOps } fails { artery.core.Error } {
+pub fn Table.publish(mut t: Table, move built: Built) -> bool needs { std.sys.Fs, std.tasks.Tasks, artery.storage.StoreOps } fails { artery.core.Error } {
     let Built { plan, schema } = move built
     let done = try { publish_rewrite(mut t, move plan, schema)? }
     t.store.end_build()
@@ -828,7 +843,7 @@ priv fn stored_schema(t: Table, schema: artery.core.Schema) -> artery.core.Schem
 /// Publishes a rewrite, and pending deletes for the segments it leaves alone. What others logged
 /// meanwhile stays in the log. False if another process published first, which may have taken the
 /// segments away. Leaves the table's lock taken.
-priv fn publish_rewrite(mut t: Table, move plan: Rewrite, schema: artery.core.Schema) -> bool needs { std.sys.Fs, artery.storage.StoreOps } fails { artery.core.Error } {
+priv fn publish_rewrite(mut t: Table, move plan: Rewrite, schema: artery.core.Schema) -> bool needs { std.sys.Fs, std.tasks.Tasks, artery.storage.StoreOps } fails { artery.core.Error } {
     if SINGLE { return publish_saved(mut t, move plan, schema)? }
     let done = try {
         t.store.save_ahead(plan.files)?
@@ -838,7 +853,7 @@ priv fn publish_rewrite(mut t: Table, move plan: Rewrite, schema: artery.core.Sc
     done?
 }
 
-priv fn publish_saved(mut t: Table, move plan: Rewrite, schema: artery.core.Schema) -> bool needs { std.sys.Fs, artery.storage.StoreOps } fails { artery.core.Error } {
+priv fn publish_saved(mut t: Table, move plan: Rewrite, schema: artery.core.Schema) -> bool needs { std.sys.Fs, std.tasks.Tasks, artery.storage.StoreOps } fails { artery.core.Error } {
     let .Some(later) = begin_write(mut t)? else { return false }
     let Rewrite { merge, copied, files, moving, through, logged } = move plan
     let moved: Vec<(u64, Vec<artery.core.RowId>)> = []
@@ -902,7 +917,7 @@ priv fn new_ids(ids: [artery.core.RowId], moving: [Moving], places: [(u32, Vec<u
 
 /// Reads the whole table and checks every checksum, which opening and searching do not. Fails `Corrupt`
 /// if any of it is damaged. `create_index` repairs damaged indexes; damaged rows have to come from a copy.
-pub fn Table.verify(t: Table) needs { std.sys.Fs } fails { artery.core.Error } { t.store.verify()? }
+pub fn Table.verify(t: Table) needs { std.sys.Fs, std.tasks.Tasks } fails { artery.core.Error } { t.store.verify()? }
 
 pub fn Table.close(move t: Table) needs { std.sys.Fs, artery.storage.StoreOps } fails { artery.core.Error } {
     let Table { store, icu, .. } = move t
@@ -947,7 +962,7 @@ priv fn index_encoding_name(e: artery.core.Encoding) -> str {
 
 /// Returns index statistics for `name` (either a column name or `<column>_idx`), or `.None` if no
 /// indexed column matches.
-pub fn Table.index_stats(mut t: Table, name: str) -> Option<IndexStats> needs { std.sys.Fs, artery.storage.StoreOps } fails { artery.core.Error } {
+pub fn Table.index_stats(mut t: Table, name: str) -> Option<IndexStats> needs { std.sys.Fs, std.tasks.Tasks, artery.storage.StoreOps } fails { artery.core.Error } {
     t.refresh()?
     let idx: Option<u64> = match t.schema.index_of(name) {
         .Some(i) => .Some(i.to_u64())

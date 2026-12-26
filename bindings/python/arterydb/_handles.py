@@ -21,8 +21,19 @@ class Database:
     """A connected database. A forked child connects again, because a thread it does not have may have
     been using the parent's handle, which then stays in use there."""
 
-    def __init__(self, path: str, auto_optimize: bool = True, storage_options: dict[str, str] | None = None):
-        self.path, self._auto_optimize, self._storage_options = path, auto_optimize, storage_options
+    def __init__(
+        self,
+        path: str,
+        auto_optimize: bool = True,
+        storage_options: dict[str, str] | None = None,
+        verify_on_open: bool = False,
+    ):
+        self.path, self._auto_optimize, self._storage_options, self._verify_on_open = (
+            path,
+            auto_optimize,
+            storage_options,
+            verify_on_open,
+        )
         self.key = path if "://" not in path else f"{path}\0{json.dumps(storage_options or {}, sort_keys=True)}"
         self._connect()
 
@@ -37,6 +48,8 @@ class Database:
             self._raw = _native.call_out("artery_connect", *_native.text(self.path))
         if not self._auto_optimize:
             _native.call("artery_set_auto_optimize", self._raw, 0)
+        if self._verify_on_open:
+            _native.call("artery_set_verify_on_open", self._raw, 1)
         self.close = weakref.finalize(self, _native.call, "artery_disconnect", self._raw)
 
     @property

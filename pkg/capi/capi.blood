@@ -260,7 +260,7 @@ priv fn perform(call: Call) -> u64 needs { std.sys.Fs, artery.storage.StoreOps, 
                 .Err(_) => fail full()
             }
         }
-        .ConnectWith => {
+        .ConnectWith => if std.os.target() is .Wasm { fail .Unsupported { what: "" } } else {
             let uri = text(call.a, "uri")?
             let options = if call.b.len == 0 { "" } else { text(call.b, "storage options")? }
             let opened = artery.engine.open_with(uri, options)?.with_data(library_dir())
@@ -320,15 +320,15 @@ priv fn perform(call: Call) -> u64 needs { std.sys.Fs, artery.storage.StoreOps, 
     }
 }
 
-@inline(never) priv fn perform_extra(call: Call) -> u64 needs { std.sys.Fs, artery.storage.StoreOps, std.sys.Clock, std.tasks.Tasks, Shim } fails { artery.core.Error, BadHandle } {
+@inline(never) priv fn perform_branch(call: Call) -> u64 needs { std.sys.Fs, artery.storage.StoreOps, std.sys.Clock, std.tasks.Tasks, Shim } fails { artery.core.Error, BadHandle } {
     let h = call.handle
     match call.op {
-        .CurrentBranch => with_table(h, .Read, .CurrentBranch)?,
-        .Branches => with_table(h, .Read, .Branches)?,
+        .CurrentBranch => with_branch_table(h, .Read, .CurrentBranch)?,
+        .Branches => with_branch_table(h, .Read, .Branches)?,
         .CreateBranch => {
             let opts = read_branch_create(call.a)?
             let (db, name, _, auto) = with_table_context(h)?
-            let _ = with_table(h, .Write, .CreateBranch { name: opts.name.clone(), from_ref: opts.from_ref.clone(), from_version: opts.from_version, from_tag: opts.from_tag.clone() })?
+            let _ = with_branch_table(h, .Write, .CreateBranch { name: opts.name.clone(), from_ref: opts.from_ref.clone(), from_version: opts.from_version, from_tag: opts.from_tag.clone() })?
             let opened = db.open_branch(name, opts.name)?
             new_pool(db, name, .Some(opts.name), .None, auto, opened)?
         }
@@ -351,15 +351,28 @@ priv fn perform(call: Call) -> u64 needs { std.sys.Fs, artery.storage.StoreOps, 
                 new_pool(db, name, .Some(opts.name), .None, auto, t)?
             }
         }
-        .DeleteBranch => with_table(h, .Write, .DeleteBranch(text(call.a, "branch name")?))?,
+        .DeleteBranch => with_branch_table(h, .Write, .DeleteBranch(text(call.a, "branch name")?))?,
         .BranchDiff => {
             let pick = read_branch_pick(call.a, false)?
-            with_table(h, .Read, .BranchDiff(pick.branch))?
+            with_branch_table(h, .Read, .BranchDiff(pick.branch))?
         }
         .BranchCherryPick => {
             let pick = read_branch_pick(call.a, true)?
-            with_table(h, .Write, .BranchCherryPick { branch: pick.branch, dry_run: pick.dry_run })?
+            with_branch_table(h, .Write, .BranchCherryPick { branch: pick.branch, dry_run: pick.dry_run })?
         }
+        _ => {
+            assert false
+            0
+        }
+    }
+}
+
+@inline(never) priv fn perform_extra(call: Call) -> u64 needs { std.sys.Fs, artery.storage.StoreOps, std.sys.Clock, std.tasks.Tasks, Shim } fails { artery.core.Error, BadHandle } {
+    let h = call.handle
+    if call.op is .CurrentBranch | .Branches | .CreateBranch | .CheckoutBranch | .DeleteBranch | .BranchDiff | .BranchCherryPick {
+        if ONE_THREAD { fail .Unsupported { what: "" } } else { return perform_branch(call)? }
+    }
+    match call.op {
         .ReplaceTable => {
             let (Connection { db, tidies }, name) = (connection(h)?, text(call.a, "table name")?)
             db.set_time(time())
@@ -423,6 +436,23 @@ pub fn set_auto_optimize(db: u64, on: u32) -> i32 {
     }
 }
 
+/// Whether tables opened from `db` after this check every segment's sections while opening. Off by default.
+@export("artery_set_verify_on_open")
+pub fn set_verify_on_open(db: u64, on: u32) -> i32 {
+    if ONE_THREAD { return UNSUPPORTED }
+    provide { std.tasks.PoolTasks, Shim } {
+        match move (try claim(db, DATABASE)) {
+            .Ok(held) => {
+                let (lease, c) = move held
+                c.db.set_verify_on_open(on != 0)
+                std.hot.box_restore(move lease, move c)
+                0
+            }
+            .Err(_) => bad_handle()
+        }
+    }
+}
+
 @export("artery_table_names")
 pub fn table_names(db: u64, mut result: u64) -> i32 { provide { std.tasks.PoolTasks, Shim } { guarded(.TableNames, db, [], [], [], mut result) } }
 
@@ -472,6 +502,11 @@ priv enum TableCall {
     Verify
     Index(IndexOptions)
     IndexStats(str)
+}
+
+/// What a branch call does with an open table. Kept apart from [[TableCall]] so the browser build,
+/// which has no branches, leaves their code out of its core.
+pub enum BranchCall {
     CurrentBranch
     Branches
     CreateBranch { name: str, from_ref: Option<str>, from_version: Option<u64>, from_tag: Option<str> }
@@ -509,8 +544,7 @@ priv fn read_update(options: [u8], arrow: [u8]) -> TableCall fails { artery.core
 /// first; whatever writes does so by itself.
 priv fn run_on(mut t: artery.engine.Table, move call: TableCall) -> u64 needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, artery.storage.StoreOps } fails { artery.core.Error } {
     t.set_time(time())
-    if call is .Update { .. } | .Merge { .. } | .Columns(_) | .Optimize | .OptimizeOnly | .Index(_) | .IndexStats(_)
-        | .CurrentBranch | .Branches | .CreateBranch { .. } | .DeleteBranch(_) | .BranchDiff(_) | .BranchCherryPick { .. } {
+    if call is .Update { .. } | .Merge { .. } | .Columns(_) | .Optimize | .OptimizeOnly | .Index(_) | .IndexStats(_) {
         return run_on_extra(mut t, move call)?
     }
     match move call {
@@ -598,6 +632,16 @@ priv fn run_on(mut t: artery.engine.Table, move call: TableCall) -> u64 needs { 
             0
         }
         .IndexStats(name) => new_result(json_of_index_stats(t.index_stats(name)?))?
+        _ => {
+            assert false
+            0
+        }
+    }
+}
+
+priv fn run_on_branch(mut t: artery.engine.Table, move call: BranchCall) -> u64 needs { std.sys.Fs, artery.storage.StoreOps, std.sys.Clock, std.tasks.Tasks } fails { artery.core.Error } {
+    t.set_time(time())
+    match move call {
         .CurrentBranch => {
             t.refresh()?
             new_result(json_of_current_branch(t.current_branch()))?
@@ -616,10 +660,6 @@ priv fn run_on(mut t: artery.engine.Table, move call: TableCall) -> u64 needs { 
         }
         .BranchDiff(branch) => new_result(json_of_branch_diff(t.diff_branch(branch)?))?,
         .BranchCherryPick { branch, dry_run } => new_result(json_of_cherry_pick(t.cherry_pick_branch(branch, dry_run)?))?,
-        _ => {
-            assert false
-            0
-        }
     }
 }
 

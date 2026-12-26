@@ -29,7 +29,7 @@ enum op {
   OP_OPTIMIZE_ONLY, OP_CLEAN, OP_VERSION, OP_VERSIONS, OP_OPEN_VERSION, OP_RESTORE, OP_TAG,
   OP_SET_AUTO_OPTIMIZE, OP_INDEX_STATS,
   OP_CURRENT_BRANCH, OP_BRANCHES, OP_CREATE_BRANCH, OP_CHECKOUT_BRANCH, OP_DELETE_BRANCH,
-  OP_BRANCH_DIFF, OP_BRANCH_CHERRY_PICK, OP_CONNECT_WITH,
+  OP_BRANCH_DIFF, OP_BRANCH_CHERRY_PICK, OP_CONNECT_WITH, OP_SET_VERIFY_ON_OPEN,
   OP_COUNT_OF
 };
 
@@ -40,6 +40,7 @@ static struct {
   int32_t (*connect_with)(const uint8_t *, size_t, const uint8_t *, size_t, uint64_t *);
   int32_t (*disconnect)(uint64_t);
   int32_t (*set_auto_optimize)(uint64_t, uint32_t);
+  int32_t (*set_verify_on_open)(uint64_t, uint32_t);
   int32_t (*table_names)(uint64_t, uint64_t *);
   int32_t (*create_table)(uint64_t, const uint8_t *, size_t, const uint8_t *, size_t, uint64_t *);
   int32_t (*replace_table)(uint64_t, const uint8_t *, size_t, const uint8_t *, size_t, uint64_t *);
@@ -165,6 +166,7 @@ static int32_t dispatch(struct call *c, uint64_t *out) {
     case OP_BRANCH_DIFF: return lib.table_branch_diff(c->handle, a, an, out);
     case OP_BRANCH_CHERRY_PICK: return lib.table_branch_cherry_pick(c->handle, a, an, out);
     case OP_SET_AUTO_OPTIMIZE: return lib.set_auto_optimize(c->handle, eight(a, an) != 0);
+    case OP_SET_VERIFY_ON_OPEN: return lib.set_verify_on_open(c->handle, eight(a, an) != 0);
     case OP_COUNT_OF: break;
   }
   return 1;
@@ -588,6 +590,7 @@ static napi_value load(napi_env env, napi_callback_info info) {
     NEED(connect_with, "artery_connect_with");
     NEED(disconnect, "artery_disconnect");
     NEED(set_auto_optimize, "artery_set_auto_optimize");
+    NEED(set_verify_on_open, "artery_set_verify_on_open");
     NEED(table_names, "artery_table_names");
     NEED(create_table, "artery_create_table");
     NEED(replace_table, "artery_replace_table");

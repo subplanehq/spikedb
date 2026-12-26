@@ -196,7 +196,10 @@ versions that have them, in a browser at once.
 
 The log, manifest and segment headers are checked on opening. The sections of a segment are not, because
 that means reading all of it: `optimize` and `create_index` check those that hold rows before they copy
-them, and `Table.verify` checks everything. Until one of them runs, a search can return damaged rows.
+them, and `Table.verify` checks everything, spreading sections over the cores where there are several.
+`Options.verify_on_open` (and `Database.set_verify_on_open` / `artery_set_verify_on_open`) makes opening
+check every section too, failing `Corrupt` immediately; it is off by default. Until one of them runs, a
+search can return damaged rows.
 
 ## The C library
 

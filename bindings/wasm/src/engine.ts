@@ -16,7 +16,6 @@ interface Exports {
   artery_abi_version(): Num;
   artery_last_error(out: Num, cap: Num): Num;
   artery_connect(path: Num, length: Num, db: Num): Num;
-  artery_connect_with(uri: Num, uri_len: Num, options: Num, options_len: Num, db: Num): Num;
   artery_disconnect(db: Handle): Num;
   artery_table_names(db: Handle, result: Num): Num;
   artery_create_table(db: Handle, name: Num, nameLength: Num, arrow: Num, arrowLength: Num, table: Num): Num;
@@ -206,11 +205,7 @@ export class Engine implements Driver {
     return normal(uri);
   }
 
-  connect(path: string, optionsJson?: string): Promise<bigint> {
-    if (optionsJson !== undefined) {
-      return this.call([path, optionsJson], ([p, o], [n, k], out) =>
-        this.wasm.artery_connect_with(p!, n!, o!, k!, out));
-    }
+  connect(path: string): Promise<bigint> {
     return this.call([path], ([p], [n], out) => this.wasm.artery_connect(p!, n!, out));
   }
   async disconnect(db: bigint): Promise<void> {

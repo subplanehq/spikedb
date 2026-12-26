@@ -12,7 +12,7 @@ export interface Changes {
 export interface Driver {
   /** The one spelling of `uri` that identifies a database, or a failure if this driver cannot open it. */
   resolve(uri: string): string;
-  connect(path: string, optionsJson?: string): Promise<bigint>;
+  connect(path: string, storageOptions?: Record<string, string>): Promise<bigint>;
   disconnect(db: bigint): Promise<void>;
   tableNames(db: bigint): Promise<string[]>;
   createTable(db: bigint, name: string, arrow: Uint8Array): Promise<bigint>;
@@ -38,6 +38,7 @@ export interface Driver {
   verify(table: bigint): Promise<void>;
   createIndex(table: bigint, options: string): Promise<void>;
   indexStats?(table: bigint, name: string): Promise<string>;
+  setVerifyOnOpen?(db: bigint, on: boolean): Promise<void>;
   /** Table branches. Absent where the engine does not build them, as in WebAssembly. */
   currentBranch?(table: bigint): Promise<string | null>;
   branches?(table: bigint): Promise<Record<string, { parent_branch: string | null; parent_version: number; manifest_size: number }>>;

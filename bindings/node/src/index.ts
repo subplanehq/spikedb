@@ -1,4 +1,5 @@
 import { type Connection, connectWith } from "./api/connection.js";
+import "./api/branches.js";
 import { NativeDriver } from "./driver.js";
 import { embedHook } from "./embeddings.js";
 
@@ -26,6 +27,11 @@ export interface ConnectOptions {
   autoOptimize?: boolean;
   /** S3 client options (credentials, endpoint, allow_http, cache_dir, ...) for s3:// URIs. */
   storageOptions?: Record<string, string>;
+  /**
+   * Whether tables opened from this connection check every segment's section checksums while opening.
+   * Off by default, when opening checks only the log, manifest and segment headers.
+   */
+  verifyOnOpen?: boolean;
 }
 
 let driver: NativeDriver | undefined;
@@ -36,5 +42,5 @@ export async function connect(uri: string | ConnectOptions, more: Omit<ConnectOp
   const options = typeof uri === "string" ? { ...more, uri } : uri;
   return connectWith(driver, options.uri, async (db) => {
     if (options.autoOptimize === false) await driver!.setAutoOptimize(db, false);
-  }, embedHook, options.storageOptions);
+  }, embedHook, options);
 }

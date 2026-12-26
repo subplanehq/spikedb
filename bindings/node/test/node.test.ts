@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFile, execFileSync } from "node:child_process";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
@@ -443,4 +443,26 @@ test("branches fork copy-on-write, diff and cherry-pick", async () => {
   assert.deepEqual(await ids(fromVersion), [1]);
   await assert.rejects(b2.create("bad", { fromTag: "first", fromRef: "main" } as never), { kind: "Invalid" });
   await assert.rejects(b2.create("main"), { kind: "Invalid" });
+});
+
+test("verifyOnOpen catches a damaged segment while default open skips sections", async () => {
+  const dir = join(root, "verify-on-open");
+  const table = await (await arterydb.connect(dir)).createTable("t", [{ id: 1, text: "unmistakable", vector: [1, 0] }]);
+  await table.optimize();
+  await table.close();
+  const folder = join(dir, "t.artery");
+  const [name] = readdirSync(folder).filter((entry) => entry.startsWith("seg-") && entry.endsWith(".art"));
+  const path = join(folder, name!);
+  const data = readFileSync(path);
+  const at = data.indexOf(Buffer.from("unmistakable"));
+  assert.ok(at >= 0);
+  data[at] = data[at]! ^ 0x10;
+  writeFileSync(path, data);
+
+  const lazy = await (await arterydb.connect(dir)).openTable("t");
+  await assert.rejects(lazy.verify(), { kind: "Corrupt" });
+  await lazy.close();
+
+  const strict = await arterydb.connect(dir, { verifyOnOpen: true });
+  await assert.rejects(strict.openTable("t"), { kind: "Corrupt" });
 });

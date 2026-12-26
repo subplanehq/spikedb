@@ -3,12 +3,13 @@ namespace artery.engine
 
 /// Opens version `v` of a table, to read. Every write to it fails.
 pub fn Database.open_version(db: Database, name: str, v: u64) -> Table
-    needs { std.sys.Fs, artery.storage.StoreOps } fails { artery.core.Error } {
+    needs { std.sys.Fs, artery.storage.StoreOps, std.tasks.Tasks } fails { artery.core.Error } {
     check_name(name)?
+    let options = artery.storage.Options { read_only: true, verify_on_open: db.verify_on_open }
     let store = if CAN_REMOTE && db.remote {
         artery.storage.open_version_remote(db.dir, db.options_json, name, v)?
     } else {
-        artery.storage.Table.open_version(artery.storage.table_dir(db.dir, name), v)?
+        artery.storage.Table.open_version_with(artery.storage.table_dir(db.dir, name), v, options)?
     }
     load_table(move store, [], db.data_dir)?
 }
@@ -23,7 +24,7 @@ pub fn Table.version(t: Table) -> u64 { t.store.version() }
 pub fn Table.tags(t: Table) -> [(str, u64)] { t.store.tags() }
 
 /// Every version that can be opened, and when it was made in microseconds since 1970. Oldest first.
-pub fn Table.versions(mut t: Table) -> Vec<(u64, u64)> needs { std.sys.Fs, artery.storage.StoreOps } fails { artery.core.Error } {
+pub fn Table.versions(mut t: Table) -> Vec<(u64, u64)> needs { std.sys.Fs, std.tasks.Tasks, artery.storage.StoreOps } fails { artery.core.Error } {
     loop {
         t.refresh()?
         let shown = t.generation()
@@ -39,7 +40,7 @@ pub fn Table.versions(mut t: Table) -> Vec<(u64, u64)> needs { std.sys.Fs, arter
 }
 
 /// Makes the table what it was at version `v`, rows, columns and indexes, as a new version.
-pub fn Table.restore(mut t: Table, v: u64) needs { std.sys.Fs, artery.storage.StoreOps } fails { artery.core.Error } {
+pub fn Table.restore(mut t: Table, v: u64) needs { std.sys.Fs, std.tasks.Tasks, artery.storage.StoreOps } fails { artery.core.Error } {
     let _ = begin_write(mut t)?
     let done = try {
         t.stale = true
@@ -53,7 +54,7 @@ pub fn Table.restore(mut t: Table, v: u64) needs { std.sys.Fs, artery.storage.St
 
 /// Names version `v`, so that [[Table.clean]] keeps it, or takes the name away. Fails `Exists` if the name is
 /// taken, unless `move_it`, and `NotFound` if there is no such version or name.
-pub fn Table.set_tag(mut t: Table, name: str, v: Option<u64>, move_it: bool) needs { std.sys.Fs, artery.storage.StoreOps } fails { artery.core.Error } {
+pub fn Table.set_tag(mut t: Table, name: str, v: Option<u64>, move_it: bool) needs { std.sys.Fs, std.tasks.Tasks, artery.storage.StoreOps } fails { artery.core.Error } {
     let _ = begin_write(mut t)?
     let done = try { t.store.set_tag(name, v, move_it)? }
     t.store.end()
@@ -65,7 +66,7 @@ pub fn Table.has_versions_before(t: Table, before: u64) -> bool { t.store.has_ve
 
 /// Removes the versions made before `before`, in microseconds since 1970, but for the newest and those with a
 /// name, and with them the files that only they use. Returns how many versions and bytes went.
-pub fn Table.clean(mut t: Table, before: u64) -> (u64, u64) needs { std.sys.Fs, artery.storage.StoreOps } fails { artery.core.Error } {
+pub fn Table.clean(mut t: Table, before: u64) -> (u64, u64) needs { std.sys.Fs, std.tasks.Tasks, artery.storage.StoreOps } fails { artery.core.Error } {
     let _ = begin_write(mut t)?
     let done = try { t.store.forget(before)? }
     t.store.end()
