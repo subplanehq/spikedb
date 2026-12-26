@@ -132,6 +132,13 @@ class AsyncTable:
     def tags(self) -> "AsyncTags":
         return AsyncTags(self._table.tags)
 
+    async def current_branch(self) -> str | None:
+        return await asyncio.to_thread(self._table.current_branch)
+
+    @property
+    def branches(self) -> "AsyncBranches":
+        return AsyncBranches(self._table.branches)
+
     async def create_index(self, column: str, *, config: Any = None, **options: Any) -> None:
         """Indexes one column, with a configuration from `arterydb.index` if given."""
         await asyncio.to_thread(self._table.create_index, column, config=config, **options)
@@ -252,6 +259,38 @@ class AsyncTags:
 
     async def delete(self, tag: str) -> None:
         await asyncio.to_thread(self._tags.delete, tag)
+
+
+class AsyncBranches:
+    """`Branches`, whose calls are to be awaited."""
+
+    def __init__(self, branches: Any):
+        self._branches = branches
+
+    async def list(self) -> dict[str, dict[str, Any]]:
+        return await asyncio.to_thread(self._branches.list)
+
+    async def create(
+        self,
+        name: str,
+        from_ref: str | None = None,
+        from_version: int | None = None,
+        *,
+        from_tag: str | None = None,
+    ) -> "AsyncTable":
+        return AsyncTable(await asyncio.to_thread(self._branches.create, name, from_ref, from_version, from_tag=from_tag))
+
+    async def checkout(self, name: str, version: int | None = None) -> "AsyncTable":
+        return AsyncTable(await asyncio.to_thread(self._branches.checkout, name, version))
+
+    async def delete(self, name: str) -> None:
+        await asyncio.to_thread(self._branches.delete, name)
+
+    async def diff(self, from_branch: str) -> dict[str, Any]:
+        return await asyncio.to_thread(self._branches.diff, from_branch)
+
+    async def cherry_pick(self, from_branch: str, dry_run: bool = False) -> dict[str, Any]:
+        return await asyncio.to_thread(self._branches.cherry_pick, from_branch, dry_run)
 
 
 class AsyncMergeInsertBuilder(MergeInsertBuilder):

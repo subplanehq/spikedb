@@ -57,10 +57,19 @@ OVERWRITES = [
     ["overwrite", 0, 30], ["add", 30, 35], ["optimize"], ["delete", 2, 4], ["overwrite", 100, 150], ["add", 200, 203],
     ["overwrite", 300, 340], ["reopen"], ["overwrite", 400, 420], ["drop"], ["overwrite", 500, 507],
 ]
+# Copy-on-write branches: created, written to, optimized and deleted while main goes on.
+BRANCHES = [
+    ["create", 0, 30], ["branch_create", "dev"], ["branch_add", 100, 120], ["branch_optimize"],
+    ["add", 30, 35], ["branch_add", 120, 130], ["branch_delete", "dev"], ["reopen"],
+    ["branch_create", "again"], ["branch_add", 200, 210], ["delete", 0, 5],
+    ["branch_delete", "again"], ["optimize"], ["add", 35, 40],
+]
 SESSIONS = pytest.mark.parametrize(
     "package, steps",
-    [(PYTHON, STEPS), (PYTHON, TABLES), (PYTHON, OVERWRITES), (NODE, STEPS), (NODE, TABLES), (NODE, OVERWRITES)],
-    ids=["python-writes", "python-tables", "python-overwrites", "node-writes", "node-tables", "node-overwrites"],
+    [(PYTHON, STEPS), (PYTHON, TABLES), (PYTHON, OVERWRITES), (PYTHON, BRANCHES),
+     (NODE, STEPS), (NODE, TABLES), (NODE, OVERWRITES), (NODE, BRANCHES)],
+    ids=["python-writes", "python-tables", "python-overwrites", "python-branches",
+         "node-writes", "node-tables", "node-overwrites", "node-branches"],
 )
 
 

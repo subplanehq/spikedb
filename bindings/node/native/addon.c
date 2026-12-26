@@ -28,6 +28,8 @@ enum op {
   OP_SEARCH_VECTOR, OP_VERIFY, OP_REPLACE_TABLE, OP_UPDATE, OP_MERGE, OP_CHANGE_COLUMNS,
   OP_OPTIMIZE_ONLY, OP_CLEAN, OP_VERSION, OP_VERSIONS, OP_OPEN_VERSION, OP_RESTORE, OP_TAG,
   OP_SET_AUTO_OPTIMIZE, OP_INDEX_STATS,
+  OP_CURRENT_BRANCH, OP_BRANCHES, OP_CREATE_BRANCH, OP_CHECKOUT_BRANCH, OP_DELETE_BRANCH,
+  OP_BRANCH_DIFF, OP_BRANCH_CHERRY_PICK,
   OP_COUNT_OF
 };
 
@@ -58,6 +60,13 @@ static struct {
   int32_t (*table_open_version)(uint64_t, uint64_t, uint64_t *);
   int32_t (*table_restore)(uint64_t, uint64_t);
   int32_t (*table_tag)(uint64_t, const uint8_t *, size_t);
+  int32_t (*table_current_branch)(uint64_t, uint64_t *);
+  int32_t (*table_branches)(uint64_t, uint64_t *);
+  int32_t (*table_create_branch)(uint64_t, const uint8_t *, size_t, uint64_t *);
+  int32_t (*table_checkout_branch)(uint64_t, const uint8_t *, size_t, uint64_t *);
+  int32_t (*table_delete_branch)(uint64_t, const uint8_t *, size_t);
+  int32_t (*table_branch_diff)(uint64_t, const uint8_t *, size_t, uint64_t *);
+  int32_t (*table_branch_cherry_pick)(uint64_t, const uint8_t *, size_t, uint64_t *);
   uint64_t (*last_version)(void);
   int32_t (*table_verify)(uint64_t);
   int32_t (*table_create_index)(uint64_t, const uint8_t *, size_t);
@@ -97,7 +106,8 @@ struct call {
 
 static bool returns_bytes(enum op op) {
   return op == OP_TABLE_NAMES || op == OP_SCHEMA || op == OP_SEARCH || op == OP_SEARCH_VECTOR ||
-         op == OP_UPDATE || op == OP_MERGE || op == OP_CLEAN || op == OP_VERSIONS || op == OP_INDEX_STATS;
+         op == OP_UPDATE || op == OP_MERGE || op == OP_CLEAN || op == OP_VERSIONS || op == OP_INDEX_STATS ||
+         op == OP_CURRENT_BRANCH || op == OP_BRANCHES || op == OP_BRANCH_DIFF || op == OP_BRANCH_CHERRY_PICK;
 }
 
 /* Whether the promise is for [answer, version] rather than the answer alone. */
@@ -145,6 +155,13 @@ static int32_t dispatch(struct call *c, uint64_t *out) {
     case OP_OPEN_VERSION: return lib.table_open_version(c->handle, eight(a, an), out);
     case OP_RESTORE: return lib.table_restore(c->handle, eight(a, an));
     case OP_TAG: return lib.table_tag(c->handle, a, an);
+    case OP_CURRENT_BRANCH: return lib.table_current_branch(c->handle, out);
+    case OP_BRANCHES: return lib.table_branches(c->handle, out);
+    case OP_CREATE_BRANCH: return lib.table_create_branch(c->handle, a, an, out);
+    case OP_CHECKOUT_BRANCH: return lib.table_checkout_branch(c->handle, a, an, out);
+    case OP_DELETE_BRANCH: return lib.table_delete_branch(c->handle, a, an);
+    case OP_BRANCH_DIFF: return lib.table_branch_diff(c->handle, a, an, out);
+    case OP_BRANCH_CHERRY_PICK: return lib.table_branch_cherry_pick(c->handle, a, an, out);
     case OP_SET_AUTO_OPTIMIZE: return lib.set_auto_optimize(c->handle, eight(a, an) != 0);
     case OP_COUNT_OF: break;
   }
@@ -589,6 +606,13 @@ static napi_value load(napi_env env, napi_callback_info info) {
     NEED(table_open_version, "artery_table_open_version");
     NEED(table_restore, "artery_table_restore");
     NEED(table_tag, "artery_table_tag");
+    NEED(table_current_branch, "artery_table_current_branch");
+    NEED(table_branches, "artery_table_branches");
+    NEED(table_create_branch, "artery_table_create_branch");
+    NEED(table_checkout_branch, "artery_table_checkout_branch");
+    NEED(table_delete_branch, "artery_table_delete_branch");
+    NEED(table_branch_diff, "artery_table_branch_diff");
+    NEED(table_branch_cherry_pick, "artery_table_branch_cherry_pick");
     NEED(last_version, "artery_last_version");
     NEED(table_verify, "artery_table_verify");
     NEED(table_create_index, "artery_table_create_index");

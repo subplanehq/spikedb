@@ -38,6 +38,14 @@ export interface Driver {
   verify(table: bigint): Promise<void>;
   createIndex(table: bigint, options: string): Promise<void>;
   indexStats?(table: bigint, name: string): Promise<string>;
+  /** Table branches. Absent where the engine does not build them, as in WebAssembly. */
+  currentBranch?(table: bigint): Promise<string | null>;
+  branches?(table: bigint): Promise<Record<string, { parent_branch: string | null; parent_version: number; manifest_size: number }>>;
+  createBranch?(table: bigint, options: string): Promise<bigint>;
+  checkoutBranch?(table: bigint, options: string): Promise<bigint>;
+  deleteBranch?(table: bigint, name: string): Promise<void>;
+  branchDiff?(table: bigint, branch: string): Promise<Record<string, unknown>>;
+  branchCherryPick?(table: bigint, branch: string, dryRun: boolean): Promise<Record<string, unknown>>;
   /** `query` is the JSON from `docs/abi.md`, without its vector. */
   search(table: bigint, query: string, vector: Float32Array | null): Promise<Uint8Array>;
 }

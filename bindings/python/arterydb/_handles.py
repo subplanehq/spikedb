@@ -7,6 +7,7 @@ its last user. The library takes calls on it from several threads at once.
 
 import contextlib
 import functools
+import json
 import os
 import threading
 import weakref
@@ -97,7 +98,7 @@ class OpenTable:
 _tables: weakref.WeakSet[OpenTable] = weakref.WeakSet()
 
 
-_Key = tuple[str, str]
+_Key = tuple[object, ...]
 _open: weakref.WeakValueDictionary[_Key, OpenTable] = weakref.WeakValueDictionary()
 # For every handle not yet closed, set once it has let go of the library's lock on the table.
 _closing: dict[_Key, threading.Event] = {}
@@ -180,20 +181,48 @@ if hasattr(os, "register_at_fork"):
     os.register_at_fork(after_in_child=_after_fork_in_child)
 
 
+def _json(options: dict) -> tuple[bytes, int]:
+    raw = json.dumps(options).encode()
+    return raw, len(raw)
+
+
+def open_branch(db: Database, name: str, branch: str, version: int | None = None) -> OpenTable:
+    """Opens a branch handle through the table's main handle, pinned if `version` is given."""
+    main = open_table(db, name)
+    options: dict = {"name": branch}
+    if version is not None:
+        options["version"] = version
+    raw, length = _json(options)
+    with SharedTable(db, name, main).use() as handle:
+        opened = _native.call_out("artery_table_checkout_branch", handle, raw, length)
+    key = (db.path, name, branch, version, opened)
+    return OpenTable(key, opened)
+
+
+def from_branch_handle(db: Database, name: str, branch: str, handle: int) -> OpenTable:
+    """Wraps the handle a branch creation or checkout already opened."""
+    return OpenTable((db.path, name, branch, None, handle), handle)
+
+
 class SharedTable:
     """A name that resolves to the open handle, reopening after another user dropped and recreated it.
 
-    With `version`, the handle is this object's own, of that version of the table.
+    With `version`, the handle is this object's own, of that version of the table. With `branch`, it
+    is scoped to that branch instead of main.
     """
 
-    def __init__(self, db: Database, name: str, table: OpenTable, version: int | None = None):
-        self.db, self.name, self._table, self.version = db, name, table, version
+    def __init__(
+        self, db: Database, name: str, table: OpenTable, version: int | None = None, branch: str | None = None
+    ):
+        self.db, self.name, self._table, self.version, self.branch = db, name, table, version, branch
 
     def at(self, version: int) -> "SharedTable":
         """The same table as it was at `version`."""
-        return SharedTable(self.db, self.name, self._open(version), version)
+        return SharedTable(self.db, self.name, self._open(version), version, self.branch)
 
     def _open(self, version: int | None) -> OpenTable:
+        if self.branch is not None:
+            return open_branch(self.db, self.name, self.branch, version)
         table = open_table(self.db, self.name)
         if version is None:
             return table

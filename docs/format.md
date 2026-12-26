@@ -73,12 +73,14 @@ was written, then does so again after `optimize` and after rebuilding all indexe
 
 ```text
 <database>/<table>.artery/
-  CURRENT             name of the live manifest, replaced atomically
-  .CURRENT.mark       there while CURRENT is being replaced
+  CURRENT             name of the live manifest of main, replaced atomically
+  BRANCH-<name>       head of branch <name>, replaced atomically (see below)
+  COUNTERS            global next manifest, log and segment numbers, once branches exist
+  .CURRENT.mark       there while a head is being replaced
   MANIFEST-<n>        schema, live segments, deleted-row bitmaps, first live log sequence, history
   wal-<n>.log         log frames
   wal-<n>.end         how much of that log there was when it was closed, optional
-  seg-<id>.art        segments, immutable
+  seg-<id>.art        segments, immutable, shared by main and every branch
   .seg-<id>.new       a segment that is written before its publish takes the lock
   LOCK                locked with flock by whoever is writing
 ```
@@ -97,6 +99,41 @@ Dropping a table removes `CURRENT`, then every file but `LOCK`, and moves the di
 `<name>.artery.dropped` before that goes too. One a crash left there can be deleted.
 
 `CURRENT` holds `MANIFEST-<n>` and nothing else.
+
+### Branches and counters
+
+A branch is copy-on-write: its manifest names the same immutable `seg-<id>.art` files as main or its
+parent, and only its own manifest and log are new. A branch head is a file `BRANCH-<name>`:
+
+| Bytes | Field |
+|---|---|
+| 0..8 | `ARTERYB1` |
+| 8..12 | version, 1 |
+| 12..16 | 1 when forked from another branch, 0 from main |
+| 16..24 | parent version |
+| 24..32 | manifest number |
+| 32..40 | manifest file length |
+| 40..44 | branch name length |
+| 44..48 | parent branch name length, 0 for main |
+| 48.. | branch name, parent branch name, then XXH64 of all earlier bytes |
+
+A branch's manifest is the same format as main's. Its first version is the parent version it was
+forked from; its log begins with a copy of the parent's operations up to that version, so opening a
+branch version or traversing its history uses the same manifest, log and version rules. A publish on
+a branch uses the same manifest and log format and renames its own head file. Main stays on
+`CURRENT`, so tables without branches are unchanged.
+
+`COUNTERS` is 48 bytes: `ARTERYCT`, version `u32` (1), zero `u32`, next manifest, next log and next
+segment as `u64`, and XXH64 of the first 40 bytes. It appears when the first branch is made, seeded
+from the largest files and manifest `next_segment` there are. Every new manifest, log, segment and
+further column file then takes its number from it, so two branches never write the same name. Gaps
+left by a failed call are never reused.
+
+`Table.forget` and the sweep after opening or publishing consider every file named by `CURRENT`, by
+every live branch head, by every kept old version of main and each branch, and by every tag. A file
+still used by any branch is never removed. Deleting a branch writes no manifest: it removes its
+`BRANCH-<name>`, flushes the directory, and sweeps the files that only it used. A branch still named
+as `parent_branch` by another branch cannot be deleted.
 
 ## Manifest (*built*)
 

@@ -67,3 +67,9 @@ test("finds the nearest rows even where a few elements are much larger than the 
 test("the size is on record", () => {
   console.log(`arterydb.wasm: ${gzipSync(wasm, { level: 9 }).length} bytes gzipped`);
 });
+
+test("branches are not supported in the browser module", async () => {
+  const table = await (await arterydb.connect("branches")).createTable("t", [{ id: 1 }]);
+  assert.equal(table.currentBranch(), null);
+  await assert.rejects(table.branches(), { kind: "Unsupported" });
+});

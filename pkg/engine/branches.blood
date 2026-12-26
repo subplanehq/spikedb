@@ -1,0 +1,436 @@
+/// Table branches: creating, listing, diffing and cherry-picking copy-on-write forks.
+///
+/// A branch handle is an ordinary `Table` whose store is scoped to that branch. A pinned branch
+/// handle is opened read-only at a version, like an old version of main.
+namespace artery.engine
+
+/// What `Table.diff_branch` found between a branch and its fork base, and how it relates to main.
+pub struct BranchDiff {
+    pub branch: str
+    pub parent_branch: Option<str>
+    pub base_version: u64
+    pub branch_version: u64
+    pub main_version: u64
+    pub schema_changed: bool
+    pub rows_added: u64
+    pub rows_deleted: u64
+    pub conflict: bool
+    pub reason: Option<str>
+}
+
+/// What `Table.cherry_pick_branch` did, or would do, or why it could not.
+pub struct CherryPickResult {
+    /// `"applied"`, `"dry_run"` or `"failed"`.
+    pub status: str
+    pub reason: Option<str>
+    pub branch: str
+    pub parent_branch: Option<str>
+    pub base_version: u64
+    pub branch_version: u64
+    pub main_version: u64
+    pub version: u64
+    pub schema_changed: bool
+    pub rows_added: u64
+    pub rows_deleted: u64
+    pub rows_updated: u64
+    pub conflict: bool
+}
+
+/// The branch this handle shows, or `.None` for main.
+pub fn Table.current_branch(t: Table) -> Option<str> { t.store.branch() }
+
+/// Opens branch `branch` of table `name`, writable (tracks the branch's head) unless read-only below.
+pub fn Database.open_branch(db: Database, name: str, branch: str) -> Table needs { std.sys.Fs } fails { artery.core.Error } {
+    check_name(name)?
+    if branch == "main" { return db.open_table(name)? }
+    let options = artery.storage.Options { shared: !SINGLE, keep_old: !SINGLE, now: db.now }
+    let store = artery.storage.Table.open_branch(artery.storage.table_dir(db.dir, name)?, branch, options)?
+    load_table(move store, [], db.data_dir)?
+}
+
+/// Opens version `v` of branch `branch`, read-only. `main` opens an old version of the table itself.
+pub fn Database.open_branch_version(db: Database, name: str, branch: str, v: u64) -> Table needs { std.sys.Fs } fails { artery.core.Error } {
+    check_name(name)?
+    if branch == "main" { return db.open_version(name, v)? }
+    let store = artery.storage.Table.open_branch_version(artery.storage.table_dir(db.dir, name)?, branch, v)?
+    load_table(move store, [], db.data_dir)?
+}
+
+/// Creates a branch forked from `from_ref` (main when `.None`) at `from_version` or `from_tag`.
+pub fn Table.create_branch(
+    mut t: Table,
+    name: str,
+    from_ref: Option<str>,
+    from_version: Option<u64>,
+    from_tag: Option<str>,
+) -> artery.storage.BranchInfo needs { std.sys.Fs } fails { artery.core.Error } {
+    let _ = begin_write(mut t)?
+    let made: Result<artery.storage.BranchInfo, artery.core.Error> = try { t.store.create_branch(name, from_ref, from_version, from_tag)? }
+    let out = match move made {
+        .Ok(info) => move info
+        .Err(e) => {
+            t.store.end()
+            fail e
+        }
+    }
+    t.store.end()
+    out
+}
+
+/// Branches of the table, sorted by name. Main is not listed.
+pub fn Table.list_branches(mut t: Table) -> Vec<artery.storage.BranchInfo> needs { std.sys.Fs } fails { artery.core.Error } {
+    t.refresh()?
+    t.store.list_branches()?
+}
+
+/// Deletes branch `name` and the files only it used.
+pub fn Table.delete_branch(mut t: Table, name: str) needs { std.sys.Fs } fails { artery.core.Error } {
+    let _ = begin_write(mut t)?
+    let done = try { t.store.delete_branch(name)? }
+    t.store.end()
+    done?
+}
+
+priv fn empty_column(kind: artery.core.ColumnType) -> artery.core.Column {
+    match kind {
+        .Bool => artery.core.Column { data: .Bool([]) }
+        .I64 => artery.core.Column { data: .I64([]) }
+        .F64 => artery.core.Column { data: .F64([]) }
+        .Str | .Bytes => artery.core.Column { data: .Str { ends: [], bytes: [] } }
+        .Vector { dim, .. } => artery.core.Column { data: .Vector { dim, values: [] } }
+    }
+}
+
+priv fn empty_batch(schema: artery.core.Schema) -> artery.core.Batch {
+    let columns: Vec<artery.core.Column> = []
+    for f in schema.fields { columns.push(empty_column(f.kind)) }
+    artery.core.Batch { schema: schema.clone(), rows: 0, columns }
+}
+
+/// Every live row of `t`, and the row id of each, in scan order.
+priv fn all_rows_with_ids(t: Table) -> (artery.core.Batch, Vec<artery.core.RowId>) fails { artery.core.Error } {
+    let ids = matching_rows(t, .None)?
+    let fields: Vec<(u64, u64)> = []
+    for i in 0..t.schema().fields.len() { fields.push((i, i)) }
+    let batch = sparse_rows(t, t.schema().to_owned(), fields, ids)?
+    (batch, ids)
+}
+
+/// A canonical byte string for one row, for comparing rows between versions without a primary key.
+priv fn row_key(b: artery.core.Batch, row: u32) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    let r = row.to_u64()
+    for i in 0..b.columns.len() {
+        let col = b.columns[i]
+        let missing = match col.valid { .Some(bits) => !artery.core.DocBits.contains(bits, row), .None => false }
+        if missing { out.push_byte(0); continue }
+        out.push_byte(1)
+        match col.data {
+            .Bool(v) => out.push_byte(if v[r] { 1 } else { 0 })
+            .I64(v) => out.push_u64_le(v[r].to_u64())
+            .F64(v) => out.push_u64_le(v[r].to_bits())
+            .Str { ends, bytes } => {
+                let from = if r == 0 { 0 } else { ends[r - 1].to_u64() }
+                let to = ends[r].to_u64()
+                out.push_u64_le(to - from)
+                out.push_bytes(bytes.view_of()[from..to])
+            }
+            .Vector { dim, values } => {
+                out.push_u32_le(dim)
+                let at = r * dim.to_u64()
+                for j in 0..dim.to_u64() { out.push_u32_le(values[at + j].to_bits()) }
+            }
+        }
+    }
+    out.into_vec()
+}
+
+priv fn row_hash(b: artery.core.Batch, row: u32) -> u64 {
+    std.hash.xxh64(row_key(b, row), 0)
+}
+
+priv fn row_hashes(b: artery.core.Batch) -> Vec<u64> {
+    [row_hash(b, row) for row in 0..b.rows]
+}
+
+@derive(Copy)
+priv struct Keyed { hash: u64, at: u32 }
+
+priv fn sorted_keyed(hashes: [u64]) -> Vec<Keyed> {
+    let out: Vec<Keyed> = []
+    for i in 0..hashes.len() { out.push(Keyed { hash: hashes[i], at: i.to_u32() }) }
+    artery.core.sort_by(mut out, { a, b => a.hash.cmp(b.hash) })
+    out
+}
+
+/// Indices in `branch` not matched in `base`, and indices in `base` not matched in `branch`.
+priv fn diff_indices(base_hashes: [u64], branch_hashes: [u64]) -> (Vec<u32>, Vec<u32>) {
+    let base = sorted_keyed(base_hashes)
+    let branch = sorted_keyed(branch_hashes)
+    let added: Vec<u32> = []
+    let deleted: Vec<u32> = []
+    let (i, j) = (0u64, 0u64)
+    while i < base.len() && j < branch.len() {
+        let a = base[i]
+        let b = branch[j]
+        if a.hash == b.hash {
+            i += 1
+            j += 1
+        } else if a.hash < b.hash {
+            deleted.push(a.at)
+            i += 1
+        } else {
+            added.push(b.at)
+            j += 1
+        }
+    }
+    while i < base.len() {
+        deleted.push(base[i].at)
+        i += 1
+    }
+    while j < branch.len() {
+        added.push(branch[j].at)
+        j += 1
+    }
+    (added, deleted)
+}
+
+/// Takes the rows at `take` from `b`, in that order, consuming it.
+priv fn take_batch(move b: artery.core.Batch, take: [u32]) -> artery.core.Batch {
+    let artery.core.Batch { schema, rows, columns } = move b
+    let out: Vec<artery.core.Column> = []
+    for c in move columns { out.push(reorder_column(move c, take)) }
+    artery.core.Batch { schema, rows: take.len().to_u32(), columns: out }
+}
+
+/// Whether `target`, sorted, has every occurrence in `needed`, sorted.
+priv fn has_all_sorted(target: [u64], needed: [u64]) -> bool {
+    let (i, j) = (0u64, 0u64)
+    while j < needed.len() {
+        while i < target.len() && target[i] < needed[j] { i += 1 }
+        if i >= target.len() || target[i] != needed[j] { return false }
+        i += 1
+        j += 1
+    }
+    true
+}
+
+/// Removes the first occurrence in `target`, sorted, of each hash in `needed`, sorted, collecting
+/// their indices. False if one is missing.
+priv fn take_matching(target: Vec<Keyed>, needed: [u64], mut out: Vec<u32>) -> bool {
+    let i: u64 = 0
+    for h in needed {
+        while i < target.len() && target[i].hash < h { i += 1 }
+        if i >= target.len() || target[i].hash != h { return false }
+        out.push(target[i].at)
+        i += 1
+    }
+    true
+}
+
+priv fn open_snapshot(dir: str, move branch: Option<str>, version: u64, data_dir: str) -> Table needs { std.sys.Fs } fails { artery.core.Error } {
+    let store = match branch {
+        .Some(name) => artery.storage.Table.open_branch_version(dir, name, version)?,
+        .None => artery.storage.Table.open_version(dir, version)?
+    }
+    load_table(move store, [], data_dir)?
+}
+
+priv fn open_head_snapshot(dir: str, move branch: Option<str>, data_dir: str) -> Table needs { std.sys.Fs } fails { artery.core.Error } {
+    let store = match branch {
+        .Some(name) => artery.storage.Table.open_branch(dir, name, .{ read_only: true })?,
+        .None => artery.storage.Table.open(dir, .{ read_only: true })?
+    }
+    load_table(move store, [], data_dir)?
+}
+
+priv struct Analysis {
+    branch: str
+    parent_branch: Option<str>
+    base_version: u64
+    branch_version: u64
+    main_version: u64
+    schema_changed: bool
+    conflict: bool
+    reason: Option<str>
+    rows_added: u64
+    rows_deleted: u64
+    branch_schema: artery.core.Schema
+    added: artery.core.Batch
+    deleted_hashes: Vec<u64>
+}
+
+priv fn analyze(t: Table, from_branch: str) -> Analysis needs { std.sys.Fs } fails { artery.core.Error } {
+    let dir = t.store.directory()
+    let info = artery.storage.branch_info(dir, from_branch)?
+    let base = open_snapshot(dir, .Some(from_branch.clone()), info.parent_version, t.data_dir)?
+    defer close_quiet(move base)
+    let branch = open_head_snapshot(dir, .Some(from_branch.clone()), t.data_dir)?
+    defer close_quiet(move branch)
+    let main = open_head_snapshot(dir, .None, t.data_dir)?
+    defer close_quiet(move main)
+    let (base_version, branch_version, main_version) = (base.version(), branch.version(), main.version())
+    let base_schema = base.schema().to_owned()
+    let branch_schema = branch.schema().to_owned()
+    let main_schema = main.schema().to_owned()
+    let schema_changed = base_schema != branch_schema
+    let reason: Option<str> = .None
+    if info.parent_branch is .Some(parent) { reason = .Some("the branch was forked from '$parent', not main") }
+    else if schema_changed { reason = .Some("the branch changed the table's columns") }
+    else if base_schema != main_schema { reason = .Some("main changed the table's columns since the branch was forked") }
+    let conflicted = info.parent_branch is .Some(_) || schema_changed || base_schema != main_schema
+    let deleted_hashes: Vec<u64> = []
+    let rows_added: u64 = 0
+    let rows_deleted: u64 = 0
+    let empty = empty_batch(branch_schema)
+    let added = empty
+    if !conflicted {
+        let (base_rows, _) = all_rows_with_ids(base)?
+        let (branch_rows, _) = all_rows_with_ids(branch)?
+        let (main_rows, _) = all_rows_with_ids(main)?
+        let base_hashes = row_hashes(base_rows)
+        let branch_hashes = row_hashes(branch_rows)
+        let main_hashes = row_hashes(main_rows)
+        let (add, del) = diff_indices(base_hashes, branch_hashes)
+        let main_sorted = main_hashes.clone()
+        artery.core.sort(mut main_sorted)
+        for at in del {
+            deleted_hashes.push(base_hashes[at.to_u64()])
+        }
+        artery.core.sort(mut deleted_hashes)
+        if !has_all_sorted(main_sorted, deleted_hashes) {
+            reason = .Some("main no longer has a row that the branch deletes")
+        }
+        rows_added = add.len()
+        rows_deleted = del.len()
+        if reason is .None && !add.is_empty() { added = take_batch(move branch_rows, add) }
+    }
+    Analysis {
+        branch: from_branch.clone()
+        parent_branch: info.parent_branch
+        base_version
+        branch_version
+        main_version
+        schema_changed
+        conflict: reason is .Some(_)
+        reason
+        rows_added
+        rows_deleted
+        branch_schema
+        added
+        deleted_hashes
+    }
+}
+
+/// Compares `from_branch` with its fork point, and with main's head.
+pub fn Table.diff_branch(mut t: Table, from_branch: str) -> BranchDiff needs { std.sys.Fs } fails { artery.core.Error } {
+    t.refresh()?
+    let a = analyze(t, from_branch)?
+    BranchDiff {
+        branch: a.branch
+        parent_branch: a.parent_branch
+        base_version: a.base_version
+        branch_version: a.branch_version
+        main_version: a.main_version
+        schema_changed: a.schema_changed
+        rows_added: a.rows_added
+        rows_deleted: a.rows_deleted
+        conflict: a.conflict
+        reason: a.reason
+    }
+}
+
+/// Applies the branch's changes since its fork point onto main, atomically, or previews them when
+/// `dry_run` is true. A conflict returns status `"failed"` rather than failing.
+pub fn Table.cherry_pick_branch(mut t: Table, from_branch: str, dry_run: bool) -> CherryPickResult needs { std.sys.Fs } fails { artery.core.Error } {
+    if t.current_branch() is .Some(_) { fail .Invalid { what: "cherry-pick must be applied on the main branch" } }
+    let _ = begin_write(mut t)?
+    let done = try { t.cherry_pick_locked(from_branch, dry_run)? }
+    t.store.end()
+    done?
+}
+
+@inline(never) priv fn Table.cherry_pick_locked(mut t: Table, from_branch: str, dry_run: bool) -> CherryPickResult needs { std.sys.Fs } fails { artery.core.Error } {
+    let current_version = t.version()
+    let a = analyze(t, from_branch)?
+    let base_info = (a.branch.clone(), a.parent_branch.clone(), a.base_version, a.branch_version, a.main_version)
+    if a.conflict {
+        let why = a.reason ?? "the branch conflicts with main"
+        return CherryPickResult {
+            status: "failed"
+            reason: .Some(why)
+            branch: base_info.0
+            parent_branch: base_info.1
+            base_version: base_info.2
+            branch_version: base_info.3
+            main_version: base_info.4
+            version: current_version
+            schema_changed: a.schema_changed
+            rows_added: a.rows_added
+            rows_deleted: a.rows_deleted
+            rows_updated: 0
+            conflict: true
+        }
+    }
+    if dry_run {
+        return CherryPickResult {
+            status: "dry_run"
+            reason: .None
+            branch: base_info.0
+            parent_branch: base_info.1
+            base_version: base_info.2
+            branch_version: base_info.3
+            main_version: base_info.4
+            version: current_version
+            schema_changed: false
+            rows_added: a.rows_added
+            rows_deleted: a.rows_deleted
+            rows_updated: 0
+            conflict: false
+        }
+    }
+    // Find the main rows to delete by content, once each, before changing anything.
+    let (main_batch, main_ids) = all_rows_with_ids(t)?
+    let main_hashes = row_hashes(main_batch)
+    let keyed = sorted_keyed(main_hashes)
+    let gone_indices: Vec<u32> = []
+    if !take_matching(keyed, a.deleted_hashes, mut gone_indices) {
+        return CherryPickResult {
+            status: "failed"
+            reason: .Some("main no longer has a row that the branch deletes")
+            branch: base_info.0
+            parent_branch: base_info.1
+            base_version: base_info.2
+            branch_version: base_info.3
+            main_version: base_info.4
+            version: current_version
+            schema_changed: a.schema_changed
+            rows_added: a.rows_added
+            rows_deleted: a.rows_deleted
+            rows_updated: 0
+            conflict: true
+        }
+    }
+    let gone: Vec<artery.core.RowId> = [main_ids[i.to_u64()] for i in gone_indices]
+    let added = a.added
+    if !gone.is_empty() || added.rows > 0 {
+        let batches: Vec<artery.core.Batch> = if added.rows > 0 { [added] } else { [] }
+        write_change(mut t, move gone, move batches)?
+    }
+    let applied_version = t.version()
+    CherryPickResult {
+        status: "applied"
+        reason: .None
+        branch: base_info.0
+        parent_branch: base_info.1
+        base_version: base_info.2
+        branch_version: base_info.3
+        main_version: base_info.4
+        version: applied_version
+        schema_changed: false
+        rows_added: a.rows_added
+        rows_deleted: a.rows_deleted
+        rows_updated: 0
+        conflict: false
+    }
+}

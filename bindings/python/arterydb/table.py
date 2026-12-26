@@ -16,6 +16,7 @@ from .versions import (
     AddColumnsResult,
     AddResult,
     AlterColumnsResult,
+    Branches,
     CleanupStats,
     DeleteResult,
     DropColumnsResult,
@@ -81,6 +82,8 @@ class Table:
         if mode == "overwrite":
             if self._old:
                 raise InvalidInputError("table cannot be modified when a specific version is checked out")
+            if self.current_branch() is not None:
+                raise InvalidInputError("overwrite is not supported on a branch")
             return AddResult(self._db.create_table(self.name, rows, mode="overwrite").version)
         buffer, arguments = _native.rows(rows)
         with self._shared.use() as table:
@@ -200,6 +203,64 @@ class Table:
     def tags(self) -> Tags:
         """Names for versions: `table.tags.create("before-import", table.version)`."""
         return Tags(self)
+
+    def current_branch(self) -> str | None:
+        """The branch this handle is scoped to, or `None` for `main`."""
+        with self._shared.use() as table:
+            return _native.take_json(_native.call_out("artery_table_current_branch", table))
+
+    @property
+    def branches(self) -> Branches:
+        """Branches of the table: `table.branches.create("dev")`."""
+        return Branches(self)
+
+    def _branch_list(self) -> dict[str, Any]:
+        with self._latest.use() as table:
+            return _native.take_json(_native.call_out("artery_table_branches", table))
+
+    def _branch_create(
+        self, name: str, from_ref: str | None, from_version: int | None, from_tag: str | None
+    ) -> "Table":
+        options: dict[str, Any] = {"name": name}
+        if from_ref is not None:
+            options["from_ref"] = from_ref
+        if from_version is not None:
+            options["from_version"] = from_version
+        if from_tag is not None:
+            options["from_tag"] = from_tag
+        raw = json.dumps(options).encode()
+        with self._latest.use() as table:
+            opened = _native.call_out("artery_table_create_branch", table, raw, len(raw))
+        handle = _handles.from_branch_handle(self._latest.db, self.name, name, opened)
+        return Table(self._db, _handles.SharedTable(self._latest.db, self.name, handle, branch=name))
+
+    def _branch_checkout(self, name: str, version: int | None = None) -> "Table":
+        db = self._latest.db
+        if name == "main":
+            shared = _handles.SharedTable(db, self.name, _handles.open_table(db, self.name))
+            table = Table(self._db, shared)
+        else:
+            handle = _handles.open_branch(db, self.name, name)
+            shared = _handles.SharedTable(db, self.name, handle, branch=name)
+            table = Table(self._db, shared)
+        if version is not None:
+            table._old = shared.at(version)
+        return table
+
+    def _branch_delete(self, name: str) -> None:
+        raw, length = _native.text(name)
+        with self._latest.use() as table:
+            _native.call("artery_table_delete_branch", table, raw, length)
+
+    def _branch_diff(self, from_branch: str) -> dict[str, Any]:
+        raw = json.dumps({"branch": from_branch}).encode()
+        with self._latest.use() as table:
+            return _native.take_json(_native.call_out("artery_table_branch_diff", table, raw, len(raw)))
+
+    def _branch_cherry_pick(self, from_branch: str, dry_run: bool) -> dict[str, Any]:
+        raw = json.dumps({"branch": from_branch, "dry_run": dry_run}).encode()
+        with self._latest.use() as table:
+            return _native.take_json(_native.call_out("artery_table_branch_cherry_pick", table, raw, len(raw)))
 
     def list_versions(self) -> list[dict[str, Any]]:
         """Every version there still is, oldest first, with the local time it was made at."""

@@ -48,6 +48,8 @@ priv struct Manifest {
     schema: artery.core.Schema
     segments: Vec<Entry>
     line: Line
+    /// First segment id reserved for new files of this publish. Not stored: only used while publishing.
+    first_new_segment: u32 = 0
 }
 
 priv fn encode_manifest(m: Manifest) -> std.bytes.Bytes {
@@ -157,6 +159,8 @@ priv fn seal_path(dir: str, number: u64) -> str { "$dir/wal-$number.end" }
 /// There from before `CURRENT` is renamed until that is flushed. See [[sweep]].
 priv fn mark_path(dir: str) -> str { "$dir/.CURRENT.mark" }
 priv fn segment_path(dir: str, id: u32) -> str { "$dir/seg-$id.art" }
+/// The head of the branch `name`.
+priv fn branch_path(dir: str, name: str) -> str { "$dir/BRANCH-$name" }
 /// Segment `id` before its publish has the lock.
 priv fn ahead_path(dir: str, id: u32) -> str { "$dir/.seg-$id.new" }
 
@@ -232,7 +236,8 @@ priv fn has(names: [str], name: str) -> bool {
 }
 
 priv fn is_table_file(name: str) -> bool {
-    name.starts_with("MANIFEST-") || name.starts_with(".CURRENT.")
+    name.starts_with("MANIFEST-") || name.starts_with(".CURRENT.") || name == "COUNTERS"
+        || name.starts_with("BRANCH-") || name.starts_with(".BRANCH-")
         || (name.starts_with("wal-") && (name.ends_with(".log") || name.ends_with(".end")))
         || (name.starts_with("seg-") && name.ends_with(".art"))
 }
