@@ -7,6 +7,8 @@ vectors where it can, because that is what the README's targets are about.
 
 import importlib
 import importlib.metadata
+import warnings
+from datetime import timedelta
 from pathlib import Path
 
 import numpy as np
@@ -34,13 +36,15 @@ class ArteryDB:
             "vector", pa.list_(pa.float32(), data.dim), metadata={"artery.encoding": "i8", "artery.metric": "cosine"}
         )
         schema = pa.schema([("id", pa.int64()), vector, ("tag", pa.string()), ("text", pa.string())])
-        table = arterydb.connect(path).create_table("bench", schema=schema)
+        # A bulk load is one build, not a background build after each batch.
+        table = arterydb.connect(path, auto_optimize=False).create_table("bench", schema=schema)
         for rows in _arrow_batches(data):
             table.add(rows)
         self._index(table)
 
     def _index(self, table) -> None:
-        table.optimize()
+        # Disk is measured once the table has its final indexes, without the history of the build.
+        table.optimize(cleanup_older_than=timedelta(0))
 
     def open(self, path: Path) -> None:
         import arterydb
@@ -65,6 +69,7 @@ class ArteryDBFilter(ArteryDB):
 
     def _index(self, table) -> None:
         table.create_index(filter_column="tag")
+        table.cleanup_old_versions(timedelta(0))
 
 
 class LanceDB:
@@ -97,7 +102,10 @@ class LanceDB:
         self._create_vector_index(table, data)
         table.create_scalar_index("tag", index_type="BITMAP")
         table.create_fts_index("text", stem=False, remove_stop_words=False)
-        table.optimize()
+        with warnings.catch_warnings():
+            # Nobody else has this build directory open, so keep only the final version.
+            warnings.filterwarnings("ignore", message="optimize\\(cleanup_older_than=0\\)", category=UserWarning)
+            table.optimize(cleanup_older_than=timedelta(0))
 
     def open(self, path: Path) -> None:
         import lancedb

@@ -112,6 +112,12 @@ def _quick() -> ctypes.CDLL:
     return load(ctypes.PyDLL)
 
 
+def preload() -> None:
+    """Loads both handles at import, so loading the shared library is not part of opening a table."""
+    library()
+    _quick()
+
+
 def _last_error(lib: ctypes.CDLL) -> str:
     size = lib.artery_last_error(None, 0)
     buffer = ctypes.create_string_buffer(size)

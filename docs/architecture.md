@@ -145,7 +145,7 @@ rows are left, runs BM25 with table-wide statistics, scans rows not yet in a seg
 `RowId`. Where a segment has vector codes, the graph is walked by those and only the finalists are
 scored from their rows. `artery.graph.build_coarse` builds with codes in the same way, even for columns
 whose codes are too large to store. A query for another metric than the graph was built for is answered by scanning. A hybrid
-query takes the best `max(limit, ef)` of each side into fusion. From 400,000 rows on, the two sides
+query takes the best `max(limit, ef)` of each side into fusion. From 32,000 rows on, the two sides
 are searched on two threads.
 
 ## Several at once

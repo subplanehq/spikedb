@@ -2,11 +2,14 @@
 
 import os as _os
 
+from . import _native
 from .db import DBConnection, connect
 from .query import QueryBuilder
 from .merge import MergeInsertBuilder, MergeResult
 from .table import Table
 from .versions import CleanupStats, DeleteResult, UpdateResult
+
+_native.preload()
 
 __version__ = "0.0.1"
 

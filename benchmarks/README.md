@@ -25,6 +25,7 @@ Passages of English Wikipedia with their 768-dimensional Cohere embeddings, from
 - **Recall** is the share of the exact 10 nearest rows, found by brute force, that the engine returned. Each engine starts at its cheapest setting and moves up until it reaches 95%, and its latency is reported there, so no engine looks fast by being wrong. Hybrid rankings have no exact answer, so hybrid search runs at the setting filtered search needed.
 - **Open and first result** starts with the index files dropped from the page cache and Python's imports done, in a new process. Median of 5.
 - **Resident** is the growth of the process's memory from before opening the index, with the engine's code already imported, to after the last query. It counts mapped file pages that were touched, which the system can take back.
+- **Disk** is measured after the build has finished and both ArteryDB and LanceDB have removed the versions of the bulk load before the final one (`cleanup_older_than=0`). ArteryDB also builds with its background optimizer off, so a bulk load is one build.
 
 ## What to keep in mind
 
