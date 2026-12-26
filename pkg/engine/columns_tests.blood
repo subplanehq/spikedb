@@ -42,7 +42,7 @@ priv fn shadow_batch(columns: [Shadow], from: u64) -> artery.core.Batch {
 }
 
 /// Every cell of the table and what the shadow has there, row by row, which must be in the same order.
-priv fn check_shadow(mut t: Table, want: [Shadow]) needs { std.sys.Fs, std.tasks.Tasks } fails { artery.core.Error } {
+priv fn check_shadow(mut t: Table, want: [Shadow]) needs { std.sys.Fs, std.tasks.Tasks, artery.storage.StoreOps } fails { artery.core.Error } {
     t.refresh()?
     let found = t.search(artery.core.Query { limit: 100_000 })?
     let n = want[0].cells.len()
@@ -118,7 +118,7 @@ priv fn grow(mut rng: std.Tape, mut want: Vec<Shadow>, mut next: i64, n: u64) ->
     from
 }
 
-test "columns added, dropped and altered leave the rows as they should be" (seed: u64) {
+test "columns added, dropped and altered leave the rows as they should be" (seed: u64) { provide { artery.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
     let rng = std.tape.fresh(seed)
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("artery")?
@@ -199,7 +199,7 @@ test "columns added, dropped and altered leave the rows as they should be" (seed
             check_shadow(mut c, want)?
         }
     }
-}
+ } }}
 
 priv fn dec_bytes(lo: u64, hi: u64) -> Vec<u8> {
     let out: Vec<u8> = Vec.filled(16, 0)
@@ -238,7 +238,7 @@ priv fn col_bytes(cells: [Vec<u8>], valid: Option<artery.core.DocBits>) -> arter
     artery.core.Column { data: .Str { ends, bytes }, valid: valid.clone() }
 }
 
-test "alter_columns rescales decimals, widens list items, and checks UInt64 bounds atomically" {
+test "alter_columns rescales decimals, widens list items, and checks UInt64 bounds atomically" { provide { artery.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("artery")?
         defer std.r#test.TempDir.close_quiet(move dir)
@@ -331,5 +331,5 @@ test "alter_columns rescales decimals, widens list items, and checks UInt64 boun
         assert (try t.alter_columns([ColumnChange { path: "u", to: .Some(artery.core.Field { name: "", kind: .I64, meaning: .Some(.Int { bits: 64, signed: false }) }) }])) is .Err(.Invalid { .. })
         t.verify()?
     }
-}
+ } }}
 

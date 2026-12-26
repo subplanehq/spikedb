@@ -185,7 +185,7 @@ priv fn segment_as(schema: artery.core.Schema, start: i64, n: u32) -> std.bytes.
     artery.format.encode_segment(n, artery.storage.encode_columns(rows_as(schema, start, n))?)
 }
 
-priv fn perform(mut t: artery.storage.Table, before: Model, step: Step) needs { std.sys.Fs } fails { artery.core.Error } {
+priv fn perform(mut t: artery.storage.Table, before: Model, step: Step) needs { std.sys.Fs, artery.storage.StoreOps } fails { artery.core.Error } {
     match step {
         .Insert { start, rows: n } => { let _ = t.append(.Insert(rows_as(t.schema(), start, n)))? }
         .Delete { rows: n } => { let _ = t.append(.Delete([artery.core.RowId { segment: 0, doc: i } for i in 0..n]))? }
@@ -245,7 +245,7 @@ priv fn change(schema: artery.core.Schema, start: i64, n: u32) -> artery.storage
 }
 
 /// Runs one step and updates the model. Answers whether the table can still be used.
-priv fn World.step(mut w: World, mut t: artery.storage.Table, step: Step) -> bool needs { std.sys.Fs } {
+priv fn World.step(mut w: World, mut t: artery.storage.Table, step: Step) -> bool needs { std.sys.Fs, artery.storage.StoreOps } {
     let next = w.now.after(step)
     match (try perform(mut t, w.now, step)) {
         .Ok(_) => {
@@ -271,7 +271,7 @@ priv fn World.step(mut w: World, mut t: artery.storage.Table, step: Step) -> boo
 
 /// Runs the script until it ends or, with `stop`, until a table cannot be opened: the power is
 /// already out. Without `stop`, failures are passing ones and opening is tried again.
-priv fn World.run(mut w: World, script: [Step], stop: bool) needs { std.sys.Fs } {
+priv fn World.run(mut w: World, script: [Step], stop: bool) needs { std.sys.Fs, artery.storage.StoreOps } {
     let at: u64 = 0
     for _ in 0..script.len() + 4 {
         match (try open_or_create(w.durability, w.now.keep)) {
@@ -301,7 +301,7 @@ priv fn World.run(mut w: World, script: [Step], stop: bool) needs { std.sys.Fs }
     }
 }
 
-priv fn open_or_create(durability: artery.storage.Durability, keep_old: bool) -> artery.storage.Table needs { std.sys.Fs } fails { artery.core.Error } {
+priv fn open_or_create(durability: artery.storage.Durability, keep_old: bool) -> artery.storage.Table needs { std.sys.Fs, artery.storage.StoreOps } fails { artery.core.Error } {
     if std.sys.Fs.exists("$DIR/CURRENT") ?? false {
         return artery.storage.Table.open(DIR, .{ durability, keep_old })?
     }
@@ -338,7 +338,7 @@ priv fn World.lose_power(mut w: World, seed: u64) needs { std.sys.Fs, std.sim.Di
 }
 
 /// Cuts the power, then checks that the table opens as something allowed and still works.
-priv fn World.crash(mut w: World, seed: u64) needs { std.sys.Fs, std.sim.Disk } fails { std.sys.IoError } {
+priv fn World.crash(mut w: World, seed: u64) needs { std.sys.Fs, std.sim.Disk, artery.storage.StoreOps } fails { std.sys.IoError } {
     std.sim.Disk.faults(.{ eio_at: 0, space: 0 })
     w.lose_power(seed)?
     w.run([.Insert { start: 77, rows: 1 }, .Reopen, .Publish { keep: 0, add: 1, drop: false, delete: false }, .Reopen], false)
@@ -395,7 +395,7 @@ priv const CRASHES: u64 = 6
 
 /// Runs [[SCRIPT]] with the power cut around every write, sync and rename. Answers how many there
 /// were and what went wrong.
-priv fn cut_everywhere(durability: artery.storage.Durability, keep: bool, part: u64, parts: u64) -> (u64, Vec<str>) needs { std.sys.Fs, std.sim.Disk } fails { std.sys.IoError } {
+priv fn cut_everywhere(durability: artery.storage.Durability, keep: bool, part: u64, parts: u64) -> (u64, Vec<str>) needs { std.sys.Fs, std.sim.Disk, artery.storage.StoreOps } fails { std.sys.IoError } {
     let w = World.new(durability, keep)
     let _ = std.sim.Disk.run(.Cut { at: 0, before: false })?
     w.run(SCRIPT, true)
@@ -423,30 +423,31 @@ priv fn cut_everywhere(durability: artery.storage.Durability, keep: bool, part: 
     (edges, bad)
 }
 
-test "a power loss at any write leaves exactly what was promised" (seed: u64) {
-    provide { std.sim.SimDisk, std.sys.SimFs } {
+test "a power loss at any write leaves exactly what was promised" (seed: u64) { provide { std.sys.Env.Empty, artery.storage.StoreOps.Off } {
+    provide { std.sys.Clock.Live, http.Client.Stub(http.ClientStubConfig.empty()) } { provide { std.sim.SimDisk, std.sys.SimFs } {
         let (edges, bad) = cut_everywhere(.Commit, seed % 16 < 8, seed % 8 * 2, 16)?
         assert edges > 25 && (if bad.is_empty() { "" } else { bad[0].clone() }) == ""
     }
-}
+    }
+ }}
 
-test "a power loss at any other write leaves exactly what was promised" (seed: u64) {
+test "a power loss at any other write leaves exactly what was promised" (seed: u64) { provide { std.sys.Env.Empty, artery.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } { provide { std.sys.Clock.Live } {
     provide { std.sim.SimDisk, std.sys.SimFs } {
         let (edges, bad) = cut_everywhere(.Commit, seed % 16 < 8, seed % 8 * 2 + 1, 16)?
         assert edges > 25 && (if bad.is_empty() { "" } else { bad[0].clone() }) == ""
     }
-}
+ } } }}
 
-test "a power loss at any write of a lazy table leaves a prefix" (seed: u64) {
+test "a power loss at any write of a lazy table leaves a prefix" (seed: u64) { provide { std.sys.Env.Empty, artery.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } { provide { std.sys.Clock.Live } {
     provide { std.sim.SimDisk, std.sys.SimFs } {
         let (edges, bad) = cut_everywhere(.Lazy, seed % 16 >= 8, seed % 8, 8)?
         assert edges > 50 && (if bad.is_empty() { "" } else { bad[0].clone() }) == ""
     }
-}
+ } } }}
 
 /// Fails the `at`th write, sync or truncate and carries on, for every `at` until none is reached. Some
 /// may fail without an error, such as notes, so only a few such in a row mean the end.
-priv fn fail_everywhere(durability: artery.storage.Durability, keep: bool, short: bool, part: u64, parts: u64) -> (u64, Vec<str>) needs { std.sys.Fs, std.sim.Disk } fails { std.sys.IoError } {
+priv fn fail_everywhere(durability: artery.storage.Durability, keep: bool, short: bool, part: u64, parts: u64) -> (u64, Vec<str>) needs { std.sys.Fs, std.sim.Disk, artery.storage.StoreOps } fails { std.sys.IoError } {
     let bad: Vec<str> = []
     let (tried, silent) = (0u64, 0u64)
     let at = if part == 0 { parts } else { part }
@@ -473,7 +474,7 @@ priv fn fail_everywhere(durability: artery.storage.Durability, keep: bool, short
     (tried, bad)
 }
 
-test "every step works on a disk without errors" {
+test "every step works on a disk without errors" { provide { std.sys.Env.Empty, artery.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } { provide { std.sys.Clock.Live } {
     provide { std.sim.SimDisk, std.sys.SimFs } {
         for (durability, keep) in [(artery.storage.Durability.Commit, true), (.Commit, false), (.Lazy, true), (.Lazy, false)] {
             let _ = std.sim.Disk.run(.Reset)?
@@ -482,9 +483,9 @@ test "every step works on a disk without errors" {
             assert w.first_bad() == "" && w.errors == 0
         }
     }
-}
+ } } }}
 
-test "a disk error at any write is reported and loses nothing" (seed: u64) {
+test "a disk error at any write is reported and loses nothing" (seed: u64) { provide { std.sys.Env.Empty, artery.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } { provide { std.sys.Clock.Live } {
     provide { std.sim.SimDisk, std.sys.SimFs } {
         for durability in [artery.storage.Durability.Commit, .Lazy] {
             for short in [false, true] {
@@ -493,7 +494,7 @@ test "a disk error at any write is reported and loses nothing" (seed: u64) {
             }
         }
     }
-}
+ } } }}
 
 /// A step chosen at random. Values never repeat within a run, so no two states look alike.
 priv fn random_step(mut rng: std.Tape, at: u64) -> Step {
@@ -517,7 +518,7 @@ priv fn random_step(mut rng: std.Tape, at: u64) -> Step {
 
 /// Rounds of random work on one disk. Each may be cut short at any write, may meet a failing or full
 /// disk, and may lose only its process before it loses power.
-test "random sessions, crashes and disk errors never lose or invent anything" (seed: u64) {
+test "random sessions, crashes and disk errors never lose or invent anything" (seed: u64) { provide { std.sys.Env.Empty, artery.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } { provide { std.sys.Clock.Live } {
     let rng = std.tape.fresh(seed)
     let (cuts, errors, at) = (0u64, 0u64, 0u64)
     for run in 0..12u64 {
@@ -555,7 +556,7 @@ test "random sessions, crashes and disk errors never lose or invent anything" (s
         }
     }
     assert cuts > 10 && errors > 10
-}
+ } } }}
 
 
 /// Rows in a table, for tables with no deletes in their log: segments and logged inserts.
@@ -575,14 +576,14 @@ priv fn live_rows(mut t: artery.storage.Table) -> u64 needs { std.sys.Fs } fails
     n
 }
 
-priv fn main_is(rows_wanted: u64) -> bool needs { std.sys.Fs } fails { artery.core.Error } {
+priv fn main_is(rows_wanted: u64) -> bool needs { std.sys.Fs, artery.storage.StoreOps } fails { artery.core.Error } {
     let t = artery.storage.Table.open(DIR, .{ keep_old: true })?
     defer t.close()?
     t.verify()?
     live_rows(mut t)? == rows_wanted
 }
 
-priv fn make_branch_base() needs { std.sys.Fs } fails { artery.core.Error } {
+priv fn make_branch_base() needs { std.sys.Fs, artery.storage.StoreOps } fails { artery.core.Error } {
     let t = artery.storage.Table.create(DIR, schema(), .{ keep_old: true })?
     defer t.close()?
     let _ = t.append(.Insert(rows(0, 3)))?
@@ -590,7 +591,7 @@ priv fn make_branch_base() needs { std.sys.Fs } fails { artery.core.Error } {
 }
 
 /// A branch create, cut at every write.
-priv layer BranchCreate(): std.sim.CutSweepTarget needs { std.sys.Fs } {
+priv layer BranchCreate(): std.sim.CutSweepTarget needs { std.sys.Fs, artery.storage.StoreOps } {
     fn setup() fails { std.sys.IoError } {
         try {
             let t = artery.storage.Table.create(DIR, schema(), .{ keep_old: true })?
@@ -624,15 +625,15 @@ priv layer BranchCreate(): std.sim.CutSweepTarget needs { std.sys.Fs } {
     }
 }
 
-test "a branch create is whole or absent after a power loss at any write" {
-    let sweep = provide { std.sim.SimDisk, std.sys.SimFs, BranchCreate } { std.sim.sim_fs_cut_sweep()? }
+test "a branch create is whole or absent after a power loss at any write" { provide { std.sys.Env.Empty } {
+    let sweep = provide { artery.storage.StoreOps.Off, std.sys.Clock.Live, http.Client.Stub(http.ClientStubConfig.empty()), std.sim.SimDisk, std.sys.SimFs, BranchCreate } { std.sim.sim_fs_cut_sweep()? }
     assert sweep.baseline()
     assert sweep.edges() > 5
     assert sweep.passed()
-}
+ }}
 
 /// A write on a branch, cut at every write.
-priv layer BranchWrite(): std.sim.CutSweepTarget needs { std.sys.Fs } {
+priv layer BranchWrite(): std.sim.CutSweepTarget needs { std.sys.Fs, artery.storage.StoreOps } {
     fn setup() fails { std.sys.IoError } {
         try { make_branch_base()? } catch { _ => fail std.sys.io_of(std.os.EIO, DIR) }
     }
@@ -655,15 +656,15 @@ priv layer BranchWrite(): std.sim.CutSweepTarget needs { std.sys.Fs } {
     }
 }
 
-test "a write on a branch is the old rows or the new rows after a power loss at any write" {
-    let sweep = provide { std.sim.SimDisk, std.sys.SimFs, BranchWrite } { std.sim.sim_fs_cut_sweep()? }
+test "a write on a branch is the old rows or the new rows after a power loss at any write" { provide { std.sys.Env.Empty } {
+    let sweep = provide { artery.storage.StoreOps.Off, std.sys.Clock.Live, http.Client.Stub(http.ClientStubConfig.empty()), std.sim.SimDisk, std.sys.SimFs, BranchWrite } { std.sim.sim_fs_cut_sweep()? }
     assert sweep.baseline()
     assert sweep.edges() > 5
     assert sweep.passed()
-}
+ }}
 
 /// An optimize on a branch, cut at every write.
-priv layer BranchOptimize(): std.sim.CutSweepTarget needs { std.sys.Fs } {
+priv layer BranchOptimize(): std.sim.CutSweepTarget needs { std.sys.Fs, artery.storage.StoreOps } {
     fn setup() fails { std.sys.IoError } {
         try {
             make_branch_base()?
@@ -692,15 +693,15 @@ priv layer BranchOptimize(): std.sim.CutSweepTarget needs { std.sys.Fs } {
     }
 }
 
-test "an optimize on a branch is whole after a power loss at any write" {
-    let sweep = provide { std.sim.SimDisk, std.sys.SimFs, BranchOptimize } { std.sim.sim_fs_cut_sweep()? }
+test "an optimize on a branch is whole after a power loss at any write" { provide { std.sys.Env.Empty } {
+    let sweep = provide { artery.storage.StoreOps.Off, std.sys.Clock.Live, http.Client.Stub(http.ClientStubConfig.empty()), std.sim.SimDisk, std.sys.SimFs, BranchOptimize } { std.sim.sim_fs_cut_sweep()? }
     assert sweep.baseline()
     assert sweep.edges() > 5
     assert sweep.passed()
-}
+ }}
 
 /// Deleting a branch that has its own segment, cut at every write.
-priv layer BranchDelete(): std.sim.CutSweepTarget needs { std.sys.Fs } {
+priv layer BranchDelete(): std.sim.CutSweepTarget needs { std.sys.Fs, artery.storage.StoreOps } {
     fn setup() fails { std.sys.IoError } {
         try {
             make_branch_base()?
@@ -737,15 +738,15 @@ priv layer BranchDelete(): std.sim.CutSweepTarget needs { std.sys.Fs } {
     }
 }
 
-test "deleting a branch is whole or absent after a power loss at any write" {
-    let sweep = provide { std.sim.SimDisk, std.sys.SimFs, BranchDelete } { std.sim.sim_fs_cut_sweep()? }
+test "deleting a branch is whole or absent after a power loss at any write" { provide { std.sys.Env.Empty } {
+    let sweep = provide { artery.storage.StoreOps.Off, std.sys.Clock.Live, http.Client.Stub(http.ClientStubConfig.empty()), std.sim.SimDisk, std.sys.SimFs, BranchDelete } { std.sim.sim_fs_cut_sweep()? }
     assert sweep.baseline()
     assert sweep.edges() > 5
     assert sweep.passed()
-}
+ }}
 
 /// A table and branch with segments shared between them and old versions on both.
-priv fn branch_gc_setup() needs { std.sys.Fs } fails { artery.core.Error } {
+priv fn branch_gc_setup() needs { std.sys.Fs, artery.storage.StoreOps } fails { artery.core.Error } {
     {
         let t = artery.storage.Table.create(DIR, schema(), .{ keep_old: true })?
         defer t.close()?
@@ -760,14 +761,14 @@ priv fn branch_gc_setup() needs { std.sys.Fs } fails { artery.core.Error } {
     let _ = dev.append(.Insert(rows(5, 2)))?
 }
 
-priv fn branch_is_open(rows_wanted: u64) -> bool needs { std.sys.Fs } fails { artery.core.Error } {
+priv fn branch_is_open(rows_wanted: u64) -> bool needs { std.sys.Fs, artery.storage.StoreOps } fails { artery.core.Error } {
     let dev = artery.storage.Table.open_branch(DIR, "dev", .{ keep_old: true })?
     defer dev.close()?
     dev.verify()?
     live_rows(mut dev)? == rows_wanted
 }
 
-priv layer BranchGcBranch(): std.sim.CutSweepTarget needs { std.sys.Fs } {
+priv layer BranchGcBranch(): std.sim.CutSweepTarget needs { std.sys.Fs, artery.storage.StoreOps } {
     fn setup() fails { std.sys.IoError } {
         try { branch_gc_setup()? } catch { _ => fail std.sys.io_of(std.os.EIO, DIR) }
     }
@@ -785,14 +786,14 @@ priv layer BranchGcBranch(): std.sim.CutSweepTarget needs { std.sys.Fs } {
     }
 }
 
-test "cleaning a branch's old versions never deletes files that main or the branch uses" {
-    let sweep = provide { std.sim.SimDisk, std.sys.SimFs, BranchGcBranch } { std.sim.sim_fs_cut_sweep()? }
+test "cleaning a branch's old versions never deletes files that main or the branch uses" { provide { std.sys.Env.Empty } {
+    let sweep = provide { artery.storage.StoreOps.Off, std.sys.Clock.Live, http.Client.Stub(http.ClientStubConfig.empty()), std.sim.SimDisk, std.sys.SimFs, BranchGcBranch } { std.sim.sim_fs_cut_sweep()? }
     assert sweep.baseline()
     assert sweep.edges() > 5
     assert sweep.passed()
-}
+ }}
 
-priv layer BranchGcMain(): std.sim.CutSweepTarget needs { std.sys.Fs } {
+priv layer BranchGcMain(): std.sim.CutSweepTarget needs { std.sys.Fs, artery.storage.StoreOps } {
     fn setup() fails { std.sys.IoError } {
         try { branch_gc_setup()? } catch { _ => fail std.sys.io_of(std.os.EIO, DIR) }
     }
@@ -810,9 +811,9 @@ priv layer BranchGcMain(): std.sim.CutSweepTarget needs { std.sys.Fs } {
     }
 }
 
-test "cleaning main's old versions never deletes files that a branch uses" {
-    let sweep = provide { std.sim.SimDisk, std.sys.SimFs, BranchGcMain } { std.sim.sim_fs_cut_sweep()? }
+test "cleaning main's old versions never deletes files that a branch uses" { provide { std.sys.Env.Empty } {
+    let sweep = provide { artery.storage.StoreOps.Off, std.sys.Clock.Live, http.Client.Stub(http.ClientStubConfig.empty()), std.sim.SimDisk, std.sys.SimFs, BranchGcMain } { std.sim.sim_fs_cut_sweep()? }
     assert sweep.baseline()
     assert sweep.edges() > 5
     assert sweep.passed()
-}
+ }}

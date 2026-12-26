@@ -27,6 +27,7 @@ const Op = {
   verify: 15, replaceTable: 16, update: 17, merge: 18, changeColumns: 19,
   optimizeOnly: 20, clean: 21, version: 22, versions: 23, openVersion: 24, restore: 25, tag: 26, setAutoOptimize: 27, indexStats: 28,
   currentBranch: 29, branches: 30, createBranch: 31, checkoutBranch: 32, deleteBranch: 33, branchDiff: 34, branchCherryPick: 35,
+  connectWith: 36,
 } as const;
 
 const here = (path: string): string => fileURLToPath(new URL(path, import.meta.url));
@@ -114,13 +115,17 @@ export class NativeDriver implements Driver, HistoryDriver {
 
   resolve(uri: string): string {
     if (uri.startsWith("file://")) return fileURLToPath(uri);
+    if (uri.startsWith("s3://")) return uri;
     if (/^[a-z][a-z0-9+.-]+:\/\//i.test(uri)) {
-      throw new ArteryError("Unsupported", `ArteryDB opens directories on this machine, not ${uri}`);
+      throw new ArteryError("Unsupported", `ArteryDB opens local paths, file:// and s3://, not ${uri}`);
     }
     return resolve(uri);
   }
 
-  connect(path: string): Promise<bigint> {
+  connect(path: string, optionsJson?: string): Promise<bigint> {
+    if (optionsJson !== undefined) {
+      return this.number(Op.connectWith, 0n, utf8(path), utf8(optionsJson));
+    }
     return this.number(Op.connect, 0n, utf8(path));
   }
   async setAutoOptimize(db: bigint, on: boolean): Promise<void> {

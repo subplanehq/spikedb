@@ -28,6 +28,7 @@ _FLOATS = (ctypes.c_void_p, _SIZE)
 # Every function returning a status, with its argument types; see docs/abi.md.
 _STATUS_FUNCTIONS = {
     "artery_connect": (*_TEXT, _OUT),
+    "artery_connect_with": (*_TEXT, *_TEXT, _OUT),
     "artery_disconnect": (_U64,),
     "artery_set_auto_optimize": (_U64, ctypes.c_uint32),
     "artery_table_names": (_U64, _OUT),

@@ -29,9 +29,18 @@ from .versions import (
 )
 
 
-async def connect_async(uri: str | os.PathLike, *, auto_optimize: bool = True) -> "AsyncConnection":
+async def connect_async(
+    uri: str | os.PathLike,
+    *,
+    auto_optimize: bool = True,
+    storage_options: dict[str, str] | None = None,
+) -> "AsyncConnection":
     """Takes what `connect` takes."""
-    return AsyncConnection(await asyncio.to_thread(connect, uri, auto_optimize=auto_optimize))
+    return AsyncConnection(
+        await asyncio.to_thread(
+            connect, uri, auto_optimize=auto_optimize, storage_options=storage_options
+        )
+    )
 
 
 class AsyncConnection:

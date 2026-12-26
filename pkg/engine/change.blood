@@ -9,7 +9,7 @@ priv const CHANGE_BATCH: u64 = 65_536
 /// batch of one row, or if that has no columns those of the expressions in `sets`, which see each row as it
 /// was. Fails `Invalid`, and changes nothing, if a value does not fit its column.
 @inline(never)
-pub fn Table.update(mut t: Table, filter: Option<str>, move values: artery.core.Batch, sets: [artery.core.Expression]) -> u64 needs { std.sys.Fs } fails { artery.core.Error } {
+pub fn Table.update(mut t: Table, filter: Option<str>, move values: artery.core.Batch, sets: [artery.core.Expression]) -> u64 needs { std.sys.Fs, artery.storage.StoreOps } fails { artery.core.Error } {
     if values.columns.is_empty() == sets.is_empty() || (sets.is_empty() && values.rows != 1) {
         fail .Invalid { what: "an update needs one value or one expression for each column to set" }
     }
@@ -136,7 +136,7 @@ pub struct Merged { pub updated: u64 = 0, pub inserted: u64 = 0, pub deleted: u6
 
 /// Merges `rows` into the table, all of it or, if it fails, nothing. Fails `Invalid` if several new
 /// rows match a row that is to be updated.
-pub fn Table.merge(mut t: Table, how: Merge, move rows: artery.core.Batch) -> Merged needs { std.sys.Fs } fails { artery.core.Error } {
+pub fn Table.merge(mut t: Table, how: Merge, move rows: artery.core.Batch) -> Merged needs { std.sys.Fs, artery.storage.StoreOps } fails { artery.core.Error } {
     if !(how.update || how.insert || how.delete) { fail .Invalid { what: "the merge is not set to change anything" } }
     let _ = begin_write(mut t)?
     let done = try { t.merge_locked(how, move rows)? }
@@ -144,7 +144,7 @@ pub fn Table.merge(mut t: Table, how: Merge, move rows: artery.core.Batch) -> Me
     done?
 }
 
-@inline(never) priv fn Table.merge_locked(mut t: Table, how: Merge, move rows: artery.core.Batch) -> Merged needs { std.sys.Fs } fails { artery.core.Error } {
+@inline(never) priv fn Table.merge_locked(mut t: Table, how: Merge, move rows: artery.core.Batch) -> Merged needs { std.sys.Fs, artery.storage.StoreOps } fails { artery.core.Error } {
     let source = fit_some(move rows, t.store.schema())?
     check_values(t, source)?
     let keys = merge_keys(t.schema, source.schema, how.on)?
@@ -339,7 +339,7 @@ priv fn push_nulls(mut r: Rows, f: u64, n: u32) {
 }
 
 /// Deletes rows and adds others, in one step. For whoever holds the table's lock.
-priv fn write_change(mut t: Table, move gone: Vec<artery.core.RowId>, move batches: Vec<artery.core.Batch>) needs { std.sys.Fs } fails { artery.core.Error } {
+priv fn write_change(mut t: Table, move gone: Vec<artery.core.RowId>, move batches: Vec<artery.core.Batch>) needs { std.sys.Fs, artery.storage.StoreOps } fails { artery.core.Error } {
     let any_gone = !gone.is_empty()
     if !any_gone && batches.is_empty() { return }
     // In memory first, as in `add`.

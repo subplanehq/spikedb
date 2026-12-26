@@ -21,13 +21,20 @@ class Database:
     """A connected database. A forked child connects again, because a thread it does not have may have
     been using the parent's handle, which then stays in use there."""
 
-    def __init__(self, path: str, auto_optimize: bool = True):
-        self.path, self._auto_optimize = path, auto_optimize
+    def __init__(self, path: str, auto_optimize: bool = True, storage_options: dict[str, str] | None = None):
+        self.path, self._auto_optimize, self._storage_options = path, auto_optimize, storage_options
+        self.key = path if "://" not in path else f"{path}\0{json.dumps(storage_options or {}, sort_keys=True)}"
         self._connect()
 
     def _connect(self) -> None:
         self._process = os.getpid()
-        self._raw = _native.call_out("artery_connect", *_native.text(self.path))
+        if self._storage_options is not None or self.path.startswith(("s3://", "file://")):
+            options = json.dumps(self._storage_options or {})
+            self._raw = _native.call_out(
+                "artery_connect_with", *_native.text(self.path), *_native.text(options)
+            )
+        else:
+            self._raw = _native.call_out("artery_connect", *_native.text(self.path))
         if not self._auto_optimize:
             _native.call("artery_set_auto_optimize", self._raw, 0)
         self.close = weakref.finalize(self, _native.call, "artery_disconnect", self._raw)
@@ -119,7 +126,7 @@ def _current(key: _Key) -> OpenTable | None:
 def create(db: Database, name: str, arguments: tuple[int, int]) -> OpenTable:
     with _registry:
         raw = _native.call_out("artery_create_table", db.raw, *_native.text(name), *arguments)
-        table = _open[db.path, name] = OpenTable((db.path, name), raw)
+        table = _open[db.key, name] = OpenTable((db.key, name), raw)
         return table
 
 
@@ -128,7 +135,7 @@ def replace(db: Database, name: str, arguments: tuple[int, int]) -> OpenTable:
 
     The table is the old one or the new one at any moment, whatever crashes.
     """
-    key = (db.path, name)
+    key = (db.key, name)
     make = functools.partial(_native.call_out, "artery_replace_table", db.raw, *_native.text(name), *arguments)
     with _registry:
         table = _current(key)
@@ -147,7 +154,7 @@ def replace(db: Database, name: str, arguments: tuple[int, int]) -> OpenTable:
 
 
 def open_table(db: Database, name: str) -> OpenTable:
-    key = (db.path, name)
+    key = (db.key, name)
     with _registry:
         table = _current(key)
         if table is None:
@@ -158,7 +165,7 @@ def open_table(db: Database, name: str) -> OpenTable:
 
 def drop(db: Database, name: str) -> None:
     with _registry:
-        table = _current((db.path, name))
+        table = _current((db.key, name))
         if table is not None:
             table.close()
         _native.call("artery_drop_table", db.raw, *_native.text(name))
@@ -195,13 +202,13 @@ def open_branch(db: Database, name: str, branch: str, version: int | None = None
     raw, length = _json(options)
     with SharedTable(db, name, main).use() as handle:
         opened = _native.call_out("artery_table_checkout_branch", handle, raw, length)
-    key = (db.path, name, branch, version, opened)
+    key = (db.key, name, branch, version, opened)
     return OpenTable(key, opened)
 
 
 def from_branch_handle(db: Database, name: str, branch: str, handle: int) -> OpenTable:
     """Wraps the handle a branch creation or checkout already opened."""
-    return OpenTable((db.path, name, branch, None, handle), handle)
+    return OpenTable((db.key, name, branch, None, handle), handle)
 
 
 class SharedTable:
@@ -228,7 +235,7 @@ class SharedTable:
             return table
         with SharedTable(self.db, self.name, table).use() as raw:
             old = _native.call_out("artery_table_open_version", raw, version)
-        return OpenTable((self.db.path, f"{self.name}/{old}"), old)
+        return OpenTable((self.db.key, f"{self.name}/{old}"), old)
 
     @contextlib.contextmanager
     def use(self) -> Iterator[int]:

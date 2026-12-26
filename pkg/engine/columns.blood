@@ -30,14 +30,14 @@ pub struct ColumnChange {
 }
 
 /// Adds columns worked out from the ones there are, in order. The expressions cannot use each other.
-pub fn Table.add_columns(mut t: Table, new: [artery.core.Expression]) needs { std.sys.Fs, std.tasks.Tasks } fails { artery.core.Error } {
+pub fn Table.add_columns(mut t: Table, new: [artery.core.Expression]) needs { std.sys.Fs, std.tasks.Tasks, artery.storage.StoreOps } fails { artery.core.Error } {
     let _ = begin_write(mut t)?
     let done = try { add_values(mut t, new)? }
     t.store.end()
     done?
 }
 
-priv fn add_values(mut t: Table, new: [artery.core.Expression]) needs { std.sys.Fs, std.tasks.Tasks } fails { artery.core.Error } {
+priv fn add_values(mut t: Table, new: [artery.core.Expression]) needs { std.sys.Fs, std.tasks.Tasks, artery.storage.StoreOps } fails { artery.core.Error } {
     let (schema, from) = kept_columns(t)
     let old = t.store.schema().to_owned()
     for set in new {
@@ -62,7 +62,7 @@ priv fn add_values(mut t: Table, new: [artery.core.Expression]) needs { std.sys.
 }
 
 /// Adds columns that are null in every row there is.
-pub fn Table.add_null_columns(mut t: Table, new: [artery.core.Field]) needs { std.sys.Fs, std.tasks.Tasks } fails { artery.core.Error } {
+pub fn Table.add_null_columns(mut t: Table, new: [artery.core.Field]) needs { std.sys.Fs, std.tasks.Tasks, artery.storage.StoreOps } fails { artery.core.Error } {
     let _ = begin_write(mut t)?
     let done = try {
         let (schema, from) = kept_columns(t)
@@ -85,7 +85,7 @@ pub fn Table.add_null_columns(mut t: Table, new: [artery.core.Field]) needs { st
 /// Drops columns. A name like `struct.field` drops that part of a struct, and the last part takes the
 /// struct with it. Their space is free again once `optimize` writes the segment anew, which it
 /// does when it is a fifth of the segment.
-pub fn Table.drop_columns(mut t: Table, names: [str]) needs { std.sys.Fs, std.tasks.Tasks } fails { artery.core.Error } {
+pub fn Table.drop_columns(mut t: Table, names: [str]) needs { std.sys.Fs, std.tasks.Tasks, artery.storage.StoreOps } fails { artery.core.Error } {
     let _ = begin_write(mut t)?
     let done = try {
         let old = t.store.schema().to_owned()
@@ -112,7 +112,7 @@ pub fn Table.drop_columns(mut t: Table, names: [str]) needs { std.sys.Fs, std.ta
 }
 
 /// Renames columns, changes their types to others of the same kind, and whether they may hold nulls.
-pub fn Table.alter_columns(mut t: Table, changes: [ColumnChange]) needs { std.sys.Fs, std.tasks.Tasks } fails { artery.core.Error } {
+pub fn Table.alter_columns(mut t: Table, changes: [ColumnChange]) needs { std.sys.Fs, std.tasks.Tasks, artery.storage.StoreOps } fails { artery.core.Error } {
     let _ = begin_write(mut t)?
     let done = try {
         let (schema, from) = kept_columns(t)
@@ -258,7 +258,7 @@ priv fn rescale(move c: artery.core.Column, name: str, from: i64, to: i64) -> ar
 
 /// Gives the table the columns of `schema`, each made from the one of `from` at its place. The rows and
 /// their order stay as they are. Nobody else may write meanwhile, so what others add is never without them.
-priv fn reshape(mut t: Table, move schema: artery.core.Schema, from: [Source]) needs { std.sys.Fs, std.tasks.Tasks } fails { artery.core.Error } {
+priv fn reshape(mut t: Table, move schema: artery.core.Schema, from: [Source]) needs { std.sys.Fs, std.tasks.Tasks, artery.storage.StoreOps } fails { artery.core.Error } {
     schema.validate()?
     let dead = dead_segments(t)
     if dead.len() == t.live.len() {

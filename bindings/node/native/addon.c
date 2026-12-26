@@ -29,7 +29,7 @@ enum op {
   OP_OPTIMIZE_ONLY, OP_CLEAN, OP_VERSION, OP_VERSIONS, OP_OPEN_VERSION, OP_RESTORE, OP_TAG,
   OP_SET_AUTO_OPTIMIZE, OP_INDEX_STATS,
   OP_CURRENT_BRANCH, OP_BRANCHES, OP_CREATE_BRANCH, OP_CHECKOUT_BRANCH, OP_DELETE_BRANCH,
-  OP_BRANCH_DIFF, OP_BRANCH_CHERRY_PICK,
+  OP_BRANCH_DIFF, OP_BRANCH_CHERRY_PICK, OP_CONNECT_WITH,
   OP_COUNT_OF
 };
 
@@ -37,6 +37,7 @@ static struct {
   uint32_t (*abi_version)(void);
   size_t (*last_error)(uint8_t *, size_t);
   int32_t (*connect)(const uint8_t *, size_t, uint64_t *);
+  int32_t (*connect_with)(const uint8_t *, size_t, const uint8_t *, size_t, uint64_t *);
   int32_t (*disconnect)(uint64_t);
   int32_t (*set_auto_optimize)(uint64_t, uint32_t);
   int32_t (*table_names)(uint64_t, uint64_t *);
@@ -127,6 +128,7 @@ static int32_t dispatch(struct call *c, uint64_t *out) {
   size_t an = c->a.len, bn = c->b.len;
   switch (c->op) {
     case OP_CONNECT: return lib.connect(a, an, out);
+    case OP_CONNECT_WITH: return lib.connect_with(a, an, b, bn, out);
     case OP_DISCONNECT: return lib.disconnect(c->handle);
     case OP_TABLE_NAMES: return lib.table_names(c->handle, out);
     case OP_CREATE_TABLE: return lib.create_table(c->handle, a, an, b, bn, out);
@@ -583,6 +585,7 @@ static napi_value load(napi_env env, napi_callback_info info) {
   if (!(*(void **)&lib.field = symbol_in(so, symbol))) return fail(env, "the ArteryDB library lacks " symbol)
     NEED(last_error, "artery_last_error");
     NEED(connect, "artery_connect");
+    NEED(connect_with, "artery_connect_with");
     NEED(disconnect, "artery_disconnect");
     NEED(set_auto_optimize, "artery_set_auto_optimize");
     NEED(table_names, "artery_table_names");

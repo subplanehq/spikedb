@@ -24,6 +24,8 @@ export interface ConnectOptions {
    * for it. On by default. It counts for a table that is not open in this process yet.
    */
   autoOptimize?: boolean;
+  /** S3 client options (credentials, endpoint, allow_http, cache_dir, ...) for s3:// URIs. */
+  storageOptions?: Record<string, string>;
 }
 
 let driver: NativeDriver | undefined;
@@ -34,5 +36,5 @@ export async function connect(uri: string | ConnectOptions, more: Omit<ConnectOp
   const options = typeof uri === "string" ? { ...more, uri } : uri;
   return connectWith(driver, options.uri, async (db) => {
     if (options.autoOptimize === false) await driver!.setAutoOptimize(db, false);
-  }, embedHook);
+  }, embedHook, options.storageOptions);
 }

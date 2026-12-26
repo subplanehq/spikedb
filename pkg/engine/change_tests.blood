@@ -47,7 +47,7 @@ priv fn int_of(b: artery.core.Batch, field: u32, row: u32) -> Option<i64> {
 
 /// Reads the whole table, checking that each row's text and vector belong to it. Nulls that a merge put
 /// in are told by `kept`, which is 0 only there.
-priv fn read_plain(mut t: Table) -> Vec<Plain> needs { std.sys.Fs, std.tasks.Tasks } fails { artery.core.Error } {
+priv fn read_plain(mut t: Table) -> Vec<Plain> needs { std.sys.Fs, std.tasks.Tasks, artery.storage.StoreOps } fails { artery.core.Error } {
     t.refresh()?
     let found = t.search(artery.core.Query { limit: 100_000 })?
     let out: Vec<Plain> = []
@@ -91,7 +91,7 @@ priv fn merge_plain(rows: [Plain], new: [Plain], how: Merge) -> (Vec<Plain>, Mer
     (out, done)
 }
 
-test "updates and merges leave what they should, from the log, segments and both" (seed: u64) {
+test "updates and merges leave what they should, from the log, segments and both" (seed: u64) { provide { artery.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
     let rng = std.tape.fresh(seed)
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("artery")?
@@ -144,9 +144,9 @@ test "updates and merges leave what they should, from the log, segments and both
             assert read_plain(mut c)? == want
         }
     }
-}
+ } }}
 
-test "a change too large for one operation is made whole" {
+test "a change too large for one operation is made whole" { provide { artery.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("artery")?
         defer std.r#test.TempDir.close_quiet(move dir)
@@ -166,11 +166,11 @@ test "a change too large for one operation is made whole" {
         defer u.close()?
         assert u.count_rows(.None)? == n.to_u64() + 1 && u.count_rows(.Some("mark = 3 AND id IN (7, 70, $n)"))? == 3
     }
-}
+ } }}
 
 priv fn one(id: i64) -> Plain { Plain { id: .Some(id), mark: .Some(5), kept: 0 } }
 
-test "a change that cannot be made whole is refused and leaves the table as it was" {
+test "a change that cannot be made whole is refused and leaves the table as it was" { provide { artery.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("artery")?
         defer std.r#test.TempDir.close_quiet(move dir)
@@ -192,4 +192,4 @@ test "a change that cannot be made whole is refused and leaves the table as it w
         assert t.update(.Some("id > 100"), plain_batch([one(1)], ["mark"]), [])? == 0
         assert read_plain(mut t)? == want
     }
-}
+ } }}

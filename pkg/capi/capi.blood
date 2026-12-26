@@ -125,14 +125,16 @@ priv enum Op {
     Close, Add, Delete, Update, Merge, Optimize, Verify, CreateIndex, Count, Schema, Search, SearchVector, Columns
     Version, Versions, OpenVersion, Restore, Tag, Clean, OptimizeOnly, Tidy, SearchMany, IndexStats
     CurrentBranch, Branches, CreateBranch, CheckoutBranch, DeleteBranch, BranchDiff, BranchCherryPick
+    ConnectWith
 }
 
 /// An operation crosses `shim.c` as its position here.
-priv const OPS: [Op; 36] = [
+priv const OPS: [Op; 37] = [
     .Connect, .TableNames, .CreateTable, .ReplaceTable, .OpenTable, .DropTable
     .Close, .Add, .Delete, .Update, .Merge, .Optimize, .Verify, .CreateIndex, .Count, .Schema, .Search, .SearchVector, .Columns
     .Version, .Versions, .OpenVersion, .Restore, .Tag, .Clean, .OptimizeOnly, .Tidy, .SearchMany, .IndexStats
     .CurrentBranch, .Branches, .CreateBranch, .CheckoutBranch, .DeleteBranch, .BranchDiff, .BranchCherryPick
+    .ConnectWith
 ]
 
 /// An operation with its handle and its arguments, those it has.
@@ -141,8 +143,20 @@ priv struct Call { op: Op, handle: u64, a: [u8], b: [u8], vector: [f32] }
 
 /// Where each target keeps its files: WebAssembly asks JavaScript for them. Only an export may choose
 /// a file system. There is no clock in WebAssembly. Large work is spread over the machine's cores, which for WebAssembly is one.
-priv bundle NativeFiles = { std.sys.SystemFs, std.tasks.PoolTasks, std.sys.Clock.Live }
-priv bundle WebFiles = { artery.webfs.Host, artery.webfs.WebFs, std.tasks.PoolTasks, std.sys.Clock.Fixed }
+priv bundle NativeFiles = {
+    std.sys.SystemFs,
+    std.tasks.PoolTasks,
+    std.sys.Clock.Live,
+    std.sys.SystemEnv,
+    std.sys.Net.Live,
+    std.sys.Dns.Live,
+    std.sys.Poll.Live,
+    std.sys.Random.Live,
+    std.sys.TlsRoots.Live,
+    http.DnsLookup,
+    artery.storage.StoreOps.Live,
+}
+priv bundle WebFiles = { artery.webfs.Host, artery.webfs.WebFs, std.tasks.PoolTasks, std.sys.Clock.Fixed, artery.storage.StoreOps.Off }
 
 /// Has the shim remember which file locks this thread holds, for [[guarded]].
 priv layer std.sys.Fs.NotingLocks: std.sys.Fs needs { std.sys.Fs, Shim } {
@@ -182,8 +196,8 @@ pub fn run_call(op: u32, handle: u64, a: [u8], b: [u8], vector: [f32], mut out: 
     let op = OPS[op.to_u64()]
     if std.os.target() is .Wasm { return provide { WebFiles, Shim } { run(Call { op, handle, a, b, vector }, mut out) } }
     // A table that nobody shares keeps its lock between calls.
-    if !artery.storage.CAN_SHARE { return provide { NativeFiles, Shim } { run(Call { op, handle, a, b, vector }, mut out) } }
-    provide { NativeFiles, Shim } {
+    if !artery.storage.CAN_SHARE { return provide { NativeFiles, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), Shim } { run(Call { op, handle, a, b, vector }, mut out) } }
+    provide { NativeFiles, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), Shim } {
         provide { std.sys.Fs.NotingLocks } {
             if op is .Tidy { provide { std.tasks.Tasks.OneCore } {
                 tidy(handle)
@@ -208,7 +222,7 @@ priv fn eight(n: u64) -> [u8; 8] {
     out
 }
 
-priv fn run(call: Call, mut out: u64) -> i32 needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, Shim } {
+priv fn run(call: Call, mut out: u64) -> i32 needs { std.sys.Fs, artery.storage.StoreOps, std.sys.Clock, std.tasks.Tasks, Shim } {
     try {
         out = perform(call)?
         0
@@ -231,7 +245,7 @@ priv fn library_dir() -> str needs { Shim } {
     match (try std.text.from_utf8_slice(out[0..len])) { .Ok(dir) => dir.clone(), .Err(_) => "" }
 }
 
-priv fn perform(call: Call) -> u64 needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, Shim } fails { artery.core.Error, BadHandle } {
+priv fn perform(call: Call) -> u64 needs { std.sys.Fs, artery.storage.StoreOps, std.sys.Clock, std.tasks.Tasks, Shim } fails { artery.core.Error, BadHandle } {
     let h = call.handle
     if call.op is .ReplaceTable | .Update | .Merge | .Optimize | .OptimizeOnly | .CreateIndex | .Columns | .DropTable | .IndexStats
         | .CurrentBranch | .Branches | .CreateBranch | .CheckoutBranch | .DeleteBranch | .BranchDiff | .BranchCherryPick {
@@ -241,6 +255,15 @@ priv fn perform(call: Call) -> u64 needs { std.sys.Fs, std.sys.Clock, std.tasks.
     match call.op {
         .Connect => {
             let opened = artery.engine.connect(text(call.a, "path")?)?.with_data(library_dir())
+            match std.hot.try_box_new_shared_with_key(Connection { db: opened, tidies: true }, DATABASE) {
+                .Ok(h) => h
+                .Err(_) => fail full()
+            }
+        }
+        .ConnectWith => {
+            let uri = text(call.a, "uri")?
+            let options = if call.b.len == 0 { "" } else { text(call.b, "storage options")? }
+            let opened = artery.engine.open_with(uri, options)?.with_data(library_dir())
             match std.hot.try_box_new_shared_with_key(Connection { db: opened, tidies: true }, DATABASE) {
                 .Ok(h) => h
                 .Err(_) => fail full()
@@ -297,7 +320,7 @@ priv fn perform(call: Call) -> u64 needs { std.sys.Fs, std.sys.Clock, std.tasks.
     }
 }
 
-@inline(never) priv fn perform_extra(call: Call) -> u64 needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, Shim } fails { artery.core.Error, BadHandle } {
+@inline(never) priv fn perform_extra(call: Call) -> u64 needs { std.sys.Fs, artery.storage.StoreOps, std.sys.Clock, std.tasks.Tasks, Shim } fails { artery.core.Error, BadHandle } {
     let h = call.handle
     match call.op {
         .CurrentBranch => with_table(h, .Read, .CurrentBranch)?,
@@ -368,6 +391,12 @@ pub fn connect(path: [u8], mut db: u64) -> i32 {
     // Every other handle comes from this call, so an unfit processor gets an error and not a crash.
     if provide { Shim } { Shim.can_run() } == 0 { return UNSUPPORTED }
     provide { std.tasks.PoolTasks, Shim } { guarded(.Connect, 0, path, [], [], mut db) }
+}
+
+@export("artery_connect_with")
+pub fn connect_with(uri: [u8], options: [u8], mut db: u64) -> i32 {
+    if provide { Shim } { Shim.can_run() } == 0 { return UNSUPPORTED }
+    provide { std.tasks.PoolTasks, Shim } { guarded(.ConnectWith, 0, uri, options, [], mut db) }
 }
 
 @export("artery_disconnect")
@@ -467,7 +496,7 @@ priv fn read_update(options: [u8], arrow: [u8]) -> TableCall fails { artery.core
     .Update { filter, values, sets }
 }
 
-@inline(never) priv fn change_columns(mut t: artery.engine.Table, change: ColumnsCall) needs { std.sys.Fs, std.tasks.Tasks } fails { artery.core.Error } {
+@inline(never) priv fn change_columns(mut t: artery.engine.Table, change: ColumnsCall) needs { std.sys.Fs, std.tasks.Tasks, artery.storage.StoreOps } fails { artery.core.Error } {
     match change {
         .Add(sets) => t.add_columns(sets)?
         .AddNulls(fields) => t.add_null_columns(fields)?
@@ -478,7 +507,7 @@ priv fn read_update(options: [u8], arrow: [u8]) -> TableCall fails { artery.core
 
 /// Answers a number of rows, or the handle of a result. Whatever reads catches up with other writers
 /// first; whatever writes does so by itself.
-priv fn run_on(mut t: artery.engine.Table, move call: TableCall) -> u64 needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { artery.core.Error } {
+priv fn run_on(mut t: artery.engine.Table, move call: TableCall) -> u64 needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, artery.storage.StoreOps } fails { artery.core.Error } {
     t.set_time(time())
     if call is .Update { .. } | .Merge { .. } | .Columns(_) | .Optimize | .OptimizeOnly | .Index(_) | .IndexStats(_)
         | .CurrentBranch | .Branches | .CreateBranch { .. } | .DeleteBranch(_) | .BranchDiff(_) | .BranchCherryPick { .. } {
@@ -540,7 +569,7 @@ priv fn run_on(mut t: artery.engine.Table, move call: TableCall) -> u64 needs { 
     }
 }
 
-@inline(never) priv fn run_on_extra(mut t: artery.engine.Table, move call: TableCall) -> u64 needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { artery.core.Error } {
+@inline(never) priv fn run_on_extra(mut t: artery.engine.Table, move call: TableCall) -> u64 needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, artery.storage.StoreOps } fails { artery.core.Error } {
     match move call {
         .Update { filter, values, sets } => {
             let updated = t.update(filter, move values, sets)?

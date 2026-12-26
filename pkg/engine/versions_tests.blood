@@ -2,7 +2,7 @@
 namespace artery.engine
 
 /// Every version there is has the rows that `history` says, which lists what each held from version 1 on.
-priv fn check_history(db: Database, mut t: Table, history: [Vec<i64>]) needs { std.sys.Fs, std.tasks.Tasks } fails { artery.core.Error } {
+priv fn check_history(db: Database, mut t: Table, history: [Vec<i64>]) needs { std.sys.Fs, std.tasks.Tasks, artery.storage.StoreOps } fails { artery.core.Error } {
     t.refresh()?
     assert t.version() == history.len()
     let last: u64 = 0
@@ -19,7 +19,7 @@ priv fn check_history(db: Database, mut t: Table, history: [Vec<i64>]) needs { s
     assert last == history.len()
 }
 
-test "every version keeps its rows whatever two tables do after it" (seed: u64) {
+test "every version keeps its rows whatever two tables do after it" (seed: u64) { provide { artery.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
     let rng = std.tape.fresh(seed)
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("artery")?
@@ -87,9 +87,9 @@ test "every version keeps its rows whatever two tables do after it" (seed: u64) 
         check_history(db, mut a, history)?
         a.store.verify()?
     }
-}
+ } }}
 
-test "an old version stays readable while it is open, also once it is cleaned up" {
+test "an old version stays readable while it is open, also once it is cleaned up" { provide { artery.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("artery")?
         defer std.r#test.TempDir.close_quiet(move dir)
@@ -112,10 +112,10 @@ test "an old version stays readable while it is open, also once it is cleaned up
         check_answers(mut old, 100)?
         assert all_ids(mut t)? == []
     }
-}
+ } }}
 
 /// Leaves versions of every kind: in a log and in segments, with other columns, one restored and one with a name.
-priv fn write_versions(db: Database) needs { std.sys.Fs, std.tasks.Tasks } fails { artery.core.Error } {
+priv fn write_versions(db: Database) needs { std.sys.Fs, std.tasks.Tasks, artery.storage.StoreOps } fails { artery.core.Error } {
     let t = Database { now: 1_000_000, ..db.clone() }.create_table("docs", sample(0, 80))?
     defer t.close()?
     t.set_time(1_000_000)
@@ -129,7 +129,7 @@ priv fn write_versions(db: Database) needs { std.sys.Fs, std.tasks.Tasks } fails
     t.add(sample(90, 95))?
 }
 
-priv fn check_versions(db: Database) needs { std.sys.Fs, std.tasks.Tasks } fails { artery.core.Error } {
+priv fn check_versions(db: Database) needs { std.sys.Fs, std.tasks.Tasks, artery.storage.StoreOps } fails { artery.core.Error } {
     let t = db.open_table("docs")?
     defer t.close()?
     check_history(db, mut t, [span(0, 80), span(0, 90), span(0, 90), span(10, 90), span(10, 90), span(0, 90), span(0, 95)])?
@@ -143,7 +143,7 @@ priv fn check_versions(db: Database) needs { std.sys.Fs, std.tasks.Tasks } fails
 }
 
 /// Set `ARTERY_VERSIONS_SAMPLE` to a new directory to have this leave a sample there.
-test "a table with old versions passes the check that saved ones have to" {
+test "a table with old versions passes the check that saved ones have to" { provide { artery.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("artery")?
         defer std.r#test.TempDir.close_quiet(move dir)
@@ -151,9 +151,9 @@ test "a table with old versions passes the check that saved ones have to" {
         write_versions(db)?
         check_versions(db)?
     }
-}
+ } }}
 
-test "saved tables with old versions still pass" {
+test "saved tables with old versions still pass" { provide { artery.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let seen: u32 = 0
         for writer in std.sys.Fs.list(SAMPLES)? {
@@ -174,4 +174,4 @@ test "saved tables with old versions still pass" {
         }
         assert seen >= 1
     }
-}
+ } }}

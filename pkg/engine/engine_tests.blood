@@ -104,7 +104,7 @@ priv fn check_answers(mut t: Table, rows: u32) needs { std.sys.Fs, std.tasks.Tas
     assert t.search(none)?.rows == 0
 }
 
-test "a table answers the same from the log, from segments, and from both" {
+test "a table answers the same from the log, from segments, and from both" { provide { artery.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("artery")?
         defer std.r#test.TempDir.close_quiet(move dir)
@@ -121,7 +121,7 @@ test "a table answers the same from the log, from segments, and from both" {
         check_answers(mut t, 120)?
         assert db.table_names()? == ["docs"]
     }
-}
+ } }}
 
 /// Rows `from..to` of `id` and `vector` only, stored as `encoding`. Every tenth vector is null.
 priv fn points(from: u32, to: u32, encoding: artery.core.Encoding) -> artery.core.Batch {
@@ -146,7 +146,7 @@ priv fn near_ids(mut t: Table, at: f32, limit: u32, move filter: Option<str>) ->
     ids(t.search(artery.core.Query { vector: .Some(circle(at)), limit, filter })?)
 }
 
-priv fn write_points(db: Database) needs { std.sys.Fs, std.tasks.Tasks } fails { artery.core.Error } {
+priv fn write_points(db: Database) needs { std.sys.Fs, std.tasks.Tasks, artery.storage.StoreOps } fails { artery.core.Error } {
     let t = db.create_table("points", points(0, 100, .F32))?
     defer t.close()?
     t.optimize()?
@@ -155,7 +155,7 @@ priv fn write_points(db: Database) needs { std.sys.Fs, std.tasks.Tasks } fails {
     assert t.delete("id = 50")? == 0
 }
 
-priv fn reopen_points(db: Database) needs { std.sys.Fs, std.tasks.Tasks } fails { artery.core.Error } {
+priv fn reopen_points(db: Database) needs { std.sys.Fs, std.tasks.Tasks, artery.storage.StoreOps } fails { artery.core.Error } {
     let t = db.open_table("points")?
     defer t.close()?
     assert t.count_rows(.None)? == 198
@@ -164,7 +164,7 @@ priv fn reopen_points(db: Database) needs { std.sys.Fs, std.tasks.Tasks } fails 
     t.optimize()?
 }
 
-test "acknowledged rows, deletes and indexes are there after closing and opening again" {
+test "acknowledged rows, deletes and indexes are there after closing and opening again" { provide { artery.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("artery")?
         defer std.r#test.TempDir.close_quiet(move dir)
@@ -181,9 +181,9 @@ test "acknowledged rows, deletes and indexes are there after closing and opening
         t.optimize()?
         assert t.count_rows(.None)? == 0
     }
-}
+ } }}
 
-test "a row whose vector is null is never a neighbor, but is still a row" {
+test "a row whose vector is null is never a neighbor, but is still a row" { provide { artery.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("artery")?
         defer std.r#test.TempDir.close_quiet(move dir)
@@ -198,9 +198,9 @@ test "a row whose vector is null is never a neighbor, but is still a row" {
             t.optimize()?
         }
     }
-}
+ } }}
 
-test "a large table finds through its graph what a scan finds" {
+test "a large table finds through its graph what a scan finds" { provide { artery.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("artery")?
         defer std.r#test.TempDir.close_quiet(move dir)
@@ -220,7 +220,7 @@ test "a large table finds through its graph what a scan finds" {
         let dots = t.search(artery.core.Query { vector: .Some(circle(777.3)), metric: .Some(.Cosine), limit: 1 })?
         assert ids(dots) == [777]
     }
-}
+ } }}
 
 /// Rows of 256 random elements, long enough for `F32` columns to keep codes.
 priv fn noise(n: u64) -> artery.core.Batch {
@@ -239,7 +239,7 @@ priv fn noise(n: u64) -> artery.core.Batch {
     }
 }
 
-test "a column with codes gives the distances and nearly all the rows a scan does" {
+test "a column with codes gives the distances and nearly all the rows a scan does" { provide { artery.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("artery")?
         defer std.r#test.TempDir.close_quiet(move dir)
@@ -263,9 +263,9 @@ test "a column with codes gives the distances and nearly all the rows a scan doe
         assert t.delete("id = $gone")? == 1
         assert !ids(t.search(queries[0])?).contains(gone)
     }
-}
+ } }}
 
-priv fn index_points(db: Database) needs { std.sys.Fs, std.tasks.Tasks } fails { artery.core.Error } {
+priv fn index_points(db: Database) needs { std.sys.Fs, std.tasks.Tasks, artery.storage.StoreOps } fails { artery.core.Error } {
     let t = db.create_table("points", points(0, 50, .F32))?
     defer t.close()?
     t.create_index(.Some("vector"), .Some(.Cosine), .Some(.F16), .None)?
@@ -273,7 +273,7 @@ priv fn index_points(db: Database) needs { std.sys.Fs, std.tasks.Tasks } fails {
     assert (try t.create_index(.Some("id"), .None, .None, .None)) is .Err(.Invalid { .. })
 }
 
-test "an index can be rebuilt smaller and for another metric" {
+test "an index can be rebuilt smaller and for another metric" { provide { artery.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("artery")?
         defer std.r#test.TempDir.close_quiet(move dir)
@@ -288,9 +288,9 @@ test "an index can be rebuilt smaller and for another metric" {
         let best = near_ids(mut t, 30.0, 1, .None)?
         assert best.len() == 1 && (best[0] - 30).abs() <= 3
     }
-}
+ } }}
 
-test "merging folds small and worn segments and leaves large ones" {
+test "merging folds small and worn segments and leaves large ones" { provide { artery.storage.StoreOps.Off } { provide { std.sys.Clock.Live, std.sys.Env.Empty, http.Client.Stub(http.ClientStubConfig.empty()) } {
     assert choose_merge(0, 0, []).is_empty()
     assert choose_merge(0, 0, [SegmentSize { docs: 100, live: 100 }]).is_empty()
     let sizes: [SegmentSize; 4] = [
@@ -302,9 +302,9 @@ test "merging folds small and worn segments and leaves large ones" {
     assert choose_merge(100, 0, sizes) == [0, 1, 2, 3]
     assert choose_merge(10, 0, sizes) == [0, 3]
     assert choose_merge(10, 0, sizes[0..3]).is_empty()
-}
+ } }}
 
-test "merging stops where a column of text would pass 4 GB" {
+test "merging stops where a column of text would pass 4 GB" { provide { artery.storage.StoreOps.Off } { provide { std.sys.Clock.Live, std.sys.Env.Empty, http.Client.Stub(http.ClientStubConfig.empty()) } {
     let gb: u64 = 1 << 30
     let sizes: [SegmentSize; 3] = [
         SegmentSize { docs: 100, live: 100, text: 3 * gb }
@@ -316,18 +316,18 @@ test "merging stops where a column of text would pass 4 GB" {
     assert choose_merge(100, 4 * gb - 1, sizes).is_empty()
     // One that is worn is still rewritten by itself.
     assert choose_merge(0, 0, sizes) == [2]
-}
+ } }}
 
 priv fn of(text: u64) -> SegmentSize { SegmentSize { docs: 10, live: 10, text } }
 
-test "indexing everything keeps each segment's text within what it can hold" {
+test "indexing everything keeps each segment's text within what it can hold" { provide { artery.storage.StoreOps.Off } { provide { std.sys.Clock.Live, std.sys.Env.Empty, http.Client.Stub(http.ClientStubConfig.empty()) } {
     assert group_all([], 5, 10) == [[]]
     assert group_all([of(3), of(3), of(3)], 0, 10) == [[0, 1, 2]]
     assert group_all([of(3), of(3), of(3)], 1, 10) == [[0, 1, 2], []]
     assert group_all([of(3), of(12), of(4), of(5)], 0, 10) == [[0], [1], [2, 3]]
-}
+ } }}
 
-test "a table with too much text for one segment can be indexed" {
+test "a table with too much text for one segment can be indexed" { provide { artery.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("artery")?
         defer std.r#test.TempDir.close_quiet(move dir)
@@ -353,16 +353,16 @@ test "a table with too much text for one segment can be indexed" {
         let .Vector { metric, encoding, .. } = again.schema().fields[3].kind else { assert false; return }
         assert metric is .Cosine && encoding is .F16 && again.filter_fields[3] == .Some(1)
     }
-}
+ } }}
 
-test "a text is refused for its own length, not its column's" {
+test "a text is refused for its own length, not its column's" { provide { artery.storage.StoreOps.Off } { provide { std.sys.Clock.Live, std.sys.Env.Empty, http.Client.Stub(http.ClientStubConfig.empty()) } {
     let rows = sample(0, 3)
     check_texts(rows, 25)?
     rows.columns[2] = strings(["four", "seven77", "six666"])
     rows.columns[1] = strings(["", "", ""])
     check_texts(rows, 7)?
     assert (try check_texts(rows, 6)) is .Err(.Invalid { what: "'text' has over 1 GB of text in row 1" })
-}
+ } }}
 
 /// A row of the sample table with nothing but a vector.
 priv fn one_vector(values: [f32]) -> artery.core.Batch {
@@ -373,7 +373,7 @@ priv fn one_vector(values: [f32]) -> artery.core.Batch {
     }
 }
 
-test "values no index can hold are refused before they are logged" {
+test "values no index can hold are refused before they are logged" { provide { artery.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("artery")?
         defer std.r#test.TempDir.close_quiet(move dir)
@@ -400,9 +400,9 @@ test "values no index can hold are refused before they are logged" {
         t.optimize()?
         assert t.count_rows(.None)? == 4
     }
-}
+ } }}
 
-test "a batch is rearranged to the table's columns" {
+test "a batch is rearranged to the table's columns" { provide { artery.storage.StoreOps.Off } { provide { std.sys.Clock.Live, std.sys.Env.Empty, http.Client.Stub(http.ClientStubConfig.empty()) } {
     let schema = artery.core.Schema {
         fields: [field("a", .F64), artery.core.Field { name: "b", kind: .I64 }, field("c", .Str)]
     }
@@ -420,9 +420,9 @@ test "a batch is rearranged to the table's columns" {
     assert (try conform(rows.clone(), extra)) is .Err(.Invalid { .. })
     let needs = artery.core.Schema { fields: [field("a", .F64), field("b", .I64), artery.core.Field { name: "d", kind: .I64 }] }
     assert (try conform(rows, needs)) is .Err(.Invalid { .. })
-}
+ } }}
 
-test "rows gathered from batches keep their values, offsets and nulls" {
+test "rows gathered from batches keep their values, offsets and nulls" { provide { artery.storage.StoreOps.Off } { provide { std.sys.Clock.Live, std.sys.Env.Empty, http.Client.Stub(http.ClientStubConfig.empty()) } {
     let all = new_rows(sample_schema())
     push_batch(mut all, sample(0, 70))
     let holes = sample(70, 75)
@@ -440,9 +440,9 @@ test "rows gathered from batches keep their values, offsets and nulls" {
     assert ids(got) == [74, 73, 2]
     assert artery.core.Columns.is_null(got, 1, 1) && !artery.core.Columns.is_null(got, 1, 0)
     assert artery.core.Columns.bytes_at(got, 2, 2) == b"row number2 of the sample"[..]
-}
+ } }}
 
-test "the first searches of a reopened table answer like the later ones" {
+test "the first searches of a reopened table answer like the later ones" { provide { artery.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("artery")?
         defer std.r#test.TempDir.close_quiet(move dir)
@@ -481,7 +481,7 @@ test "the first searches of a reopened table answer like the later ones" {
             assert first == later
         }
     }
-}
+ } }}
 
 /// How many cells the newest segment's graph has for links between rows of one `kind`.
 priv fn kind_links(t: Table) -> u32 fails { artery.core.Error } {
@@ -490,7 +490,7 @@ priv fn kind_links(t: Table) -> u32 fails { artery.core.Error } {
     std.bytes.load_u32_le(last.head.bytes(last.bytes(), .Graph, 1)?, 60)
 }
 
-priv fn write_kinds(db: Database) needs { std.sys.Fs, std.tasks.Tasks } fails { artery.core.Error } {
+priv fn write_kinds(db: Database) needs { std.sys.Fs, std.tasks.Tasks, artery.storage.StoreOps } fails { artery.core.Error } {
     let rows = noise(2800)
     rows.schema.fields.push(field("kind", .Str))
     rows.schema.fields[2].nullable = true
@@ -512,7 +512,7 @@ priv fn write_kinds(db: Database) needs { std.sys.Fs, std.tasks.Tasks } fails { 
     assert kind_links(t)? > 0
 }
 
-test "a filter column is linked, remembered, and can be taken away" {
+test "a filter column is linked, remembered, and can be taken away" { provide { artery.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("artery")?
         defer std.r#test.TempDir.close_quiet(move dir)
@@ -540,7 +540,7 @@ test "a filter column is linked, remembered, and can be taken away" {
         again.create_index(.Some("vector"), .None, .None, .Some(""))?
         assert kind_links(again)? == 0
     }
-}
+ } }}
 
 /// Flips a bit in the middle of a section of the table's only segment.
 priv fn damage(dir: str, kind: artery.format.SectionKind, field: u32) needs { std.sys.Fs } fails { artery.core.Error, std.sys.IoError } {
@@ -551,7 +551,7 @@ priv fn damage(dir: str, kind: artery.format.SectionKind, field: u32) needs { st
     std.sys.Fs.write(path, file)?
 }
 
-test "rows that were damaged on disk are not copied into a new segment" {
+test "rows that were damaged on disk are not copied into a new segment" { provide { artery.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
     // Text, whether a vector is null, vectors, and their lengths; then two indexes.
     for (kind, field, rows) in [
         (artery.format.SectionKind.ColumnData, 2u32, true)
@@ -586,9 +586,9 @@ test "rows that were damaged on disk are not copied into a new segment" {
             }
         }
     }
-}
+ } }}
 
-test "no table gets a name that Windows keeps for a device" {
+test "no table gets a name that Windows keeps for a device" { provide { artery.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("artery")?
         defer std.r#test.TempDir.close_quiet(move dir)
@@ -603,9 +603,9 @@ test "no table gets a name that Windows keeps for a device" {
         for name in ["console", "nul1", "com0", "com", "com10", "a.nul"] { db.create_table(name, sample_rows(0, 1))?.close()? }
         assert db.table_names()?.len() == 6
     }
-}
+ } }}
 
-test "postfilter keeps only matches from the unfiltered top results" {
+test "postfilter keeps only matches from the unfiltered top results" { provide { artery.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("artery")?
         defer std.r#test.TempDir.close_quiet(move dir)
@@ -652,9 +652,9 @@ test "postfilter keeps only matches from the unfiltered top results" {
         assert ha_part.rows == 2
         assert ha_part.schema.index_of("_distance") is .Some(_) && ha_part.schema.index_of("_score") is .Some(_) && ha_part.schema.index_of("_relevance_score") is .Some(_)
     }
-}
+ } }}
 
-test "hybrid all_scores emits nullable _distance and _score alongside _relevance_score and supports compute" {
+test "hybrid all_scores emits nullable _distance and _score alongside _relevance_score and supports compute" { provide { artery.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("artery")?
         defer std.r#test.TempDir.close_quiet(move dir)
@@ -706,7 +706,7 @@ test "hybrid all_scores emits nullable _distance and _score alongside _relevance
         }
         assert saw_vec_only && saw_text_only
     }
-}
+ } }}
 
 priv fn approx(a: f64, b: f64) -> bool { (a - b).abs() < 1.0e-4 }
 
@@ -777,7 +777,7 @@ priv fn idx_test_batch(schema: artery.core.Schema, start: i64, count: u32) -> ar
     }
 }
 
-test "index_stats classifies columns and tracks indexed vs unindexed live rows" {
+test "index_stats classifies columns and tracks indexed vs unindexed live rows" { provide { artery.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("artery")?
         defer std.r#test.TempDir.close_quiet(move dir)
@@ -820,9 +820,9 @@ test "index_stats classifies columns and tracks indexed vs unindexed live rows" 
             assert t.index_stats(unindexed)? is .None
         }
     }
-}
+ } }}
 
-test "order_by sorts scans, hidden columns, nulls, NaN, decimal, and ranked results" {
+test "order_by sorts scans, hidden columns, nulls, NaN, decimal, and ranked results" { provide { artery.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("artery")?
         defer std.r#test.TempDir.close_quiet(move dir)
@@ -910,9 +910,9 @@ test "order_by sorts scans, hidden columns, nulls, NaN, decimal, and ranked resu
         // Ordering by a vector column fails Invalid, including when limit=0.
         assert (try t.search(artery.core.Query { limit: 0, order_by: [artery.core.OrderTerm { sql: "v" }] })) is .Err(.Invalid { .. })
     }
-}
+ } }}
 
-test "combined text query matches LanceDB BM25F scores across boosts, AND, nulls, and segments" {
+test "combined text query matches LanceDB BM25F scores across boosts, AND, nulls, and segments" { provide { artery.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("artery")?
         defer std.r#test.TempDir.close_quiet(move dir)
@@ -981,9 +981,9 @@ test "combined text query matches LanceDB BM25F scores across boosts, AND, nulls
         t.create_text_index("title", artery.core.TextRules { stem: false })?
         assert (try t.search(artery.core.Query { text: .Some(.Combined { text: "a", columns: ["title", "body"], boosts: [], all: false }) })) is .Err(.Invalid { .. })
     }
-}
+ } }}
 
-test "update with divide-by-zero expression succeeds lazily when 0 rows match and fails when rows match" {
+test "update with divide-by-zero expression succeeds lazily when 0 rows match and fails when rows match" { provide { artery.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("artery")?
         defer std.r#test.TempDir.close_quiet(move dir)
@@ -1011,9 +1011,9 @@ test "update with divide-by-zero expression succeeds lazily when 0 rows match an
         assert (try t.update(.Some("id = 1"), move empty2, [artery.core.Expression { name: "n", sql: "1 / 0" }])) is .Err(.Invalid { .. })
         assert t.version() == v_before
     }
-}
+ } }}
 
-test "UInt64 orders unsigned, skips ColumnIndex, and UInt64/Map have no index_stats" {
+test "UInt64 orders unsigned, skips ColumnIndex, and UInt64/Map have no index_stats" { provide { artery.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("artery")?
         defer std.r#test.TempDir.close_quiet(move dir)
@@ -1051,5 +1051,5 @@ test "UInt64 orders unsigned, skips ColumnIndex, and UInt64/Map have no index_st
         assert ids(desc) == [0, 2, 3, 1]
         assert (try t.search(artery.core.Query { limit: 10, order_by: [artery.core.OrderTerm { sql: "m" }] })) is .Err(.Invalid { .. })
     }
-}
+ } }}
 

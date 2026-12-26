@@ -28,9 +28,12 @@ export async function connectWith(
   uri: string,
   setUp?: (db: bigint) => Promise<void>,
   embed?: EmbedHook,
+  storageOptions?: Record<string, string>,
 ): Promise<Connection> {
   const path = driver.resolve(uri);
-  const db = await driver.connect(path);
+  const optionsJson =
+    storageOptions !== undefined ? JSON.stringify(storageOptions) : path.startsWith("s3://") ? "{}" : undefined;
+  const db = await driver.connect(path, optionsJson);
   await setUp?.(db);
   return new Connection(driver, path, db, embed);
 }

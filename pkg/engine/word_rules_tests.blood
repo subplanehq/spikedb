@@ -23,7 +23,7 @@ priv fn sources(from: u32, to: u32) -> artery.core.Batch {
 }
 
 /// Two segments and a log, with deleted rows in each.
-priv fn write_words(db: Database) needs { std.sys.Fs, std.tasks.Tasks } fails { artery.core.Error } {
+priv fn write_words(db: Database) needs { std.sys.Fs, std.tasks.Tasks, artery.storage.StoreOps } fails { artery.core.Error } {
     let t = db.create_table("words", sources(0, 60))?
     defer t.close()?
     let plain = artery.core.TextRules { stem: false, drop_stop_words: false }
@@ -51,7 +51,7 @@ priv fn check_words(mut t: Table) needs { std.sys.Fs, std.tasks.Tasks } fails { 
 }
 
 /// Set `ARTERY_WORDS_SAMPLE` to a new directory to have this leave a sample there.
-test "a table with other words passes the check that saved ones have to" {
+test "a table with other words passes the check that saved ones have to" { provide { artery.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("artery")?
         defer std.r#test.TempDir.close_quiet(move dir)
@@ -61,9 +61,9 @@ test "a table with other words passes the check that saved ones have to" {
         defer t.close()?
         check_words(mut t)?
     }
-}
+ } }}
 
-test "saved tables with other words still pass" {
+test "saved tables with other words still pass" { provide { artery.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let seen: u32 = 0
         for writer in std.sys.Fs.list(SAMPLES)? {
@@ -80,9 +80,9 @@ test "saved tables with other words still pass" {
         }
         assert seen >= 1
     }
-}
+ } }}
 
-test "rules that say nothing or make no sense" {
+test "rules that say nothing or make no sense" { provide { artery.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("artery")?
         defer std.r#test.TempDir.close_quiet(move dir)
@@ -97,4 +97,4 @@ test "rules that say nothing or make no sense" {
         assert (try t.create_text_index("place", artery.core.TextRules { words: .Icu { split: false } })) is .Err(.Unsupported { .. })
         assert t.schema.fields[4].text == artery.core.TextRules {} && found(mut t, "南", .Some("place"))? == [0, 2]
     }
-}
+ } }}

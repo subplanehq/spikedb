@@ -245,13 +245,13 @@ priv fn power_loss(s: Disk, tail: bool, current: bool, files: bool, names: bool)
     }
 }
 
-test "verify: no order of steps, failures and power losses breaks the commit protocol" {
+test "verify: no order of steps, failures and power losses breaks the commit protocol" { provide { std.sys.Clock.Live, std.sys.Env.Empty, http.Client.Stub(http.ClientStubConfig.empty()), artery.storage.StoreOps.Off } {
     let model = verify.spec<Protocol, Disk, Act>(Protocol { mistake: .None, max: 4 })
     let space = model.explore(.{ name: "commit_protocol", deadlock: true })
     assert space.states_len() > 50
-}
+ }}
 
-test "verify: the model catches each flush left out" {
+test "verify: the model catches each flush left out" { provide { std.sys.Clock.Live, std.sys.Env.Empty, http.Client.Stub(http.ClientStubConfig.empty()), artery.storage.StoreOps.Off } {
     for (mistake, kind) in [
         (Mistake.AppendWithoutFlush, Broken.OperationLost)
         (Mistake.NoteBeforeFlush, Broken.NoteWrong)
@@ -270,7 +270,7 @@ test "verify: the model catches each flush left out" {
             .try_explore(.{ name: "commit_protocol", deadlock: false })
         verify.breaks("$mistake", found.verdict, op: .Some("crash"), kind: .Some(.Custom("$kind"))).assert_caught()
     }
-}
+ }}
 
 /// A model of branch heads, their files and collection: create, write/optimize, delete and forget.
 @derive(Copy, Eq, Hash, Show)
@@ -455,13 +455,13 @@ priv fn power_loss_branch(s: BranchState, files: bool, names: bool) -> BranchSta
     next
 }
 
-test "verify: branch create, writes, delete and collection keep live files" {
+test "verify: branch create, writes, delete and collection keep live files" { provide { std.sys.Clock.Live, std.sys.Env.Empty, http.Client.Stub(http.ClientStubConfig.empty()), artery.storage.StoreOps.Off } {
     let model = verify.spec<BranchProtocol, BranchState, BranchAct>(BranchProtocol { mistake: .None })
     let space = model.explore(.{ name: "branch_protocol", deadlock: true })
     assert space.states_len() > 20
-}
+ }}
 
-test "verify: the branch model catches unflushed heads and collecting live files" {
+test "verify: the branch model catches unflushed heads and collecting live files" { provide { std.sys.Clock.Live, std.sys.Env.Empty, http.Client.Stub(http.ClientStubConfig.empty()), artery.storage.StoreOps.Off } {
     for (mistake, kind) in [
         (BranchMistake.RenameUnflushed, BranchBroken.MissingFiles)
         (BranchMistake.CollectLive, BranchBroken.LostLive)
@@ -470,4 +470,4 @@ test "verify: the branch model catches unflushed heads and collecting live files
             .try_explore(.{ name: "branch_protocol", deadlock: false })
         verify.breaks("$mistake", found.verdict, op: .Some("crash"), kind: .Some(.Custom("$kind"))).assert_caught()
     }
-}
+ }}

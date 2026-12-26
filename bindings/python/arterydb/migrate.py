@@ -39,7 +39,7 @@ class MigrationError(Exception):
 class Migrated:
     name: str
     rows: int
-    path: Path
+    path: Path | str
     skipped: list[str] = field(default_factory=list)
 
 
@@ -139,20 +139,53 @@ def _verify(dataset, table, rows: int) -> None:
 
 def migrate_table(
     source: Path,
-    destination: Path,
+    destination: Path | str,
     *,
     encoding: str = "f32",
     skip_unsupported: bool = False,
     batch_rows: int = 10_000,
     progress: Callable[[int, int], None] = lambda done, total: None,
+    storage_options: dict[str, str] | None = None,
 ) -> Migrated:
     name = source.name.removesuffix(_SUFFIX)
-    target = destination / f"{name}.artery"
-    if target.exists():
-        raise MigrationError(f"{target} exists already")
+    remote = isinstance(destination, str) and ("://" in destination)
+    if remote:
+        db = connect(destination, storage_options=storage_options)
+        if name in db.table_names():
+            raise MigrationError(f"{destination}/{name}.artery exists already")
+    else:
+        destination = Path(destination)
+        target = destination / f"{name}.artery"
+        if target.exists():
+            raise MigrationError(f"{target} exists already")
     dataset = _open_lance(source)
     schema, skipped = _plan(dataset, encoding, skip_unsupported)
     total = dataset.count_rows()
+    if remote:
+        staging = None
+        db = connect(destination, storage_options=storage_options)
+        table = db.create_table(name, schema=schema)
+        try:
+            for column, settings in _text_settings(dataset).items():
+                if column in schema.names:
+                    table.create_fts_index(column, **settings)
+            done = 0
+            for batch in dataset.to_batches(columns=schema.names, batch_size=batch_rows, scan_in_order=True):
+                if batch.num_rows:
+                    table.add(_convert(batch, schema))
+                    done += batch.num_rows
+                    progress(done, total)
+            if done:
+                table.optimize()
+            _verify(dataset, table, total)
+            table.close()
+            return Migrated(name, total, destination, skipped)
+        except BaseException:
+            with __import__("contextlib").suppress(Exception):
+                table.close()
+            with __import__("contextlib").suppress(Exception):
+                db.drop_table(name)
+            raise
     destination.mkdir(parents=True, exist_ok=True)
     staging = Path(tempfile.mkdtemp(prefix=".arterydb-migrate-", dir=destination))
     try:
@@ -179,11 +212,26 @@ def migrate_table(
 def main(arguments: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="arterydb-migrate", description="Copy LanceDB tables into ArteryDB.")
     parser.add_argument("source", type=Path, help="a LanceDB directory, or one .lance table")
-    parser.add_argument("--to", type=Path, metavar="DIR", help="database to write (default: next to the .lance tables)")
+    parser.add_argument(
+        "--to", type=str, metavar="DIR", help="database directory or s3://bucket/prefix to write (default: next to the .lance tables)"
+    )
     parser.add_argument("--table", action="append", metavar="NAME", help="migrate only this table; repeatable")
+    parser.add_argument(
+        "--storage-option", action="append", default=[], metavar="KEY=VALUE",
+        help="storage option for s3:// (endpoint, region, keys, cache_dir); repeatable; AWS_* env vars also work",
+    )
     parser.add_argument("--encoding", choices=_ENCODINGS, default="f32", help="how to store vectors (default: f32, exact)")
     parser.add_argument("--skip-unsupported", action="store_true", help="leave out columns of types ArteryDB does not store")
     options = parser.parse_args(arguments)
+    storage_options: dict[str, str] = {}
+    for item in options.storage_option:
+        if "=" not in item:
+            parser.error(f"--storage-option must be KEY=VALUE, not {item!r}")
+        key, value = item.split("=", 1)
+        storage_options[key] = value
+    destination = options.to
+    if destination is not None and "://" not in destination:
+        destination = Path(destination)
     try:
         sources = find_tables(options.source)
         if options.table:
@@ -204,10 +252,11 @@ def main(arguments: list[str] | None = None) -> int:
         try:
             result = migrate_table(
                 source,
-                options.to or source.parent,
+                destination or source.parent,
                 encoding=options.encoding,
                 skip_unsupported=options.skip_unsupported,
                 progress=progress,
+                storage_options=storage_options or None,
             )
         except (MigrationError, ArteryError, OSError, ValueError) as error:
             failures += 1

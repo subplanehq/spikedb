@@ -34,7 +34,7 @@ priv fn check_default(mut t: Table, rows: [i64]) needs { std.sys.Fs, std.tasks.T
     assert ids(t.search(artery.core.Query { vector: .Some(circle(50.2)), limit: 3 })?) == [50, 51, 49]
 }
 
-test "text queries search the picked columns, by each one's rules" {
+test "text queries search the picked columns, by each one's rules" { provide { artery.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("artery")?
         defer std.r#test.TempDir.close_quiet(move dir)
@@ -75,9 +75,9 @@ test "text queries search the picked columns, by each one's rules" {
         assert (try t.create_text_index("id", artery.core.TextRules {})) is .Err(.Invalid { .. })
         assert (try t.create_text_index("no", artery.core.TextRules {})) is .Err(.Invalid { .. })
     }
-}
+ } }}
 
-test "a table without rows remembers the picked column and its rules" {
+test "a table without rows remembers the picked column and its rules" { provide { artery.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("artery")?
         defer std.r#test.TempDir.close_quiet(move dir)
@@ -95,9 +95,9 @@ test "a table without rows remembers the picked column and its rules" {
         t.optimize()?
         assert found(mut t, "refund")? == every(span(0, 10), 2, 0) && found(mut t, "THE OFFICE")? == every(span(0, 10), 2, 1)
     }
-}
+ } }}
 
-test "a word asked for in two forms counts twice" {
+test "a word asked for in two forms counts twice" { provide { artery.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("artery")?
         defer std.r#test.TempDir.close_quiet(move dir)
@@ -108,9 +108,9 @@ test "a word asked for in two forms counts twice" {
         let .Some(i) = one.schema.index_of("_score") else { return }
         assert artery.core.Columns.float_at(two, i, 0) == artery.core.Columns.float_at(one, i, 0) * 2.0
     }
-}
+ } }}
 
-test "text saved by every earlier version keeps its rules until they are changed" {
+test "text saved by every earlier version keeps its rules until they are changed" { provide { artery.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         for writer in ["1-63d12da", "1-83c30a0", "1-f0140dc", "2"] {
             let dir = std.r#test.TempDir.with_prefix("artery")?
@@ -135,11 +135,11 @@ test "text saved by every earlier version keeps its rules until they are changed
             for m in t.store.segments() { assert m.head.version == artery.format.SEGMENT_SOUND }
         }
     }
-}
+ } }}
 
 
 /// Two segments and a log, with deleted rows in each, and rules other than those of a new table.
-priv fn write_texts(db: Database) needs { std.sys.Fs, std.tasks.Tasks } fails { artery.core.Error } {
+priv fn write_texts(db: Database) needs { std.sys.Fs, std.tasks.Tasks, artery.storage.StoreOps } fails { artery.core.Error } {
     let t = db.create_table("texts", sayings(0, 60))?
     defer t.close()?
     t.create_text_index("tag", artery.core.TextRules { words: .Spaces, stem: false, max_len: 7 })?
@@ -160,7 +160,7 @@ priv fn check_texts_table(mut t: Table) needs { std.sys.Fs, std.tasks.Tasks } fa
 }
 
 /// Set `ARTERY_TEXTS_SAMPLE` to a new directory to have this leave a sample there.
-test "a table with text rules passes the check that saved ones have to" {
+test "a table with text rules passes the check that saved ones have to" { provide { artery.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("artery")?
         defer std.r#test.TempDir.close_quiet(move dir)
@@ -170,9 +170,9 @@ test "a table with text rules passes the check that saved ones have to" {
         defer t.close()?
         check_texts_table(mut t)?
     }
-}
+ } }}
 
-test "saved tables with text rules still pass" {
+test "saved tables with text rules still pass" { provide { artery.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let seen: u32 = 0
         for writer in std.sys.Fs.list(SAMPLES)? {
@@ -189,4 +189,4 @@ test "saved tables with text rules still pass" {
         }
         assert seen >= 1
     }
-}
+ } }}

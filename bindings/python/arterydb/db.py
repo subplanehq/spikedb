@@ -16,22 +16,43 @@ if TYPE_CHECKING:
     from .pydantic import LanceModel
 
 
-def connect(uri: str | os.PathLike, *, auto_optimize: bool = True) -> "DBConnection":
-    """Opens the database directory at `uri`, creating it if needed.
+def _normalize_uri(uri: str | os.PathLike) -> str:
+    text = os.fspath(uri)
+    if text.startswith("file://"):
+        from urllib.parse import unquote, urlparse
 
+        parsed = urlparse(text)
+        if parsed.netloc not in ("", "localhost"):
+            raise ValueError(f"file:// URI must name this machine, not {parsed.netloc!r}")
+        return unquote(parsed.path)
+    if text.startswith("s3://"):
+        return text
+    if "://" in text:
+        raise ValueError(f"ArteryDB does not open {text!r}; use a local path, file:// or s3://")
+    return str(Path(text).expanduser().resolve())
+
+
+def connect(
+    uri: str | os.PathLike,
+    *,
+    auto_optimize: bool = True,
+    storage_options: dict[str, str] | None = None,
+) -> "DBConnection":
+    """Opens a local directory, `file://` URI or `s3://bucket/prefix` database.
+
+    `storage_options` passes S3 credentials, endpoint, `allow_http`, `cache_dir` and other options.
     Tables run `optimize` by themselves, on one thread in the background, once 10,000 new rows wait for it.
     `auto_optimize=False` leaves that to you. It counts for a table that is not open in this process yet.
     """
-    text = os.fspath(uri)
-    if "://" in text:
-        raise ValueError(f"ArteryDB is embedded and opens local directories only, not {text!r}")
-    return DBConnection(text, auto_optimize)
+    return DBConnection(_normalize_uri(uri), auto_optimize, storage_options)
 
 
 class DBConnection:
-    def __init__(self, uri: str, auto_optimize: bool = True):
+    def __init__(
+        self, uri: str, auto_optimize: bool = True, storage_options: dict[str, str] | None = None
+    ):
         self.uri = uri
-        self._db = _handles.Database(str(Path(uri).expanduser().resolve()), auto_optimize)
+        self._db = _handles.Database(uri, auto_optimize, storage_options)
 
     def table_names(self, page_token: str | None = None, limit: int | None = None) -> list[str]:
         """Table names, sorted: all of them, or the first `limit` after `page_token`."""

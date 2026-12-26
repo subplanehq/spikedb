@@ -256,7 +256,7 @@ priv fn cut_at(mut log: std.bytes.Bytes, scan: LogScan, line: Line, v: u64) -> L
 }
 
 /// Makes the table what it was at version `v`, columns and all, as its next version. Fails as [[Table.publish]] does.
-pub fn Table.restore(mut t: Table, v: u64) needs { std.sys.Fs } fails { artery.core.Error } {
+pub fn Table.restore(mut t: Table, v: u64) needs { std.sys.Fs, StoreOps } fails { artery.core.Error } {
     check_writable(t)?
     if !has_version(t, v) { fail gone(v) }
     let m = manifest_with(t.dir, read_head_manifest(t.dir, t.branch)?, v)?
@@ -269,7 +269,10 @@ pub fn Table.restore(mut t: Table, v: u64) needs { std.sys.Fs } fails { artery.c
     let r = LogReader { log: move bytes, at: LOG_HEADER, version: cut.version, schema: m.schema.clone(), scanned: true }
     let ops: Vec<Op> = []
     while r.next()? is .Some(op) { ops.push(move op) }
-    let got = if CAN_BRANCH && exists("${t.dir}/COUNTERS")? {
+    let got = if CAN_REMOTE && t.remote is .Some(_) {
+        let r = match remote_copy(t) { .Some(r) => r, .None => fail .Invalid { what: "not remote" } }
+        StoreOps.allocate(r, t.manifest + 1, t.log_number + 1, t.next_segment.to_u64(), true, 0)?
+    } else if CAN_BRANCH && exists("${t.dir}/COUNTERS")? {
         allocate_counted(t.dir, t.manifest + 1, t.log_number + 1, t.next_segment.to_u64(), true, 0)?
     } else { legacy_numbers(t, true, 0)? }
     let next = Manifest { number: got.manifest, log: got.log, published: t.last_seq(), next_segment: std.num.max(std.num.max(t.next_segment, got.next_segment), m.next_segment), first_new_segment: got.seg_start, line: Line {}, ..m.clone() }
@@ -278,7 +281,7 @@ pub fn Table.restore(mut t: Table, v: u64) needs { std.sys.Fs } fails { artery.c
 
 /// Gives version `v` a name, or with `.None` takes the name away. Fails `Exists` if another version has the
 /// name, unless `move_it`.
-pub fn Table.set_tag(mut t: Table, name: str, v: Option<u64>, move_it: bool) needs { std.sys.Fs } fails { artery.core.Error } {
+pub fn Table.set_tag(mut t: Table, name: str, v: Option<u64>, move_it: bool) needs { std.sys.Fs, StoreOps } fails { artery.core.Error } {
     check_writable(t)?
     if !keeps(t.options) { fail .Unsupported { what: "old versions are not kept here" } }
     let at = t.line.tags.find_index({ x => x.0 == name })
@@ -308,7 +311,7 @@ priv fn check_tag(name: str) fails { artery.core.Error } {
 /// name. Versions whose operations are in one log go together, once the last of them is that old. Returns how
 /// many went and the size of the files removed. Writes a manifest and nothing else, so it also works on a
 /// disk that is all but full. Fails as [[Table.publish]] does.
-pub fn Table.forget(mut t: Table, before: u64) -> (u64, u64) needs { std.sys.Fs } fails { artery.core.Error } {
+pub fn Table.forget(mut t: Table, before: u64) -> (u64, u64) needs { std.sys.Fs, StoreOps } fails { artery.core.Error } {
     check_writable(t)?
     let had = version_count(t)
     let old = t.has_versions_before(before)

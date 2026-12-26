@@ -2,7 +2,7 @@
 namespace artery.engine
 
 /// The ids a table holds, by the way a search reads them.
-priv fn all_ids(mut t: Table) -> Vec<i64> needs { std.sys.Fs, std.tasks.Tasks } fails { artery.core.Error } {
+priv fn all_ids(mut t: Table) -> Vec<i64> needs { std.sys.Fs, std.tasks.Tasks, artery.storage.StoreOps } fails { artery.core.Error } {
     t.refresh()?
     let out = ids(t.search(artery.core.Query { limit: 100_000, select: .Some(["id"]) })?)
     out.sort()
@@ -11,7 +11,7 @@ priv fn all_ids(mut t: Table) -> Vec<i64> needs { std.sys.Fs, std.tasks.Tasks } 
 
 priv fn span(from: i64, to: i64) -> Vec<i64> { [i for i in from..to] }
 
-test "every open table sees what the others wrote, whatever was optimized" {
+test "every open table sees what the others wrote, whatever was optimized" { provide { artery.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("artery")?
         defer std.r#test.TempDir.close_quiet(move dir)
@@ -36,9 +36,9 @@ test "every open table sees what the others wrote, whatever was optimized" {
         assert all_ids(mut b)? == span(0, 120)
         assert b.schema().fields[3].kind is .Vector { encoding: .F16, metric: .Cosine, .. }
     }
-}
+ } }}
 
-test "rows added and deleted while a segment is built are neither lost nor doubled" (seed: u64) {
+test "rows added and deleted while a segment is built are neither lost nor doubled" (seed: u64) { provide { artery.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
     let rng = std.tape.fresh(seed)
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("artery")?
@@ -99,7 +99,7 @@ test "rows added and deleted while a segment is built are neither lost nor doubl
             assert all_ids(mut c)? == want && c.count_rows(.None)? == want.len()
         }
     }
-}
+ } }}
 
 /// A filter that keeps exactly `ids`.
 priv fn either(ids: [i64]) -> str {
@@ -108,7 +108,7 @@ priv fn either(ids: [i64]) -> str {
     out
 }
 
-test "a dropped table is not found, and a new one of its name is used" {
+test "a dropped table is not found, and a new one of its name is used" { provide { artery.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("artery")?
         defer std.r#test.TempDir.close_quiet(move dir)
@@ -122,9 +122,9 @@ test "a dropped table is not found, and a new one of its name is used" {
         defer b.close()?
         assert all_ids(mut a)? == span(0, 5) && a.schema().fields.len() == 2
     }
-}
+ } }}
 
-test "a replaced table is whole at once, for whoever has it open too" {
+test "a replaced table is whole at once, for whoever has it open too" { provide { artery.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("artery")?
         defer std.r#test.TempDir.close_quiet(move dir)
@@ -152,9 +152,9 @@ test "a replaced table is whole at once, for whoever has it open too" {
         defer d.close()?
         assert db.table_names()? == ["docs", "other"]
     }
-}
+ } }}
 
-test "a segment built from a table that was replaced meanwhile is thrown away" {
+test "a segment built from a table that was replaced meanwhile is thrown away" { provide { artery.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("artery")?
         defer std.r#test.TempDir.close_quiet(move dir)
@@ -176,9 +176,9 @@ test "a segment built from a table that was replaced meanwhile is thrown away" {
         }
         a.verify()?
     }
-}
+ } }}
 
-test "deletes do not publish while a segment is built, and tidy up afterwards" {
+test "deletes do not publish while a segment is built, and tidy up afterwards" { provide { artery.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("artery")?
         defer std.r#test.TempDir.close_quiet(move dir)
@@ -210,9 +210,9 @@ test "deletes do not publish while a segment is built, and tidy up afterwards" {
         assert b.generation() > now && b.logged.rows.len == 20
         assert all_ids(mut a)? == [i for i in span(30, 100) if i < 40 || i >= 80]
     }
-}
+ } }}
 
-test "naming a version and removing old ones cost neither a build nor a reload" {
+test "naming a version and removing old ones cost neither a build nor a reload" { provide { artery.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("artery")?
         defer std.r#test.TempDir.close_quiet(move dir)
@@ -245,9 +245,9 @@ test "naming a version and removing old ones cost neither a build nor a reload" 
         assert !too_late?
         assert all_ids(mut a)? == want
     }
-}
+ } }}
 
-test "optimize in two halves, with others writing in between" {
+test "optimize in two halves, with others writing in between" { provide { artery.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("artery")?
         defer std.r#test.TempDir.close_quiet(move dir)
@@ -282,4 +282,4 @@ test "optimize in two halves, with others writing in between" {
         a.verify()?
         for entry in std.sys.Fs.list(dir.join("db/docs.artery"))? { assert !entry.name.ends_with(".new") }
     }
-}
+ } }}

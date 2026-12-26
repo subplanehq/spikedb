@@ -44,6 +44,9 @@ uint32_t artery_abi_version(void);
 size_t  artery_last_error(uint8_t *out, size_t cap);
 
 int32_t artery_connect(const uint8_t *path, size_t path_len, uint64_t *db);
+/* Like artery_connect, with a URI and a JSON object of storage options. */
+int32_t artery_connect_with(const uint8_t *uri, size_t uri_len,
+                            const uint8_t *options_json, size_t options_len, uint64_t *db);
 int32_t artery_disconnect(uint64_t db);
 int32_t artery_set_auto_optimize(uint64_t db, uint32_t on);
 int32_t artery_table_names(uint64_t db, uint64_t *result);            /* JSON array */
@@ -111,6 +114,42 @@ int32_t artery_result_array(uint64_t result, const uint8_t *columns, size_t colu
 const uint8_t *artery_result_data(uint64_t result, uint64_t *len);
 int32_t artery_result_free(uint64_t result);
 ```
+
+## Connections and storage options
+
+`artery_connect` opens a local directory, keeping its original behaviour. Both it and `artery_connect_with`
+accept a local path, a `file:///abs/path` (or `file://localhost/abs/path`) URI, or an `s3://bucket/prefix`
+database. Percent escapes in `file://` paths such as `%20` are decoded; `artery_connect_with` strips the
+scheme and opens the path locally.
+
+For `s3://` databases, `artery_connect_with` takes a JSON object in `options_json` (an empty string or `{}`
+uses defaults). Supported keys:
+
+- `endpoint` (or `endpoint_url`, `aws_endpoint`, `aws_endpoint_url`): base URL, such as
+  `http://127.0.0.1:9000`; `AWS_ENDPOINT_URL` is the environment fallback.
+- `aws_region` (or `region`, `AWS_REGION`, `AWS_DEFAULT_REGION`), default `us-east-1`.
+- `aws_access_key_id` (or `access_key_id`, `aws_access_key`, `AWS_ACCESS_KEY_ID`),
+  `aws_secret_access_key` (or `secret_access_key`, `aws_secret_key`, `AWS_SECRET_ACCESS_KEY`) and
+  `aws_session_token` (or `session_token`, `aws_security_token`, `AWS_SESSION_TOKEN`).
+- `allow_http` (or `aws_allow_http`, default `false`), `virtual_hosted_style_request`
+  (or `aws_virtual_hosted_style_request`, default `true` for the AWS endpoint and `false` for a custom
+  endpoint), `skip_signature` (or `aws_skip_signature`), `max_retries`, `timeout_ms`,
+  `list_page_size`, `multipart_threshold` and `part_size`.
+- `cache_dir`: the local mirror of immutable S3 segments, manifests and WAL files, which searches map
+  and read at native `mmap` speed. Without it, the cache lives under
+  `$TMPDIR/arterydb-s3-cache/<hash>`; the hash is deterministic from endpoint, bucket, prefix and table.
+  Downloads are atomic, so processes may share one cache directory.
+
+Every write on S3 is linearizable across processes: writers take a conditional lease on the table's
+`LOCK` object, publish new immutable `seg-*`, `wal-*` and `MANIFEST-*` objects, and replace `CURRENT`
+(or `BRANCH-<name>`) with an ETag `If-Match` conditional PUT. On `412 Precondition Failed` the head is
+refreshed and the operation retried (bounded with jitter). Creating a table claims `CURRENT` with
+`If-None-Match: *`, so concurrent creation fails `Exists` instead of racing. Warm `refresh` sends
+`If-None-Match` with the cached ETag and gets a fast `304 Not Modified` when nothing changed.
+
+On WebAssembly `artery_connect_with` fails `Unsupported` (`11`) for `s3://` URIs with the message
+"S3 storage is not supported on WebAssembly"; `file://` paths open locally. No S3, HTTP, TLS or XML code
+is linked into the WebAssembly module.
 
 ## Many searches
 

@@ -259,7 +259,7 @@ test("tables run optimize by themselves, unless told not to", { skip: process.pl
 });
 
 test("only opens directories on this machine", async () => {
-  await assert.rejects(arterydb.connect("s3://bucket/db"), { kind: "Unsupported" });
+  await assert.rejects(arterydb.connect("http://bucket/db"), { kind: "Unsupported" });
 });
 
 test("embedding registry persists metadata, auto-embeds on write, reopens, and searches", async () => {

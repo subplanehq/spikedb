@@ -297,22 +297,39 @@ pub fn Table.create_branch(
     from_ref: Option<str>,
     from_version: Option<u64>,
     from_tag: Option<str>,
-) -> BranchInfo needs { std.sys.Fs } fails { artery.core.Error } {
+) -> BranchInfo needs { std.sys.Fs, StoreOps } fails { artery.core.Error } {
     if !CAN_BRANCH { fail .Unsupported { what: "branches" } }
     check_writable(t)?
     check_branch_name(name)?
     if from_tag is .Some(_) && (from_ref is .Some(_) || from_version is .Some(_)) {
         fail .Invalid { what: "from_tag cannot be combined with from_ref or from_version; pass only one source" }
     }
+    let remote_r: Option<Remote> = if CAN_REMOTE { remote_copy(t) } else { .None }
     let ref_path = branch_path(t.dir, name)
-    if exists(ref_path)? { fail .Exists { what: "branch '$name'" } }
+    if CAN_REMOTE && remote_r is .Some(r) {
+        if StoreOps.remote_head_exists(r, .Some(name.clone()))? { fail .Exists { what: "branch '$name'" } }
+        discard_file(ref_path)
+    } else if exists(ref_path)? { fail .Exists { what: "branch '$name'" } }
     // If the parent is the branch this handle shows, its latest operations must be on disk.
     t.flush()?
     let source: Option<str> = match from_ref {
-        .Some(b) => if b == "main" { .None } else { check_branch_name(b)?; if !exists(branch_path(t.dir, b))? { fail .NotFound { what: "branch '$b'" } }; .Some(b.clone()) }
+        .Some(b) => if b == "main" { .None } else {
+            check_branch_name(b)?
+            if CAN_REMOTE && remote_r is .Some(r) {
+                if !StoreOps.remote_head_exists(r, .Some(b.clone()))? { fail .NotFound { what: "branch '$b'" } }
+            } else if !exists(branch_path(t.dir, b))? { fail .NotFound { what: "branch '$b'" } }
+            .Some(b.clone())
+        }
         .None => .None
     }
-    let live_m = match source { .Some(b) => read_branch_manifest(t.dir, b)?, .None => read_manifest(t.dir)? }
+    if CAN_REMOTE && remote_r is .Some(r) {
+        let cached_branch = t.branch.clone()
+        let target = source.clone()
+        let fetched = StoreOps.fetch_head(r, target, "")?
+        if fetched.changed || !has_cached(r, head_name(target)) { StoreOps.sync_head_tree(r, target)? }
+        let _ = cached_branch
+    }
+    let live_m = match source.clone() { .Some(b) => read_branch_manifest(t.dir, b)?, .None => read_manifest(t.dir)? }
     let path = log_path(t.dir, live_m.log)
     let live_log = open_file(path, .Read)?
     defer std.sys.Fs.close_quiet(move live_log)
@@ -349,8 +366,12 @@ pub fn Table.create_branch(
             new_log.push_bytes(frame)
         }
     }
-    ensure_counters(t.dir)?
-    let got = allocate_counted(t.dir, live_m.number + 1, live_m.log + 1, live_m.next_segment.to_u64(), true, 0)?
+    let got = if CAN_REMOTE && remote_r is .Some(r) {
+        StoreOps.allocate(r, live_m.number + 1, live_m.log + 1, live_m.next_segment.to_u64(), true, 0)?
+    } else {
+        ensure_counters(t.dir)?
+        allocate_counted(t.dir, live_m.number + 1, live_m.log + 1, live_m.next_segment.to_u64(), true, 0)?
+    }
     let m = Manifest {
         number: got.manifest
         log: got.log
@@ -368,18 +389,36 @@ pub fn Table.create_branch(
         manifest: got.manifest
         manifest_size: mbytes.len()
     }
+    let head_bytes = encode_branch_head(info)
     let wrote = try {
         write_new(manifest_path(t.dir, got.manifest), mbytes)?
         write_new(log_path(t.dir, got.log), new_log)?
         sync_dir(t.dir)?
+        if CAN_REMOTE && remote_r is .Some(r) {
+            StoreOps.put_immutable(r, "MANIFEST-${got.manifest}", mbytes.view_of())?
+            StoreOps.put_immutable(r, "wal-${got.log}.log", new_log.view_of())?
+        }
+        true
     }
     if wrote is .Err(e) {
         discard_file(manifest_path(t.dir, got.manifest))
         discard_file(log_path(t.dir, got.log))
         fail e.clone()
     }
+    if CAN_REMOTE && remote_r is .Some(r) {
+        let made = try { StoreOps.create_head_only(r, "BRANCH-$name", head_bytes.view_of())? }
+        match move made {
+            .Err(e) => { fail e.clone() }
+            .Ok(.Ok { .. }) => return info,
+            .Ok(.PreconditionFailed) => {
+                discard_file(manifest_path(t.dir, got.manifest))
+                discard_file(log_path(t.dir, got.log))
+                fail .Exists { what: "branch '$name'" }
+            }
+        }
+    }
     std.sys.Fs.close_quiet(open_file(mark_path(t.dir), .Truncate)?)
-    let committed = try { replace_file(ref_path, encode_branch_head(info))? }
+    let committed = try { replace_file(ref_path, head_bytes)? }
     match committed {
         .Ok(_) => {
             discard_file(mark_path(t.dir))
@@ -409,18 +448,29 @@ pub fn Table.create_branch(
 
 /// Removes branch `name` and the files only it used. Fails `Invalid` for main or a branch another
 /// branch was forked from, and `NotFound` if there is no such branch.
-pub fn Table.delete_branch(mut t: Table, name: str) needs { std.sys.Fs } fails { artery.core.Error } {
+pub fn Table.delete_branch(mut t: Table, name: str) needs { std.sys.Fs, StoreOps } fails { artery.core.Error } {
     if !CAN_BRANCH { fail .Unsupported { what: "branches" } }
     check_writable(t)?
     check_branch_name(name)?
+    let remote_r: Option<Remote> = if CAN_REMOTE { remote_copy(t) } else { .None }
     let path = branch_path(t.dir, name)
-    if !exists(path)? { fail .NotFound { what: "branch '$name'" } }
-    for other in list_branch_names(t.dir)? {
+    let names: Vec<str> = if CAN_REMOTE && remote_r is .Some(r) { StoreOps.branch_names(r)? } else { list_branch_names(t.dir)? }
+    if !names.contains(name) { fail .NotFound { what: "branch '$name'" } }
+    for other in names {
         if other == name { continue }
-        let head = read_branch_head(t.dir, other)?
+        let head = if CAN_REMOTE && remote_r is .Some(r) {
+            let _ = StoreOps.fetch_head(r, .Some(other.clone()), "")?
+            read_branch_head(t.dir, other)?
+        } else { read_branch_head(t.dir, other)? }
         if head.parent_branch is .Some(parent) && parent == name {
             fail .Invalid { what: "branch '$name' is referenced by branch '$other'" }
         }
+    }
+    if CAN_REMOTE && remote_r is .Some(r) {
+        StoreOps.delete_object(r, "BRANCH-$name")?
+        discard_file(path)
+        StoreOps.sweep(r, t.branch)?
+        return
     }
     try { std.sys.Fs.remove(path)? } catch { e => fail io_error(e, path) }
     sync_dir(t.dir)?
@@ -429,11 +479,120 @@ pub fn Table.delete_branch(mut t: Table, name: str) needs { std.sys.Fs } fails {
 }
 
 /// Lists the branches of `t`, sorted by name.
-pub fn Table.list_branches(t: Table) -> Vec<BranchInfo> needs { std.sys.Fs } fails { artery.core.Error } {
+pub fn Table.list_branches(t: Table) -> Vec<BranchInfo> needs { std.sys.Fs, StoreOps } fails { artery.core.Error } {
     if !CAN_BRANCH { return [] }
+    if CAN_REMOTE && t.remote is .Some(_) {
+        let r = match remote_copy(t) { .Some(r) => r, .None => return [] }
+        return StoreOps.branch_infos(r)?
+    }
     list_branch_infos(t.dir)?
 }
 
+
+/// Location of a table in an S3 database, grouped so callers cannot transpose its strings.
+pub struct RemoteTableRef {
+    pub database_uri: str
+    pub options_json: str
+    pub table_name: str
+}
+
+/// Information about a branch of a table in an S3 database.
+pub fn branch_info_remote(where: RemoteTableRef, name: str) -> BranchInfo
+    needs { std.sys.Fs, StoreOps } fails { artery.core.Error } {
+    if !CAN_BRANCH { fail .Unsupported { what: "branches" } }
+    check_branch_name(name)?
+    let r = StoreOps.open_remote(where.database_uri, where.options_json, where.table_name)?
+    let _ = StoreOps.fetch_head(r, .Some(name.clone()), "")?
+    let bytes = read_file(cache_path(r, "BRANCH-$name"))?
+    decode_branch_head(bytes.view_of(), name)?
+}
+
+/// Opens branch `branch` of a table in an S3 database, writable unless `options.read_only`.
+pub fn open_branch_remote(where: RemoteTableRef, branch: str, options: Options) -> Table
+    needs { std.sys.Fs, StoreOps } fails { artery.core.Error } {
+    if !CAN_BRANCH { fail .Unsupported { what: "branches" } }
+    check_branch_name(branch)?
+    let r = StoreOps.open_remote(where.database_uri, where.options_json, where.table_name)?
+    let head = match (try { StoreOps.fetch_head(r, .Some(branch.clone()), "")? }) {
+        .Ok(h) => h
+        .Err(.NotFound { .. }) => fail .NotFound { what: "branch '$branch'" }
+        .Err(e) => fail e.clone()
+    }
+    StoreOps.sync_head_tree(r, .Some(branch.clone()))?
+    let mut_t = open_branch_files(r.cache_dir, options, .None, .None, branch)?
+    attach_remote(mut mut_t, r, head.etag, true)
+    mut_t
+}
+
+/// Opens version `v` of branch `branch` in an S3 database, read-only.
+pub fn open_branch_version_remote(where: RemoteTableRef, branch: str, v: u64) -> Table
+    needs { std.sys.Fs, StoreOps } fails { artery.core.Error } {
+    if !CAN_BRANCH { fail .Unsupported { what: "branches" } }
+    check_branch_name(branch)?
+    let r = StoreOps.open_remote(where.database_uri, where.options_json, where.table_name)?
+    let head = match (try { StoreOps.fetch_head(r, .Some(branch.clone()), "")? }) {
+        .Ok(h) => h
+        .Err(.NotFound { .. }) => fail .NotFound { what: "branch '$branch'" }
+        .Err(e) => fail e.clone()
+    }
+    StoreOps.sync_head_tree(r, .Some(branch.clone()))?
+    let mut_t = open_branch_files(r.cache_dir, .{ read_only: true }, .None, .Some(v), branch)?
+    attach_remote(mut mut_t, r, head.etag, false)
+    mut_t
+}
+
+/// Branch metadata for a table handle (local or remote).
+pub fn Table.branch_info_named(t: Table, name: str) -> BranchInfo
+    needs { std.sys.Fs, StoreOps } fails { artery.core.Error } {
+    if CAN_REMOTE && t.remote is .Some(_) {
+        let r = match remote_copy(t) { .Some(r) => r, .None => fail .NotFound { what: "branch '$name'" } }
+        check_branch_name(name)?
+        let _ = StoreOps.fetch_head(r, .Some(name.clone()), "")?
+        let bytes = read_file(cache_path(r, "BRANCH-$name"))?
+        return decode_branch_head(bytes.view_of(), name)?
+    }
+    branch_info(t.dir, name)?
+}
+
+/// Opens an old version of `branch` (or main when `.None`) from the same database as `t`.
+pub fn Table.open_related_version(t: Table, branch: Option<str>, v: u64) -> Table
+    needs { std.sys.Fs, StoreOps } fails { artery.core.Error } {
+    if CAN_REMOTE && t.remote is .Some(_) {
+        let r = match remote_copy(t) { .Some(r) => r, .None => fail .NotFound { what: "version $v" } }
+        let _ = StoreOps.fetch_head(r, branch, "")?
+        StoreOps.sync_head_tree(r, branch)?
+        let fresh = match branch {
+            .Some(name) => open_branch_files(r.cache_dir, .{ read_only: true }, .None, .Some(v), name)?,
+            .None => open_files(r.cache_dir, .{ read_only: true }, .None, .Some(v))?,
+        }
+        attach_remote(mut fresh, r, "", false)
+        return fresh
+    }
+    match branch {
+        .Some(name) => open_branch_version(t.dir, name, v)?
+        .None => Table.open_version(t.dir, v)?
+    }
+}
+
+/// Opens the live head of `branch` (or main when `.None`) read-only from the same database as `t`.
+pub fn Table.open_related_head(t: Table, branch: Option<str>) -> Table
+    needs { std.sys.Fs, StoreOps } fails { artery.core.Error } {
+    if CAN_REMOTE && t.remote is .Some(_) {
+        let r = match remote_copy(t) { .Some(r) => r, .None => fail .NotFound { what: "table" } }
+        let head = StoreOps.fetch_head(r, branch, "")?
+        StoreOps.sync_head_tree(r, branch)?
+        let fresh = match branch {
+            .Some(name) => open_branch_files(r.cache_dir, .{ read_only: true }, .None, .None, name)?,
+            .None => open_files(r.cache_dir, .{ read_only: true }, .None, .None)?,
+        }
+        attach_remote(mut fresh, r, head.etag, false)
+        return fresh
+    }
+    match branch {
+        .Some(name) => Table.open_branch(t.dir, name, .{ read_only: true })?
+        .None => Table.open(t.dir, .{ read_only: true })?
+    }
+}
 
 /// Opens a branch's head, log and segments. Mirrors `open_files` for a branch head file.
 priv fn open_branch_files(dir: str, options: Options, move lock: Option<std.os.Fd>, version: Option<u64>, branch: str) -> Table needs { std.sys.Fs } fails { artery.core.Error } {
@@ -460,6 +619,10 @@ priv fn open_branch_files(dir: str, options: Options, move lock: Option<std.os.F
     let tail: Option<(u64, u64)> = if repair || scan.last == scan.base { .None } else { .Some((scan.tail, std.bytes.load_u64_le(bytes, scan.tail + 16))) }
     Table {
         dir: dir.clone()
+        remote: .None
+        head_etag: ""
+        lock_token: ""
+        sweep_needed: false
         options
         branch: .Some(branch.clone())
         segments
@@ -506,7 +669,7 @@ priv fn open_reader_branch(dir: str, options: Options, branch: str) -> Table nee
 }
 
 /// Opens branch `branch` of the table at `dir`, writable unless `options.read_only`.
-pub fn Table.open_branch(dir: str, branch: str, options: Options) -> Table needs { std.sys.Fs } fails { artery.core.Error } {
+pub fn Table.open_branch(dir: str, branch: str, options: Options) -> Table needs { std.sys.Fs, StoreOps } fails { artery.core.Error } {
     if !CAN_BRANCH { fail .Unsupported { what: "branches" } }
     check_branch_name(branch)?
     if !exists(branch_path(dir, branch))? { fail .NotFound { what: "branch '$branch'" } }

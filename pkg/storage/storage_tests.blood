@@ -20,11 +20,11 @@ priv fn put(bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
     }
 }
 
-test "replacing a file survives a power loss at every step" {
+test "replacing a file survives a power loss at every step" { provide { std.sys.Clock.Live, std.sys.Env.Empty, http.Client.Stub(http.ClientStubConfig.empty()), artery.storage.StoreOps.Off } {
     let sweep = provide { std.sim.SimDisk, std.sys.SimFs, Replace } { std.sim.sim_fs_cut_sweep()? }
     assert sweep.baseline() && sweep.edges() > 0
     assert sweep.passed()
-}
+ }}
 
 /// The same sweep must catch a writer that is not crash-safe, or it proves nothing.
 priv layer Careless(): std.sim.CutSweepTarget needs { std.sys.Fs } {
@@ -43,12 +43,12 @@ priv layer Careless(): std.sim.CutSweepTarget needs { std.sys.Fs } {
     }
 }
 
-test "the power-loss sweep catches an overwrite in place" {
+test "the power-loss sweep catches an overwrite in place" { provide { std.sys.Clock.Live, std.sys.Env.Empty, http.Client.Stub(http.ClientStubConfig.empty()), artery.storage.StoreOps.Off } {
     let sweep = provide { std.sim.SimDisk, std.sys.SimFs, Careless } { std.sim.sim_fs_cut_sweep()? }
     assert sweep.baseline() && !sweep.passed()
-}
+ }}
 
-test "a mapped segment on the real file system opens without copying" {
+test "a mapped segment on the real file system opens without copying" { provide { http.Client.Stub(http.ClientStubConfig.empty()), artery.storage.StoreOps.Off } {
     provide { std.sys.Host } {
         let dir = std.r#test.TempDir.with_prefix("artery")?
         defer std.r#test.TempDir.close_quiet(move dir)
@@ -59,4 +59,4 @@ test "a mapped segment on the real file system opens without copying" {
         let head = artery.format.Segment.open(map.view_of())?
         assert head.bytes(map.view_of(), .Schema, 0)? == b"s"[..]
     }
-}
+ }}

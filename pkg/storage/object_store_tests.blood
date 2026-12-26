@@ -1,0 +1,456 @@
+/// Fault-injection tests for the S3 object-store protocol, using an in-memory S3 HTTP client
+/// layer (same pure-Blood signing/XML path as live S3) to drop uploads, inject a CAS race, and
+/// leave orphan objects for sweep.
+namespace artery.storage.tests
+
+priv struct MemSlot {
+    live: bool
+    body: Vec<u8>
+    cursor: u64
+}
+
+priv struct MemObject {
+    key: str
+    body: Vec<u8>
+    etag: str
+}
+
+priv struct MemState {
+    cap: http.BodyMintCap
+    objects: Vec<MemObject>
+    slots: Vec<MemSlot>
+    next_etag: u64
+    fail_next_cas: bool
+    drop_put_contains: str
+    drop_put_pending: bool
+    requests: Vec<str>
+}
+
+priv fn MemState.new(cap: http.BodyMintCap) -> MemState {
+    MemState { cap, objects: [], slots: [], next_etag: 1, fail_next_cas: false, drop_put_contains: "", drop_put_pending: false, requests: [] }
+}
+
+pub service MemS3Ctrl {
+    fn fail_next_cas();
+    fn drop_next_put(part: str);
+    fn clear_faults();
+    fn add_object(key: str, bytes: Vec<u8>);
+    fn has_object(key: str) -> bool;
+    fn keys() -> Vec<str>;
+    fn request_count() -> u64;
+}
+
+priv fn mem_find(st: MemState, key: str) -> Option<u64> {
+    for i in 0..st.objects.len() {
+        if st.objects[i].key == key { return .Some(i) }
+    }
+    .None
+}
+
+priv fn mem_url_path(url: str) -> str {
+    let sep = try { std.text.find(url, "://")? } catch { std.NotFound { .. } => return "" }
+    let rest: view str = url[sep + 3..]
+    let slash = std.text.find_byte_in(rest, 0, rest.len(), '/')
+    let with_query: str = if slash < rest.len() { rest[slash..].clone() } else { "/" }
+    let q = std.text.find_byte_in(with_query, 0, with_query.len(), '?')
+    if q < with_query.len() { with_query[0..q].clone() } else { with_query.clone() }
+}
+
+priv fn mem_query_value(url: str, name: str) -> Option<str> {
+    let sep = try { std.text.find(url, "://")? } catch { std.NotFound { .. } => return .None }
+    let rest: view str = url[sep + 3..]
+    let q = std.text.find_byte_in(rest, 0, rest.len(), '?')
+    if q >= rest.len() { return .None }
+    let query: str = rest[q + 1..].clone()
+    let at = match (try std.text.find(query, "${name}=")) { .Ok(i) => i, .Err(_) => return .None }
+    let after: view str = query[at + name.len() + 1..]
+    let amp = std.text.find_byte_in(after, 0, after.len(), '&')
+    let tail: str = after.to_owned()
+    let raw: str = if amp < tail.len() { tail[0..amp].clone() } else { tail }
+    let decoded = try { std.enc.percent_decode_bytes(raw)? } catch { std.Malformed { .. } => return .None }
+    let text = try { std.text.from_utf8(decoded)? } catch { std.Malformed { .. } => return .None }
+    .Some(text)
+}
+
+priv fn mem_bucket_key(path: str) -> str {
+    let start: u64 = if path.starts_with("/") { 1 } else { 0 }
+    let slash = std.text.find_byte_in(path, start, path.len(), '/')
+    if slash >= path.len() { return "" }
+    path[slash + 1..].clone()
+}
+
+priv fn mem_body(req: http.ClientRequest) -> Vec<u8> {
+    match req.body {
+        http.ClientBody.Empty => []
+        http.ClientBody.Bytes { data } => data.clone()
+        http.ClientBody.Text { data } => { let out: Vec<u8> = []; out.push_str(data); out }
+        http.ClientBody.Json { data } => { let out: Vec<u8> = []; out.push_str(data); out }
+    }
+}
+
+priv enum MemAnswer {
+    Reply { status: u16, etag: str, body: Vec<u8> }
+    Drop { detail: str }
+}
+
+priv fn mem_list_body(st: MemState, prefix: str) -> Vec<u8> {
+    let out: str = ""
+    out.push("<ListBucketResult><IsTruncated>false</IsTruncated>")
+    for o in st.objects {
+        if o.key.is_empty() { continue }
+        if !prefix.is_empty() && !o.key.starts_with(prefix) { continue }
+        out.push("<Contents><Key>")
+        out.push(o.key)
+        out.push("</Key><ETag>")
+        out.push(o.etag)
+        out.push("</ETag><Size>")
+        std.text.push_u64(mut out, o.body.len())
+        out.push("</Size></Contents>")
+    }
+    out.push("</ListBucketResult>")
+    std.bytes.of_str(out)
+}
+
+priv fn mem_handle(mut st: MemState, req: http.ClientRequest) -> MemAnswer {
+    let path = mem_url_path(req.url)
+    let key = mem_bucket_key(path)
+    let is_get = req.method == http.Method.Get
+    let is_head = req.method == http.Method.Head
+    let is_put = req.method == http.Method.Put
+    let is_delete = req.method == http.Method.Delete
+    let is_list = match (try std.text.find(req.url, "list-type=2")) {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+    if is_get && is_list {
+        let prefix = mem_query_value(req.url, "prefix") ?? ""
+        return MemAnswer.Reply { status: 200, etag: "", body: mem_list_body(st, prefix) }
+    }
+    if is_put {
+        if st.drop_put_pending && key.contains(st.drop_put_contains) {
+            st.drop_put_pending = false
+            return MemAnswer.Drop { detail: "connection reset by peer" }
+        }
+        let body = mem_body(req)
+        let inm = req.headers.get("if-none-match")
+        let ifm = req.headers.get("if-match")
+        let found = mem_find(st, key)
+        if inm is .Some(v) && v == "*" && found is .Some(_) {
+            return MemAnswer.Reply { status: 412, etag: "", body: [] }
+        }
+        if ifm is .Some(want) {
+            if st.fail_next_cas && (key.ends_with("/CURRENT") || key.contains("/BRANCH-")) {
+                st.fail_next_cas = false
+                return MemAnswer.Reply { status: 412, etag: "", body: [] }
+            }
+            let ok = match found {
+                .Some(i) => st.objects[i].etag == want,
+                .None => false,
+            }
+            if !ok { return MemAnswer.Reply { status: 412, etag: "", body: [] } }
+        }
+        let idx = match found {
+            .Some(i) => i,
+            .None => {
+                st.objects.push(MemObject { key: key.clone(), body: [], etag: "" })
+                st.objects.len() - 1
+            }
+        }
+        let etag = "\"e${st.next_etag}\""
+        st.next_etag += 1
+        st.objects[idx].body = body.clone()
+        st.objects[idx].etag = etag.clone()
+        return MemAnswer.Reply { status: 200, etag, body: [] }
+    }
+    let found = mem_find(st, key)
+    if is_delete {
+        if found is .Some(i) {
+            st.objects[i].key = ""
+            st.objects[i].body = []
+            st.objects[i].etag = ""
+        }
+        return MemAnswer.Reply { status: 204, etag: "", body: [] }
+    }
+    let .Some(i) = found else {
+        return MemAnswer.Reply { status: 404, etag: "", body: [] }
+    }
+    if is_head {
+        return MemAnswer.Reply { status: 200, etag: st.objects[i].etag.clone(), body: [] }
+    }
+    if is_get {
+        let inm = req.headers.get("if-none-match")
+        if inm is .Some(want) && want == st.objects[i].etag {
+            return MemAnswer.Reply { status: 304, etag: st.objects[i].etag.clone(), body: [] }
+        }
+        return MemAnswer.Reply { status: 200, etag: st.objects[i].etag.clone(), body: st.objects[i].body.clone() }
+    }
+    MemAnswer.Reply { status: 400, etag: "", body: [] }
+}
+
+priv fn mem_store_new() -> std.sync.Shared<std.sync.Mutex<MemState>> {
+    std.sync.Shared.new_mutex<MemState>(MemState.new(http.next_client_issuer()))
+}
+
+priv fn mem_cap(store: std.sync.Shared<std.sync.Mutex<MemState>>) -> http.BodyMintCap {
+    std.sync.Shared.with_mutex<MemState, http.BodyMintCap>(store, |mut st: MemState| -> http.BodyMintCap { st.cap })
+}
+
+priv layer MemS3(): http.Client, MemS3Ctrl {
+    let store: std.sync.Shared<std.sync.Mutex<MemState>> = mem_store_new()
+
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        let cap: http.BodyMintCap = mem_cap(store)
+        let dropped = false
+        let detail = ""
+        let status: u16 = 200
+        let etag = ""
+        let body: Vec<u8> = []
+        let slot: u32 = 0
+        let headers_out = http.ClientHeaders.new()
+        std.sync.Shared.with_mutex<MemState, ()>(store, |mut st: MemState| {
+            st.requests.push(req.url.clone())
+            match mem_handle(mut st, req) {
+                MemAnswer.Drop { detail: d } => { dropped = true; detail = d.clone() }
+                MemAnswer.Reply { status: s, etag: e, body: b } => {
+                    status = s
+                    etag = e.clone()
+                    body = b.clone()
+                    if !e.is_empty() { let _ = headers_out.set("etag", e) ?? () }
+                    let _ = headers_out.set("content-length", "${b.len()}") ?? ()
+                    let idx = st.slots.len().to_u32()
+                    st.slots.push(MemSlot { live: true, body: b, cursor: 0 })
+                    slot = idx
+                }
+            }
+        })
+        if dropped {
+            fail http.ClientError.Request {
+                method: req.method,
+                url: req.url.clone(),
+                kind: http.RequestError.Transport { detail },
+            }
+        }
+        let handle = http.BodyHandle.mint(cap, slot, 1)
+        http.OpenedResponse.new(status, move headers_out, move handle)
+    }
+    fn read_body(mut handle: http.BodyHandle, max_bytes: u64) -> http.ClientBodyChunk fails { http.ClientError } {
+        let cap: http.BodyMintCap = mem_cap(store)
+        let .Some((slot, _)) = http.BodyHandle.parts(cap, handle) else { fail http.invalid_body_handle_error(http.Method.Get, "", "bad handle") }
+        let chunk_data: Vec<u8> = []
+        let chunk_done = true
+        std.sync.Shared.with_mutex<MemState, ()>(store, |mut st: MemState| {
+            let at = slot.to_u64()
+            if at >= st.slots.len() || !st.slots[at].live {
+                chunk_done = true
+                return
+            }
+            let total = st.slots[at].body.len()
+            let cur = st.slots[at].cursor
+            let capn = if max_bytes == 0 || max_bytes > 65536 { 65536 } else { max_bytes }
+            let take = if cur + capn < total { capn } else { total - cur }
+            if cur < total {
+                chunk_data.push_bytes(st.slots[at].body.view_of()[cur..cur + take])
+                st.slots[at].cursor = cur + take
+            }
+            chunk_done = st.slots[at].cursor >= total
+        })
+        http.ClientBodyChunk { data: move chunk_data, done: chunk_done }
+    }
+    fn close_body(move handle: http.BodyHandle) fails { http.ClientError } {
+        let cap: http.BodyMintCap = mem_cap(store)
+        let .Some((slot, _)) = http.BodyHandle.unpack(cap, move handle) else { fail http.invalid_body_handle_error(http.Method.Get, "", "bad handle") }
+        std.sync.Shared.with_mutex<MemState, ()>(store, |mut st: MemState| {
+            let at = slot.to_u64()
+            if at < st.slots.len() { st.slots[at].live = false }
+        })
+    }
+    fn execute_all(reqs: [http.ClientRequest], max_in_flight: u64) -> Vec<Result<http.ClientResponse, http.ClientError>> {
+        let _ = max_in_flight
+        let out: Vec<Result<http.ClientResponse, http.ClientError>> = []
+        for req in reqs {
+            let dropped = false
+            let detail = ""
+            let status: u16 = 200
+            let etag = ""
+            let body: Vec<u8> = []
+            std.sync.Shared.with_mutex<MemState, ()>(store, |mut st: MemState| {
+                st.requests.push(req.url.clone())
+                match mem_handle(mut st, req) {
+                    MemAnswer.Drop { detail: d } => { dropped = true; detail = d.clone() }
+                    MemAnswer.Reply { status: s, etag: e, body: b } => { status = s; etag = e.clone(); body = b.clone() }
+                }
+            })
+            if dropped {
+                out.push(Result<http.ClientResponse, http.ClientError>.Err {
+                    error: http.ClientError.Request { method: req.method, url: req.url.clone(), kind: http.RequestError.Transport { detail } }
+                })
+            } else {
+                let headers = http.ClientHeaders.new()
+                if !etag.is_empty() { let _ = headers.set("etag", etag) ?? () }
+                out.push(Result<http.ClientResponse, http.ClientError>.Ok {
+                    value: http.ClientResponse { status, headers, body, method: req.method, url: req.url.clone() }
+                })
+            }
+        }
+        out
+    }
+    fn fail_next_cas() {
+        std.sync.Shared.with_mutex<MemState, ()>(store, |mut st: MemState| { st.fail_next_cas = true })
+    }
+    fn drop_next_put(part: str) {
+        std.sync.Shared.with_mutex<MemState, ()>(store, |mut st: MemState| {
+            st.drop_put_contains = part.clone()
+            st.drop_put_pending = true
+        })
+    }
+    fn clear_faults() {
+        std.sync.Shared.with_mutex<MemState, ()>(store, |mut st: MemState| {
+            st.fail_next_cas = false
+            st.drop_put_pending = false
+        })
+    }
+    fn add_object(key: str, bytes: Vec<u8>) {
+        std.sync.Shared.with_mutex<MemState, ()>(store, |mut st: MemState| {
+            st.objects.push(MemObject { key: key.clone(), body: bytes.clone(), etag: "\"orphan\"" })
+        })
+    }
+    fn has_object(key: str) -> bool {
+        let found = false
+        std.sync.Shared.with_mutex<MemState, ()>(store, |mut st: MemState| { found = mem_find(st, key) is .Some(_) })
+        found
+    }
+    fn keys() -> Vec<str> {
+        let out: Vec<str> = []
+        std.sync.Shared.with_mutex<MemState, ()>(store, |mut st: MemState| {
+            for o in st.objects { out.push(o.key.clone()) }
+        })
+        out
+    }
+    fn request_count() -> u64 {
+        let n = 0
+        std.sync.Shared.with_mutex<MemState, ()>(store, |mut st: MemState| { n = st.requests.len() })
+        n
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+
+priv fn mem_schema() -> artery.core.Schema {
+    artery.core.Schema { fields: [artery.core.Field { name: "id", kind: .I64 }] }
+}
+
+priv fn mem_rows(start: i64, n: u32) -> artery.core.Batch {
+    artery.core.Batch {
+        schema: mem_schema()
+        rows: n
+        columns: [artery.core.Column { data: .I64([start + i.to_i64() for i in 0..n]) }]
+    }
+}
+
+priv fn mem_options(dir: std.r#test.TempDir) -> str {
+    "{\"endpoint\":\"https://stub.test\",\"aws_region\":\"us-east-1\",\"access_key_id\":\"AK\",\"secret_access_key\":\"SK\",\"max_retries\":0,\"cache_dir\":\"${dir.path()}/cache\"}"
+}
+
+priv fn mem_ids(move t: artery.storage.Table) -> Vec<i64> needs { std.sys.Fs, artery.storage.StoreOps } fails { artery.core.Error } {
+    let out: Vec<i64> = []
+    let replayed = try { t.replay()? }
+    t.close()?
+    match replayed {
+        .Err(e) => fail e,
+        .Ok(ops) => {
+            for op in move ops {
+                if op is .Insert(b) { for i in 0..b.rows { out.push(b.int_at(0, i)) } }
+            }
+        }
+    }
+    out
+}
+
+test "S3 mid-upload connection drop leaves the table intact" {
+    provide { std.sys.Host, MemS3, artery.storage.StoreOps.Live } {
+        let dir = std.r#test.TempDir.with_prefix("artery-s3-drop")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let opts = mem_options(dir)
+        let t = artery.storage.create_table_remote("s3://testbucket/db", opts, "t", mem_schema(), [.Insert(mem_rows(1, 3))], .{})?
+        t.close()?
+        let writer = artery.storage.open_table_remote("s3://testbucket/db", opts, "t", .{ shared: true })?
+        match (try { writer.begin()? }) {
+            .Ok(_) => ()
+            .Err(e) => {
+                writer.end()
+                let _ = try writer.close()
+                fail e
+            }
+        }
+        MemS3Ctrl.drop_next_put("MANIFEST-")
+        let failed = try { writer.append(.Insert(mem_rows(10, 2)))? }
+        writer.end()
+        writer.close()?
+        assert failed is .Err(.Io { .. })
+        let reader = artery.storage.open_table_remote("s3://testbucket/db", opts, "t", .{ read_only: true })?
+        assert mem_ids(move reader)? == [1, 2, 3]
+        assert MemS3Ctrl.has_object("db/t.artery/CURRENT")
+        assert MemS3Ctrl.has_object("db/t.artery/MANIFEST-1")
+    }
+}
+
+test "S3 412 on the head CAS refreshes and retries without losing writes" {
+    provide { std.sys.Host, MemS3, artery.storage.StoreOps.Live } {
+        let dir = std.r#test.TempDir.with_prefix("artery-s3-cas")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let opts = mem_options(dir)
+        let t = artery.storage.create_table_remote("s3://testbucket/db", opts, "t", mem_schema(), [.Insert(mem_rows(1, 3))], .{})?
+        t.close()?
+        let writer = artery.storage.open_table_remote("s3://testbucket/db", opts, "t", .{ shared: true })?
+        match (try { writer.begin()? }) {
+            .Ok(_) => ()
+            .Err(e) => {
+                writer.end()
+                let _ = try writer.close()
+                fail e
+            }
+        }
+        MemS3Ctrl.fail_next_cas()
+        let appended = try { writer.append(.Insert(mem_rows(10, 2)))? }
+        writer.end()
+        writer.close()?
+        let seq: u64 = match appended {
+            .Ok(s) => s,
+            .Err(e) => fail e,
+        }
+        assert seq == 2
+        let reader = artery.storage.open_table_remote("s3://testbucket/db", opts, "t", .{ read_only: true })?
+        assert mem_ids(move reader)? == [1, 2, 3, 10, 11]
+    }
+}
+
+test "S3 sweep removes orphan uploads and keeps live files" {
+    provide { std.sys.Host, MemS3, artery.storage.StoreOps.Live } {
+        let dir = std.r#test.TempDir.with_prefix("artery-s3-sweep")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let opts = mem_options(dir)
+        let t = artery.storage.create_table_remote("s3://testbucket/db", opts, "t", mem_schema(), [.Insert(mem_rows(1, 2))], .{})?
+        t.close()?
+        MemS3Ctrl.add_object("db/t.artery/MANIFEST-999", std.bytes.Bytes.from_vec(std.bytes.of_str("orphan")).into_vec())
+        MemS3Ctrl.add_object("db/t.artery/wal-999.log", std.bytes.Bytes.from_vec(std.bytes.of_str("orphan")).into_vec())
+        let t2 = artery.storage.open_table_remote("s3://testbucket/db", opts, "t", .{ shared: true })?
+        match (try { t2.begin()? }) {
+            .Ok(_) => ()
+            .Err(e) => {
+                t2.end()
+                let _ = try t2.close()
+                fail e
+            }
+        }
+        t2.end()
+        t2.close()?
+        assert !MemS3Ctrl.has_object("db/t.artery/MANIFEST-999")
+        assert !MemS3Ctrl.has_object("db/t.artery/wal-999.log")
+        assert MemS3Ctrl.has_object("db/t.artery/CURRENT")
+        assert MemS3Ctrl.has_object("db/t.artery/MANIFEST-1")
+        assert MemS3Ctrl.has_object("db/t.artery/wal-1.log")
+        let reader = artery.storage.open_table_remote("s3://testbucket/db", opts, "t", .{ read_only: true })?
+        assert mem_ids(move reader)? == [1, 2]
+    }
+}

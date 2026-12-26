@@ -22,7 +22,7 @@ priv fn stories(from: u32, to: u32) -> artery.core.Batch {
 }
 
 /// Three segments and a log, with deleted rows in each kind.
-priv fn write_stories(db: Database) needs { std.sys.Fs, std.tasks.Tasks } fails { artery.core.Error } {
+priv fn write_stories(db: Database) needs { std.sys.Fs, std.tasks.Tasks, artery.storage.StoreOps } fails { artery.core.Error } {
     let t = db.create_table("phrases", stories(0, 60))?
     defer t.close()?
     t.create_text_index("note", artery.core.TextRules { positions: true })?
@@ -81,7 +81,7 @@ priv fn check_stories(mut t: Table) needs { std.sys.Fs, std.tasks.Tasks } fails 
 }
 
 /// Set `ARTERY_PHRASES_SAMPLE` to a new directory to have this leave a sample there.
-test "a table with phrases passes the check that saved ones have to" {
+test "a table with phrases passes the check that saved ones have to" { provide { artery.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("artery")?
         defer std.r#test.TempDir.close_quiet(move dir)
@@ -91,10 +91,10 @@ test "a table with phrases passes the check that saved ones have to" {
         defer t.close()?
         check_stories(mut t)?
     }
-}
+ } }}
 
 /// With its indexes built again, and with changed columns and own stop words in one manifest.
-priv fn check_rebuilt(move t: Table) needs { std.sys.Fs, std.tasks.Tasks } fails { artery.core.Error } {
+priv fn check_rebuilt(move t: Table) needs { std.sys.Fs, std.tasks.Tasks, artery.storage.StoreOps } fails { artery.core.Error } {
     defer t.close()?
     check_stories(mut t)?
     t.create_index(.None, .None, .None, .None)?
@@ -102,7 +102,7 @@ priv fn check_rebuilt(move t: Table) needs { std.sys.Fs, std.tasks.Tasks } fails
     t.add_columns([artery.core.Expression { name: "twice", sql: "id * 2" }])?
 }
 
-test "saved tables with phrases still pass" {
+test "saved tables with phrases still pass" { provide { artery.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let seen: u32 = 0
         for writer in std.sys.Fs.list(SAMPLES)? {
@@ -122,9 +122,9 @@ test "saved tables with phrases still pass" {
         }
         assert seen >= 1
     }
-}
+ } }}
 
-test "text searches that make no sense" {
+test "text searches that make no sense" { provide { artery.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("artery")?
         defer std.r#test.TempDir.close_quiet(move dir)
@@ -142,4 +142,4 @@ test "text searches that make no sense" {
         assert told(mut t, phrase("quick brown", 0), .None)? == [0, 5]
         for none in ["", "the and", "  "] { assert told(mut t, phrase(none, 0), .None)?.is_empty() }
     }
-}
+ } }}

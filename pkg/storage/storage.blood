@@ -199,6 +199,10 @@ pub fn Mapped.columns(m: Mapped) -> SegmentColumns fails { artery.core.Error } {
 /// published, and the operations that were logged, when it was opened.
 pub linear struct Table {
     priv dir: str
+    priv remote: Option<Box<Remote>>
+    priv head_etag: str
+    priv lock_token: str
+    priv sweep_needed: bool
     priv options: Options
     /// `.None` for main, `.Some(name)` for a branch.
     priv branch: Option<str> = .None
@@ -253,14 +257,14 @@ pub enum Change {
 }
 
 /// Creates an empty table. Fails `Exists` if there is one already.
-pub fn Table.create(dir: str, schema: artery.core.Schema, options: Options) -> Table needs { std.sys.Fs } fails { artery.core.Error } {
+pub fn Table.create(dir: str, schema: artery.core.Schema, options: Options) -> Table needs { std.sys.Fs, StoreOps } fails { artery.core.Error } {
     Table.create_with(dir, schema, [], options)?
 }
 
 /// Creates a table whose log starts with `ops`, which are on stable storage when this returns. A crash
 /// leaves the table with all of them or no table, and so does failing, unless it fails `Poisoned`: then
 /// there may be either.
-pub fn Table.create_with(dir: str, schema: artery.core.Schema, ops: [Op], options: Options) -> Table needs { std.sys.Fs } fails { artery.core.Error } {
+pub fn Table.create_with(dir: str, schema: artery.core.Schema, ops: [Op], options: Options) -> Table needs { std.sys.Fs, StoreOps } fails { artery.core.Error } {
     if options.read_only { fail .Invalid { what: "a new table cannot be read-only" } }
     schema.validate()?
     if exists(current_path(dir))? { fail .Exists { what: "table $dir" } }
@@ -318,7 +322,7 @@ priv fn lock_new(dir: str, wait: bool) -> std.os.Fd needs { std.sys.Fs } fails {
 
 /// Everything of a new table but `CURRENT`, on stable storage. Until that is there this is no table,
 /// only what the next attempt to create one clears away.
-priv fn stage_new(dir: str, schema: artery.core.Schema, ops: [Op], options: Options, move lock: Option<std.os.Fd>) -> Table needs { std.sys.Fs } fails { artery.core.Error } {
+priv fn stage_new(dir: str, schema: artery.core.Schema, ops: [Op], options: Options, move lock: Option<std.os.Fd>) -> Table needs { std.sys.Fs, StoreOps } fails { artery.core.Error } {
     let line = Line { head: ops.len(), time: options.now }
     let opened = try {
         sweep(dir, [], true, false)?
@@ -339,6 +343,10 @@ priv fn stage_new(dir: str, schema: artery.core.Schema, ops: [Op], options: Opti
     }
     let t = Table {
         dir: dir.clone()
+        remote: .None
+        head_etag: ""
+        lock_token: ""
+        sweep_needed: false
         options
         branch: .None
         segments: Vec.new_linear()
@@ -391,7 +399,7 @@ priv fn release_all(move t: Table) -> bool needs { std.sys.Fs } {
 /// Opens the last published state. Operations logged after it are not applied here: `replay` hands
 /// them over. A writer also finishes recovery: it cuts off an unfinished write and removes files a
 /// crash left behind.
-pub fn Table.open(dir: str, options: Options) -> Table needs { std.sys.Fs } fails { artery.core.Error } {
+pub fn Table.open(dir: str, options: Options) -> Table needs { std.sys.Fs, StoreOps } fails { artery.core.Error } {
     if !exists(current_path(dir))? { fail .NotFound { what: "table $dir" } }
     if options.read_only { return open_reader(dir, options)? }
     if options.can_share() { return open_shared(dir, options, .None)? }
@@ -399,7 +407,7 @@ pub fn Table.open(dir: str, options: Options) -> Table needs { std.sys.Fs } fail
 }
 
 /// Whoever is writing leaves the table in order, so it needs repair only if nobody is.
-priv fn open_shared(dir: str, options: Options, branch: Option<str>) -> Table needs { std.sys.Fs } fails { artery.core.Error } {
+priv fn open_shared(dir: str, options: Options, branch: Option<str>) -> Table needs { std.sys.Fs, StoreOps } fails { artery.core.Error } {
     let lock = try take_lock(dir, false)
     match move lock {
         .Ok(lock) => {
@@ -455,6 +463,10 @@ priv fn open_files(dir: str, options: Options, move lock: Option<std.os.Fd>, ver
     let tail: Option<(u64, u64)> = if repair || scan.last == scan.base { .None } else { .Some((scan.tail, std.bytes.load_u64_le(bytes, scan.tail + 16))) }
     Table {
         dir: dir.clone()
+        remote: .None
+        head_etag: ""
+        lock_token: ""
+        sweep_needed: false
         options
         branch: .None
         segments
@@ -685,7 +697,8 @@ priv fn check_writable(t: Table) fails { artery.core.Error } {
 
 /// Waits for the lock on a shared table, and then brings in what others wrote: nobody else can write
 /// until [[Table.end]]. Not for a table that is not shared, whose lock is taken once, on opening.
-pub fn Table.begin(mut t: Table) -> Change needs { std.sys.Fs } fails { artery.core.Error } {
+pub fn Table.begin(mut t: Table) -> Change needs { std.sys.Fs, StoreOps } fails { artery.core.Error } {
+    if CAN_REMOTE && t.remote is .Some(_) { return t.remote_begin()? }
     if !t.options.can_share() || t.held { return .None }
     if t.poisoned { fail .Poisoned }
     if !exists(head_path_of(t.dir, t.branch))? { fail .NotFound { what: "table ${t.dir}" } }
@@ -702,7 +715,15 @@ pub fn Table.begin(mut t: Table) -> Change needs { std.sys.Fs } fails { artery.c
 }
 
 /// Lets others write to a shared table again.
-pub fn Table.end(mut t: Table) needs { std.sys.Fs } {
+pub fn Table.end(mut t: Table) needs { std.sys.Fs, StoreOps } {
+    if CAN_REMOTE && t.remote is .Some(_) {
+        if !t.held { return }
+        let r = match remote_copy(t) { .Some(r) => r, .None => return }
+        StoreOps.unlock(r, t.lock_token)
+        t.lock_token = ""
+        t.held = false
+        return
+    }
     if !t.options.can_share() || !t.held { return }
     if t.lock is .Some(fd) { let _ = try std.sys.Fs.lock(fd, .Unlock) }
     t.held = false
@@ -713,15 +734,18 @@ pub fn Table.end(mut t: Table) needs { std.sys.Fs } {
 /// It is a lock on the log, which every published state has a new one of. Only advice, so nothing fails
 /// where it cannot be had.
 pub fn Table.begin_build(t: Table) needs { std.sys.Fs } {
+    if CAN_REMOTE && t.remote is .Some(_) { return }
     if t.options.can_share() { let _ = try std.sys.Fs.lock(t.log, .Shared) }
 }
 
 pub fn Table.end_build(t: Table) needs { std.sys.Fs } {
+    if CAN_REMOTE && t.remote is .Some(_) { return }
     if t.options.can_share() { let _ = try std.sys.Fs.lock(t.log, .Unlock) }
 }
 
 /// Whether someone else is between [[Table.begin_build]] and [[Table.end_build]].
 pub fn Table.is_building(t: Table) -> bool needs { std.sys.Fs } {
+    if CAN_REMOTE && t.remote is .Some(_) { return false }
     t.options.can_share() && is_marked(t.log)
 }
 
@@ -740,6 +764,7 @@ priv fn is_marked(log: std.os.Fd) -> bool needs { std.sys.Fs } {
 /// [[Table.end_build]]. Does nothing if someone else is doing the same, and then publishing writes them.
 /// [[Table.end_ahead]] has to follow, published or not.
 pub fn Table.save_ahead(mut t: Table, add: [std.bytes.Bytes]) needs { std.sys.Fs } fails { artery.core.Error } {
+    if CAN_REMOTE && t.remote is .Some(_) { return }
     if !t.options.can_share() || t.held { return }
     // With branches, the segment ids are reserved under the lock, so there is no name to save beside.
     if CAN_BRANCH && exists("${t.dir}/COUNTERS")? { return }
@@ -763,7 +788,7 @@ pub fn Table.end_ahead(mut t: Table) needs { std.sys.Fs } {
 }
 
 /// [[Table.refresh]] for whoever holds the lock, which also repairs what a writer that died left.
-priv fn Table.catch_up(mut t: Table) -> Change needs { std.sys.Fs } fails { artery.core.Error } {
+priv fn Table.catch_up(mut t: Table) -> Change needs { std.sys.Fs, StoreOps } fails { artery.core.Error } {
     let change = t.refresh()?
     if !t.settled {
         // Writes made on top of a manifest whose name is lost in a power loss would go with it.
@@ -794,9 +819,50 @@ priv fn Table.ends_cleanly(t: Table) -> bool needs { std.sys.Fs } fails { artery
     read_note(rest, 0) == t.next_seq - 1
 }
 
+/// Refreshes a remote table's cached state from its stored head, using the stored ETag for a 304.
+priv fn Table.remote_sync(mut t: Table) -> Change needs { std.sys.Fs, StoreOps } fails { artery.core.Error } {
+    let r = match remote_copy(t) { .Some(r) => r, .None => return .None }
+    let fetched = StoreOps.fetch_head(r, t.branch, t.head_etag)?
+    let etag = fetched.etag.clone()
+    if !fetched.changed {
+        t.head_etag = etag
+        return .None
+    }
+    StoreOps.sync_head_tree(r, t.branch)?
+    t.head_etag = etag
+    let _ = t.reopen()?
+    .Published
+}
+
+/// Takes the remote write lease, refreshes, and sweeps abandoned remote files on first use.
+priv fn Table.remote_begin(mut t: Table) -> Change needs { std.sys.Fs, StoreOps } fails { artery.core.Error } {
+    if t.poisoned { fail .Poisoned }
+    if t.held { return .None }
+    let r = match remote_copy(t) { .Some(r) => r, .None => return .None }
+    let token = StoreOps.lock(r)?
+    t.lock_token = token
+    t.held = true
+    let res = try {
+        let change = t.remote_sync()?
+        if t.sweep_needed {
+            StoreOps.sweep(r, t.branch)?
+            t.sweep_needed = false
+        }
+        change
+    }
+    match res {
+        .Ok(change) => change
+        .Err(e) => {
+            t.end()
+            fail e.clone()
+        }
+    }
+}
+
 /// Brings a shared table up to date with what others have written, at the cost of a few calls to
 /// the system when that is nothing. Fails `NotFound` once the table was dropped.
-pub fn Table.refresh(mut t: Table) -> Change needs { std.sys.Fs } fails { artery.core.Error } {
+pub fn Table.refresh(mut t: Table) -> Change needs { std.sys.Fs, StoreOps } fails { artery.core.Error } {
+    if CAN_REMOTE && t.remote is .Some(_) { return t.remote_sync()? }
     if !t.options.can_share() { return .None }
     if t.poisoned { fail .Poisoned }
     if t.superseded()? { return t.take_over()? }
@@ -868,6 +934,10 @@ priv fn Table.rows_at(t: Table) -> Vec<(u32, Vec<u64>)> {
 
 /// Opens the state that is live now in place of the one `t` has.
 priv fn Table.reopen(mut t: Table) -> Change needs { std.sys.Fs } fails { artery.core.Error } {
+    let keep_remote = std.mem.replace(mut t.remote, .None)
+    let keep_etag = t.head_etag.clone()
+    let keep_token = t.lock_token.clone()
+    let keep_sweep = t.sweep_needed
     let fresh = if CAN_BRANCH && t.branch is .Some(name) {
         open_reader_branch(t.dir, t.options, name)?
     } else {
@@ -877,6 +947,10 @@ priv fn Table.reopen(mut t: Table) -> Change needs { std.sys.Fs } fails { artery
     let held = old.held
     close_some(std.mem.replace(mut t.lock, std.mem.replace(mut old.lock, .None)))
     t.held = held
+    t.remote = keep_remote
+    t.head_etag = keep_etag
+    t.lock_token = keep_token
+    t.sweep_needed = keep_sweep
     old.abandon()
     .Published
 }
@@ -890,9 +964,115 @@ priv fn check_op(schema: artery.core.Schema, op: Op) fails { artery.core.Error }
 /// The largest frame buffer an open table holds on to.
 priv const KEPT_FRAME: u64 = 4 << 20
 
+/// Appends one operation to a remote table by publishing a new immutable WAL snapshot and manifest,
+/// then replacing the head with `If-Match`. On `412` it refreshes the head and retries with bounded
+/// jitter, losing no concurrent writes.
+priv fn Table.append_remote(mut t: Table, op: Op) -> u64
+    needs { std.sys.Fs, StoreOps } fails { artery.core.Error } {
+    check_writable(t)?
+    check_op(t.schema, op)?
+    let r = match remote_copy(t) { .Some(r) => r, .None => fail .Invalid { what: "not a remote table" } }
+    for attempt in 0..16 {
+        let seq = t.next_seq
+        let durable = t.durable
+        let frame_ok = try { encode_op(mut t.frame, seq, durable, t.options.now, op)?; true }
+        if frame_ok is .Err(e) { t.frame = std.bytes.Bytes.new(); fail e.clone() }
+        let size = t.frame.len()
+        let old_log_bytes = if t.log_end == 0 {
+            std.bytes.Bytes.new()
+        } else {
+            read_prefix(t.log, t.log_end, log_path(t.dir, t.log_number))?
+        }
+        let new_log = std.bytes.Bytes.with_capacity(old_log_bytes.len() + size)
+        new_log.push_bytes(old_log_bytes.view_of())
+        new_log.push_bytes(t.frame.view_of())
+        if size > KEPT_FRAME { t.frame = std.bytes.Bytes.new() }
+        let got = StoreOps.allocate(r, t.manifest + 1, t.log_number + 1, 0, true, 0)?
+        let log_name = "wal-${got.log}.log"
+        let manifest_name = "MANIFEST-${got.manifest}"
+        let mut_m = read_head_manifest(t.dir, t.branch.clone())?
+        let m = Manifest {
+            number: got.manifest
+            log: got.log
+            published: mut_m.published
+            next_segment: mut_m.next_segment
+            schema: mut_m.schema.clone()
+            segments: mut_m.segments.clone()
+            line: mut_m.line.clone()
+        }
+        let mbytes = encode_manifest(m)
+        let cached = try {
+            cache_write(r, log_name, new_log.view_of())?
+            cache_write(r, manifest_name, mbytes.view_of())?
+            true
+        }
+        if cached is .Err(e) { t.sweep_needed = true; fail e.clone() }
+        let head_bytes: std.bytes.Bytes = match t.branch {
+            .Some(name) => {
+                let old = read_branch_head(t.dir, name)?
+                encode_branch_head(BranchInfo {
+                    name: name.clone()
+                    parent_branch: old.parent_branch
+                    parent_version: old.parent_version
+                    manifest: got.manifest
+                    manifest_size: mbytes.len()
+                })
+            }
+            .None => {
+                let out = std.bytes.Bytes.new()
+                out.push_str("MANIFEST-${got.manifest}")
+                out
+            }
+        }
+        let uploaded = try {
+            StoreOps.put_immutable(r, log_name, new_log.view_of())?
+            StoreOps.put_immutable(r, manifest_name, mbytes.view_of())?
+            true
+        }
+        match uploaded {
+            .Err(e) => { t.sweep_needed = true; fail e.clone() }
+            .Ok(_) => ()
+        }
+        let swapped = try { StoreOps.swap_head(r, t.branch.clone(), head_bytes.view_of(), t.head_etag.clone())? }
+        match swapped {
+            .Err(e) => { t.sweep_needed = true; fail e.clone() }
+            .Ok(.Ok { etag }) => {
+                let new_fd = open_file(cache_path(r, log_name), .ReadWrite)?
+                let old_fd = std.mem.replace(mut t.log, move new_fd)
+                std.sys.Fs.close_quiet(move old_fd)
+                t.manifest = got.manifest
+                t.log_number = got.log
+                t.log_end += size
+                t.next_seq = seq + 1
+                t.time = t.options.now
+                t.durable = seq
+                t.tail = .None
+                t.opened = .None
+                t.head_etag = etag
+                if t.sweep_needed {
+                    let swept = try { StoreOps.sweep(r, t.branch)?; true }
+                    if swept is .Ok(_) { t.sweep_needed = false } else { t.sweep_needed = true }
+                }
+                return seq
+            }
+            .Ok(.PreconditionFailed) => {
+                t.sweep_needed = true
+                // Force a full head fetch even if the stale ETag still answers 304.
+                t.head_etag = ""
+                let _ = t.remote_sync()?
+                let _ = attempt
+            }
+        }
+        let pause = std.num.min(5 + attempt * 5, 80)
+        StoreOps.sleep_ms(pause)
+    }
+    fail remote_conflict("append did not settle after retries")
+}
+
 /// Logs one operation and returns its sequence number. If this fails, the operation will not
 /// reappear after a crash, or the table is `Poisoned`. An inserted batch must have the table's schema.
-pub fn Table.append(mut t: Table, op: Op) -> u64 needs { std.sys.Fs } fails { artery.core.Error } {
+pub fn Table.append(mut t: Table, op: Op) -> u64 needs { std.sys.Fs, StoreOps } fails { artery.core.Error } {
+    if CAN_REMOTE && t.remote is .Some(_) { return t.append_remote(op)? }
     check_writable(t)?
     check_op(t.schema, op)?
     // An earlier version may not read the new frame, so it goes into a log that such a version refuses.
@@ -936,7 +1116,7 @@ pub fn Table.append(mut t: Table, op: Op) -> u64 needs { std.sys.Fs } fails { ar
 /// Whether the next [[Table.append]] has to write the log anew first, for which a browser needs the extras.
 pub fn Table.has_old_log(t: Table) -> bool { t.log_version != LOG_VERSION }
 
-@inline(never) priv fn renew_log(mut t: Table) needs { std.sys.Fs } fails { artery.core.Error } {
+@inline(never) priv fn renew_log(mut t: Table) needs { std.sys.Fs, StoreOps } fails { artery.core.Error } {
     let m = plan(t, [], [], [], t.published, t.schema, true, 0)?
     let _ = commit(mut t, m, [], [], [], Turn { counts: false })?
 }
@@ -944,7 +1124,7 @@ pub fn Table.has_old_log(t: Table) -> bool { t.log_version != LOG_VERSION }
 /// Logs several operations, of which a crash leaves all or none, and other processes see all or none.
 /// They are on stable storage when this returns. Returns the sequence number of the last. Writes
 /// the whole log anew, so this is for what is too much for one [[Table.append]]. Fails as [[Table.publish]] does.
-pub fn Table.append_all(mut t: Table, ops: [Op]) -> u64 needs { std.sys.Fs } fails { artery.core.Error } {
+pub fn Table.append_all(mut t: Table, ops: [Op]) -> u64 needs { std.sys.Fs, StoreOps } fails { artery.core.Error } {
     for op in ops { check_op(t.schema, op)? }
     let m = plan(t, [], [], [], t.published, t.schema, true, 0)?
     let _ = commit(mut t, m, [], ops, [], Turn { counts: true })?
@@ -994,7 +1174,8 @@ pub fn Table.publish(
     drop: [u32],
     deleted: [(u32, artery.core.DocBits)],
     through: u64,
-) needs { std.sys.Fs } fails { artery.core.Error } {
+
+) needs { std.sys.Fs, StoreOps } fails { artery.core.Error } {
     t.publish_moved(add, drop, deleted, through, [], t.schema.clone())?
 }
 
@@ -1011,7 +1192,7 @@ pub fn Table.publish_moved(
     through: u64,
     moved: [(u64, Vec<artery.core.RowId>)],
     schema: artery.core.Schema,
-) needs { std.sys.Fs } fails { artery.core.Error } {
+) needs { std.sys.Fs, StoreOps } fails { artery.core.Error } {
     if !differs_in_text(t.schema, schema) { fail .Invalid { what: "a publish cannot change the table's columns" } }
     let m = plan(t, add, drop, deleted, through, schema, false, add.len().to_u32())?
     let _ = commit(mut t, m, add, [], moved, Turn { counts: true })?
@@ -1021,7 +1202,7 @@ pub fn Table.publish_moved(
 /// bitmaps as [[Table.publish]] does. `ops` must insert whatever logged rows are to stay, and delete
 /// nothing. For a log that is mostly rows deleted again. The new operations are numbered on from the last
 /// one. `counts` is whether the rows are others than before, so that it makes a version. Fails as `publish` does.
-pub fn Table.replace_log(mut t: Table, ops: [Op], drop: [u32], deleted: [(u32, artery.core.DocBits)], counts: bool) needs { std.sys.Fs } fails { artery.core.Error } {
+pub fn Table.replace_log(mut t: Table, ops: [Op], drop: [u32], deleted: [(u32, artery.core.DocBits)], counts: bool) needs { std.sys.Fs, StoreOps } fails { artery.core.Error } {
     for op in ops { check_op(t.schema, op)? }
     let m = plan(t, [], drop, deleted, t.last_seq(), t.schema, true, 0)?
     let _ = commit(mut t, m, [], ops, [], Turn { counts })?
@@ -1031,11 +1212,14 @@ pub fn Table.replace_log(mut t: Table, ops: [Op], drop: [u32], deleted: [(u32, a
 /// holds only what `ops` insert. Its files, operations and segments are numbered on from the old
 /// ones, so other open tables find it as they find any publish. `counts` is as in [[Table.replace_log]].
 /// Fails as [[Table.publish]] does.
-pub fn Table.replace_all(mut t: Table, schema: artery.core.Schema, ops: [Op], counts: bool) needs { std.sys.Fs } fails { artery.core.Error } {
+pub fn Table.replace_all(mut t: Table, schema: artery.core.Schema, ops: [Op], counts: bool) needs { std.sys.Fs, StoreOps } fails { artery.core.Error } {
     check_writable(t)?
     schema.validate()?
     for op in ops { check_op(schema, op)? }
-    let got = if CAN_BRANCH && exists("${t.dir}/COUNTERS")? {
+    let got = if CAN_REMOTE && t.remote is .Some(_) {
+        let r = match remote_copy(t) { .Some(r) => r, .None => fail .Invalid { what: "not remote" } }
+        StoreOps.allocate(r, t.manifest + 1, t.log_number + 1, t.next_segment.to_u64(), true, 0)?
+    } else if CAN_BRANCH && exists("${t.dir}/COUNTERS")? {
         allocate_counted(t.dir, t.manifest + 1, t.log_number + 1, t.next_segment.to_u64(), true, 0)?
     } else { legacy_numbers(t, true, 0)? }
     let m = Manifest {
@@ -1064,7 +1248,7 @@ pub struct NewColumns {
 
 /// Atomically changes which columns the table has, without writing its segments again. `ops` replace
 /// everything logged and `drop` and `deleted` are as in [[Table.replace_log]]. Fails as `publish` does.
-pub fn Table.change_columns(mut t: Table, to: NewColumns, ops: [Op], drop: [u32], deleted: [(u32, artery.core.DocBits)]) needs { std.sys.Fs } fails { artery.core.Error } {
+pub fn Table.change_columns(mut t: Table, to: NewColumns, ops: [Op], drop: [u32], deleted: [(u32, artery.core.DocBits)]) needs { std.sys.Fs, StoreOps } fails { artery.core.Error } {
     let schema = to.schema
     schema.validate()?
     let old = t.schema.fields.len()
@@ -1131,7 +1315,7 @@ priv fn commit(
     ops: [Op],
     moved: [(u64, Vec<artery.core.RowId>)],
     turn: Turn,
-) -> u64 needs { std.sys.Fs } fails { artery.core.Error } {
+) -> u64 needs { std.sys.Fs, StoreOps } fails { artery.core.Error } {
     t.opened = .None
     t.flush()?
     let (line, cut) = next_line(t, m, ops.len(), turn)?
@@ -1139,22 +1323,33 @@ priv fn commit(
 }
 
 /// The rest of [[commit]], for a manifest that is complete. `cut` is whether its history leaves out some of `t`'s.
-priv fn swap_in(mut t: Table, m: Manifest, cut: bool, add: [std.bytes.Bytes], ops: [Op], moved: [(u64, Vec<artery.core.RowId>)]) -> u64 needs { std.sys.Fs } fails { artery.core.Error } {
+priv fn swap_in(mut t: Table, m: Manifest, cut: bool, add: [std.bytes.Bytes], ops: [Op], moved: [(u64, Vec<artery.core.RowId>)]) -> u64 needs { std.sys.Fs, StoreOps } fails { artery.core.Error } {
     let head_bytes = if CAN_BRANCH && t.branch is .Some(name) {
         let old = read_branch_head(t.dir, name)?
         encode_branch_head(BranchInfo { name: name.clone(), parent_branch: old.parent_branch, parent_version: old.parent_version, manifest: m.number, manifest_size: encode_manifest(m).len() })
     } else {
-        std.bytes.Bytes.new()
+        let out = std.bytes.Bytes.new()
+        out.push_str("MANIFEST-${m.number}")
+        out
     }
+    let remote_r: Option<Remote> = if CAN_REMOTE { remote_copy(t) } else { .None }
     let staged = try t.stage(m, add, ops, moved)
     match move staged {
         .Ok(staged) => {
             let marked = keeps(t.options) || (CAN_BRANCH && t.branch is .Some(_))
-            let committed = try {
-                // Where old files stay, nothing else would tell [[sweep]] of a publish that stopped halfway.
-                if marked { std.sys.Fs.close_quiet(open_file(mark_path(t.dir), .Truncate)?) }
-                if CAN_BRANCH && t.branch is .Some(name) { replace_file(branch_path(t.dir, name), head_bytes)? }
-                else { replace_file(current_path(t.dir), "MANIFEST-${m.number}")? }
+            let committed: Result<(), artery.core.Error> = if CAN_REMOTE && remote_r is .Some(r) {
+                match (try { StoreOps.swap_head(r, t.branch.clone(), head_bytes.view_of(), t.head_etag.clone())? }) {
+                    .Err(e) => .Err(e),
+                    .Ok(.Ok { etag }) => { t.head_etag = etag; .Ok(()) }
+                    .Ok(.PreconditionFailed) => .Err(remote_conflict("head moved")),
+                }
+            } else {
+                try {
+                    // Where old files stay, nothing else would tell [[sweep]] of a publish that stopped halfway.
+                    if marked { std.sys.Fs.close_quiet(open_file(mark_path(t.dir), .Truncate)?) }
+                    if CAN_BRANCH && t.branch is .Some(name) { replace_file(branch_path(t.dir, name), head_bytes)? }
+                    else { replace_file(current_path(t.dir), "MANIFEST-${m.number}")? }
+                }
             }
             match committed {
                 .Ok(_) => {
@@ -1174,10 +1369,20 @@ priv fn swap_in(mut t: Table, m: Manifest, cut: bool, add: [std.bytes.Bytes], op
                         }
                     } else { live_files(m) }
                     t.adopt(m, move staged, live.clone())
-                    if CAN_KEEP && cut { remove_forgotten(t.dir, old, m, live) } else { 0 }
+                    let forgotten = if CAN_KEEP && cut { remove_forgotten(t.dir, old, m, live) } else { 0 }
+                    if CAN_REMOTE && remote_r is .Some(rr) {
+                        let swept = try { StoreOps.sweep(rr, t.branch)?; true }
+                        if swept is .Ok(_) { t.sweep_needed = false } else { t.sweep_needed = true }
+                    }
+                    forgotten
                 }
                 .Err(e) => {
                     release(move staged)
+                    if CAN_REMOTE && remote_r is .Some(_) {
+                        t.sweep_needed = true
+                        t.discard_staged(m)
+                        fail e
+                    }
                     // Only if the head still reads as before did nothing change.
                     let same = if CAN_BRANCH && t.branch is .Some(name) {
                         let current = try read_branch_head(t.dir, name)
@@ -1200,6 +1405,7 @@ priv fn swap_in(mut t: Table, m: Manifest, cut: bool, add: [std.bytes.Bytes], op
             }
         }
         .Err(e) => {
+            if CAN_REMOTE && remote_r is .Some(_) { t.sweep_needed = true }
             t.discard_staged(m)
             fail e
         }
@@ -1222,13 +1428,16 @@ priv fn differs_in_text(a: artery.core.Schema, b: artery.core.Schema) -> bool {
 priv fn plan(
     t: Table, add: [std.bytes.Bytes], drop: [u32], deleted: [(u32, artery.core.DocBits)], through: u64,
     schema: artery.core.Schema, relog: bool, reserve: u32,
-) -> Manifest needs { std.sys.Fs } fails { artery.core.Error } {
+) -> Manifest needs { std.sys.Fs, StoreOps } fails { artery.core.Error } {
     check_writable(t)?
     if through < t.published || through >= t.next_seq {
         fail .Invalid { what: "cannot publish through $through: the log holds ${t.published + 1} to ${t.next_seq - 1}" }
     }
     let new_log = !(through == t.published && !relog && t.log_version == LOG_VERSION)
-    let got = if CAN_BRANCH && exists("${t.dir}/COUNTERS")? {
+    let got = if CAN_REMOTE && t.remote is .Some(_) {
+        let r = match remote_copy(t) { .Some(r) => r, .None => fail .Invalid { what: "not remote" } }
+        StoreOps.allocate(r, t.manifest + 1, t.log_number + 1, t.next_segment.to_u64(), new_log, reserve)?
+    } else if CAN_BRANCH && exists("${t.dir}/COUNTERS")? {
         allocate_counted(t.dir, t.manifest + 1, t.log_number + 1, t.next_segment.to_u64(), new_log, reserve)?
     } else { legacy_numbers(t, new_log, reserve)? }
     if add.len() > reserve.to_u64() { fail .Invalid { what: "publishing ${add.len()} files with room for $reserve" } }
@@ -1286,26 +1495,31 @@ priv fn release(move s: Staged) needs { std.sys.Fs } {
     close_some(move log)
 }
 
-priv fn Table.stage(t: Table, m: Manifest, add: [std.bytes.Bytes], ops: [Op], moved: [(u64, Vec<artery.core.RowId>)]) -> Staged needs { std.sys.Fs } fails { artery.core.Error } {
+priv fn Table.stage(t: Table, m: Manifest, add: [std.bytes.Bytes], ops: [Op], moved: [(u64, Vec<artery.core.RowId>)]) -> Staged needs { std.sys.Fs, StoreOps } fails { artery.core.Error } {
+    let remote_r: Option<Remote> = if CAN_REMOTE { remote_copy(t) } else { .None }
     let segments: Vec<Mapped> = Vec.new_linear()
     errdefer { let _ = unmap_all(move segments) }
     for i in 0..add.len() {
         let id = m.first_new_segment + i.to_u32()
         // Someone may have swept it up. Mapping it below notices if it is not this segment.
-        let saved = CAN_SHARE && t.ahead.contains(ahead_path(t.dir, id)) && (try std.sys.Fs.rename(ahead_path(t.dir, id), segment_path(t.dir, id))) is .Ok(_)
+        let saved = CAN_SHARE && remote_r is .None && t.ahead.contains(ahead_path(t.dir, id)) && (try std.sys.Fs.rename(ahead_path(t.dir, id), segment_path(t.dir, id))) is .Ok(_)
         if !saved { write_new(segment_path(t.dir, id), add[i])? }
+        if CAN_REMOTE && remote_r is .Some(r) { StoreOps.upload_cached(r, "seg-$id.art")? }
     }
     for entry in m.segments {
         if t.segments().any({ s => is_mapped_as(s, entry) }) { continue }
         segments.push_linear(map_segment(t.dir, entry, m.schema)?)
     }
-    write_new(manifest_path(t.dir, m.number), encode_manifest(m))?
+    let manifest_bytes = encode_manifest(m)
+    write_new(manifest_path(t.dir, m.number), manifest_bytes)?
+    if CAN_REMOTE && remote_r is .Some(r) { StoreOps.upload_cached(r, "MANIFEST-${m.number}")? }
     let path = log_path(t.dir, m.log)
     let log_end = t.log_end
     if m.log != t.log_number {
         let log = t.new_log(m.published, ops, moved)?
         write_new(path, log)?
         log_end = log.len()
+        if CAN_REMOTE && remote_r is .Some(r) { StoreOps.upload_cached(r, "wal-${m.log}.log")? }
     }
     // The names must be durable before `CURRENT` can lead to them.
     sync_dir(t.dir)?
@@ -1461,10 +1675,16 @@ priv fn read_seal(path: str) -> u64 needs { std.sys.Fs } {
 }
 
 /// Flushes, unmaps, unlocks and closes. Everything is released even if this fails.
-pub fn Table.close(move t: Table) needs { std.sys.Fs } fails { artery.core.Error } {
+pub fn Table.close(move t: Table) needs { std.sys.Fs, StoreOps } fails { artery.core.Error } {
     // A shared table has nothing left to flush: `end` cannot fail, so its writes are flushed before.
     let flushed: Result<(), artery.core.Error> = if t.poisoned || !t.held { .Ok(()) } else { try t.flush() }
-    if flushed is .Ok(_) { t.seal() }
+    if flushed is .Ok(_) && !(t.remote is .Some(_)) { t.seal() }
+    if CAN_REMOTE && t.remote is .Some(_) && t.held {
+        match t.remote {
+            .Some(r) => StoreOps.unlock(r.view(), t.lock_token),
+            .None => (),
+        }
+    }
     let dir = t.dir.clone()
     let unmapped = release_all(move t)
     flushed?
