@@ -135,6 +135,22 @@ still used by any branch is never removed. Deleting a branch writes no manifest:
 `BRANCH-<name>`, flushes the directory, and sweeps the files that only it used. A branch still named
 as `parent_branch` by another branch cannot be deleted.
 
+### S3
+
+An `s3://bucket/prefix` database keeps the same directory layout as objects: each table under
+`<prefix>/<name>.artery/`, with `CURRENT`, `BRANCH-<name>`, `COUNTERS`, `MANIFEST-*`, `wal-*`,
+`seg-*` and, while a writer holds it, a `LOCK` object. Every new manifest, log, segment and column
+file has the same bytes as on a local disk. Immutable objects are uploaded once; a head replacement
+uses `If-Match` with the previous ETag (or `If-None-Match: *` when creating a table or branch, and
+when seeding `COUNTERS`), and `412 Precondition Failed` causes a head refresh and a bounded retry.
+`LOCK` holds `<timestamp>-<attempt>-<token>` and is broken when it is older than 300 seconds; unlock
+deletes it only if it still holds the same token. Remote manifests, logs, segments and heads are
+mirrored into a local cache directory and read through the same mapping path as local files; cached
+heads remember their ETags so a refresh can send `If-None-Match` and accept `304 Not Modified`.
+Sweeping considers `CURRENT`, every `BRANCH-<name>`, every kept old version and tag, and `COUNTERS`;
+`LOCK` and dot files are never swept.
+
+
 ## Manifest (*built*)
 
 | Bytes | Field |
@@ -178,7 +194,8 @@ then. In a manifest from before version 7, what was published counts as version 
 
 A schema is the number of fields as `u32`, then for each field six `u32`s and its name: type (0 `Bool`,
 1 `I64`, 2 `F64`, 3 `Str`, 4 vector, 5 `Bytes`), nullable, dimension, encoding tag, metric tag, name
-length. `Bytes` is laid out as `Str` is everywhere, without having to be UTF-8, and has no indexes.
+length. `Bytes` is laid out as `Str` is everywhere, without having to be UTF-8; lists of labels may have a
+list index below.
 
 A type with 256 added has details after its name, as `u32`s unless said otherwise. They say what the
 values mean to the caller:
@@ -200,7 +217,8 @@ values mean to the caller:
 | 12 map | `Bytes` | sorted (0 or 1); the entry struct and its key and value fields, as a schema |
 
 Then the number of notes the caller left on the field, and for each the length and text of its key and
-of its value.
+of its value. Bindings keep an embedding function's JSON on its vector field under
+`artery.embedding_function`; ArteryDB stores it as any other note and returns it unchanged.
 
 A struct is stored as its fields, each a column named by its path, such as `address.city`. The struct
 itself is a column of `true`, null where the whole struct is, and so are its fields there. A list is one
@@ -225,7 +243,7 @@ and the manifest in one step. Tables from before have 0 there, which is how they
 | Bytes | Field |
 |---|---|
 | 0..8 | `ARTERY1\0` |
-| 8..12 | version, 2 |
+| 8..12 | version, 2 or 3 |
 | 12..16 | number of sections |
 | 16..20 | number of documents |
 | 20..24 | zero |
@@ -407,6 +425,8 @@ No score is stored, so `k1`, `b` and the table-wide statistics can change withou
 - `Bool`: one byte a row, 0 or 1.
 - `I64`, `F64`: eight bytes a row.
 - `Str`: a `u32` end offset a row, then the UTF-8 bytes.
+- `Bytes`: the same layout as `Str`, without UTF-8; lists and maps store their items in these bytes
+  as `pkg/core/cells.blood` defines.
 - Validity: a bit a row in `u64` words, low bit first, as in `DocBits`. No section means no nulls.
 
 ## Column value index (*built*)

@@ -103,6 +103,8 @@ int32_t artery_table_branch_cherry_pick(uint64_t table, const uint8_t *options, 
                                         uint64_t *result);                          /* JSON */
 
 int32_t artery_table_create_index(uint64_t table, const uint8_t *options, size_t options_len);
+int32_t artery_table_index_stats(uint64_t table, const uint8_t *name, size_t name_len,
+                                 uint64_t *result);                       /* JSON */
 int32_t artery_table_search(uint64_t table, const uint8_t *query, size_t query_len,
                             uint64_t *result);                        /* Arrow */
 /* The same, with the query vector as `dim` floats in place of the JSON's "vector". */
@@ -123,26 +125,29 @@ int32_t artery_result_free(uint64_t result);
 
 ## Connections and storage options
 
-`artery_connect` opens a local directory, keeping its original behaviour. Both it and `artery_connect_with`
-accept a local path, a `file:///abs/path` (or `file://localhost/abs/path`) URI, or an `s3://bucket/prefix`
-database. Percent escapes in `file://` paths such as `%20` are decoded; `artery_connect_with` strips the
-scheme and opens the path locally.
+`artery_connect` opens a local directory, keeping its original behaviour. On native builds, both it and
+`artery_connect_with` accept a local path, a `file:///abs/path` (or `file://localhost/abs/path`) URI, or an
+`s3://bucket/prefix` database. Percent escapes in `file://` paths such as `%20` are decoded.
+`artery_connect_with` also takes the JSON object of storage options described below; `artery_connect`
+uses the environment defaults.
 
 For `s3://` databases, `artery_connect_with` takes a JSON object in `options_json` (an empty string or `{}`
 uses defaults). Supported keys:
 
 - `endpoint` (or `endpoint_url`, `aws_endpoint`, `aws_endpoint_url`): base URL, such as
-  `http://127.0.0.1:9000`; `AWS_ENDPOINT_URL` is the environment fallback.
+  `http://127.0.0.1:9000`; `AWS_ENDPOINT_URL`, `AWS_ENDPOINT` and `AWS_ENDPOINT_URL_S3` are the
+  environment fallbacks.
 - `aws_region` (or `region`, `AWS_REGION`, `AWS_DEFAULT_REGION`), default `us-east-1`.
 - `aws_access_key_id` (or `access_key_id`, `aws_access_key`, `AWS_ACCESS_KEY_ID`),
   `aws_secret_access_key` (or `secret_access_key`, `aws_secret_key`, `AWS_SECRET_ACCESS_KEY`) and
   `aws_session_token` (or `session_token`, `aws_security_token`, `AWS_SESSION_TOKEN`).
 - `allow_http` (or `aws_allow_http`, default `false`), `virtual_hosted_style_request`
-  (or `aws_virtual_hosted_style_request`, default `true` for the AWS endpoint and `false` for a custom
-  endpoint), `skip_signature` (or `aws_skip_signature`), `max_retries`, `timeout_ms`,
-  `list_page_size`, `multipart_threshold` and `part_size`.
-- `cache_dir`: the local mirror of immutable S3 segments, manifests and WAL files, which searches map
-  and read at native `mmap` speed. Without it, the cache lives under
+  (or `aws_virtual_hosted_style_request` / `virtual_hosted_style`, default `true` for the AWS endpoint
+  and `false` for a custom endpoint), `skip_signature` (or `aws_skip_signature`; requests without
+  credentials are unsigned too), `max_retries` (or `aws_max_retries`), `timeout_ms` (or
+  `aws_timeout_ms`), `list_page_size`, `multipart_threshold` and `part_size` (or `multipart_part_size`).
+- `cache_dir`: the local mirror of the table's S3 files (segments, manifests, logs and cached heads),
+  which searches map and read at native `mmap` speed. Without it, the cache lives under
   `$TMPDIR/arterydb-s3-cache/<hash>`; the hash is deterministic from endpoint, bucket, prefix and table.
   Downloads are atomic, so processes may share one cache directory.
 
@@ -153,9 +158,10 @@ refreshed and the operation retried (bounded with jitter). Creating a table clai
 `If-None-Match: *`, so concurrent creation fails `Exists` instead of racing. Warm `refresh` sends
 `If-None-Match` with the cached ETag and gets a fast `304 Not Modified` when nothing changed.
 
-On WebAssembly `artery_connect_with` fails `Unsupported` (`11`) for `s3://` URIs with the message
-"S3 storage is not supported on WebAssembly"; `file://` paths open locally. No S3, HTTP, TLS or XML code
-is linked into the WebAssembly module.
+On WebAssembly `artery_connect_with` fails `Unsupported` (`11`). The JavaScript binding resolves a
+`file://` URI to a local path before calling `artery_connect`; `s3://` fails with `Unsupported` and the
+message "S3 storage is not supported on WebAssembly". No S3, HTTP, TLS or XML code is linked into the
+WebAssembly module.
 
 ## Many searches
 
@@ -382,9 +388,10 @@ map, and unindexed lists), or
 
 Opening a table checks its log, its manifest and the header of every segment, but not the rows and
 indexes inside segments: **a search can return damaged rows, or miss some, without an error**.
-`artery_table_verify` reads the whole table and fails `6` if any of it is damaged. `artery_table_optimize`
-and `artery_table_create_index` fail `6` rather than copy damaged rows. Index options of `{}` repair
-damaged indexes; damaged rows have to come from a copy.
+`artery_table_verify` reads the whole table and fails `6` if any of it is damaged, spreading the section
+checks over the cores where there are several. `artery_table_optimize` and `artery_table_create_index`
+fail `6` rather than copy damaged rows. Index options of `{}` repair damaged indexes; damaged rows have
+to come from a copy.
 
 ## A full disk
 
@@ -431,7 +438,7 @@ nullable `_distance` and `_score` (`Float32`, null when a row came from only one
 `{"column": "...", "ascending": true, "nulls_first": false}`. It may reference `_rowid`, score columns,
 computed columns, SQL expressions, or table columns omitted from `select`. For unranked scans all
 matching rows are sorted before `limit` is applied; for ranked searches the top `limit` results are
-re-ordered. Floats sort `NaN` last; vectors, structs and lists are refused with `1`.
+re-ordered. Floats sort `NaN` last; vectors, structs, lists and maps are refused with `1`.
 Without `text_column` the string columns picked by a `text` index are searched, or all when none is, and a row gets its best column's score.
 
 `text` may also be one of these, each with an optional `"column"`:

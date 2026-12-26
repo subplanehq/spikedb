@@ -24,8 +24,8 @@ def table(db):
 
 
 def test_refuses_remote_databases():
-    with pytest.raises(ValueError, match="local directories"):
-        arterydb.connect("s3://bucket/db")
+    with pytest.raises(ValueError, match="local path, file:// or s3://"):
+        arterydb.connect("gs://bucket/db")
 
 
 def test_errors_carry_the_librarys_message_and_type(db, table):

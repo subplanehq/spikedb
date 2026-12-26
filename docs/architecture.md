@@ -24,7 +24,7 @@
 | `artery.text` | Tokenizer, BM25 index, block-max search | none |
 | `artery.filter` | SQL expressions: parser, evaluator, column indexes | none |
 | `artery.fusion` | RRF and weighted fusion | none |
-| `artery.storage` | Log, manifest, segment files, mapping, locks, recovery | `std.sys.Fs` |
+| `artery.storage` | Log, manifest, segment files, mapping, locks, recovery, branches, S3 object store and cache | `std.sys.Fs`; native S3 over `http.Client` |
 | `artery.webfs` | `std.sys.Fs` for WebAssembly, answered by JavaScript | JavaScript imports |
 | `artery.engine` | Joins all of the above | through storage |
 | `artery.capi` | Exported C functions | through engine |
@@ -116,6 +116,16 @@ then leaves alone. `Table.open_version` opens one read-only, with the same code 
 few KB. Someone who has an old version open keeps its files through their mappings. In a browser nothing is kept
 (`Options.keep_old`).
 
+Branches (`pkg/storage/branches.blood`, `pkg/engine/branches.blood`) are copy-on-write forks of a table.
+Each branch has a `BRANCH-<name>` head beside `CURRENT` and shares the immutable segments of main and
+other branches. `COUNTERS` gives manifests, logs and segments one number space across every branch;
+branch manifests and logs begin with the parent's operations at the fork version, so version history,
+tags, checkout and restore work on a branch as on main. A branch handle is an ordinary engine `Table`
+whose store is scoped to that branch; `Table.create_branch`, `Table.diff_branch` and
+`Table.cherry_pick_branch` compare rows and schema with main and apply a branch's delta in one publish.
+Sweeping keeps every file named by main, any branch, any kept old version or any tag, and refuses to
+delete a branch still named as another branch's parent.
+
 How a string column's text is split into words is part of the schema (`Field.text`), since a query has to
 be split the same way. `Table.create_text_index` changes it: it writes every segment again with new text
 indexes, copies the other sections as they are, and publishes both with one manifest. Stemmers for languages
@@ -172,6 +182,15 @@ a call waits for that place. The build writes nothing, and what does, `Table.pub
 own (`Lane.Publish`), so closing a handle never waits for a build and nothing is written afterwards. A thread
 that is stopped by a bug stays noted as running, so the same bug is not hit again and again.
 
+An `s3://` database (`pkg/storage/object_store.blood`, `s3.blood`) keeps the same files as objects under
+`<prefix>/<name>.artery/`. Immutable segments, manifests and logs are uploaded once; the head (`CURRENT`
+or `BRANCH-<name>`) is replaced with an `If-Match` conditional PUT on its ETag, retried with jitter on
+`412`, and a conditional `LOCK` object serialises writers. `COUNTERS` is reserved with a conditional
+PUT. The client is pure Blood: SigV4 signing, XML parsing, bounded retries and multipart uploads.
+Immutable files are mirrored into a local cache and read through the same `mmap` path as local tables;
+the cache is keyed by endpoint, bucket, prefix and table so processes can share it. All of S3 is left
+out on WebAssembly.
+
 An engine `Table` does one thing at a time, so behind each handle `artery.capi` keeps a few
 (`pool.blood`): one a core for searches, one for writes and one for builds. Each holds its own copy of
 the logged rows, so a large log takes that much more memory while many search it. WebAssembly and
@@ -184,10 +203,10 @@ A write is safe once the call returns: `add` and `delete` flush the log, and cre
 table, `optimize` and `create_index` build everything beside what is there and then replace `CURRENT`.
 A replaced table keeps its directory and goes on counting manifests, logs, segments and operations from
 the old one, so those who have it open find another published state, whose schema may differ. `artery.storage`
-tests this on a simulated disk and as a model (`protocol_tests.blood`). `tests/safety` tests it from
-outside: it runs sessions through the Python and Node packages with `disk.c` preloaded, which kills the
-process or fails the call at any change to a file, and writes the changes down so that `disk.py` can make
-the files a power loss might leave.
+tests this on a simulated disk and as a model (`protocol_tests.blood`), including branch create, writes,
+delete and garbage collection. `tests/safety` tests it from outside: it runs sessions through the Python
+and Node packages with `disk.c` preloaded, which kills the process or fails the call at any change to a
+file, and writes the changes down so that `disk.py` can make the files a power loss might leave.
 
 A call that finds the disk full changes nothing. Deletes are logged, except those of 1,024 rows or more
 that leave a segment empty or free more of the log than is left: `Table.tidy` publishes these, which
@@ -263,3 +282,6 @@ the linker's notes on which function uses which. Before anything that reaches on
 before the call has changed anything, the engine calls `artery.core.need_text`, `need_extras` or `need_regex`, which fails
 when the file is not there yet. `src/engine.ts` then fetches it and makes the same call again. The files share
 addresses, so the name under which they ask for the core's memory is a hash of the build.
+
+S3, HTTP/TLS/XML and branches are native-only, and the browser keeps only the newest version; the
+corresponding code and history functions are compiled out (`CAN_REMOTE`, `CAN_BRANCH`, `can_keep`).

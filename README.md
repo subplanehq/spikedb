@@ -80,6 +80,14 @@ const results = await table
   .toArray();
 ```
 
+The native Python and Node bindings open local paths, `file://` URIs and `s3://` object stores (with
+`storage_options` and a local `mmap` cache), and cover copy-on-write table branches, embedding functions
+(`LanceModel` in Python, `LanceSchema` in Node), built-in and custom rerankers, `order_by`, `postfilter`, `return_score="all"`,
+`CombinedFieldsQuery`, `index_stats`, `UInt64`/`Map` columns, `verify()` and `verify_on_open`. The
+WebAssembly build in [bindings/wasm](bindings/wasm/README.md) keeps the same query and table API in
+memory or OPFS, without S3, branches or embedding functions. [bindings/python](bindings/python/README.md)
+and [bindings/node](bindings/node/README.md) list the exact differences from LanceDB.
+
 ---
 
 ## Architecture: Why Blood?
@@ -87,9 +95,9 @@ const results = await table
 Writing ArteryDB in **Blood** instead of Rust or C++ isn't a novelty—it unlocks structural advantages directly on the search hot path:
 
 * **Native Structure-of-Arrays (`@derive(std.SoA)`):** Vector search is memory-bandwidth bound. Blood's compile-time `@derive(std.SoA)` lays out quantized vector blocks (`int8`, `float16`, 1-bit binary), graph adjacency lists, and filter bitmaps in contiguous, SIMD-aligned columns with zero manual boilerplate.
-* **Single-Pass Hybrid Engine:** Combines an in-graph filtered **HNSW / Vamana (DiskANN)** vector index with a **compressed BM25 inverted index** (using Blood's built-in `lz4` and `zstd`) and Reciprocal Rank Fusion (RRF)—all executing over zero-copy `mmap` segments.
+* **Single-Pass Hybrid Engine:** Combines an in-graph filtered **HNSW / Vamana (DiskANN)** vector index with an **LZ4-compressed BM25 inverted index** (with BM25F combined fields and block-max pruning) and Reciprocal Rank Fusion (RRF)—all executing over zero-copy `mmap` segments.
 * **Predictable Tail Latencies (Zero GC + Linear Types):** No garbage collector pauses. Linear resource types (`std.os.Fd`, background compaction handles) enforce at compile time that file descriptors and memory mappings are never leaked on error paths.
-* **Deterministic Crash & Invariant Verification:** Using Blood's typed effects (`needs` / `provide`), the entire storage layer (WAL, `mmap` page commits, graph mutations) runs against a deterministic simulated filesystem and clock. Combined with Blood's built-in finite model checker (`verify`), we fuzz and prove crash consistency and graph invariants under arbitrary power-loss scenarios.
+* **Deterministic Crash & Invariant Verification:** Using Blood's typed effects (`needs` / `provide`), the storage layer (WAL, manifest commits, `mmap` segment publishes, branch refs) runs against a deterministic simulated filesystem and clock, with a finite model checker (`verify`) for crash consistency and property tests for graph invariants. `table.verify()` checks every segment section across cores, and `verify_on_open` can run the same checks while opening.
 * **Tiny WebAssembly Footprint:** Because Blood compiles to WebAssembly binaries ~25% smaller than Rust, the exact same ArteryDB core runs natively in the browser for local-first AI apps.
 
 ---
@@ -111,24 +119,28 @@ Writing ArteryDB in **Blood** instead of Rust or C++ isn't a novelty—it unlock
 ## Roadmap
 
 ### Phase 1: The Bare-Metal Core (Pure Blood)
-* [x] SoA-backed vector storage with `float32`, `float16`, `int8`, and 1-bit binary quantization
-* [x] SIMD distance kernels (Cosine, L2, Dot Product)
-* [ ] Zero-copy `mmap` HNSW & Vamana graph index with deterministic crash-safe WAL
-* [ ] Formal invariant & power-loss simulation suite via Blood `verify` + typed effects
+* [x] SoA-backed vector storage with `float32`, `float16`, `int8`, `uint8` and 1-bit binary quantization
+* [x] SIMD distance kernels (Cosine, L2, Dot Product, Hamming)
+* [x] Zero-copy `mmap` HNSW & Vamana graph index with deterministic crash-safe WAL
+* [x] Power-loss simulation and model-checking suite via Blood `verify` + typed effects
 
 ### Phase 2: Hybrid Retrieval Engine
-* [ ] Compressed BM25 inverted index (`lz4` / `zstd`) with Block-Max WAND
-* [ ] Roaring-bitmap metadata pre-filtering integrated directly into graph traversal
-* [ ] Native RRF & weighted linear score fusion
+* [x] Compressed BM25 inverted index with block-max pruning and BM25F combined fields
+* [x] Roaring-bitmap metadata pre-filtering (`DocBits`) passed into graph search
+* [x] Native RRF & weighted linear score fusion, plus pluggable rerankers (`return_score="all"`)
 
 ### Phase 3: Drop-In LanceDB Compatibility
-* [ ] C-ABI (`ffi`) layer for zero-copy Arrow / buffer exchange
-* [ ] Python package (`pip install arterydb`) with LanceDB API parity (`connect`, `create_table`, `search`, `where`, `limit`)
-* [ ] Node.js / TypeScript bindings (`npm install arterydb`)
-* [ ] Automated `.lance` to `.artery` one-command migration tool
+* [x] C-ABI (`ffi`) layer streaming Arrow IPC in and out
+* [x] Python package (`pip install arterydb`) with LanceDB API parity (`connect`, `create_table`, `search`, `where`, `limit`)
+* [x] Node.js / TypeScript bindings (`npm install arterydb`)
+* [x] Automated `.lance` to `.artery` one-command migration tool
+* [x] Copy-on-write table branches, versions, tags and cleanup
+* [x] Native `s3://` backend (SigV4, conditional heads, local `mmap` cache) and `file://` URIs with `storage_options`
+* [x] Embedding functions with `LanceModel`, `index_stats`, `order_by`, `postfilter`, `CombinedFieldsQuery`, `UInt64`/`Map` and extra SQL filters
+* [x] `verify()` with parallel section checks and opt-in `verify_on_open`
 
 ### Phase 4: Everywhere Else
-* [ ] Browser & Edge WebAssembly build (`arterydb-wasm`)
+* [x] Browser & Edge WebAssembly build (`arterydb-wasm`)
 * [ ] Optional thin HTTP/gRPC single-node server wrapper once Blood's TLS/networking reaches 1.0
 
 ---
@@ -147,7 +159,7 @@ You also need Clang 16+, `wasm-ld`, Python 3.10+ with pytest, numpy and pyarrow,
 
 ## Project Status
 
-ArteryDB is currently **pre-alpha**, tracking the Blood compiler's evolution. The immediate focus is locking down the on-disk format, SIMD distance kernels, and deterministic storage engine before opening the Python/TS bindings.
+ArteryDB is currently **pre-alpha**, tracking the Blood compiler's evolution. The Python, Node and WebAssembly bindings cover the LanceDB surface documented in their READMEs; the on-disk format is at manifest version 8 and segment version 3, and `tools/check.sh` runs the full local test, safety and build suite.
 
 ## License
 
