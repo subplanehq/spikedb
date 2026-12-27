@@ -3,13 +3,9 @@
 namespace artery.engine
 
 struct Logged {
-    /// Vector columns hold only their nulls here; `vectors` has their values.
     rows: Rows
-    /// By field. Columns that are not vectors have an empty one.
     vectors: Vec<VectorLog>
-    /// By field: text indexes over consecutive runs of rows, together a prefix of them.
     texts: Vec<Vec<TextRun>>
-    /// Deleted rows.
     gone: Vec<u32>
 }
 
@@ -19,7 +15,6 @@ priv fn new_logged(schema: artery.core.Schema) -> Logged fails { artery.core.Err
     Logged { rows: new_rows(schema.clone()), vectors, texts, gone: [] }
 }
 
-/// Appends a validated batch of the same schema that [[check_room]] accepted.
 fn Logged.push(mut l: Logged, b: artery.core.Batch) fails { artery.core.Error } {
     for i in 0..b.columns.len() {
         let .Vector { dim, values } = b.columns[i].data else { continue }
@@ -29,14 +24,12 @@ fn Logged.push(mut l: Logged, b: artery.core.Batch) fails { artery.core.Error } 
     push_batch(mut l.rows, b)
 }
 
-/// The logged rows that have not been deleted.
 fn Logged.live(l: Logged) -> artery.core.DocBits {
     let bits = artery.core.DocBits.all(l.rows.len)
     for doc in l.gone { bits.remove(doc) }
     bits
 }
 
-/// Rows whose value in column `field` is not missing. `.None` when that is all of them.
 fn Logged.present(l: Logged, field: u64) -> Option<artery.core.DocBits> {
     let missing = l.rows.columns[field].missing
     if missing.is_empty() { return .None }
@@ -45,10 +38,8 @@ fn Logged.present(l: Logged, field: u64) -> Option<artery.core.DocBits> {
     .Some(artery.core.DocBits.from_words(move words, l.rows.len))
 }
 
-/// The text index of rows `from..from + docs`.
 priv struct TextRun { from: u32, docs: u32, index: artery.text.Encoded }
 
-/// Rows `from..from + docs` of a table, numbered from 0.
 @derive(Copy)
 priv struct Span { rows: view Rows, from: u32, docs: u32 }
 
@@ -61,8 +52,6 @@ impl artery.core.Columns for Span {
     fn bytes_at(s: Self, field: u32, doc: u32) -> [u8] { artery.core.Columns.bytes_at(s.rows, field, s.from + doc) }
 }
 
-/// Indexes the text of rows added since the last call. The new run takes in earlier ones up to twice
-/// its size, so there are only ever a few and each row is indexed a logarithmic number of times.
 @inline(never) fn Logged.index_text(mut l: Logged, field: u64, text_data: [u8]) fails { artery.core.Error } {
     let end = l.rows.len
     let runs = l.texts[field].len()
@@ -80,7 +69,6 @@ impl artery.core.Columns for Span {
     l.texts[field].push(TextRun { from, docs: end - from, index })
 }
 
-/// Bits `from..from + docs` of `bits`, numbered from 0.
 priv fn bits_in(bits: artery.core.DocBits, from: u32, docs: u32) -> artery.core.DocBits {
     let words = bits.words()
     let (at, shift) = ((from / 64).to_u64(), from % 64)

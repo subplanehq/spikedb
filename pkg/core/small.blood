@@ -12,7 +12,6 @@ pub fn sort<T: std.Ord>(mut v: [T]) {
 }
 
 priv fn heap_sort<T>(mut v: [T], cmp: |T, T| -> Ordering) {
-    // The first half of the steps makes a heap with the greatest item at the root, the rest take it off.
     let start = v.len() / 2
     let end = v.len()
     while end > 1 {
@@ -57,7 +56,6 @@ priv fn small_find(text: [u8], from: u64, to: u64, part: [u8]) -> u64 {
     let first = std.simd.u8x16.splat(part[0])
     let at = from
     while at < ends {
-        // Whole blocks without the first byte are passed at once.
         if at + 16 <= to && !(std.simd.u8x16.load(text, at) == first).any() {
             at += 16
             continue
@@ -76,10 +74,7 @@ pub fn parse_f64(text: str) -> Option<f64> {
     if std.os.target() is .Wasm { exact_f64(text) } else { try std.num.parse_f64(text) }
 }
 
-/// Digits past this many only matter by not being zero: no `f64`, and no point halfway between two,
-/// has as many.
 priv const MAX_DIGITS: u64 = 800
-/// Enough 32-bit words for `MAX_DIGITS` digits, or for 10 to the power 1130, and some to spare.
 priv const BIG: u64 = 128
 
 priv fn exact_f64(text: str) -> Option<f64> {
@@ -87,7 +82,6 @@ priv fn exact_f64(text: str) -> Option<f64> {
     let i: u64 = 0
     let minus = s.len() > 0 && s[0] == '-'
     if minus || (s.len() > 0 && s[0] == '+') { i = 1 }
-    // The number is `digits`, an integer, times 10 to the power `ten`.
     let digits: Vec<u8> = []
     let ten: i64 = 0
     let (any, point, more) = (false, false, false)
@@ -129,14 +123,12 @@ priv fn nearest_f64(digits: [u8], ten: i64, more: bool) -> f64 {
     if n == 0 || n + ten < -330 { return 0.0 }
     if n + ten > 310 { return 1.0f64 / 0.0 }
     if n <= 15 && ten >= -22 && ten <= 22 {
-        // Both numbers are exact, so the one operation rounds once.
         let whole: u64 = 0
         for d in digits { whole = whole * 10 + d.to_u64() }
         let power = 1.0f64
         for _ in 0..ten.abs().to_u64() { power *= 10.0 }
         return if ten < 0 { whole.to_f64() / power } else { whole.to_f64() * power }
     }
-    // Otherwise divide two big integers a bit at a time.
     let top: Vec<u32> = Vec.filled(BIG, 0)
     let under: Vec<u32> = Vec.filled(BIG, 0)
     under[0] = 1
@@ -144,7 +136,6 @@ priv fn nearest_f64(digits: [u8], ten: i64, more: bool) -> f64 {
     if ten < 0 { for _ in 0..(-ten).to_u64() { big_scale(mut under, 10, 0) } } else {
         for _ in 0..ten.to_u64() { big_scale(mut top, 10, 0) }
     }
-    // Make 1 <= top / under < 2. The number is that times 2 to the power `two`.
     let two: i64 = 0
     while big_cmp(top, under) is .Less {
         big_scale(mut top, 2, 0)
@@ -157,7 +148,6 @@ priv fn nearest_f64(digits: [u8], ten: i64, more: bool) -> f64 {
     }
     if two > 1023 { return 1.0f64 / 0.0 }
     big_scale(mut top, 2, 0)
-    // Now top / under is as before. Below 2^-1022 there are fewer bits than 53.
     let bits = std.num.min(53, two + 1075)
     if bits < 0 { return 0.0 }
     let q: u64 = 0
@@ -171,12 +161,10 @@ priv fn nearest_f64(digits: [u8], ten: i64, more: bool) -> f64 {
     }
     let up = match big_cmp(top, under) { .Less => false, .Equal => more || q % 2 == 1, .Greater => true }
     if up { q += 1 }
-    // Rounding up to the next power of two carries into the exponent, as it should.
     if bits == 53 { q += (two + 1022).to_u64() << 52 }
     std.f64.from_bits(q)
 }
 
-/// `x * by + plus`.
 priv fn big_scale(mut x: Vec<u32>, by: u64, plus: u32) {
     let carry = plus.to_u64()
     for i in 0..BIG {
@@ -195,7 +183,6 @@ priv fn big_cmp(a: Vec<u32>, b: Vec<u32>) -> Ordering {
     .Equal
 }
 
-/// `a - b`, which must not be negative.
 priv fn big_take(mut a: Vec<u32>, b: Vec<u32>) {
     let borrow: u64 = 0
     for i in 0..BIG {

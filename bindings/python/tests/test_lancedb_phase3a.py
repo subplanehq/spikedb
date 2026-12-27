@@ -96,7 +96,6 @@ def test_map_parity_element_at_and_migrate(tmp_path):
         a_tbl.optimize()
         l_tbl.optimize()
 
-    # ArteryDB preserves keys_sorted=True even though LanceDB 0.42.1 rejects it.
     sorted_type = pa.map_(pa.string(), pa.int64(), keys_sorted=True)
     sorted_rows = pa.table({"id": [1], "m": pa.array([[("a", 1), ("b", 2)]], sorted_type)})
     s_tbl = arterydb.connect(tmp_path / "sorted").create_table("ms", sorted_rows)
@@ -105,7 +104,6 @@ def test_map_parity_element_at_and_migrate(tmp_path):
     s_tbl.optimize()
     assert s_tbl.to_arrow().to_pylist() == sorted_rows.to_pylist()
 
-    # Migrate a LanceDB table with a map column natively without --skip-unsupported.
     assert migrate.main([str(tmp_path / "lance"), "--to", str(tmp_path / "migrated")]) == 0
     migrated = arterydb.connect(tmp_path / "migrated").open_table("m")
     assert migrated.schema.field("m").type == map_type
@@ -214,7 +212,6 @@ def test_alter_columns_decimal_rescale_and_list_widening(tmp_path):
         assert a_lst.schema.field(path).type == l_lst.schema.field(path).type == target
         assert a_lst.to_arrow()[path].to_pylist() == l_lst.to_arrow()[path].to_pylist()
 
-    # Cross-kind list numeric change is refused atomically.
     for tbl in (a_lst, l_lst):
         with pytest.raises((ValueError, RuntimeError)):
             tbl.alter_columns({"path": "li", "data_type": pa.list_(pa.float64())})

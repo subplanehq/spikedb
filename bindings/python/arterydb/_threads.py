@@ -6,7 +6,6 @@ from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
-# The most searches one thread does in one go.
 _PART = 25
 
 _workers: ThreadPoolExecutor | None = None
@@ -15,7 +14,7 @@ _starting = threading.Lock()
 
 def _after_fork_in_child() -> None:
     global _workers, _starting
-    _workers = None  # its threads are the parent's
+    _workers = None
     _starting = threading.Lock()
 
 
@@ -44,7 +43,7 @@ def in_parts(run: Callable[[Sequence], Any], items: Sequence) -> list:
         try:
             for part in parts:
                 futures.append(workers.submit(run, part))
-        except RuntimeError:  # Python is shutting down
+        except RuntimeError:
             return [run(items)]
         return [future.result() for future in futures]
     finally:

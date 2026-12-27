@@ -198,7 +198,7 @@ def test_an_overwrite_shows_in_open_tables_and_a_failed_one_changes_nothing(db):
     table.add([{"other": "c"}])
     assert db.open_table("t").count_rows("other = 'c'") == 1
     f16 = pa.field("v", pa.list_(pa.float32(), 2), metadata={"artery.encoding": "f16"})
-    with pytest.raises(InvalidInputError):  # the library refuses it, not Python
+    with pytest.raises(InvalidInputError):
         db.create_table("t", data=[{"v": [1e30, 1.0]}], schema=pa.schema([f16]), mode="overwrite")
     assert table.count_rows() == 3
 

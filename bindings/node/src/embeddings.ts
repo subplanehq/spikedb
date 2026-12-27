@@ -21,15 +21,10 @@ export interface VectorFieldOptions {
 }
 
 export interface EmbeddingFieldSpec {
-  /** @internal */
   readonly __arteryEmbedding: "source" | "vector";
-  /** @internal */
   readonly fn: EmbeddingFunction<any, any>;
-  /** @internal */
   readonly type?: DataType;
-  /** @internal */
   readonly dims?: number;
-  /** @internal */
   readonly nullable?: boolean;
 }
 
@@ -49,7 +44,6 @@ function loadArrow(): typeof import("apache-arrow") {
  * `computeQueryEmbeddings`) or `embed`.
  */
 export abstract class EmbeddingFunction<T = string, K = Record<string, unknown>> {
-  /** @internal */
   __name?: string;
   readonly options: K;
 

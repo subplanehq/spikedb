@@ -126,7 +126,6 @@ def test_duplicate_main_and_checkout_errors(db):
     for wrong in wrongs:
         with pytest.raises(ERRORS):
             wrong()
-    # ArteryDB also refuses path separators and Windows device names everywhere.
     from arterydb.exceptions import InvalidInputError
     import arterydb
     db2 = arterydb.connect(db.uri if hasattr(db, "uri") else str(db))
@@ -195,11 +194,9 @@ def test_gc_and_cleanup_keep_branch_files(module, db, tmp_path):
     table.optimize(cleanup_older_than=NOW)
     assert ids(dev) == branch_rows
     assert 100 in branch_rows and 0 not in branch_rows
-    # The branch's old versions were not cleaned up by main's cleanup.
     assert dev.version > 1
     old = table.branches.checkout("dev", fork_version)
     assert len(ids(old)) == 40
-    # Cleaning the branch keeps main and the tagged main version.
     dev.optimize(cleanup_older_than=NOW)
     assert ids(dev) == branch_rows
     assert ids(table)[-1] == 200
@@ -235,7 +232,6 @@ def test_branches_persist_across_reopen(module, tmp_path):
     assert ids(pinned) == [1, 2]
 
 
-# ArteryDB implements diff and cherry-pick; LanceDB's open-source build raises NotImplementedError.
 def test_diff_and_cherry_pick(tmp_path):
     arterydb = importlib.import_module("arterydb")
     db = arterydb.connect(tmp_path / "db")
@@ -268,7 +264,6 @@ def test_diff_and_cherry_pick(tmp_path):
     assert ids(table) == [1, 3, 4]
     assert ids(dev) == [1, 3, 4]
 
-    # Updates replay as well.
     updater = table.branches.create("updater")
     updater.update(where="id = 1", values={"text": "changed"})
     result = table.branches.cherry_pick("updater")
@@ -302,7 +297,6 @@ def test_diff_and_cherry_pick_conflicts(tmp_path):
     assert table.version == before
     assert ids(table) == [1, 2]
 
-    # A branch forked from another branch is not forked from main.
     table2 = db.create_table("t2", rows(1, 2))
     base = table2.branches.create("base")
     base.add(rows(3))

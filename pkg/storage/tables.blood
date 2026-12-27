@@ -41,11 +41,9 @@ pub fn drop_table(database: str, name: str, wait: bool) needs { std.sys.Fs } fai
     let current = current_path(dir)
     try { std.sys.Fs.remove(current)? } catch { e => fail io_error(e, current) }
     sync_dir(dir)?
-    // From here on the table does not exist, whatever happens to the rest.
     let _ = try remove_table(dir)
 }
 
-/// Whether trying again is of no use: a file is damaged, missing, or of a later version.
 priv fn is_broken(e: artery.core.Error) -> bool {
     match e {
         .Corrupt { .. } | .Version { .. } => true
@@ -54,7 +52,6 @@ priv fn is_broken(e: artery.core.Error) -> bool {
     }
 }
 
-/// How often to start over because others create and drop the table meanwhile.
 priv const REPLACE_TRIES: u32 = 100
 
 /// [[Table.create_with]], but whatever table is there is replaced. A crash leaves the old table or the
@@ -93,8 +90,6 @@ pub fn replace_table(database: str, name: str, schema: artery.core.Schema, ops: 
     fail .Io { path: dir, what: "created and dropped faster than it can be replaced" }
 }
 
-// ---------------------------------------------------------------------------
-// S3 database operations: local cache directories mirroring each table directory.
 
 /// Table names of an S3 database, sorted.
 pub fn list_tables_remote(database_uri: str, options_json: str) -> Vec<str>
@@ -137,7 +132,6 @@ pub fn create_table_remote(
     for op in ops { check_op(schema, op)? }
     let r = StoreOps.open_remote(database_uri, options_json, name)?
     if StoreOps.remote_head_exists(r, .None)? { fail .Exists { what: "table $name" } }
-    // Stale cache from a dropped table of the same name is not this table.
     if (try std.sys.Fs.remove_tree(r.cache_dir)) is .Err(e) { let _ = e }
     try { std.sys.Fs.make_dir_all(r.cache_dir)? } catch { e => fail io_error(e, r.cache_dir) }
 

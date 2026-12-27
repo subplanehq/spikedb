@@ -39,39 +39,25 @@ namespace artery.text
 
 priv const BLOCK_ENTRY: u64 = 16
 priv const POSTINGS_PAD: u64 = 8
-/// Documents that searching takes at a time.
 priv const WINDOW: u64 = 4096
-/// Documents that share an entry in a dense list, and the bytes of their codes.
 priv const CODED: u64 = 256
 priv const CODES: u64 = 128
-/// The code for any count from here up.
 priv const MANY: u32 = 15
 
-/// The layout described above, as the norms section names it.
 priv const LAYOUT: u32 = 1
 priv const WITH_PLACES: u32 = 2
 
-/// Whether a term in `df` of `docs` documents has a dense list.
 priv fn is_dense(df: u64, docs: u64) -> bool { df >= BLOCK && df * 6 >= docs }
 
-/// Bytes of `Bounds` at the start of a dense list.
 priv fn bounds_bytes(docs: u64) -> u64 { (docs + WINDOW - 1) / WINDOW * 8 }
 
-/// The byte and bit of document `d % 256`'s code. A 32-byte vector holds 64 documents: 32 neighbors in
-/// the low halves of its bytes, and the next 32 in the high.
 @inline
 priv fn code_place(d: u64) -> (u64, u32) { (d % 256 / 64 * 32 + d % 32, (d % 64 / 32 * 4).to_u32()) }
 
-/// Pairs of count and length norm that no document in a block beats: each has at most the count and
-/// at least the length of some pair. BM25 rises with the count and falls with the length, so the
-/// best score among the pairs is a bound for any `k1`, `b` and average length, all of which are
-/// unknown when the index is built. A count of 255 means 255 or more.
 @derive(Copy)
 priv struct Bounds { tf: [u8; 3], norm: [u8; 3] }
 
-/// Bounds for documents whose highest counts, by norm, are `best`.
 priv fn Bounds.of(best: [u32; 256]) -> Bounds {
-    // The pairs that no other pair beats, by rising norm and so by rising count.
     let tfs: [u32; 256] = [0; 256]
     let norms: [u32; 256] = [0; 256]
     let n: u64 = 0
@@ -85,7 +71,6 @@ priv fn Bounds.of(best: [u32; 256]) -> Bounds {
         }
     }
     if n == 0 { return Bounds { tf: [0; 3], norm: [0; 3] } }
-    // Merge neighbors until three are left, each time the two whose join loosens the bound least.
     while n > 3 {
         let pick: u64 = 0
         let least = 2.0f32
@@ -112,7 +97,6 @@ priv fn Bounds.of(best: [u32; 256]) -> Bounds {
     out
 }
 
-/// A score with the usual settings and an average length of 100: only used to choose what to merge.
 priv fn typical(tf: u32, norm: u32) -> f32 {
     let t = tf.to_f32()
     t / (t + 0.3 + 0.009 * norm_len(norm.to_u8()))
@@ -125,23 +109,15 @@ priv fn Bounds.push(b: Bounds, mut out: std.bytes.Bytes) {
     }
 }
 
-/// The distinct words of a column, numbered as they come. A hash table made for this, since nearly all
-/// the time of a build goes to waiting for memory while looking words up.
 priv struct Dictionary {
-    /// The upper half of a word's hash, and its number plus one below. Zero is a free slot, and a word is
-    /// in the first slot from its hash on that was free. At most half are taken.
     slots: Vec<u64>
     terms: Vec<Term>
-    /// The words one after another.
     bytes: std.bytes.Bytes
 }
 
-/// A word, with how many documents have it, and the last one seen with which of that document's
-/// pairs is this word's.
 @derive(Copy)
 priv struct Term { start: u64, tail: u64, len: u32, docs: u32 = 0, last_doc: u32 = 0, last_at: u32 = 0 }
 
-/// What looking a word up takes. `tail` is all of a word of up to eight bytes, and the end of a longer.
 @derive(Copy)
 priv struct Key { hash: u64, tail: u64 }
 
@@ -151,10 +127,10 @@ priv fn Dictionary.new() -> Dictionary {
     Dictionary { slots: Vec.filled(1024, 0), terms: [], bytes: std.bytes.Bytes.new() }
 }
 
-/// Fills `ids` with the numbers of a row's words, adding those that are new.
-///
-/// Going through the row once for each thing to read, and not once for each word, lets the processor
-/// wait for many reads at the same time.
+priv fn Dictionary.empty() -> Dictionary {
+    Dictionary { slots: [], terms: [], bytes: std.bytes.Bytes.new() }
+}
+
 @overflow(wrap)
 priv fn Dictionary.ids_of(mut d: Dictionary, row: Row, mut keys: Vec<Key>, mut ids: Vec<u64>) fails { artery.core.Error } {
     keys.clear()
@@ -166,21 +142,18 @@ priv fn Dictionary.ids_of(mut d: Dictionary, row: Row, mut keys: Vec<Key>, mut i
         ids.push(d.slots[(key.hash >> 32) & mask])
     }
     for i in 0..ids.len() {
-        // Nearly always this is the word.
         let id = (ids[i] & 0xffff_ffff) - 1
         ids[i] = if (ids[i] ^ keys[i].hash) >> 32 == 0 && ids[i] != 0 && d.is_at(id, keys[i], row.word(i)) { id } else { NO_WORD }
     }
     for i in 0..ids.len() { if ids[i] == NO_WORD { ids[i] = d.id_of(keys[i], row.word(i))? } }
 }
 
-/// Whether `word`, whose key is `key`, is number `id`.
 @inline
 priv fn Dictionary.is_at(d: Dictionary, id: u64, key: Key, word: [u8]) -> bool {
     let term = d.terms[id]
     term.tail == key.tail && term.len.to_u64() == word.len() && (word.len() <= 8 || std.bytes.eq(d.word(id), word))
 }
 
-/// The number of `word`, which is added if it is new.
 @overflow(wrap)
 priv fn Dictionary.id_of(mut d: Dictionary, key: Key, word: [u8]) -> u64 fails { artery.core.Error } {
     let mask = d.slots.len() - 1
@@ -204,7 +177,6 @@ priv fn Dictionary.word(d: Dictionary, id: u64) -> [u8] from { d } {
     d.bytes.view_of()[term.start..term.start + term.len.to_u64()]
 }
 
-/// Doubles the slots. Those there are hold all of the hash that placing them takes.
 priv fn Dictionary.grow(mut d: Dictionary) {
     let slots: Vec<u64> = Vec.filled(d.slots.len() * 2, 0)
     let mask = slots.len() - 1
@@ -217,14 +189,17 @@ priv fn Dictionary.grow(mut d: Dictionary) {
     d.slots = move slots
 }
 
-/// The numbers of the words, in the order of their bytes.
 priv fn Dictionary.sorted(d: Dictionary) -> Vec<u64> {
-    // Nearly every comparison is settled by the first eight bytes.
     let keys: Vec<(u64, u64)> = Vec.with_capacity(d.terms.len())
     for id in 0..d.terms.len() {
         let word = d.word(id)
-        let key: u64 = 0
-        for i in 0..8u64 { key = (key << 8) | if i < word.len() { word[i].to_u64() } else { 0 } }
+        let key: u64 = if word.len() >= 8 {
+            std.bytes.load_u64_be(word, 0)
+        } else {
+            let built: u64 = 0
+            for i in 0..8u64 { built = (built << 8) | if i < word.len() { word[i].to_u64() } else { 0 } }
+            built
+        }
         keys.push((key, id))
     }
     artery.core.sort_by(mut keys, { (a: (u64, u64), b: (u64, u64)) -> Ordering =>
@@ -233,7 +208,6 @@ priv fn Dictionary.sorted(d: Dictionary) -> Vec<u64> {
     [key.1 for key in keys]
 }
 
-/// The key of a word, which is not empty.
 @inline @overflow(wrap)
 priv fn key_of(word: [u8]) -> Key {
     let n = word.len()
@@ -243,7 +217,6 @@ priv fn key_of(word: [u8]) -> Key {
         hash = mix(hash ^ std.bytes.load_u64_le(word, at))
         at += 8
     }
-    // The loads overlap, but take in each byte at least once.
     let tail = if n >= 8 {
         std.bytes.load_u64_le(word, n - 8)
     } else if n >= 4 {
@@ -260,7 +233,6 @@ priv fn mix(x: u64) -> u64 {
     (y ^ (y >> 32)) * 0xd6e8_feb8_6659_fd93
 }
 
-/// A document and its count, as one number.
 @inline
 fn posting(doc: u32, tf: u32) -> u64 { (doc.to_u64() << 32) | tf.to_u64() }
 @inline
@@ -273,20 +245,15 @@ pub fn build<C: artery.core.Columns>(text: C, field: u32, rules: artery.core.Tex
     check_data(rules, data)?
     let docs = text.len()
     let words = Dictionary.new()
-    // The words as they are in the text, and the number in `words` each has once finished, or `NO_WORD`.
-    // Every form is finished only once.
-    let forms = Dictionary.new()
-    let finished: Vec<u64> = []
     let two = finishes(rules)
+    let forms = if two { Dictionary.new() } else { Dictionary.empty() }
+    let finished: Vec<u64> = []
     let term = std.bytes.Bytes.new()
-    // A `Posting` for each document and term, in document order, with the term in place of the document.
     let pairs: Vec<u64> = []
     let ends: Vec<u64> = Vec.with_capacity(docs.to_u64())
     let norms = std.bytes.Bytes.with_capacity(NORMS_HEADER + docs.to_u64())
     norms.resize(NORMS_HEADER, 0)
     let tokens: u64 = 0
-    // If they are wanted, the place of every word that is kept: a `Posting` with the term for a document
-    // and the place for a count.
     let spots: Vec<u64> = []
     let row = Row.new()
     let keys: Vec<Key> = []
@@ -333,9 +300,10 @@ pub fn build<C: artery.core.Columns>(text: C, field: u32, rules: artery.core.Tex
     norms.put_u64_le(0, tokens)
     norms.put_u32_le(8, if rules.positions { WITH_PLACES } else { LAYOUT })
 
-    // Frees them.
-    forms = Dictionary.new()
-    // Regroup the pairs by term. Going through them in order keeps each term's documents ascending.
+    forms = Dictionary.empty()
+    finished = []
+    keys = []
+    ids = []
     let next: Vec<u64> = Vec.with_capacity(words.terms.len())
     let total: u64 = 0
     for term in words.terms {
@@ -352,9 +320,8 @@ pub fn build<C: artery.core.Columns>(text: C, field: u32, rules: artery.core.Tex
             pair += 1
         }
     }
-    // Frees them.
     pairs = []
-    // The same for the places. `after[term]` says where those of `term` end.
+    ends = []
     let after: Vec<u64> = []
     let places: Vec<u32> = []
     if rules.positions { group_places(move spots, words.terms.len(), mut after, mut places) }
@@ -362,7 +329,6 @@ pub fn build<C: artery.core.Columns>(text: C, field: u32, rules: artery.core.Tex
     let terms = TermsWriter.new()
     let postings = std.bytes.Bytes.new()
     for id in words.sorted() {
-        // `next` is now where each term's documents end.
         let to = next[id]
         let n = words.terms[id].docs
         let from = to - n.to_u64()
@@ -377,7 +343,6 @@ pub fn build<C: artery.core.Columns>(text: C, field: u32, rules: artery.core.Tex
     Encoded { terms: terms.finish()?, postings, norms }
 }
 
-/// The places in `spots` term by term, and in `after` where each of the `n` terms' end.
 @inline(never) priv fn group_places(move spots: Vec<u64>, n: u64, mut after: Vec<u64>, mut places: Vec<u32>) {
     after = Vec.filled(n, 0)
     for spot in spots { after[doc_of(spot).to_u64()] += 1 }
@@ -394,7 +359,6 @@ pub fn build<C: artery.core.Columns>(text: C, field: u32, rules: artery.core.Tex
     }
 }
 
-/// Appends the postings of a dense term.
 priv fn push_dense(list: [u64], norms: [u8], mut out: std.bytes.Bytes) {
     let total = norms.len() - NORMS_HEADER
     let blocks = (total + CODED - 1) / CODED
@@ -414,7 +378,6 @@ priv fn push_dense(list: [u64], norms: [u8], mut out: std.bytes.Bytes) {
     out.resize(codes + blocks * CODES, 0)
     i = 0
     for block in 0..blocks {
-        // The higher counts, by where their codes are.
         let more: [u32; 256] = [0; 256]
         let line: [u8; 128] = [0; 128]
         let any: u32 = 0
@@ -440,7 +403,6 @@ priv fn push_dense(list: [u64], norms: [u8], mut out: std.bytes.Bytes) {
     }
 }
 
-/// Appends one term's postings.
 fn push_list(list: [u64], norms: [u8], mut out: std.bytes.Bytes) fails { artery.core.Error } {
     let n = list.len()
     let gaps: [u32; 128] = [0; 128]
@@ -460,7 +422,6 @@ fn push_list(list: [u64], norms: [u8], mut out: std.bytes.Bytes) fails { artery.
     let blocks = (n + BLOCK - 1) / BLOCK
     let head = out.len()
     let data = head + blocks * BLOCK_ENTRY
-    let entries = std.bytes.Bytes.with_capacity(blocks * BLOCK_ENTRY)
     out.resize(data, 0)
     let after: u32 = 0
     for block in 0..blocks {
@@ -473,13 +434,18 @@ fn push_list(list: [u64], norms: [u8], mut out: std.bytes.Bytes) fails { artery.
         }
         let widths = gaps_of(list[from..to], after, block, mut gaps, mut counts)
         after = doc_of(list[to - 1])
-        entries.push_u32_le(after)
+        let entry_at = head + block * BLOCK_ENTRY
+        out.put_u32_le(entry_at, after)
         let unit = (out.len() - data) / 16
         if unit > 0xffff_ffff { fail .Invalid { what: "too many postings for one segment" } }
-        entries.push_u32_le(unit.to_u32())
-        Bounds.of(best).push(mut entries)
-        entries.push_byte(widths.0.to_u8())
-        entries.push_byte(widths.1.to_u8())
+        out.put_u32_le(entry_at + 4, unit.to_u32())
+        let b = Bounds.of(best)
+        for k in 0..3u64 {
+            out.set(entry_at + 8 + k * 2, b.tf[k])
+            out.set(entry_at + 9 + k * 2, b.norm[k])
+        }
+        out.set(entry_at + 14, widths.0.to_u8())
+        out.set(entry_at + 15, widths.1.to_u8())
         if to - from == BLOCK {
             pack_block(gaps, widths.0, mut out)
             pack_block(counts, widths.1, mut out)
@@ -488,11 +454,8 @@ fn push_list(list: [u64], norms: [u8], mut out: std.bytes.Bytes) fails { artery.
             pack_stream(counts[0..to - from], widths.1, mut out)
         }
     }
-    out.copy_from_slice(head, entries, 0, entries.len())
 }
 
-/// Fills `gaps` and `counts` for one block and returns their widths. `after` is the last document
-/// of the block before, if `block` is not the first.
 priv fn gaps_of(list: [u64], after: u32, block: u64, mut gaps: [u32; 128], mut counts: [u32; 128]) -> (u32, u32) {
     let next = if block == 0 { 0 } else { after + 1 }
     let any_gap: u32 = 0

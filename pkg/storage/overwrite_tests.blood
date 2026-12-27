@@ -7,7 +7,6 @@ priv fn numbers(values: [i64]) -> artery.storage.Op {
     .Insert(artery.core.Batch { schema: OTHER.clone(), rows: values.len().to_u32(), columns: [artery.core.Column { data: .I64(values.to_vec()) }] })
 }
 
-/// A table with a segment, a deleted row and a log.
 priv fn old_table() needs { std.sys.Fs, std.tasks.Tasks, artery.storage.StoreOps } fails { artery.core.Error } {
     let t = artery.storage.Table.create(DIR, schema(), SHARED)?
     defer t.close()?
@@ -24,7 +23,6 @@ priv fn replace_it(options: artery.storage.Options) needs { std.sys.Fs, std.task
     artery.storage.Table.close(artery.storage.replace_table("/db", "docs", OTHER, [numbers([5, 6, 7])], options)?)?
 }
 
-/// Whether the table is the one [[replace_it]] makes. If not it has to be the one of [[old_table]].
 priv fn is_replaced() -> bool needs { std.sys.Fs, std.tasks.Tasks, artery.storage.StoreOps } fails { artery.core.Error } {
     let t = artery.storage.Table.open(DIR, SHARED)?
     defer t.close()?
@@ -53,7 +51,6 @@ test "replacing a table leaves the old one or the new one, whatever goes wrong w
             for how in 0..10u64 {
                 let _ = std.sim.Disk.run(.Reset)?
                 old_table()?
-                // A third each: a write fails, the disk is full from there on, or the power goes at once.
                 let kind = how % 3
                 std.sim.Disk.faults(.{ eio_at: if kind == 0 { at } else { 0 }, space: if kind == 1 { 200 * at } else { 0 } })
                 let _ = std.sim.Disk.run(.Cut { at: if kind == 2 { at } else { 0 }, before: how % 2 == 1 })?
@@ -92,7 +89,6 @@ test "a table that cannot be opened is replaced too, and one that is not there i
             assert is_replaced()?
             artery.storage.drop_table("/db", "docs", false)?
         }
-        // Whoever keeps a table to itself keeps it.
         let t = artery.storage.Table.create(DIR, schema(), .{})?
         defer t.close()?
         assert (try replace_it(.{})) is .Err(.Locked { .. })

@@ -14,7 +14,6 @@ export type Kind =
   | { type: "timestamp"; unit: Unit; zone: string }
   | { type: "decimal"; bits: number; precision: number; scale: number }
   | { type: "fixed"; size: number }
-  /** Of 32-bit floats, or of bytes that are compared bit by bit. */
   | { type: "vector"; dim: number; bytes: boolean }
   | { type: "struct"; fields: ColumnField[] }
   | { type: "list"; size: number; item: ColumnField; sorted?: boolean };
@@ -33,16 +32,9 @@ export type Numbers =
 
 /** One column laid out as Arrow lays it out. */
 export interface Column {
-  /**
-   * Bits for `bool`, UTF-8 for `text`, bytes for `bytes`, `fixed` and `decimal`, 16-bit patterns for the
-   * smallest `float`, otherwise one element a value. Empty for what holds other columns.
-   */
   values: Numbers;
-  /** Where each text or list ends, after a leading 0. */
   offsets?: Int32Array;
-  /** A bit a row, set where there is a value. Absent when there are no nulls. */
   valid?: Uint8Array;
-  /** The fields of a struct, or the items of all lists together. */
   inside?: Column[];
 }
 
@@ -123,7 +115,6 @@ export function encode({ fields, batches }: Rows): Uint8Array {
   return out;
 }
 
-/** The bytes of each buffer in `batch`, where they go, and the null count of each node. */
 function layout(fields: ColumnField[], batch: Batch) {
   const nodes: [number, number][] = [];
   const buffers: [number, number][] = [];
@@ -155,7 +146,6 @@ function layout(fields: ColumnField[], batch: Batch) {
   return { nodes, buffers, bodies, length };
 }
 
-/** A framed message: a marker, the header's length, and the header padded to 8 bytes. */
 function message(type: number, header: (b: Builder) => Ref, bodyLength: number): Uint8Array {
   const b = new Builder();
   const at = header(b);
@@ -246,7 +236,6 @@ function readField(f: Reader, inList = false): ColumnField {
   return { name: f.string(0), kind: readKind(f, inList), nullable: f.i8(1) !== 0, metadata };
 }
 
-/** The engine writes every number of a type, also those that Arrow lets a writer leave out. */
 function readKind(f: Reader, inList: boolean): Kind {
   const type = f.table(3)!;
   switch (f.i8(2)) {
@@ -302,7 +291,7 @@ function readBatch(fields: ColumnField[], head: Reader, bytes: Uint8Array, body:
         return { values: NOTHING, offsets, inside: [read(kind.item.kind, offsets.at(-1) ?? 0)], ...valid };
       }
       case "vector": {
-        take(); // Elements are never null.
+        take();
         return { values: typed<Numbers>(kind.bytes ? Uint8Array : Float32Array, take(), rows * kind.dim), ...valid };
       }
       default: return { values: take(), ...valid };

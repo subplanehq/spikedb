@@ -247,7 +247,6 @@ def test_values(tables, text):
     theirs, *ours = [table.search().select({"v": text, "id": "id"}).to_arrow() for table in tables]
     for found in ours:
         assert found.column_names == ["v", "id"]
-        # Whole numbers all come out as 64 bits.
         assert found["v"].type == theirs["v"].type or pa.types.is_integer(found["v"].type)
         assert all(map(same, found["v"].to_pylist(), theirs["v"].to_pylist())), (found["v"], theirs["v"])
 

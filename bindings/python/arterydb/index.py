@@ -116,7 +116,6 @@ class FTS:
     index_operators: bool | None = None
 
 
-# LanceDB's tokenizers, as the engine names them.
 _WORDS = {
     "simple": "letters", "whitespace": "spaces", "raw": "whole", "ngram": "grams", "code": "code",
     "icu": "icu", "icu/split": "icu_split",
@@ -164,7 +163,6 @@ def text_rules(
         "stop_words": custom_stop_words,
         "positions": with_position,
         "fold_accents": ascii_folding,
-        # The engine's 0 means any length. LanceDB keeps words shorter than the limit, so with 0 none.
         "max_len": 0 if max_token_length is None or max_token_length > 65535 else max(max_token_length, 1),
     }
     if words == "grams":

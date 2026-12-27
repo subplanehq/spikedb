@@ -2,24 +2,18 @@
 /// parts are put together.
 namespace artery.engine
 
-/// A text index over documents `from..from + docs` of source `source`, as [[allowed_rows]] orders them.
 priv struct TextPart { field: u64, source: u64, segment: u32, from: u32, docs: u32, non_null: u32, index: artery.text.Index }
 
-/// Everything a text search reads.
 struct TextSearch {
     schema: view artery.core.Schema
-    /// The column of the words that name none, if the query names it.
     column: Option<str>
-    /// Every text index of the columns searched, column by column.
     parts: Vec<TextPart>
     text_data: [u8]
     allowed: view Vec<Option<artery.core.DocBits>>
 }
 
-/// Whether this looks for any of some words as they are, which is all that the browser package does without its extras.
 priv fn is_plain(words: artery.core.Words) -> bool { words is .Match { all, fuzzy, .. } && !all && fuzzy.edits == 0 }
 
-/// Adds the columns that `words` are looked for in to `out`, each once.
 @inline(never) fn add_text_fields(schema: artery.core.Schema, words: artery.core.Words, column: Option<str>, mut out: Vec<u64>) fails { artery.core.Error } {
     if !is_plain(words) {
         artery.core.need_extras()?
@@ -97,7 +91,6 @@ priv fn logged_non_null(l: Logged, field: u64, from: u32, docs: u32) -> u32 {
     count
 }
 
-/// Every text index of `fields`, field by field.
 @inline(never) fn text_parts(t: Table, fields: [u64]) -> Vec<TextPart> from { t } fails { artery.core.Error } {
     let segments = t.store.segments()
     let out: Vec<TextPart> = []
@@ -119,7 +112,6 @@ priv fn logged_non_null(l: Logged, field: u64, from: u32, docs: u32) -> u32 {
     out
 }
 
-/// The best `k` rows, best first.
 @inline(never) fn TextSearch.run(s: TextSearch, words: artery.core.Words, k: u32) -> Vec<(artery.core.RowId, f32)> fails { artery.core.Error } {
     if k == 0 { return [] }
     let hits: Vec<artery.core.Scored> = if words is .Match { .. } | .Phrase { .. } { s.find(words, .Some(k))? } else { s.combine(words)? }
@@ -128,22 +120,15 @@ priv fn logged_non_null(l: Logged, field: u64, from: u32, docs: u32) -> u32 {
     [(hit.row, hit.score) for hit in top.finish()]
 }
 
-/// Whether to put scores of two searches together, and how.
 @derive(Copy)
 priv enum Join {
-    /// Rows of either, with the better score.
     Best
-    /// Rows of either, with the sum.
     Either
-    /// Rows of both, with the sum.
     Both
-    /// Rows of the first, with what the second adds times this.
     With { by: f32 }
-    /// Rows of the first that are not in the second.
     Never
 }
 
-/// Every row found, in order.
 @inline(never) priv fn TextSearch.combine(s: TextSearch, words: artery.core.Words) -> Vec<artery.core.Scored> fails { artery.core.Error } {
     match words {
         .Match { .. } | .Phrase { .. } => s.find(words, .None)?
@@ -162,13 +147,6 @@ priv enum Join {
 @derive(Copy)
 priv struct CombinedHit { row: artery.core.RowId, term: u32, tf: f64 }
 
-/// Scores `columns` as a single BM25F virtual field matching LanceDB 0.42.1:
-/// - `N = max_f(non_null_docs_f)`
-/// - `avg_dl = sum_f(boost_f * total_tokens_f) / N`
-/// - `df(t) = max_f(df_{f,t})`, `idf(t) = ln(1 + (N - df(t) + 0.5) / (df(t) + 0.5))`
-/// - `dl(d) = sum_f(boost_f * len_{f,d})`, `tf(d, t) = sum_f(boost_f * tf_{f,d,t})`
-/// - `score(d) = sum_{t in unique(query)} idf(t) * (k1 + 1) * tf(d, t) / (tf(d, t) + k1 * (1 - b + b * dl(d) / avg_dl))`
-/// with `k1 = 1.2`, `b = 0.75`. Returns hits sorted by `RowId`.
 @inline(never) priv fn TextSearch.combined(s: TextSearch, text: str, columns: [str], boosts: [f32], all: bool) -> Vec<artery.core.Scored> fails { artery.core.Error } {
     if columns.is_empty() { fail .Invalid { what: "a combined text search needs at least one column" } }
     let weights: Vec<f32> = if boosts.is_empty() { Vec.filled(columns.len(), 1.0f32) } else { boosts.to_vec() }
@@ -298,7 +276,6 @@ priv fn TextSearch.fold(s: TextSearch, of: Vec<artery.core.Words>, how: Join) ->
     out
 }
 
-/// Two lists of rows in order as one.
 priv fn join(a: [artery.core.Scored], b: [artery.core.Scored], how: Join) -> Vec<artery.core.Scored> {
     let out: Vec<artery.core.Scored> = []
     let (i, j): (u64, u64) = (0, 0)
@@ -322,8 +299,6 @@ priv fn join(a: [artery.core.Scored], b: [artery.core.Scored], how: Join) -> Vec
     out
 }
 
-/// The rows that one part finds, in order, each once with the score of its best column. With a `k` some that
-/// are not among the best that many may be missing.
 priv fn TextSearch.find(s: TextSearch, words: artery.core.Words, k: Option<u32>) -> Vec<artery.core.Scored> fails { artery.core.Error } {
     let (column, boost) = match words { .Match { column, boost, .. } => (column.clone(), boost), .Phrase { column, .. } => (column.clone(), 1.0f32), _ => return [] }
     if !(boost >= 0.0 && boost <= std.f32.MAX) { fail .Invalid { what: "a boost must be 0 or more" } }
@@ -343,10 +318,8 @@ priv fn TextSearch.find(s: TextSearch, words: artery.core.Words, k: Option<u32>)
     [hits[i] for i in 0..hits.len() if i == 0 || hits[i].row != hits[i - 1].row]
 }
 
-/// [[TextSearch.find]] in `parts[start..end]`, which are all of one column.
 priv fn TextSearch.find_in(s: TextSearch, words: artery.core.Words, start: u64, end: u64, k: Option<u32>, boost: f32, mut hits: Vec<artery.core.Scored>) fails { artery.core.Error } {
     let .Some(wanted) = s.terms_of(words, start, end)? else { return }
-    // A word is as rare as it is in the whole column.
     let stats = artery.text.Stats { found: Vec.filled(wanted.terms.len(), 0) }
     for i in start..end { s.parts[i].index.add_stats(wanted.terms, mut stats)? }
     for i in start..end {
@@ -364,11 +337,9 @@ priv fn TextSearch.find_in(s: TextSearch, words: artery.core.Words, start: u64, 
     }
 }
 
-/// The terms to look for in one column. `.None` if there is nothing they could find.
 priv fn TextSearch.terms_of(s: TextSearch, words: artery.core.Words, start: u64, end: u64) -> Option<artery.text.Wanted> fails { artery.core.Error } {
     if !is_plain(words) { return s.rare_terms_of(words, start, end)? }
     let .Match { text, .. } = words else { return .None }
-    // A word that is there twice, or in two forms, counts twice, as in LanceDB.
     let terms = artery.text.tokenize(text, s.schema.fields[s.parts[start].field].text, s.text_data)?
     artery.core.sort(mut terms)
     if terms.is_empty() { .None } else { .Some(artery.text.Wanted { places: Vec.filled(terms.len(), 0), terms, how: .Any }) }
@@ -384,7 +355,6 @@ priv fn TextSearch.terms_of(s: TextSearch, words: artery.core.Words, start: u64,
     let .Match { text, all, fuzzy, .. } = words else { return .None }
     let how: artery.text.How = if all { .All } else { .Any }
     if fuzzy.edits == 0 {
-        // Only for all of them: see [[TextSearch.terms_of]].
         let terms = artery.text.tokenize_at(text, rules, s.text_data, mut places)?
         return if terms.is_empty() { .None } else { .Some(artery.text.Wanted { terms, places, how }) }
     }
@@ -414,7 +384,6 @@ priv fn TextSearch.terms_of(s: TextSearch, words: artery.core.Words, start: u64,
     if out.terms.is_empty() { .None } else { .Some(out) }
 }
 
-/// The best `k` documents of one text index, or all.
 priv fn matches_in(index: artery.text.Index, wanted: artery.text.Wanted, stats: artery.text.Stats, docs: artery.core.AnyDocs, k: Option<u32>) -> Vec<artery.core.Match> fails { artery.core.Error } {
     let bm25 = artery.text.Bm25 {}
     if wanted.how is .Any && k is .Some(best) {

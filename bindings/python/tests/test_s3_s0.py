@@ -170,14 +170,12 @@ def test_s3_parity_with_lancedb(s0, tmp_path):
     assert ids(a) == ids(l)
     assert a.count_rows() == len(ids(a)) == l.count_rows()
 
-    # Versions, tags and a fresh connection.
     a.tags.create("kept", 1)
     assert a.tags.list().get("kept")
     assert a.list_versions()[0]["version"] == 1
     reopened = arterydb.connect(uri, storage_options=a_opts).open_table("docs")
     assert ids(reopened) == ids(l)
 
-    # Branches are copy-on-write and isolated from main.
     dev = reopened.branches.create("dev")
     dev.add([{"id": 900, "text": "branch only", "category": "even", "vector": [900.0, 1.0, 1.0]}])
     assert 900 in ids(dev) and 900 not in ids(reopened)
@@ -270,7 +268,6 @@ def test_s3_warm_cache_search_is_faster_and_equal(s0, tmp_path):
     cold_time = time.perf_counter() - t0
     cold_tbl.close()
 
-    # Warm connection: same cache directory; head refresh is a 304 and segments are mmap'd.
     warm_db = arterydb.connect(uri, storage_options=options(s0, cache))
     warm_tbl = warm_db.open_table("t")
     assert [r["id"] for r in warm_tbl.search().where("id >= 10").limit(5).to_list()] == cold_res == expected

@@ -1,4 +1,3 @@
-// Compiles the addon into lib/, and copies in the engine and its data, which tools/build.sh made.
 import { execFileSync } from "node:child_process";
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { createRequire } from "node:module";
@@ -16,8 +15,6 @@ const files = [at("../native/addon.c"), "-o", at("../lib/arterydb.node")];
 const unix = ["-fPIC", "-fvisibility=hidden"];
 let engine = "libarterydb.so";
 if (process.platform === "win32") {
-  // A Windows library names where each function comes from, so the ones node.exe has need import
-  // libraries. LLVM, which Blood needs too, makes them.
   engine = "arterydb.dll";
   const scratch = mkdtempSync(join(tmpdir(), "arterydb-"));
   const machine = process.arch === "arm64" ? "arm64" : "i386:x86-64";
@@ -35,7 +32,6 @@ if (process.platform === "win32") {
   run(process.env.CC ?? "cc", [...flags, ...unix, ...files, "-ldl"]);
 }
 
-// The engine looks for the data next to itself.
 for (const name of [engine, "arterydb-icu-1.dat", "arterydb-icu-1.LICENSE.txt"]) {
   const built = at(`../../../target/${name}`);
   if (existsSync(built)) copyFileSync(built, at(`../lib/${name}`));

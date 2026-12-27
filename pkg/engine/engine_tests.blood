@@ -13,8 +13,6 @@ priv fn strings(words: [str]) -> artery.core.Column {
     artery.core.Column { data: .Str { ends, bytes } }
 }
 
-/// Rows `from..to`: `id`, `tag` cycling through three words, `text` naming the id, and `vector`
-/// on a circle, so a neighbor's id is close to the query's.
 priv fn sample(from: u32, to: u32) -> artery.core.Batch {
     let tags = ["red", "green", "blue"]
     let (ids, words, texts, values): (Vec<i64>, Vec<str>, Vec<str>, Vec<f32>) = ([], [], [], [])
@@ -59,7 +57,6 @@ priv fn ids(b: artery.core.Batch) -> Vec<i64> {
 
 priv fn made(name: str, sql: str) -> artery.core.Expression { artery.core.Expression { name: name.clone(), sql: sql.clone() } }
 
-/// Runs the same questions against a table whatever mix of segments and logged rows holds it.
 priv fn check_answers(mut t: Table, rows: u32) needs { std.sys.Fs, std.tasks.Tasks } fails { artery.core.Error } {
     assert t.count_rows(.None)? == rows.to_u64()
     assert t.count_rows(.Some("id < 9 AND tag = 'red'"))? == 3
@@ -99,7 +96,6 @@ priv fn check_answers(mut t: Table, rows: u32) needs { std.sys.Fs, std.tasks.Tas
         query.compute = [made(name, "id")]
         assert (try t.search(query)) is .Err(.Invalid { .. })
     }
-    // Rows that the search does not return are not worked out.
     let none = artery.core.Query { filter: .Some("id < 0"), compute: [made("x", "1 / id")] }
     assert t.search(none)?.rows == 0
 }
@@ -123,7 +119,6 @@ test "a table answers the same from the log, from segments, and from both" { pro
     }
  } }}
 
-/// Rows `from..to` of `id` and `vector` only, stored as `encoding`. Every tenth vector is null.
 priv fn points(from: u32, to: u32, encoding: artery.core.Encoding) -> artery.core.Batch {
     let (ids, values): (Vec<i64>, Vec<f32>) = ([], [])
     let valid = artery.core.DocBits.all(to - from)
@@ -216,13 +211,11 @@ test "a large table finds through its graph what a scan finds" { provide { arter
             assert near_ids(mut t, queries[i], 10, .None)? == scanned[i]
             assert near_ids(mut t, queries[i], 10, .Some("id < 300"))? == few[i]
         }
-        // Another metric than the graph was built for still gives that metric's answer.
         let dots = t.search(artery.core.Query { vector: .Some(circle(777.3)), metric: .Some(.Cosine), limit: 1 })?
         assert ids(dots) == [777]
     }
  } }}
 
-/// Rows of 256 random elements, long enough for `F32` columns to keep codes.
 priv fn noise(n: u64) -> artery.core.Batch {
     let rng = std.rand.seeded(5)
     let fields: Vec<artery.core.Field> = [
@@ -258,7 +251,6 @@ test "a column with codes gives the distances and nearly all the rows a scan doe
             for id in ids(got) { if ids(scanned[i]).contains(id) { same += 1 } }
         }
         assert same >= 95
-        // Deleted rows stay out of the finalists.
         let gone = ids(t.search(queries[0])?)[0]
         assert t.delete("id = $gone")? == 1
         assert !ids(t.search(queries[0])?).contains(gone)
@@ -284,7 +276,6 @@ test "an index can be rebuilt smaller and for another metric" { provide { artery
         assert t.schema().fields[1].kind == .Vector { dim: 4, encoding: .F16, metric: .Cosine }
         t.add(points(50, 60, .F16))?
         assert t.count_rows(.None)? == 60
-        // Neighbors here are closer together than half precision can tell apart.
         let best = near_ids(mut t, 30.0, 1, .None)?
         assert best.len() == 1 && (best[0] - 30).abs() <= 3
     }
@@ -314,7 +305,6 @@ test "merging stops where a column of text would pass 4 GB" { provide { artery.s
     assert choose_merge(100, gb, sizes) == [1]
     assert choose_merge(100, gb / 4, sizes) == [0, 1]
     assert choose_merge(100, 4 * gb - 1, sizes).is_empty()
-    // One that is worn is still rewritten by itself.
     assert choose_merge(0, 0, sizes) == [2]
  } }}
 
@@ -336,7 +326,6 @@ test "a table with too much text for one segment can be indexed" { provide { art
         let indexed = try {
             t.optimize()?
             t.add(sample(40, 80))?
-            // Room for forty rows, not for all of them.
             t.most_text = 1500
             t.create_index(.None, .Some(.Cosine), .Some(.F16), .Some("tag"))?
             assert t.store.segments().len() == 2 && t.logged.rows.len == 0
@@ -364,7 +353,6 @@ test "a text is refused for its own length, not its column's" { provide { artery
     assert (try check_texts(rows, 6)) is .Err(.Invalid { what: "'text' has over 1 GB of text in row 1" })
  } }}
 
-/// A row of the sample table with nothing but a vector.
 priv fn one_vector(values: [f32]) -> artery.core.Batch {
     artery.core.Batch {
         schema: artery.core.Schema { fields: [field("vector", .Vector { dim: 4, encoding: .F32 })] }
@@ -391,7 +379,6 @@ test "values no index can hold are refused before they are logged" { provide { a
             }
         }
         assert t.count_rows(.None)? == 3 && db.table_names()? == ["t"]
-        // What counts is how the column is stored now, not when the table was made.
         t.add(one_vector([70_000.0, 0.0, 0.0, 0.0]))?
         assert t.delete("id IS NULL")? == 1
         t.create_index(.None, .None, .Some(.F16), .None)?
@@ -447,7 +434,6 @@ test "the first searches of a reopened table answer like the later ones" { provi
         let dir = std.r#test.TempDir.with_prefix("artery")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let db = connect(dir.join("db"))?
-        // The second is wide enough to be searched by codes.
         for (dim, encoding) in [(8u32, artery.core.Encoding.I8), (256, .F32)] {
             let batch = sample(0, 1500)
             let values: Vec<f32> = []
@@ -483,7 +469,6 @@ test "the first searches of a reopened table answer like the later ones" { provi
     }
  } }}
 
-/// How many cells the newest segment's graph has for links between rows of one `kind`.
 priv fn kind_links(t: Table) -> u32 fails { artery.core.Error } {
     let segments = t.store.segments()
     let last = segments[segments.len() - 1]
@@ -507,7 +492,6 @@ priv fn write_kinds(db: Database) needs { std.sys.Fs, std.tasks.Tasks, artery.st
     assert kind_links(t)? == 0
     t.create_index(.Some("vector"), .None, .None, .Some("kind"))?
     assert kind_links(t)? > 0
-    // Changing something else keeps it, and so does opening the table again.
     t.create_index(.Some("vector"), .None, .Some(.F16), .None)?
     assert kind_links(t)? > 0
 }
@@ -542,7 +526,6 @@ test "a filter column is linked, remembered, and can be taken away" { provide { 
     }
  } }}
 
-/// Flips a bit in the middle of a section of the table's only segment.
 priv fn damage(dir: str, kind: artery.format.SectionKind, field: u32) needs { std.sys.Fs } fails { artery.core.Error, std.sys.IoError } {
     let path = "$dir/seg-0.art"
     let file = std.sys.Fs.read(path)?
@@ -552,7 +535,6 @@ priv fn damage(dir: str, kind: artery.format.SectionKind, field: u32) needs { st
 }
 
 test "rows that were damaged on disk are not copied into a new segment" { provide { artery.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
-    // Text, whether a vector is null, vectors, and their lengths; then two indexes.
     for (kind, field, rows) in [
         (artery.format.SectionKind.ColumnData, 2u32, true)
         (.Vectors, 3, true)
@@ -579,7 +561,6 @@ test "rows that were damaged on disk are not copied into a new segment" { provid
                 assert merged is .Err(.Corrupt { .. }) && (try t.create_index(.None, .None, .None, .None)) is .Err(.Corrupt { .. })
                 assert t.count_rows(.None)? == 200
             } else {
-                // Indexes are made anew, so the damage is gone.
                 assert merged is .Ok(_)
                 t.verify()?
                 check_answers(mut t, 200)?
@@ -630,24 +611,20 @@ test "postfilter keeps only matches from the unfiltered top results" { provide {
         let t = db.create_table("pf", move batch)?
         defer t.close()?
         t.optimize()?
-        // Vector: raw top-5 are ids 0..4; odd keeps [1, 3], id >= 10 keeps [].
         let v_part = t.search(artery.core.Query { vector: .Some([0.0, 0.0, 0.0, 0.0]), filter: .Some("tag = 'odd'"), limit: 5, postfilter: true })?
         assert ids(v_part) == [1, 3]
         let v_none = t.search(artery.core.Query { vector: .Some([0.0, 0.0, 0.0, 0.0]), filter: .Some("id >= 10"), limit: 5, postfilter: true })?
         assert v_none.rows == 0
-        // FTS: every row has "common", top-5 for "early" are 0..4; odd keeps 2 rows, id >= 10 keeps 0 rows.
         let t_part = t.search(artery.core.Query { text: .Some(artery.core.Words.any("early")), text_column: .Some("text"), filter: .Some("tag = 'odd'"), limit: 5, postfilter: true })?
         assert t_part.rows == 2
         for id in ids(t_part) { assert id < 5 && id % 2 == 1 }
         let t_none = t.search(artery.core.Query { text: .Some(artery.core.Words.any("early")), text_column: .Some("text"), filter: .Some("id >= 10"), limit: 5, postfilter: true })?
         assert t_none.rows == 0
-        // Hybrid: raw top-5 fused results are ids 0..4; postfilter filters after fusing to limit.
         let h_part = t.search(artery.core.Query { vector: .Some([0.0, 0.0, 0.0, 0.0]), text: .Some(artery.core.Words.any("early")), text_column: .Some("text"), filter: .Some("tag = 'odd'"), limit: 5, ef: 5, postfilter: true })?
         assert h_part.rows == 2
         for id in ids(h_part) { assert id < 5 && id % 2 == 1 }
         let h_none = t.search(artery.core.Query { vector: .Some([0.0, 0.0, 0.0, 0.0]), text: .Some(artery.core.Words.any("early")), text_column: .Some("text"), filter: .Some("id >= 10"), limit: 5, ef: 5, postfilter: true })?
         assert h_none.rows == 0
-        // Hybrid with all_scores and postfilter.
         let ha_part = t.search(artery.core.Query { vector: .Some([0.0, 0.0, 0.0, 0.0]), text: .Some(artery.core.Words.any("early")), text_column: .Some("text"), filter: .Some("tag = 'odd'"), limit: 5, ef: 5, postfilter: true, all_scores: true })?
         assert ha_part.rows == 2
         assert ha_part.schema.index_of("_distance") is .Some(_) && ha_part.schema.index_of("_score") is .Some(_) && ha_part.schema.index_of("_relevance_score") is .Some(_)
@@ -672,7 +649,6 @@ test "hybrid all_scores emits nullable _distance and _score alongside _relevance
         let t = db.create_table("hs", move batch)?
         defer t.close()?
         t.optimize()?
-        // limit=2, ef=1 (k=2): vector returns id=1, id=2; text returns id=3 -> top-2 RRF rows are id=1 and id=3, both single-leg.
         let res = t.search(artery.core.Query {
             vector: .Some([0.0, 0.0, 0.0, 0.0])
             text: .Some(artery.core.Words.any("gamma"))
@@ -862,7 +838,6 @@ test "order_by sorts scans, hidden columns, nulls, NaN, decimal, and ranked resu
         let t = db.create_table("ord", move batch)?
         defer t.close()?
         t.optimize()?
-        // Unranked scan with limit smaller than row count MUST sort all rows before truncating.
         let top3 = t.search(artery.core.Query {
             select: .Some(["id"])
             limit: 3
@@ -870,7 +845,6 @@ test "order_by sorts scans, hidden columns, nulls, NaN, decimal, and ranked resu
         })?
         assert [f.name.clone() for f in top3.schema.fields] == ["id", "_rowid"]
         assert ids(top3) == [8, 1, 7]
-        // Multi-column sort with group asc, val desc, nulls_first true (NaN stays last).
         let g1 = t.search(artery.core.Query {
             filter: .Some("grp = 1")
             limit: 10
@@ -880,21 +854,18 @@ test "order_by sorts scans, hidden columns, nulls, NaN, decimal, and ranked resu
             ]
         })?
         assert ids(g1) == [2, 1, 4, 3]
-        // nulls_first false puts null after NaN (both after valid numbers).
         let g1_last = t.search(artery.core.Query {
             filter: .Some("grp = 1")
             limit: 10
             order_by: [artery.core.OrderTerm { sql: "val", ascending: true, nulls_first: false }]
         })?
         assert ids(g1_last) == [4, 1, 3, 2]
-        // Signed 128-bit decimal ordering: -5 (id=1), -1 (id=4), 0 (id=2).
         let d_res = t.search(artery.core.Query {
             select: .Some(["id"])
             limit: 3
             order_by: [artery.core.OrderTerm { sql: "dec", ascending: true }]
         })?
         assert ids(d_res) == [1, 4, 2]
-        // Ranked vector search ordered by _distance descending and computed expression.
         let r_res = t.search(artery.core.Query {
             vector: .Some([0.0, 0.0])
             limit: 4
@@ -907,7 +878,6 @@ test "order_by sorts scans, hidden columns, nulls, NaN, decimal, and ranked resu
             order_by: [artery.core.OrderTerm { sql: "id * -1", ascending: true }]
         })?
         assert ids(expr_res) == [2, 1, 0]
-        // Ordering by a vector column fails Invalid, including when limit=0.
         assert (try t.search(artery.core.Query { limit: 0, order_by: [artery.core.OrderTerm { sql: "v" }] })) is .Err(.Invalid { .. })
     }
  } }}
@@ -958,7 +928,6 @@ test "combined text query matches LanceDB BM25F scores across boosts, AND, nulls
             limit: 10
         })?
         assert ids(res_and) == [1, 2, 0]
-        // Logged rows combine with segment rows seamlessly.
         let extra = artery.core.Batch {
             schema: schema.clone()
             rows: 1
@@ -974,7 +943,6 @@ test "combined text query matches LanceDB BM25F scores across boosts, AND, nulls
             limit: 10
         })?
         assert res_mix.rows == 4
-        // Validation: non-string, empty columns, bad boost, mismatched tokenizer rules.
         assert (try t.search(artery.core.Query { text: .Some(.Combined { text: "a", columns: ["id"], boosts: [], all: false }) })) is .Err(.Invalid { .. })
         assert (try t.search(artery.core.Query { text: .Some(.Combined { text: "a", columns: [], boosts: [], all: false }) })) is .Err(.Invalid { .. })
         assert (try t.search(artery.core.Query { text: .Some(.Combined { text: "a", columns: ["title", "body"], boosts: [0.5, 1.0], all: false }) })) is .Err(.Invalid { .. })
@@ -1068,12 +1036,10 @@ test "verify_on_open catches damaged rows while default open does not" {
             t.optimize()?
             t.verify()?
         }
-        // Without verify_on_open, opening succeeds and verify catches the damaged section.
         damage("$dir/docs.artery", .ColumnData, 0)?
         let lazy = db.open_table("docs")?
         assert (try lazy.verify()) is .Err(.Corrupt { .. })
         lazy.close()?
-        // With verify_on_open, opening fails Corrupt as soon as the segment is mapped and checked.
         db.set_verify_on_open(true)
         match move (try db.open_table("docs")) {
             .Ok(bad) => {

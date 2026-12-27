@@ -104,8 +104,6 @@ pub struct SigV4Result {
     pub authorization: str
 }
 
-// ---------------------------------------------------------------------------
-// URI and option parsing
 
 /// Parse `s3://bucket/prefix`. Returns `.None` for another scheme or an empty bucket.
 pub fn parse_s3_uri(uri: str) -> Option<S3Uri> {
@@ -362,8 +360,6 @@ priv fn trim_trailing_slash(s: str) -> str {
     out
 }
 
-// ---------------------------------------------------------------------------
-// AWS Signature Version 4
 
 /// SHA-256 hex digest used as `x-amz-content-sha256`.
 pub fn sigv4_payload_hash(body: [u8]) -> str {
@@ -393,7 +389,6 @@ pub fn sigv4_signing_key(secret: str, date: str, scope: SigV4Scope) -> [u8; 32] 
     std.crypto.hmac_sha256(k2, "aws4_request")
 }
 
-/// RFC 3986 unreserved only, except `/` is kept when `slash` is true.
 priv fn percent_encode(s: str, slash: bool) -> str {
     let out = std.bytes.Bytes.with_capacity(s.len + 16)
     let bytes: [u8] = s
@@ -418,8 +413,6 @@ pub fn encode_path(s: str) -> str { percent_encode(s, true) }
 pub fn encode_component(s: str) -> str { percent_encode(s, false) }
 
 priv fn canonical_uri_from(path: str) -> str {
-    // Accept either a raw path or an already percent-encoded one, normalizing both to one
-    // RFC 3986 canonical encoding with `/` unencoded.
     if std.text.find_byte_in(path, 0, path.len(), '%') == path.len() {
         return encode_path(path)
     }
@@ -432,7 +425,6 @@ priv fn canonical_uri_from(path: str) -> str {
     encode_path(plain)
 }
 
-/// Encode and sort query pairs for both the wire and the canonical query string.
 priv fn sorted_query_pairs(query: Vec<(str, str)>) -> Vec<(str, str)> {
     let encoded: Vec<(str, str)> = []
     for p in query {
@@ -493,7 +485,6 @@ priv fn squeezed_value(value: str) -> str {
     out.to_str_ascii() ?? ""
 }
 
-/// Lowercase, sorted canonical header lines plus `SignedHeaders`.
 priv fn canonical_headers(headers: Vec<(str, str)>) -> (str, str) {
     let lows: Vec<(str, str)> = []
     for h in headers {
@@ -626,8 +617,6 @@ pub fn amz_date_from_ms(ms: u64) -> str {
     out
 }
 
-// ---------------------------------------------------------------------------
-// XML response parsing
 
 priv fn xml_invalid(detail: str) -> artery.core.Error {
     .Invalid { what: "invalid XML in S3 response: $detail" }
@@ -784,8 +773,6 @@ pub fn parse_error_response(body: [u8]) -> Option<(str, str)> {
     .Some((code, message))
 }
 
-// ---------------------------------------------------------------------------
-// Retry policy and status-to-error mapping
 
 /// Whether an HTTP status is transient and may be retried.
 pub fn is_retryable_status(status: u16) -> bool {
@@ -826,7 +813,6 @@ pub fn backoff_ms(attempt: u64, base_ms: u64, max_ms: u64) -> u64 {
         i += 1
     }
     let capped: u64 = if cap > max_ms { max_ms } else { cap }
-    // A fixed odd constant plus the attempt gives a stable spread without needing OS entropy.
     let j = std.hash.mix64(attempt + 0x9e37_79b9_7f4a_7c15)
     let low = capped / 2
     let span = capped - low
@@ -874,8 +860,6 @@ priv fn error_for_client_error(err: http.ClientError, what: str) -> artery.core.
     }
 }
 
-// ---------------------------------------------------------------------------
-// Internal endpoint, request and response types
 
 priv struct Endpoint {
     scheme: str
@@ -1106,8 +1090,6 @@ priv fn execute_attempt(
     .Ok { value: S3Reply { status: resp.status, headers, body: body_out } }
 }
 
-/// Send a request, retrying transient HTTP status codes and transport errors with exponential
-/// backoff plus jitter. Status failures are returned to callers for mapping.
 priv fn send(
     c: S3Client,
     method: http.Method,
@@ -1356,7 +1338,6 @@ pub fn S3Client.put_multipart(c: S3Client, key: str, body: [u8], part_size: u64)
             let _ = S3Client.abort_upload(c, key, upload_id) ?? ()
             fail err
         }
-        // Build the CompleteMultipartUpload XML body.
         let xml_out = std.bytes.Bytes.with_capacity(parts.len() * 96 + 64)
         xml_out.push_str("<CompleteMultipartUpload>")
         for p in parts {

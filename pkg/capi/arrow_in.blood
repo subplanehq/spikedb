@@ -1,11 +1,9 @@
 /// Arrow IPC to [[artery.core.Batch]].
 namespace artery.capi
 
-/// Vector field metadata keys; see `docs/abi.md`.
 priv const ENCODING_KEY: str = "artery.encoding"
 priv const METRIC_KEY: str = "artery.metric"
 
-/// Arrow's numbers for the types, messages and layouts used here. `arrow_out.blood` writes the same.
 priv const SCHEMA: u64 = 1
 priv const RECORD_BATCH: u64 = 3
 priv const NULL: u64 = 1
@@ -31,29 +29,21 @@ priv const HALF: u64 = 0
 priv const SINGLE: u64 = 1
 priv const DOUBLE: u64 = 2
 
-/// How a column is laid out in the stream. [[artery.core.Field]] is what it becomes.
 priv enum Layout {
-    /// No buffers at all, not even which values are null: they all are.
     Null
     Bits
     Int { width: u64, signed: bool }
     Float { width: u64 }
-    /// Text or bytes. `width` is that of the offsets.
     Text { width: u64 }
-    /// Bytes, as many in every value.
     Fixed { width: u64 }
-    /// Floats, or bytes that stand for eight bits each.
     Vector { dim: u64, bytes: bool }
     Struct { inside: Vec<Layout> }
     List { width: u64, item: Box<Layout> }
     FixedList { size: u64, item: Box<Layout> }
 }
 
-/// More fields than this, at all depths, and a schema is taken to be damaged: one whose fields share their
-/// children can be tiny and never end.
 priv const MAX_FIELDS: u32 = 1_000_000
 
-/// Reads a whole stream into one batch.
 priv fn read_arrow(bytes: [u8]) -> artery.core.Batch fails { artery.core.Error } {
     let fields: Vec<artery.core.Field> = []
     let layouts: Vec<Layout> = []
@@ -65,7 +55,6 @@ priv fn read_arrow(bytes: [u8]) -> artery.core.Batch fails { artery.core.Error }
     while at < bytes.len() {
         let size = u32_in(bytes, at)?
         at += 4
-        // Streams older than Arrow 0.15 have no marker before the size.
         if size == 0xffff_ffff {
             size = u32_in(bytes, at)?
             at += 4
@@ -105,7 +94,6 @@ priv fn read_arrow(bytes: [u8]) -> artery.core.Batch fails { artery.core.Error }
     artery.core.Batch { schema: artery.core.Schema { fields }, rows: n, columns }
 }
 
-/// Appends the field at `f`, and after a struct the fields in it, to `to`. `parent` goes before its name.
 priv fn read_field(meta: [u8], f: u64, parent: str, in_list: bool, mut to: Vec<artery.core.Field>, depth: u32, mut left: u32) -> Layout fails { artery.core.Error } {
     if left == 0 { fail damaged() }
     left -= 1
@@ -121,7 +109,6 @@ priv fn read_field(meta: [u8], f: u64, parent: str, in_list: bool, mut to: Vec<a
     if tag == STRUCT {
         let inside: Vec<Layout> = []
         for i in 0..n { inside.push(read_field(meta, follow(meta, start + i * 4)?, "$name.", in_list, mut to, depth + 1, mut left)?) }
-        // A field that is always there is still missing where the struct is.
         if nullable && !in_list { for i in at + 1..to.len() { to[i].nullable = true } }
         to[at].meaning = .Some(.Struct { fields: (to.len() - at - 1).to_u32() })
         return .Struct { inside }
@@ -202,7 +189,6 @@ priv fn read_type(meta: [u8], tag: u64, kind: u64, name: str) -> (Layout, artery
     read_rare_type(meta, tag, kind, name)?
 }
 
-/// The types that are not in the browser package's core.
 @inline(never) priv fn read_rare_type(meta: [u8], tag: u64, kind: u64, name: str) -> (Layout, artery.core.ColumnType, Option<artery.core.Meaning>) fails { artery.core.Error } {
     if tag == DATE {
         let bits = if read_unit(meta, kind, 0, 1)? is .Second { 32u32 } else { 64u32 }
@@ -232,15 +218,12 @@ priv fn read_type(meta: [u8], tag: u64, kind: u64, name: str) -> (Layout, artery
     fail .Unsupported { what: "Arrow type ${type_name(tag)} in column '$name'" }
 }
 
-/// `absent` is the unit that Arrow leaves out. For a date, whose units are days and milliseconds, a day
-/// comes back as a second.
 priv fn read_unit(meta: [u8], kind: u64, slot: u64, absent: u32) -> artery.core.TimeUnit fails { artery.core.Error } {
     let tag = if slot_at(meta, kind, slot)? is .Some(_) { number(meta, kind, slot, 2)?.to_u32() } else { absent }
     let .Some(unit) = artery.core.TimeUnit.from_tag(tag) else { fail damaged() }
     unit
 }
 
-/// What the caller noted on a field, without the keys that [[read_vector_type]] reads.
 priv fn read_notes(meta: [u8], f: u64) -> Vec<(str, str)> fails { artery.core.Error } {
     let out: Vec<(str, str)> = []
     let (start, n) = vector_in(meta, f, 6, 4)?
@@ -253,7 +236,6 @@ priv fn read_notes(meta: [u8], f: u64) -> Vec<(str, str)> fails { artery.core.Er
     out
 }
 
-/// For error messages only.
 priv fn type_name(tag: u64) -> str {
     match tag {
         11 => "Interval"
@@ -306,7 +288,6 @@ priv fn metric_name(m: artery.core.Metric) -> str {
     match m { .L2 => "l2", .Cosine => "cosine", .Dot => "dot", .Hamming => "hamming" }
 }
 
-/// One column being read. Only the vectors its type uses are filled.
 priv struct Sink {
     bools: Vec<bool> = []
     ints: Vec<i64> = []
@@ -335,8 +316,6 @@ priv fn finish_sink(move s: Sink, kind: artery.core.ColumnType, rows: u32) -> ar
     artery.core.Column { data: move data, valid: move valid }
 }
 
-/// Where the next column's node and buffers are in a record batch's header. Both lists hold pairs of
-/// 64-bit numbers: a node is a length and a null count, a buffer a position in the body and a length.
 @derive(Copy)
 priv struct Cursor { node: u64, nodes_end: u64, buffer: u64, buffers_end: u64 }
 
@@ -352,7 +331,6 @@ priv fn next_buffer(meta: [u8], mut c: Cursor, body: [u8]) -> [u8] fails { arter
     part(body, at, len)?
 }
 
-/// Appends one record batch to `sinks` and returns its row count. `base` rows came before it.
 priv fn read_rows(meta: [u8], header: u64, body: [u8], fields: [artery.core.Field], layouts: [Layout], mut sinks: Vec<Sink>, base: u64) -> u64 fails { artery.core.Error } {
     if slot_at(meta, header, 3)? is .Some(_) { fail .Unsupported { what: "compressed Arrow data" } }
     let rows = number(meta, header, 0, 8)?
@@ -365,7 +343,6 @@ priv fn read_rows(meta: [u8], header: u64, body: [u8], fields: [artery.core.Fiel
     rows
 }
 
-/// The validity bitmap of a node of `len` values, or nothing when all are present.
 priv fn next_valid(meta: [u8], mut c: Cursor, body: [u8], len: u64) -> [u8] fails { artery.core.Error } {
     let (got, nulls) = next_pair(meta, mut c.node, c.nodes_end)?
     if got != len { fail damaged() }
@@ -377,14 +354,11 @@ priv fn has(valid: [u8], i: u64) -> bool { valid.is_empty() || bit_at(valid, i) 
 
 priv fn bit_at(bits: [u8], i: u64) -> bool { (bits[i / 8] >> (i % 8).to_u8()) & 1 == 1 }
 
-/// Which values are there in both of two bitmaps, of which `inner` may be empty.
 priv fn both(outer: [u8], inner: [u8]) -> Vec<u8> {
     if inner.is_empty() { return outer.to_vec() }
     [outer[i] & inner[i] for i in 0..outer.len()]
 }
 
-/// Reads the column at `at`, and what is in it if it is a struct, and moves `at` past them. `outer` is the
-/// bitmap of the struct around it, if that has nulls.
 priv fn read_column(meta: [u8], mut c: Cursor, body: [u8], fields: [artery.core.Field], layout: Layout, rows: u64, base: u64, outer: [u8], mut sinks: Vec<Sink>, mut at: u64) fails { artery.core.Error } {
     let i = at
     at += 1
@@ -442,7 +416,6 @@ priv fn read_values(meta: [u8], mut c: Cursor, body: [u8], name: str, layout: La
         .Text { width } => {
             let offsets = next_buffer(meta, mut c, body)?
             let data = next_buffer(meta, mut c, body)?
-            // With no rows the offsets may be missing.
             if rows == 0 { return }
             read_text(part(offsets, 0, (rows + 1) * width)?, data, width, valid, name, mut to)?
         }
@@ -474,13 +447,11 @@ priv fn read_values(meta: [u8], mut c: Cursor, body: [u8], name: str, layout: La
                     }
                 }
             }
-            // Most streams have one batch, whose values then move without a copy.
             if to.values.is_empty() { to.values = move values } else { to.values.append_copy(values) }
         }
     }
 }
 
-/// Little-endian floats, read eight at a time.
 priv fn floats(data: [u8]) -> Vec<f32> {
     let n = data.len() / 4
     let out: Vec<f32> = Vec.filled(n, 0.0)
@@ -510,8 +481,6 @@ priv fn int_at(data: [u8], at: u64, width: u64, signed: bool) -> i64 {
     if signed { (raw << unused).cast_signed() >> unused.to_i64() } else { raw.cast_signed() }
 }
 
-/// Appends the text between each pair of offsets. The first offset of a slice is not 0, and what a
-/// null covers is dropped.
 priv fn read_text(offsets: [u8], data: [u8], width: u64, valid: [u8], name: str, mut to: Sink) fails { artery.core.Error } {
     let rows = offsets.len() / width - 1
     to.ends.reserve(rows)

@@ -21,23 +21,17 @@ DEFINED = re.compile(rf"  ({VALUE}) = ")
 TARGET = re.compile(rf"label ({VALUE})")
 FUNCTION = re.compile(r"^define .*?^}$", re.S | re.M)
 
-# A place for a result, and the kinds of result: the tag, then words.
 PLACE = re.compile(rf"  ({VALUE}) = alloca (%E_R_t_\w+), align 8$")
 KIND = re.compile(r"^(%E_R_t_\w+) = type \{ i8, \[(\d+) x i64\] \}$", re.M)
-# An address a fixed way into something.
 INSIDE = re.compile(rf"  ({VALUE}) = getelementptr inbounds i8, ptr ({VALUE}), i(?:32|64) (\d+)$")
-# A call that writes its result to a place and forgets the address. Whatever it leaves unwritten nobody
-# may read.
 FILLS = re.compile(rf"call [^(]*\(ptr [^%]*sret\((?:[^()]|\([^()]*\))*\) align 8 ({VALUE})[,)]")
 OWN = re.compile(rf"\(ptr [^%]*sret\((%E_R_t_\w+)\) align 8 dereferenceable\(\d+\) ({VALUE})[,)]")
-# The way out with an error, and the test that leads there and nowhere else: the tag is not 0.
 COPY = re.compile(
     rf"  call void @llvm\.memcpy\.p0\.p0\.i64\(ptr [^%]*({VALUE}), ptr [^%]*({VALUE}), i64 (\d+), i1 false\)$")
 MARK = re.compile(rf"  store i8 1, ptr ({VALUE}), align \d+$")
 TAG = re.compile(rf"  ({VALUE}) = load i8, ptr ({VALUE}), align \d+, !range !\{{i8 0, i8 2\}}")
 TEST = re.compile(rf"  switch i8 ({VALUE}), label ({VALUE}) \[\n    i8 0, label ({VALUE})\n  \]")
 
-# A function's code: each block's label, with its %, and its instructions.
 Blocks = list[tuple[str, list[str]]]
 
 
@@ -96,7 +90,6 @@ def touched(blocks: Blocks, known: dict[str, tuple[str, int]]) -> tuple[list[lis
             if what.startswith("store "):
                 lost |= {known[name][0] for name in NAME.findall(line.split(", ptr ", 1)[0]) if name in known}
             elif (call := FILLS.search(line)) and names == [call[1]]:
-                # Part of a place counts as used, since the rest of it keeps what it had.
                 if known[call[1]][1] == 0:
                     used, filled = set(), used
             elif not what.startswith("load ") and "@llvm.memcpy." not in what and "@llvm.memset." not in what:
@@ -205,8 +198,6 @@ def in_place(head: str, blocks: Blocks, words: dict[str, int]) -> Blocks:
     for i in exits:
         steps[i] = []
 
-    # Where something may have been written to this function's own result. Its address may have gone
-    # anywhere from there on, which is why nothing is written in place after that.
     on = ways_on(blocks)
     begun, todo = [False] * len(blocks), list(range(len(blocks)))
     while todo:
@@ -243,7 +234,6 @@ def in_place(head: str, blocks: Blocks, words: dict[str, int]) -> Blocks:
 
 
 def fold_blocks(blocks: Blocks) -> Blocks:
-    # Names that the first block gives to addresses hold everywhere.
     fixed = {}
 
     def resolve(line: str, names: dict[str, tuple[str, int]]) -> bool:
@@ -273,7 +263,6 @@ def fold_blocks(blocks: Blocks) -> Blocks:
         for i, (_, code) in enumerate(blocks):
             for name in NAME.findall("\n".join(code)):
                 users.setdefault(name, set()).add(i)
-        # A block that chooses a value by where it was reached from tells blocks apart that are the same.
         choosy = {label for label, code in blocks if " = phi " in code[0]}
         first, to = {}, {}
         for i, (label, code) in enumerate(blocks):

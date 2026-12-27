@@ -25,7 +25,6 @@ _TEXT = (ctypes.c_char_p, _SIZE)
 _ROWS = (ctypes.c_void_p, _SIZE)
 _FLOATS = (ctypes.c_void_p, _SIZE)
 
-# Every function returning a status, with its argument types; see docs/abi.md.
 _STATUS_FUNCTIONS = {
     "artery_connect": (*_TEXT, _OUT),
     "artery_connect_with": (*_TEXT, *_TEXT, _OUT),
@@ -203,7 +202,6 @@ class _Layout:
     """How results with one schema become tables: which of their columns, in which order."""
 
     def __init__(self, schema: pa.Schema, row_id: bool):
-        # LanceDB's order: the table's columns, the score, and the row id if it was asked for.
         places = [i for i, name in enumerate(schema.names) if name != ROW_ID]
         if row_id:
             places += schema.get_all_field_indices(ROW_ID)
@@ -238,7 +236,6 @@ def _read(lib: ctypes.CDLL, result: int, row_id: bool) -> pa.Table:
         start = lib.artery_result_data(result, ctypes.byref(_SIZE()))
         if not start:
             _check(lib, "artery_result_data", BAD_HANDLE)
-        # A stream begins with its schema: four bytes that say so, its length, and the schema.
         raw = ctypes.string_at(start, 8 + int.from_bytes(ctypes.string_at(start + 4, 4), "little"))
         layout = _layouts.get((raw, row_id))
         if layout is None:

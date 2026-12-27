@@ -20,7 +20,6 @@ from .db import connect
 from .exceptions import ArteryError, InvalidInputError
 
 _SUFFIX = ".lance"
-# As an index has them, and as `Table.create_fts_index` does where that differs.
 _TEXT_SETTINGS = {
     name: name
     for name in (

@@ -28,10 +28,7 @@ ROOT = HERE.parent
 sys.path.append(str(ROOT / "bindings" / "python"))
 
 GOAL_RECALL = 0.95
-# Passes over the queries for a reported latency. Each query counts with its median, so the p99 shows
-# the engine's slow queries and not the machine's bad moments.
 PASSES = 5
-# From "Design Targets" in the repository README: milliseconds, except memory.
 TARGETS = {
     "vector p50": 0.5,
     "vector p99": 1.0,
@@ -72,8 +69,6 @@ def _measure(engine, data, k: int) -> dict:
     """Each kind of query at the cheapest effort that reaches the goal, plus every effort tried."""
     count = len(data.queries)
     out = {}
-    # Filtered search is tuned first because hybrid search reuses its effort: fused rankings have no
-    # exact answer to be compared with, but their vector half does.
     for kind in engine.kinds:
         if kind == "hybrid":
             effort = out["filtered"]["effort"]
@@ -119,7 +114,6 @@ def worker(step: str, name: str, data_directory: Path, path: Path, k: int) -> di
     """One step for one engine, alone in its process."""
     engine = ENGINES[name]()
     data = datasets.read(data_directory)
-    # Before anything is measured, so an engine's code counts as neither its open time nor its memory.
     importlib.import_module(engine.module)
     if step == "build":
         start = time.perf_counter()
@@ -136,7 +130,6 @@ def worker(step: str, name: str, data_directory: Path, path: Path, k: int) -> di
     before = _resident()
     engine.open(path)
     result = {"queries": _measure(engine, data, k)}
-    # Includes mapped pages the searches touched, for engines that map their files.
     result["resident_bytes"] = max(_resident() - before, 0)
     return result
 
@@ -150,7 +143,6 @@ def _run_worker(step: str, name: str, data_directory: Path, path: Path, k: int) 
 
 
 def bench(name: str, data_directory: Path, work: Path, k: int, cold_runs: int, reuse: bool) -> dict:
-    # Beside the data and named after it, so `reuse` never searches another data set's index.
     path = work / f"{name}-{data_directory.name}"
     result = {"engine": name, "index": ENGINES[name].index, "version": version(ENGINES[name])}
     built = path.with_suffix(".json")

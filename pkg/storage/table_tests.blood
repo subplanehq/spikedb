@@ -12,7 +12,6 @@ priv fn schema() -> artery.core.Schema {
     ] }
 }
 
-/// `n` rows whose every value follows from `start`, with every third text and every fourth vector null.
 priv fn rows(start: i64, n: u32) -> artery.core.Batch {
     let (texts, vectors) = (artery.core.DocBits.all(n), artery.core.DocBits.all(n))
     let ends: Vec<u32> = []
@@ -38,7 +37,6 @@ priv fn segment(start: i64, n: u32) -> std.bytes.Bytes fails { artery.core.Error
     artery.format.encode_segment(n, artery.storage.encode_columns(rows(start, n))?)
 }
 
-/// Whether two sets of columns read the same.
 priv fn same<A: artery.core.Columns, B: artery.core.Columns>(a: A, b: B) -> bool {
     if a.len() != b.len() { return false }
     for doc in 0..a.len() {
@@ -54,11 +52,8 @@ priv fn floats(b: artery.core.Batch) -> Vec<f32> {
     values.clone()
 }
 
-/// What the deletes of a change count for in [[log_of]].
 priv const MANY: i64 = 1_000_000
 
-/// The first `id` of each logged insert, and minus the number of rows of each logged delete. A change is
-/// its first `id` and [[MANY]] for each row it deletes.
 priv fn log_of(mut t: artery.storage.Table) -> Vec<i64> needs { std.sys.Fs } fails { artery.core.Error } {
     let out: Vec<i64> = []
     for op in t.replay()? {
@@ -71,7 +66,6 @@ priv fn log_of(mut t: artery.storage.Table) -> Vec<i64> needs { std.sys.Fs } fai
     out
 }
 
-/// Why the table cannot be opened, or `.None` if it can.
 priv fn open_error(dir: str) -> Option<artery.core.Error> needs { std.sys.Fs, std.tasks.Tasks, artery.storage.StoreOps } {
     try {
         artery.storage.Table.close(artery.storage.Table.open(dir, .{})?)?
@@ -86,7 +80,6 @@ priv fn create_error(dir: str) -> Option<artery.core.Error> needs { std.sys.Fs, 
     } catch { e => .Some(e) }
 }
 
-/// Flips a bit in the middle of a section of segment file `name`.
 priv fn damage_value(dir: str, name: str, kind: artery.format.SectionKind, field: u32) needs { std.sys.Fs } fails { artery.core.Error, std.sys.IoError } {
     let path = "$dir/$name"
     let file = std.sys.Fs.read(path)?
@@ -137,7 +130,6 @@ test "a log can be replaced by a shorter one" { provide { std.sys.Env.Empty, art
         assert log_of(mut t)? == [700, 800, 900] && t.last_seq() == 8
         let .Some(gone) = t.segments()[0].deleted else { fail std.NotFound {} }
         assert gone.count() == 1 && gone.contains(4)
-        // The log that was replaced is gone.
         assert [f.name.clone() for f in std.sys.Fs.list(DIR)? if f.name.ends_with(".log")] == ["wal-3.log"]
     }
  } } }}
@@ -167,7 +159,6 @@ test "publishing swaps segments and trims the log" { provide { std.sys.Env.Empty
         let .Some(gone) = live[0].deleted else { fail std.NotFound {} }
         assert gone.count() == 1 && gone.contains(69)
         assert log_of(mut t)? == [300, 400]
-        // The directory holds the live files and nothing else.
         let names = [e.name.clone() for e in std.sys.Fs.list(DIR)?]
         names.sort()
         assert names == ["CURRENT", "LOCK", "MANIFEST-3", "seg-1.art", "seg-2.art", "wal-2.end", "wal-2.log"]
@@ -269,7 +260,6 @@ test "tables work on the real file system" { provide { artery.storage.StoreOps.O
  } }}
 
 test "numbers come back whatever the length of the batch" { provide { std.sys.Env.Empty, artery.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } { provide { std.sys.Clock.Live } {
-    // Around the 256 and 512 values that are copied together, with bit patterns that arithmetic would change.
     let odd = std.f64.from_bits(0xfff0_dead_beef_0001)
     for n in [0u64, 1, 85, 170, 171, 255, 256, 257, 511, 512, 513, 1100] {
         let b = rows(-5, n.to_u32())
@@ -295,7 +285,6 @@ test "numbers come back whatever the length of the batch" { provide { std.sys.En
     }
  } } }}
 
-/// The two number columns, bit for bit, read one by one and as a block.
 priv fn bits_of<C: artery.core.Columns>(c: C) -> Vec<u64> {
     let n = c.len()
     let (ints, doubles) = (Vec.filled(n.to_u64(), 0i64), Vec.filled(n.to_u64(), 0.0f64))
@@ -330,7 +319,6 @@ test "vector columns may leave out their values when columns are encoded" { prov
     assert artery.format.encode_segment(20, a).view_of() == artery.format.encode_segment(20, b).view_of()
     without.columns[4].valid = .Some(artery.core.DocBits.all(19))
     assert (try artery.storage.encode_columns(without)) is .Err(.Invalid { .. })
-    // Any other column must still have a value for every row.
     whole.columns[0].data = .I64([])
     assert (try artery.storage.encode_columns(whole)) is .Err(.Invalid { .. })
  }}
@@ -352,7 +340,6 @@ test "the log is handed over one operation at a time, and again from the file" {
             }
             assert r.next()? is .None && r.next()? is .None
         }
-        // What opening read is out of date once something is written.
         let u = artery.storage.Table.open(DIR, .{ read_only: true })?
         u.close()?
         let _ = t.append(.Insert(rows(4, 4)))?
@@ -364,7 +351,6 @@ test "the log is handed over one operation at a time, and again from the file" {
             defer t.close()?
             let _ = t.append(.Insert(rows(1, 4)))?
         }
-        // Written to before the first replay.
         let t = artery.storage.Table.open(DIR, .{})?
         defer t.close()?
         let _ = t.append(.Insert(rows(2, 4)))?
@@ -399,7 +385,6 @@ test "verify_on_open checks segment sections that opening skips" { provide { std
             defer t.close()?
             t.publish([segment(0, 5)?, segment(50, 70)?], [], [], 0)?
         }
-        // A valid multi-segment table passes both the checking open and the parallel verify.
         {
             let good = artery.storage.Table.open(DIR, .{ verify_on_open: true })?
             defer good.close()?
@@ -408,7 +393,6 @@ test "verify_on_open checks segment sections that opening skips" { provide { std
         }
 
         damage_value(DIR, "seg-0.art", .ColumnData, 0)?
-        // Opening without the option skips the sections; verify catches the damaged one.
         let lazy = artery.storage.Table.open(DIR, .{})?
         assert lazy.segments().len() == 2
         assert (try lazy.verify()) is .Err(.Corrupt { .. })

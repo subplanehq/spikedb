@@ -28,20 +28,43 @@ pub trait Points {
 /// Exact search: scores every document in `docs`. The oracle recall is measured against, and the
 /// right plan for small segments and very selective filters.
 pub fn flat_search<S: Scorer, D: DocSet>(scorer: S, docs: D, k: u64) -> Vec<Near> {
+    if k == 0 || scorer.len() == 0 { return [] }
     let top = TopK.new<Near>(k)
-    let batch: Vec<u32> = Vec.with_capacity(SCAN_BATCH)
-    let dists: Vec<f32> = Vec.filled(SCAN_BATCH, 0.0)
-    let n = scorer.len()
-    for doc in 0..n {
-        if docs.contains(doc) { batch.push(doc) }
-        if batch.len() == SCAN_BATCH || (doc + 1 == n && !batch.is_empty()) {
-            scorer.dist_many(batch, mut dists)
-            for i in 0..batch.len() { let _ = top.push(Near { doc: batch[i], dist: dists[i] }) }
-            batch.clear()
+    let batch: Vec<u32> = Vec.with_capacity(SCAN_BATCH + 64)
+    let dists: Vec<f32> = Vec.filled(SCAN_BATCH + 64, 0.0)
+    let n = scorer.len().to_u64()
+    let words = (n + 63) / 64
+    let worst: Option<Near> = .None
+    for w in 0..words {
+        let word = docs.word(w.to_u32())
+        if w * 64 + 64 > n { word &= (1u64 << (n - w * 64)) - 1 }
+        while word != 0 {
+            batch.push((w * 64 + word.trailing_zeros()).to_u32())
+            word &= word - 1
         }
+        if batch.len() < SCAN_BATCH { continue }
+        scorer.dist_many(batch, mut dists)
+        for i in 0..batch.len() {
+            let near = Near { doc: batch[i], dist: dists[i] }
+            if top.is_full() && worst is .Some(lim) && near >= lim { continue }
+            if top.push(near) && top.is_full() {
+                if top.worst() is .Some(lim) { worst = .Some(lim) }
+            }
+        }
+        batch.clear()
+    }
+    if !batch.is_empty() {
+        scorer.dist_many(batch, mut dists)
+        for i in 0..batch.len() {
+            let near = Near { doc: batch[i], dist: dists[i] }
+            if top.is_full() && worst is .Some(lim) && near >= lim { continue }
+            if top.push(near) && top.is_full() {
+                if top.worst() is .Some(lim) { worst = .Some(lim) }
+            }
+        }
+        batch.clear()
     }
     top.finish()
 }
 
-/// How many documents a scan scores at a time.
 priv const SCAN_BATCH: u64 = 64

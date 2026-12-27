@@ -2,11 +2,9 @@
 /// done.
 namespace artery.engine
 
-/// Enough for a graph.
 priv const WIDE_ROWS: u32 = 1100
 priv const WIDE_DIM: u32 = 96
 
-/// Three elements are large in every row, as in embeddings.
 priv fn wide_vector(i: u32) -> Vec<f32> { [mixed(i + 1, j) + (if j % 40 == 3 { 9.0 } else { 0.0 }) for j in 0..WIDE_DIM] }
 
 priv fn wide_rows(from: u32, to: u32) -> artery.core.Batch {
@@ -27,14 +25,12 @@ priv fn wide_rows(from: u32, to: u32) -> artery.core.Batch {
     }
 }
 
-/// `rows` rows are there, each comes back as it was and is nearest to itself, and distances are right.
 priv fn check_wide(mut t: Table, rows: u32) needs { std.sys.Fs, std.tasks.Tasks } fails { artery.core.Error } {
     let all = t.search(artery.core.Query { limit: 10_000 })?
     assert all.rows == rows
     for row in 0..rows {
         let want = wide_vector(artery.core.Columns.int_at(all, 0, row).to_u32())
         let got = sample_vector(all, 1, row)
-        // Half a step of a row that was not turned, and what turning it later may add.
         for j in 0..WIDE_DIM.to_u64() { assert (got[j] - want[j]).abs() < 0.08 }
     }
     for i in 0..50u32 {
@@ -63,7 +59,6 @@ priv fn are_turned(t: Table) -> Vec<bool> fails { artery.core.Error } {
     out
 }
 
-/// Set `ARTERY_WIDE_SAMPLE` to a new directory to have this leave a sample there.
 test "a table with turned vectors passes the check that saved ones have to" { provide { artery.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("artery")?
@@ -72,7 +67,6 @@ test "a table with turned vectors passes the check that saved ones have to" { pr
         let t = db.create_table("wide", wide_rows(0, WIDE_ROWS))?
         defer t.close()?
         t.optimize()?
-        // The log of before is not worth keeping in a sample.
         let _ = t.clean(std.u64.MAX)?
         check_wide(mut t, WIDE_ROWS)?
         assert are_turned(t)? == [true]
@@ -94,7 +88,6 @@ test "saved tables with long int8 vectors still pass, beside new rows and once r
             t.add(wide_rows(WIDE_ROWS, WIDE_ROWS + 100))?
             check_wide(mut t, WIDE_ROWS + 100)?
             t.optimize()?
-            // The rows are too many to join a hundred new ones.
             assert are_turned(t)? == [writer.name != "wide-2", true]
             check_wide(mut t, WIDE_ROWS + 100)?
             t.create_index(.None, .None, .None, .None)?

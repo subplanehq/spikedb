@@ -7,7 +7,7 @@ import pytest
 from corpus import Embedder
 
 PROBLEMS = ("cannot log in after password reset", "invoice shows the wrong amount", "app crashes on startup",
-            "package arrived damaged", "refund has not arrived")  # fmt: skip
+            "package arrived damaged", "refund has not arrived")
 TICKETS = 2_000
 
 embed = Embedder(PROBLEMS)

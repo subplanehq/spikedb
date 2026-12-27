@@ -1,9 +1,6 @@
 /// Expressions that have a value: what `select`, `update` and the general part of a `where` work out.
 namespace artery.filter
 
-/// What an expression gives. `Null` is a bare `NULL`, which fits in with any other. `F32` is held as an `f64`
-/// that has been rounded, and `Time`, which is any date, time or span, as an `i64`. Only `IS NULL` applies to
-/// `Vector` and `Other`: structs, bytes and the like.
 @derive(Copy, Eq, Show)
 priv enum Kind { Null, Bool, I64, U64, F32, F64, Str, Bytes, Decimal, Time, List, Map, Vector, Other }
 
@@ -16,10 +13,8 @@ pub struct Value {
     priv node: Node
     priv holds: Kind
     priv nullable: bool
-    /// Where in the text it starts.
     priv at: u64
     priv depth: u32
-    /// What exactly it is, unless `holds` says it all.
     priv meaning: Option<artery.core.Meaning>
 }
 
@@ -31,7 +26,6 @@ priv enum Node {
     Call { f: Func, args: Vec<Value> }
 }
 
-/// Values may nest this deep, so that running one cannot exhaust the stack.
 priv const MAX_NESTED: u32 = 200
 
 /// The column, called `name`, that would hold the values. It is nullable if, as far as the schema tells, any
@@ -165,7 +159,6 @@ pub fn Value.eval<C: artery.core.Columns>(v: Value, columns: C, docs: [u32]) -> 
     artery.core.Column { data: move data, valid: move valid }
 }
 
-/// What `CAST` can turn a value into.
 @derive(Copy, Eq, Show)
 priv enum Target { Bool, Int { bits: u32, signed: bool }, F32, F64, Str, Bytes, Decimal { bits: u32, precision: u32, scale: i32 }, Date, Stamp }
 
@@ -182,7 +175,6 @@ priv enum Func {
     Abs, Ceil, Floor, Round, Trunc, Sqrt, Power, Exp, Ln, Log, Log2, Log10, Signum, IsNan, IsZero, Nanvl
     Sin, Cos, Tan, Cot, Asin, Acos, Atan, Atan2, Sinh, Cosh, Tanh, Asinh, Acosh, Atanh, Degrees, Radians, Cbrt
     Factorial, Gcd, Lcm
-    // On the numbers that times are: `day` is how many make a day.
     Times(i64), Parts { of: i64, down: bool }, ReadTime { day: i64, zone: Zone, soft: bool }, ShowTime { day: i64, zone: Zone, clock: bool }
     DatePart { part: Part, day: i64 }, DateTrunc { part: Part, day: i64 }
     MakeList, ItemsToFloat(Kind), ArrayHas, ArrayAny, ArrayAll, ArrayLength, ArrayEmpty, ArrayAt, ArrayFind, ArrayJoin
@@ -191,15 +183,10 @@ priv enum Func {
     ElementAt { key: Kind, arg_key: Kind, val: Kind, scale_a: i32, scale_b: i32 }
 }
 
-/// Whether nulls are for the function to deal with. The others give null if any argument is.
 priv fn takes_nulls(f: Func) -> bool {
     f is .And | .Or | .Distinct | .CmpExtra { distinct: true, .. } | .IsNull | .Coalesce | .NullIf | .Nvl2 | .Greatest | .Least | .Concat | .ConcatWs | .Matches | .MakeList
 }
 
-/// A function by its SQL name. `takes` has a letter for each argument: `t` text, `x` anything, as text,
-/// `i` a whole number, `f` any number, as a fraction, `n` a number of either type, `b` a condition, `a`
-/// anything, and `s` the same type as the other `s`s. Those after a `|` may be left out, and a `*` allows
-/// any number of the last. `gives` is the letter of the result, `s` being the type of the last argument.
 priv struct Rule { name: str, f: Func, takes: str, gives: u8 }
 
 priv const RULES: [Rule; 40] = [
@@ -258,11 +245,9 @@ priv fn constant(value: Option<Literal>, at: u64) -> Value {
 
 priv fn is_const(v: Value) -> bool { v.node is .Const(_) }
 
-/// A call, or its result if it depends on no column.
 priv fn call(f: Func, move args: Vec<Value>, holds: Kind, at: u64) -> Value fails { artery.core.Error } {
     let depth: u32 = 0
     let nullable = false
-    // No Literal can hold a list, map, bytes, decimal, or full u64, and extra calls run in extras.
     let fixed = !(holds is .List | .Map | .Bytes | .Decimal | .U64) && !(f is .CmpExtra { .. } | .CastDecimal { .. } | .ElementAt { .. })
     for arg in args {
         depth = std.num.max(depth, arg.depth + 1)
@@ -287,7 +272,6 @@ priv fn call(f: Func, move args: Vec<Value>, holds: Kind, at: u64) -> Value fail
     Value { node: .Call { f, args: move args }, holds, nullable, at, depth, meaning: .None }
 }
 
-/// What `f` gives for constants, or `.None` to defer runtime arithmetic errors (such as division by zero).
 @inline(never) priv fn result_of(f: Func, args: [Value], holds: Kind, at: u64) -> Option<Value> fails { artery.core.Error } {
     let of = if args.is_empty() { holds } else { args[0].holds }
     let blocks: Vec<Block> = []
@@ -316,7 +300,6 @@ priv fn literal_in(b: Block, holds: Kind) -> Option<Literal> {
     }
 }
 
-/// What a value is, for messages.
 priv fn describe(v: Value) -> str {
     match v.holds {
         .Null => "NULL"
@@ -338,7 +321,6 @@ priv fn describe(v: Value) -> str {
     }
 }
 
-/// `v` as `kind`, which must be its own or one that takes in all its values.
 priv fn widen(move v: Value, kind: Kind) -> Value fails { artery.core.Error } {
     if v.holds == kind { return v }
     let at = v.at
@@ -408,19 +390,16 @@ priv fn cast_to(move v: Value, to: Target, soft: bool) -> Value fails { artery.c
     out
 }
 
-/// `regexp_match` gives a list, but also stands as a condition: whether anything matches.
 priv fn as_matches(move v: Value) -> Value fails { artery.core.Error } {
     let .Call { f: .RegexpGroups, args } = v.node else { return v }
     call(.Matches, [arg.clone() for arg in args], .Bool, v.at)?
 }
 
-/// Refuses what only special functions and `IS NULL` take.
 priv fn plain(v: Value) fails { artery.core.Error } {
     if v.holds is .List { fail bad("this is a list; only IS NULL and the functions on lists apply, such as array_has", v.at) }
     if v.holds is .Map | .Vector | .Other { fail bad("this is ${describe(v)}; only IS NULL applies", v.at) }
 }
 
-/// The type both values can take, as SQL widens them.
 priv fn common(a: Kind, b: Kind) -> Option<Kind> {
     if a == b || b is .Null { return .Some(a) }
     if a is .Null { return .Some(b) }
@@ -428,8 +407,6 @@ priv fn common(a: Kind, b: Kind) -> Option<Kind> {
     .Some(if a is .F64 || b is .F64 { .F64 } else { .F32 })
 }
 
-/// [[common]] for two values. A constant takes the precision of the other: 1.1 is not what a 32-bit column
-/// holds for 1.1, so the two are only equal once both are rounded.
 priv fn common_of(a: Value, b: Value) -> Option<Kind> {
     if a.holds is .F32 && b.holds is .F64 && is_const(b) || a.holds is .F64 && b.holds is .F32 && is_const(a) { return .Some(.F32) }
     common(a.holds, b.holds)
@@ -440,7 +417,6 @@ priv fn find_rule(name: str, rules: [Rule]) -> Option<Rule> {
     .None
 }
 
-/// Applies the function called `name`.
 priv fn call_named(name: str, move args: Vec<Value>, at: u64) -> Value fails { artery.core.Error } {
     if list_call(name, mut args, at)? is .Some(v) { return v }
     if map_call(name, mut args, at)? is .Some(v) { return v }
@@ -462,7 +438,6 @@ priv fn call_named(name: str, move args: Vec<Value>, at: u64) -> Value fails { a
     }
     let same: Kind = .Null
     let shared: Option<artery.core.Meaning> = .None
-    // Fractions keep the precision of the columns that come in.
     let single = false
     let double = false
     let i: u64 = 0
@@ -504,7 +479,6 @@ priv fn call_named(name: str, move args: Vec<Value>, at: u64) -> Value fails { a
         _ => if f is .Abs { out[0].holds } else { same }
     }
     if f is .RegexpGroups | .RegexpLike | .RegexpReplace && out[1].node is .Const(.Some(.Str(pattern))) {
-        // Say now that it is wrong, rather than when a row gets to it.
         let patterns = Patterns {}
         if (try patterns.prepare(pattern, [])) is .Err(.Invalid { what }) { fail bad(what, out[1].at) }
     }
@@ -529,7 +503,6 @@ priv fn arithmetic(f: Func, move a: Value, move b: Value, at: u64) -> Value fail
     call(f, [widen(move a, kind)?, widen(move b, kind)?], kind, at)?
 }
 
-/// `a || b`, where one may be something other than text.
 priv fn join(move a: Value, move b: Value, at: u64) -> Value fails { artery.core.Error } {
     plain(a)?
     plain(b)?
@@ -544,10 +517,8 @@ priv fn negate(move v: Value) -> Value fails { artery.core.Error } {
     call(.Not, [condition(move v)?], .Bool, at)?
 }
 
-/// `x` with the precision of `kind`.
 @inline priv fn as_held(x: f64, kind: Kind) -> f64 { if kind is .F32 { x.to_f32().to_f64() } else { x } }
 
-/// `value` as `kind`, or `.None` when it is a number no value of that type can equal.
 priv fn to_kind(value: Literal, kind: Kind) -> Option<Literal> {
     match value {
         .F64(x) if kind is .I64 => if x.floor() == x && x >= -TWO_63 && x < TWO_63 { .Some(.I64(x.to_i64())) } else { .None }
@@ -557,7 +528,6 @@ priv fn to_kind(value: Literal, kind: Kind) -> Option<Literal> {
     }
 }
 
-/// Fails unless the two can be compared. The message is about the one that is no column, if one is.
 priv fn comparable(a: Value, b: Value, names: [str]) fails { artery.core.Error } {
     plain_beside(a, b, names)?
     plain_beside(b, a, names)?
@@ -581,7 +551,6 @@ priv fn plural(kind: Kind) -> str {
 
 priv const TWO_63: f64 = 9223372036854775808.0
 
-/// The operator with its sides swapped.
 priv fn flip(op: Compare) -> Compare {
     match op { .Eq => .Eq, .Ne => .Ne, .Lt => .Gt, .Le => .Ge, .Gt => .Lt, .Ge => .Le }
 }
@@ -591,8 +560,6 @@ priv fn compare(op: Compare, move a: Value, move b: Value, names: [str]) -> Valu
     let (a, b) = in_step(move a, move b)?
     if is_const(a) && !is_const(b) { return compare(flip(op), move b, move a, names)? }
     let at = a.at
-    // A whole number against one that is fractional or out of range: round it towards the values that
-    // match, so no precision is lost by comparing as floats.
     if a.holds is .I64 && b.node is .Const(.Some(.F64(x))) {
         if to_kind(.F64(x), .I64) is .Some(whole) { return call(.Is(op), [move a, constant(.Some(whole), b.at)], .Bool, at)? }
         if op is .Eq | .Ne {
@@ -621,7 +588,6 @@ priv fn literal_order(a: Literal, b: Literal) -> std.Ordering {
     .Equal
 }
 
-/// `x IN (items)`.
 priv fn within(move x: Value, move items: Vec<Value>, names: [str]) -> Value fails { artery.core.Error } {
     let at = x.at
     let values: Vec<Literal> = []
@@ -629,7 +595,6 @@ priv fn within(move x: Value, move items: Vec<Value>, names: [str]) -> Value fai
     for item in move items {
         comparable(x, item, names)?
         let (same, value) = in_step(x.clone(), item.clone())?
-        // Otherwise the item is a time between two days, and `x` a day.
         if same == x { item = move value }
         if x.holds == item.holds && x.meaning != item.meaning { rest.push(compare(.Eq, x.clone(), move item, names)?) } else if item.node is .Const(.Some(value)) && !is_const(x) {
             if to_kind(value, x.holds) is .Some(v) { values.push(v) }
@@ -639,7 +604,6 @@ priv fn within(move x: Value, move items: Vec<Value>, names: [str]) -> Value fai
     }
     let parts: Vec<Value> = []
     if !is_const(x) {
-        // Sorted, so that a row takes a binary search.
         artery.core.sort_by(mut values) { a, b => literal_order(a, b) }
         let args: Vec<Value> = [move x]
         for value in move values { args.push(constant(.Some(value), at)) }
@@ -653,12 +617,10 @@ priv fn within(move x: Value, move items: Vec<Value>, names: [str]) -> Value fai
 priv fn is_null(move v: Value) -> Value fails { artery.core.Error } {
     let at = v.at
     if v.node is .Call { f: .RegexpGroups, .. } { return negate(as_matches(move v)?)? }
-    // The items of a list need not be read for this.
     if v.node is .Column(_) { v.holds = .Other }
     call(.IsNull, [move v], .Bool, at)?
 }
 
-/// `a IS DISTINCT FROM b`: whether they differ, two nulls being the same.
 priv fn distinct(move a: Value, move b: Value, names: [str]) -> Value fails { artery.core.Error } {
     if is_const(a) && !is_const(b) { return distinct(move b, move a, names)? }
     if b.node is .Const(.None) { return negate(is_null(move a)?)? }
@@ -673,12 +635,9 @@ priv fn distinct(move a: Value, move b: Value, names: [str]) -> Value fails { ar
     call(.Distinct, [widen(move a, kind)?, widen(move b, kind)?], .Bool, at)?
 }
 
-/// A condition as the filter evaluator takes it: whatever an index or a fast scan can answer apart from
-/// the rest.
 priv fn to_expr(v: Value) -> Expr {
     match v.node {
         .Column(field) => return .Compare { op: .Eq, field, value: .Bool(true) }
-        // An empty AND is true for every row, an empty OR for none.
         .Const(.Some(.Bool(keep))) => return if keep { .And([]) } else { .Or([]) }
         .Const(_) | .RawConst(_) => {}
         .Call { f: .And, args } => return .And([to_expr(arg) for arg in args])
@@ -703,7 +662,6 @@ priv fn to_expr(v: Value) -> Expr {
     .Test(Box.new(v.clone()))
 }
 
-/// Whether any of it has to be worked out row by row.
 priv fn has_test(expr: Expr) -> bool {
     match expr {
         .Test(_) => true

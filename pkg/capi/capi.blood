@@ -28,23 +28,19 @@ priv shareable extern service Shim {
     fn library_dir(mut out: [u8]) -> std.ffi.CSize = "artery_shim_library_dir"
 }
 
-/// The status for a handle that is zero, closed, of another kind, or in use on another thread.
 priv const BAD_HANDLE: i32 = 100
-/// `artery.core.Error.Unsupported`'s code, for when the processor may be unable to make one, or to save the space.
 priv const UNSUPPORTED: i32 = 11
 @derive(Copy)
 priv struct BadHandle {}
 
 priv struct ResultBytes { bytes: std.bytes.Bytes }
 
-/// A database, and whether the tables opened from it tidy themselves.
 priv struct Connection { db: artery.engine.Database, tidies: bool }
 
 priv const DATABASE: std.hot.BoxKey<Connection> = std.hot.box_key<Connection>()
 priv const TABLE: std.hot.BoxKey<Pool> = std.hot.box_key<Pool>()
 priv const RESULT: std.hot.BoxKey<ResultBytes> = std.hot.box_key<ResultBytes>()
 
-/// The longest message kept, which `shim.c` sizes its buffer for.
 priv const MESSAGE_MAX: u64 = 2048
 
 priv fn remember(text: str) needs { Shim } {
@@ -115,10 +111,8 @@ pub fn last_error(mut out: [u8]) -> std.ffi.CSize {
     provide { Shim } { Shim.get_error(mut out) }
 }
 
-/// How long `optimize` keeps old versions, in microseconds: 7 days, as LanceDB does.
 priv const KEEP: u64 = 604_800_000_000
 
-/// A call that uses files. Each answers with one number: a handle, a count, or 0.
 @derive(Copy, Eq)
 priv enum Op {
     Connect, TableNames, CreateTable, ReplaceTable, OpenTable, DropTable
@@ -128,7 +122,6 @@ priv enum Op {
     ConnectWith
 }
 
-/// An operation crosses `shim.c` as its position here.
 priv const OPS: [Op; 37] = [
     .Connect, .TableNames, .CreateTable, .ReplaceTable, .OpenTable, .DropTable
     .Close, .Add, .Delete, .Update, .Merge, .Optimize, .Verify, .CreateIndex, .Count, .Schema, .Search, .SearchVector, .Columns
@@ -137,12 +130,9 @@ priv const OPS: [Op; 37] = [
     .ConnectWith
 ]
 
-/// An operation with its handle and its arguments, those it has.
 @derive(Copy)
 priv struct Call { op: Op, handle: u64, a: [u8], b: [u8], vector: [f32] }
 
-/// Where each target keeps its files: WebAssembly asks JavaScript for them. Only an export may choose
-/// a file system. There is no clock in WebAssembly. Large work is spread over the machine's cores, which for WebAssembly is one.
 priv bundle NativeFiles = {
     std.sys.SystemFs,
     std.tasks.PoolTasks,
@@ -158,7 +148,6 @@ priv bundle NativeFiles = {
 }
 priv bundle WebFiles = { artery.webfs.Host, artery.webfs.WebFs, std.tasks.PoolTasks, std.sys.Clock.Fixed, artery.storage.StoreOps.Off }
 
-/// Has the shim remember which file locks this thread holds, for [[guarded]].
 priv layer std.sys.Fs.NotingLocks: std.sys.Fs needs { std.sys.Fs, Shim } {
     fn lock(fd: std.os.Fd, how: std.os.FlockMode) fails { std.sys.IoError } {
         if how is .Unlock { Shim.forget_lock(fd.borrow().raw_fd()) } else { Shim.note_lock(fd.borrow().raw_fd()) }
@@ -167,18 +156,13 @@ priv layer std.sys.Fs.NotingLocks: std.sys.Fs needs { std.sys.Fs, Shim } {
     ..
 }
 
-/// For work in the background: leaves the other cores to searches, unless a call waits for it to end.
 priv layer std.tasks.Tasks.OneCore: std.tasks.Tasks needs { std.tasks.Tasks, Shim } {
     fn width() -> u64 { if Shim.waiting() > 0 { std.tasks.Tasks.width() } else { 1 } }
     ..
 }
 
-/// What every export that uses files does. The library stops a call that runs out of memory, or hits
-/// a bug, by leaving it where it is: nothing it holds is released. The call is therefore an export of
-/// its own, [[run_call]], and what it left is picked up here.
 priv fn guarded(op: Op, handle: u64, a: [u8], b: [u8], vector: [f32], mut out: u64) -> i32 needs { std.tasks.Tasks, Shim } {
     let status = Shim.call((OPS.find_index({ o => o == op }) ?? 0).to_u32(), handle, a, b, vector, mut out)
-    // On WebAssembly the whole module stops instead.
     if !ONE_THREAD && status == STOPPED {
         Shim.release_locks()
         if lane_of(Shim.take_lane()) is .Some(lane) { free_lane(handle, lane) }
@@ -186,7 +170,6 @@ priv fn guarded(op: Op, handle: u64, a: [u8], b: [u8], vector: [f32], mut out: u
     status
 }
 
-/// The status for a call that the library stopped part way.
 priv const STOPPED: i32 = 101
 
 /// Not part of the C ABI: `shim.c` calls it for [[guarded]].
@@ -195,7 +178,6 @@ pub fn run_call(op: u32, handle: u64, a: [u8], b: [u8], vector: [f32], mut out: 
     if op.to_u64() >= OPS.len() { return BAD_HANDLE }
     let op = OPS[op.to_u64()]
     if std.os.target() is .Wasm { return provide { WebFiles, Shim } { run(Call { op, handle, a, b, vector }, mut out) } }
-    // A table that nobody shares keeps its lock between calls.
     if !artery.storage.CAN_SHARE { return provide { NativeFiles, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), Shim } { run(Call { op, handle, a, b, vector }, mut out) } }
     provide { NativeFiles, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), Shim } {
         provide { std.sys.Fs.NotingLocks } {
@@ -215,7 +197,6 @@ pub fn run_tidy(table: u64) -> i32 {
     provide { std.tasks.PoolTasks, Shim } { guarded(.Tidy, table, [], [], [], mut none) }
 }
 
-/// A number as an argument of a [[Call]].
 priv fn eight(n: u64) -> [u8; 8] {
     let out: [u8; 8] = [0; 8]
     std.bytes.store_u64_le_slice(mut out, 0, n)
@@ -232,12 +213,10 @@ priv fn run(call: Call, mut out: u64) -> i32 needs { std.sys.Fs, artery.storage.
     }
 }
 
-/// Microseconds since 1970, or 0 where there is no clock.
 priv fn time() -> u64 needs { std.sys.Clock } {
     if ONE_THREAD { 0 } else { (std.num.max(std.sys.Clock.wall().ns, 0) / 1000).cast_unsigned() }
 }
 
-/// Where this library is, or nothing if that cannot be told.
 priv fn library_dir() -> str needs { Shim } {
     if ONE_THREAD { return "" }
     let out: [u8; 4096] = [0; 4096]
@@ -286,7 +265,6 @@ priv fn perform(call: Call) -> u64 needs { std.sys.Fs, artery.storage.StoreOps, 
         .Add => with_table(h, .Write, .Add(read_arrow(call.a)?))?
         .Delete => with_table(h, .Write, .Delete(text(call.a, "filter")?))?
         .Version => with_table(h, .Read, .Version)?
-        // In a browser no old versions are kept, and the exports for them say so themselves.
         .Versions | .OpenVersion | .Restore | .Tag | .Clean if ONE_THREAD => fail .Unsupported { what: "" }
         .Tidy => 0
         .Versions => with_table(h, .Read, .Versions)?
@@ -401,7 +379,6 @@ priv fn perform(call: Call) -> u64 needs { std.sys.Fs, artery.storage.StoreOps, 
 
 @export("artery_connect")
 pub fn connect(path: [u8], mut db: u64) -> i32 {
-    // Every other handle comes from this call, so an unfit processor gets an error and not a crash.
     if provide { Shim } { Shim.can_run() } == 0 { return UNSUPPORTED }
     provide { std.tasks.PoolTasks, Shim } { guarded(.Connect, 0, path, [], [], mut db) }
 }
@@ -477,8 +454,6 @@ pub fn drop_table(db: u64, name: [u8]) -> i32 {
     provide { std.tasks.PoolTasks, Shim } { guarded(.DropTable, db, name, [], [], mut none) }
 }
 
-/// What a call does with an open table. Data rather than a closure, which could not use the file
-/// system.
 priv enum TableCall {
     Add(artery.core.Batch)
     Delete(str)
@@ -489,12 +464,10 @@ priv enum TableCall {
     Versions
     Restore(u64)
     Tag { name: str, version: Option<u64>, move_it: bool }
-    /// The versions older than this many microseconds.
     Clean(u64)
     Count(Option<str>)
     Schema
     Search(artery.core.Query)
-    /// For each `dim` of the vectors, one after another.
     SearchMany { query: artery.core.Query, vectors: Vec<f32>, dim: u64 }
     Optimize
     OptimizeOnly
@@ -515,7 +488,6 @@ pub enum BranchCall {
     BranchCherryPick { branch: str, dry_run: bool }
 }
 
-/// What `artery_table_change_columns` is asked for.
 priv enum ColumnsCall { Add(Vec<artery.core.Expression>), AddNulls(Vec<artery.core.Field>), Drop(Vec<str>), Alter(Vec<artery.engine.ColumnChange>) }
 
 @inline(never) priv fn read_columns(options: [u8], arrow: [u8]) -> ColumnsCall fails { artery.core.Error } {
@@ -540,8 +512,6 @@ priv fn read_update(options: [u8], arrow: [u8]) -> TableCall fails { artery.core
     }
 }
 
-/// Answers a number of rows, or the handle of a result. Whatever reads catches up with other writers
-/// first; whatever writes does so by itself.
 priv fn run_on(mut t: artery.engine.Table, move call: TableCall) -> u64 needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, artery.storage.StoreOps } fails { artery.core.Error } {
     t.set_time(time())
     if call is .Update { .. } | .Merge { .. } | .Columns(_) | .Optimize | .OptimizeOnly | .Index(_) | .IndexStats(_) {
@@ -618,7 +588,6 @@ priv fn run_on(mut t: artery.engine.Table, move call: TableCall) -> u64 needs { 
             0
         }
         .Optimize => {
-            // First, since that makes room.
             if !ONE_THREAD { let _ = t.clean(std.u64.saturating_sub(time(), KEEP))? }
             t.optimize()?
             0
@@ -663,7 +632,6 @@ priv fn run_on_branch(mut t: artery.engine.Table, move call: BranchCall) -> u64 
     }
 }
 
-/// A stream with a batch for each vector.
 priv fn search_many(mut t: artery.engine.Table, move query: artery.core.Query, vectors: [f32], dim: u64) -> std.bytes.Bytes needs { std.sys.Fs, std.tasks.Tasks } fails { artery.core.Error } {
     let out = std.bytes.Bytes.new()
     let at: u64 = 0

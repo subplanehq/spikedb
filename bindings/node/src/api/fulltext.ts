@@ -22,30 +22,20 @@ export enum FullTextQueryType {
 
 /** What to look for in text, for `fullTextSearch` and `search`: one of the classes below. */
 export abstract class FullTextQuery {
-  /** @internal The query's `text` in `docs/abi.md`. */
   abstract readonly inner: object;
   abstract queryType(): FullTextQueryType;
 }
 
 export interface MatchOptions {
-  /** Multiplies the scores. */
   boost?: number;
-  /**
-   * How many characters of a word may differ. With more than 0, as in LanceDB, the words of the query are not
-   * lower-cased or turned into stems first: "running" is far from "run", which a column that stems has for it.
-   */
   fuzziness?: number;
-  /** The most words to look for instead, the first by the alphabet. 50 unless you say otherwise. */
   maxExpansions?: number;
-  /** Whether a row needs all words, or any, which is the default. */
   operator?: Operator;
-  /** How many characters at the start of a word have to be the same. */
   prefixLength?: number;
 }
 
 /** Rows with the words of `query`, in any order. */
 export class MatchQuery extends FullTextQuery {
-  /** @internal */
   readonly inner: object;
   constructor(query: string, column: string, options: MatchOptions = {}) {
     super();
@@ -61,7 +51,6 @@ export class MatchQuery extends FullTextQuery {
  * has to be indexed with `withPosition`.
  */
 export class PhraseQuery extends FullTextQuery {
-  /** @internal */
   readonly inner: object;
   constructor(query: string, column: string, options: { slop?: number } = {}) {
     super();
@@ -74,7 +63,6 @@ export class PhraseQuery extends FullTextQuery {
 
 /** The rows of `positive`. Their scores go down by `negativeBoost`, 0.5 by default, times what `negative` gives them. */
 export class BoostQuery extends FullTextQuery {
-  /** @internal */
   readonly inner: object;
   constructor(positive: FullTextQuery, negative: FullTextQuery, options: { negativeBoost?: number } = {}) {
     super();
@@ -87,7 +75,6 @@ export class BoostQuery extends FullTextQuery {
 
 /** Looks for the words of `query` in each column. A row has the score of its best one. */
 export class MultiMatchQuery extends FullTextQuery {
-  /** @internal */
   readonly inner: object;
   constructor(query: string, columns: string[], options: { boosts?: number[]; operator?: Operator } = {}) {
     super();
@@ -102,7 +89,6 @@ export class MultiMatchQuery extends FullTextQuery {
 
 /** Looks for the words of `query` across `columns`, scored as one combined BM25F field. */
 export class CombinedFieldsQuery extends FullTextQuery {
-  /** @internal */
   readonly inner: object;
   constructor(query: string, columns: string[], options: { boosts?: number[]; operator?: Operator } = {}) {
     super();
@@ -119,7 +105,6 @@ export class CombinedFieldsQuery extends FullTextQuery {
 
 /** Rows that every `Must` finds, or without one any `Should`, and no `MustNot`. The first two add up to the score. */
 export class BooleanQuery extends FullTextQuery {
-  /** @internal */
   readonly inner: object;
   constructor(queries: [Occur, FullTextQuery][]) {
     super();
@@ -133,7 +118,6 @@ export class BooleanQuery extends FullTextQuery {
   }
 }
 
-/** Without options that were left out, which JSON drops. */
 function match(query: string, column: string, options: MatchOptions): object {
   const { boost, fuzziness, maxExpansions, operator, prefixLength } = options;
   return { match: query, column, boost, fuzziness, max_expansions: maxExpansions, operator: operator?.toLowerCase(), prefix_length: prefixLength };

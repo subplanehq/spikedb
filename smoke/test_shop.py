@@ -17,7 +17,6 @@ def catalog():
     rng = np.random.default_rng(1)
     category = rng.integers(0, len(CATEGORIES), PRODUCTS)
     brand, color = rng.integers(0, len(BRANDS), PRODUCTS), rng.integers(0, len(COLORS), PRODUCTS)
-    # Products look like others of their category, brand and color.
     parts = [rng.normal(size=(len(names), DIM)) for names in (CATEGORIES, BRANDS, COLORS)]
     vectors = sum(p[i] for p, i in zip(parts, (category, brand, color))) + 0.8 * rng.normal(size=(PRODUCTS, DIM))
     price = np.round(rng.lognormal(3.5, 0.8, PRODUCTS), 2)

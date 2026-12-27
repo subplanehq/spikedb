@@ -38,7 +38,6 @@ pub fn tokenize_at(text: str, rules: artery.core.TextRules, data: [u8], mut plac
     out
 }
 
-/// Fails unless splitting by the rules has what it needs.
 fn check_data(rules: artery.core.TextRules, data: [u8]) fails { artery.core.Error } {
     check_rules(rules)?
     if needs_icu_data(rules) && data.is_empty() { fail .Unsupported { what: "the words 'icu' without $ICU_DATA" } }
@@ -52,14 +51,8 @@ pub fn check_rules(rules: artery.core.TextRules) fails { artery.core.Error } {
     if std.os.target() is .Wasm && rules.words is .Icu { .. } { fail .Unsupported { what: "the words 'icu' in a browser" } }
 }
 
-/// Whether [[finish]] changes any word.
 fn finishes(rules: artery.core.TextRules) -> bool { rules.stem || rules.drop_stop_words || rules.fold_accents }
 
-/// Makes `out` the term for `word`. Returns false if there is none.
-///
-/// Accents go before endings do, where LanceDB has it the other way around: there "résumé" is found by
-/// neither "resume" nor "resumes". A word with an accent is not a stop word, whatever is left without it.
-/// Other languages need their accents to be stemmed, so there it is as LanceDB has it.
 fn finish(word: [u8], rules: artery.core.TextRules, data: [u8], mut out: std.bytes.Bytes) -> bool {
     out.clear()
     if !(std.os.target() is .Wasm) && rules.language != .English {
@@ -75,6 +68,11 @@ fn finish(word: [u8], rules: artery.core.TextRules, data: [u8], mut out: std.byt
             out.clear()
             fold(accented.view_of(), rules.lower_case, mut out)
         }
+        return !out.is_empty() && out.len() <= MAX_TERM
+    }
+    if !rules.fold_accents && !rules.drop_stop_words {
+        out.push_bytes(word)
+        if rules.stem { stem(mut out) }
         return !out.is_empty() && out.len() <= MAX_TERM
     }
     let ascii = std.bytes.find_non_ascii(word, 0, word.len()) == word.len()
@@ -94,7 +92,6 @@ fn finish(word: [u8], rules: artery.core.TextRules, data: [u8], mut out: std.byt
     !out.is_empty() && out.len() <= MAX_TERM
 }
 
-/// Whether the ascending `words` have `word`.
 priv fn is_among(words: Vec<str>, word: [u8]) -> bool {
     let lo: u64 = 0
     let hi = words.len()
@@ -109,11 +106,9 @@ priv fn is_among(words: Vec<str>, word: [u8]) -> bool {
     false
 }
 
-/// Works out the places of a row's words, from the first on.
 @derive(Copy)
 struct Place { next: u32 = 0, repeat: u64 = 0, gap: u64 = 0 }
 
-/// The place of word `i` of `row`, which is the one after that of the last call.
 @inline
 fn Place.next(mut p: Place, row: Row, i: u64) -> u32 {
     while p.gap < row.gaps.len() && row.gaps[p.gap] <= i {
@@ -128,16 +123,10 @@ fn Place.next(mut p: Place, row: Row, i: u64) -> u32 {
     p.next - 1
 }
 
-/// The words of one text. Reused from text to text, so nothing is allocated for each.
 struct Row {
-    /// The text, lowercased, perhaps with what stands between its words.
     priv text: std.bytes.Bytes
-    /// Where in it each word starts and ends, in turn.
     priv cuts: Vec<u32>
-    /// Those words that are the first part of the one before. The two are at one place in the text, and
-    /// count once for its length.
     repeats: Vec<u64>
-    /// For each word that was too long to keep, how many before it were kept.
     gaps: Vec<u64>
 }
 
@@ -149,7 +138,6 @@ fn Row.len(row: Row) -> u64 { row.cuts.len() / 2 }
 @inline
 fn Row.word(row: Row, i: u64) -> [u8] from { row } { row.text.view_of()[row.cuts[2 * i].to_u64()..row.cuts[2 * i + 1].to_u64()] }
 
-/// Finds the words of `text`. Returns false if it is not UTF-8 or longer than `MAX_TEXT`.
 fn Row.split(mut row: Row, text: [u8], rules: artery.core.TextRules, data: [u8]) -> bool {
     row.text.clear()
     row.cuts.clear()
@@ -174,22 +162,19 @@ fn Row.split(mut row: Row, text: [u8], rules: artery.core.TextRules, data: [u8])
     true
 }
 
-/// `split` for ASCII, 64 bytes at a time. Returns false if the text has anything else.
 @overflow(wrap)
 fn Row.split_ascii(mut row: Row, text: [u8], lower_case: bool, most: u64) -> bool {
-    // Whether the byte before is part of a word.
     let inside: u64 = 0
-    // Whether any word may be longer than `most`: one of 127 bytes or more fills a block.
     let long = most < 127
     let from: u64 = 0
     let last: [u8; 64] = [0; 64]
+    row.text.reserve(text.len() + 64)
     while from < text.len() {
         let whole = text.len() - from >= 64
         if !whole { for i in from..text.len() { last[i - from] = text[i] } }
         let a = if whole { std.simd.u8x32.load(text, from) } else { std.simd.u8x32.load_slice(last, 0) }
         let b = if whole { std.simd.u8x32.load(text, from + 32) } else { std.simd.u8x32.load_slice(last, 32) }
         if std.simd.boolx32.bitmask((a | b) >= std.simd.u8x32.splat(128)) != 0 { return false }
-        // Digits have this bit already, and what else it changes is in no word.
         let low = std.simd.u8x32.splat(if lower_case { 32 } else { 0 })
         let block: [u8; 64] = [0; 64]
         std.simd.u8x32.store_slice(a | low, mut block, 0)
@@ -223,7 +208,6 @@ fn Row.split_ascii(mut row: Row, text: [u8], lower_case: bool, most: u64) -> boo
     true
 }
 
-/// Which of 32 bytes are ASCII letters or digits, a bit each.
 @inline(always)
 priv fn in_words(x: simd<u8, 32>) -> u32 {
     let letter = std.simd.u8x32.wrapping_sub(x | std.simd.u8x32.splat(32), std.simd.u8x32.splat(97))
@@ -231,13 +215,11 @@ priv fn in_words(x: simd<u8, 32>) -> u32 {
     std.simd.boolx32.bitmask(letter < std.simd.u8x32.splat(26)) | std.simd.boolx32.bitmask(digit < std.simd.u8x32.splat(10))
 }
 
-/// `split` for any UTF-8.
 fn Row.split_any(mut row: Row, text: [u8], lower_case: bool, most: u64) {
     let at: u64 = 0
-    // Where the word being read starts.
     let from: u64 = 0
-    // The next character is nearly always from the same script.
     let run = run_of(0)
+    let alt = run
     while at < text.len() {
         let b = text[at]
         if b < 0x80 {
@@ -254,7 +236,16 @@ fn Row.split_any(mut row: Row, text: [u8], lower_case: bool, most: u64) {
             row.cut(mut from, most)
             continue
         }
-        if !run.has(d.c) { run = run_of(d.c) }
+        if !run.has(d.c) {
+            if alt.has(d.c) {
+                let tmp = run
+                run = alt
+                alt = tmp
+            } else {
+                alt = run
+                run = run_of(d.c)
+            }
+        }
         match run.letter(d.c) {
             .Letter { folded } => { let _ = row.text.push_scalar(if lower_case { folded } else { d.c }) }
             .Mark if row.text.len() > from => { let _ = row.text.push_scalar(d.c) }
@@ -264,7 +255,6 @@ fn Row.split_any(mut row: Row, text: [u8], lower_case: bool, most: u64) {
     row.cut(mut from, most)
 }
 
-/// `split` at spaces, or not at all.
 fn Row.split_spaces(mut row: Row, text: [u8], rules: artery.core.TextRules, most: u64) {
     let at: u64 = 0
     let from: u64 = 0
@@ -280,9 +270,7 @@ fn Row.split_spaces(mut row: Row, text: [u8], rules: artery.core.TextRules, most
     row.cut(mut from, most)
 }
 
-/// Every run of `sizes.0` to `sizes.1` characters. Returns false if that makes too many.
 priv fn Row.split_grams(mut row: Row, text: [u8], lower_case: bool, sizes: (u64, u64), prefix: bool, most: u64) -> bool {
-    // Where each character starts, and the last one ends.
     let starts: Vec<u32> = Vec.with_capacity(text.len() + 1)
     let at: u64 = 0
     while at < text.len() {
@@ -301,23 +289,18 @@ priv fn Row.split_grams(mut row: Row, text: [u8], lower_case: bool, sizes: (u64,
     true
 }
 
-/// The operators of more than one character, in no order.
 priv const OPERATORS: [str; 40] = [
     ">>>=", "<<=", ">>=", "&&=", "||=", "??=", "**=", "//=", "===", "!==", ">>>", "<=>", "::", "->", "=>", "==",
     "!=", "<=", ">=", "&&", "||", "++", "--", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "<<", ">>", "**", "//",
     "??", ":=", "<-", "|>", "~=",
 ]
-/// The characters that are operators by themselves too.
 priv const OPERATOR: str = "!%&*+-/:<=>?^|~"
 
-/// Names, and perhaps operators.
 fn Row.split_code(mut row: Row, text: [u8], rules: artery.core.CodeRules, lower_case: bool, most: u64) {
     let at: u64 = 0
     let from: u64 = 0
-    // Where the parts of the name being read start, but for the first, and the last two characters in it.
     let parts: Vec<u64> = []
     let (last, before): (Case, Case) = (.Gap, .Gap)
-    // Where the last character starts.
     let last_at: u64 = 0
     loop {
         let c: Option<u32> = .None
@@ -357,15 +340,12 @@ fn Row.split_code(mut row: Row, text: [u8], rules: artery.core.CodeRules, lower_
     }
 }
 
-/// What a character is to the parts of a name.
 @derive(Copy)
 priv enum Case {
-    /// A `_`, or no character.
     Gap
     Digit
     Small
     Capital
-    /// An accent, which changes nothing.
     Mark
     Other
 }
@@ -378,7 +358,6 @@ priv fn case_of(c: u32) -> Case {
     match run_of(c).letter(c) {
         .Letter { folded } => {
             if folded != c { return .Capital }
-            // The scripts that have capitals. Chinese, for one, does not, and so has no small letters.
             let small = c < 0x590 || (c >= 0x1c80 && c < 0x2000) || (c >= 0x2c00 && c < 0x2e00) || (c >= 0xff41 && c <= 0xff5a)
             if small { .Small } else { .Other }
         }
@@ -386,7 +365,6 @@ priv fn case_of(c: u32) -> Case {
     }
 }
 
-/// Ends a name, whose parts start at `parts` and where it does itself. `_` stands alone as a part.
 priv fn Row.cut_name(mut row: Row, mut from: u64, mut parts: Vec<u64>, keep_whole: bool, most: u64) {
     let to = row.text.len()
     parts.push(to)
@@ -398,7 +376,6 @@ priv fn Row.cut_name(mut row: Row, mut from: u64, mut parts: Vec<u64>, keep_whol
     }
     if count <= 1 { row.push(from, to, most) } else {
         let whole = row.len()
-        // If it is too long its place is still that of its first part.
         if keep_whole && to - from <= most { row.push(from, to, most) }
         let first = true
         start = from
@@ -416,13 +393,11 @@ priv fn Row.cut_name(mut row: Row, mut from: u64, mut parts: Vec<u64>, keep_whol
     from = to
 }
 
-/// Unicode's white space.
 priv fn is_space(c: u32) -> bool {
     c == 32 || (c >= 9 && c <= 13) || c == 0x85 || c == 0xa0 || c == 0x1680 || (c >= 0x2000 && c <= 0x200a)
         || c == 0x2028 || c == 0x2029 || c == 0x202f || c == 0x205f || c == 0x3000
 }
 
-/// Ends the word that starts at `from`, if there is one, and starts the next.
 @inline
 fn Row.cut(mut row: Row, mut from: u64, most: u64) {
     let to = row.text.len()
@@ -430,7 +405,6 @@ fn Row.cut(mut row: Row, mut from: u64, most: u64) {
     from = to
 }
 
-/// Adds a word, unless it is empty or too long.
 @inline
 priv fn Row.push(mut row: Row, from: u64, to: u64, most: u64) {
     if to <= from { return }
@@ -442,14 +416,12 @@ priv fn Row.push(mut row: Row, from: u64, to: u64, most: u64) {
     row.cuts.push(to.to_u32())
 }
 
-/// The lowercase of an ASCII letter or digit, or 0.
 @inline @overflow(wrap)
 priv fn ascii_term(b: u8) -> u8 {
     let low = b | 32
     if low - 97 < 26 { low } else if b - 48 < 10 { b } else { 0 }
 }
 
-/// Han and hiragana.
 priv fn stands_alone(c: u32) -> bool {
     if c < 0x3041 { return false }
     c <= 0x309f || (c >= 0x3400 && c <= 0x4dbf) || (c >= 0x4e00 && c <= 0x9fff)

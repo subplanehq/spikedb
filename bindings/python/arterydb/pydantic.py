@@ -83,7 +83,6 @@ def _arrow_type(name: str, kind: Any) -> pa.DataType:
         items = {item for item in typing.get_args(kind) if item is not Ellipsis}
         if len(items) == 1:
             item, _ = _optional(name, items.pop())
-            # LanceDB says that items may be null either way.
             return pa.list_(pa.field("item", _arrow_type(name, item), True))
     if isinstance(kind, type) and issubclass(kind, enum.Enum):
         return _one_type(name, [member.value for member in kind])

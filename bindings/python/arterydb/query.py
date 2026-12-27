@@ -57,7 +57,6 @@ def _all_of(filters: list[str]) -> str:
     if len(filters) == 1:
         return filters[0]
     for text in filters:
-        # A stray parenthesis would close the one added here, and let this filter undo the others.
         depth = 0
         for character in _QUOTED.sub("", text):
             depth += (character == "(") - (character == ")")
@@ -267,7 +266,7 @@ class QueryBuilder:
                 self._options["vector_column"] = col
                 self._vector = _embed_query(conf, query)
                 self._text = query
-            else:  # auto
+            else:
                 found = _embedding_for(table, vector_column)
                 if found is not None:
                     if operator is not None:
@@ -361,7 +360,6 @@ class QueryBuilder:
             for source in columns.values():
                 if not isinstance(source, str):
                     raise TypeError(f"an expression must be a string, not {source!r}")
-            # A result has these anyway.
             self._compute = {name: source for name, source in columns.items() if name != source or name not in _COMPUTED}
             if taken := self._compute.keys() & set(_COMPUTED):
                 raise ValueError(f"select cannot name a column {min(taken)}")
@@ -627,7 +625,7 @@ class QueryBuilder:
         include_row_id = self._row_id if row_id is None else row_id
         while True:
             found = self._table._search(json.dumps(query).encode(), vector, include_row_id)
-            distances = found.column("_distance").to_pylist()  # nearest first
+            distances = found.column("_distance").to_pylist()
             start = 0 if lower is None else bisect_left(distances, lower)
             stop = len(distances) if upper is None else bisect_left(distances, upper)
             rows = found.slice(start, max(stop - start, 0)).slice(0, wanted)

@@ -4,54 +4,33 @@
 /// process.
 namespace artery.capi
 
-/// What a call does with its table. Calls of one kind wait for each other when there are too many.
 @derive(Copy, Eq)
 priv enum Lane {
     Read, Write, Build
-    /// For a thread in [[Lane.Build]] that nobody waits for, while it writes files. Closing the handle waits
-    /// for this, so that nothing touches the files afterwards.
     Publish
 }
 
-/// Lanes as `shim.c` remembers them, where 0 is none.
 priv fn lane_number(lane: Lane) -> u32 { match lane { .Read => 1, .Write => 2, .Build => 3, .Publish => 4 } }
 priv fn lane_of(number: u32) -> Option<Lane> {
     match number { 1 => .Some(.Read), 2 => .Some(.Write), 3 => .Some(.Build), 4 => .Some(.Publish), _ => .None }
 }
 
-/// Behind every table handle. Claimed only to take a table out or put it back, never for the call
-/// itself.
 priv linear struct Pool {
-    /// The process that opened it. A fork copies the tables with their files and locks, so a child
-    /// that went on using them would write over its parent's rows.
     process: u32
-    /// Tables not in use, the last one used at the end. More are opened as they are needed.
     idle: Vec<artery.engine.Table>
-    /// Whether a thread is tidying the table. Stays so if that thread was stopped by a bug, or it would
-    /// only be again.
     tidying: bool
-    /// Whether there was reason to since it began.
     asked: bool
-    /// Whether it may remove old versions. Only once something was written: whoever opens a table may have
-    /// come for one of them.
     cleans: bool
-    /// How many rows are reason enough. More after it failed, as on a full disk.
     tidy_rows: u64
     closing: bool
     shared: std.sync.Shared<Lanes>
 }
 
-/// What calls need while the handle is not claimed: which table to open, and how many more calls may
-/// start in each lane.
 priv struct Lanes {
     db: artery.engine.Database
     name: str
-    /// The branch that this shows, `.None` for main.
     branch: Option<str>
-    /// The old version that this shows, if it does.
     version: Option<u64>
-    /// Whether the table tidies itself. `auto` is the connection's setting; `tidies` is whether this
-    /// handle may tidy now (pinned old versions may not).
     auto: bool
     tidies: bool
     read: std.sync.Semaphore
@@ -60,10 +39,7 @@ priv struct Lanes {
     publish: std.sync.Semaphore
 }
 
-/// A table tidies itself once this many rows wait for `optimize`. Searches scan them, which for vectors of
-/// 768 dimensions takes about half a millisecond.
 priv const TIDY_ROWS: u64 = 10_000
-/// How much longer than [[KEEP]] an old version may stay, so that they go many at a time.
 priv const SLACK: u64 = KEEP / 7
 
 priv fn Lanes.of(l: Lanes, lane: Lane) -> view std.sync.Semaphore {
@@ -73,13 +49,10 @@ priv fn Lanes.of(l: Lanes, lane: Lane) -> view std.sync.Semaphore {
 
 priv fn this_process() -> u32 { if ONE_THREAD { 0 } else { std.os.current_pid() } }
 
-/// Whether `process` is another than this one. WebAssembly has no others.
 priv fn is_other(process: u32) -> bool { !ONE_THREAD && process != this_process() }
 
 priv fn new_pool(db: artery.engine.Database, name: str, branch: Option<str>, version: Option<u64>, tidies: bool, move t: artery.engine.Table) -> u64 needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, Shim, artery.storage.StoreOps } fails { artery.core.Error } {
     let idle: Vec<artery.engine.Table> = Vec.new_linear()
-    // Room for all there can be: running out of memory with the handle claimed would lose it.
-    // Where tables are not shared there is one, which every call waits for.
     let most = if !artery.storage.CAN_SHARE { 1 } else { std.num.max(std.tasks.Tasks.width(), 2) }
     idle.reserve(most + 2)
     let may_tidy = tidies && !ONE_THREAD && artery.storage.CAN_SHARE
@@ -92,7 +65,6 @@ priv fn new_pool(db: artery.engine.Database, name: str, branch: Option<str>, ver
         version
         auto: tidies
         tidies: may_tidy
-        // At least two, or one slow search would hold up all the others.
         read: std.sync.Semaphore.new(most)
         write: std.sync.Semaphore.new(1)
         build: std.sync.Semaphore.new(1)
@@ -110,7 +82,6 @@ priv fn new_pool(db: artery.engine.Database, name: str, branch: Option<str>, ver
     }
 }
 
-/// Closes the tables that are not in use. The others are closed when their calls end.
 priv fn end_pool(move p: Pool) needs {std.sys.Fs, artery.storage.StoreOps} fails { artery.core.Error } {
     let Pool { process, idle, shared, .. } = move p
     std.sync.Shared.release(move shared)
@@ -121,12 +92,9 @@ priv fn end_pool(move p: Pool) needs {std.sys.Fs, artery.storage.StoreOps} fails
     if failed is .Some(e) { fail e.clone() }
 }
 
-/// How often to look for a handle another thread has claimed. Claims last well under a microsecond
-/// unless that thread is interrupted, so running out means it is gone: a fork copies only one thread.
 priv const CLAIM_SPINS: u32 = 1000
 priv const CLAIM_TRIES: u32 = 40_000
 
-/// Claims a handle, waiting for other threads to let go of it.
 priv fn claim<T: std.Storable + ?Discard>(h: u64, key: std.hot.BoxKey<T>) -> (std.hot.BoxLease<T>, T) needs { std.tasks.Tasks } fails { BadHandle } {
     for tried in 0..CLAIM_TRIES {
         match move std.hot.try_box_lease(h, key) {
@@ -138,7 +106,6 @@ priv fn claim<T: std.Storable + ?Discard>(h: u64, key: std.hot.BoxKey<T>) -> (st
     fail BadHandle {}
 }
 
-/// Closes a handle.
 priv fn close_pool(h: u64) needs { std.sys.Fs, std.tasks.Tasks, artery.storage.StoreOps } fails { artery.core.Error, BadHandle } {
     let (lease, p) = claim(h, TABLE)?
     if !ONE_THREAD && artery.storage.CAN_SHARE && !is_other(p.process) {
@@ -156,10 +123,8 @@ priv fn close_pool(h: u64) needs { std.sys.Fs, std.tasks.Tasks, artery.storage.S
     end_pool(move p)?
 }
 
-/// WebAssembly has one thread, so one table is enough and nothing ever waits.
 priv const ONE_THREAD: bool = std.os.target() is .Wasm
 
-/// Runs `call` on a table of handle `h`.
 priv fn with_table(h: u64, lane: Lane, move call: TableCall) -> u64 needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, Shim, artery.storage.StoreOps } fails { artery.core.Error, BadHandle } {
     let (lease, p) = claim(h, TABLE)?
     if is_other(p.process) {
@@ -195,13 +160,11 @@ priv fn with_table(h: u64, lane: Lane, move call: TableCall) -> u64 needs { std.
     let done = try { if !ONE_THREAD && call is .Tidy { tidy_up(h, lanes, mut t)? } else { run_on(mut t, move call)? } }
     let worn = !ONE_THREAD && lane is .Write && std.sync.Shared.with(lanes, { l => l.tidies }) && done is .Ok(_) && is_worn(t, tidy_rows)
     if !ONE_THREAD && done is .Ok(_) { Shim.note_version(t.version()) }
-    // A table whose last write failed part way refuses everything until it is opened again.
     if done is .Err(.Poisoned) { let _ = try t.close() } else { give_back(h, move t) }
     if worn { ask_to_tidy(h, true) }
     done?
 }
 
-/// Runs a branch `call` on a table of handle `h`, like [[with_table]] but for [[BranchCall]].
 priv fn with_branch_table(h: u64, lane: Lane, move call: BranchCall) -> u64 needs { std.sys.Fs, artery.storage.StoreOps, std.sys.Clock, std.tasks.Tasks, Shim } fails { artery.core.Error, BadHandle } {
     let (lease, p) = claim(h, TABLE)?
     if is_other(p.process) {
@@ -247,12 +210,10 @@ priv fn with_branch_table(h: u64, lane: Lane, move call: BranchCall) -> u64 need
     done?
 }
 
-/// Whether a table has reason to tidy itself: `rows` rows that wait for `optimize`, or versions past their time.
 priv fn is_worn(t: artery.engine.Table, rows: u64) -> bool needs { std.sys.Clock } {
     t.wants_optimize(rows) || t.has_versions_before(std.u64.saturating_sub(time(), KEEP + SLACK))
 }
 
-/// Starts a thread that tidies the table, or has the one there is go on. `wrote` is whether a write is the reason.
 priv fn ask_to_tidy(h: u64, wrote: bool) needs { std.tasks.Tasks, Shim } {
     let .Ok(held) = move (try claim(h, TABLE)) else { return }
     let (lease, p) = move held
@@ -264,7 +225,6 @@ priv fn ask_to_tidy(h: u64, wrote: bool) needs { std.tasks.Tasks, Shim } {
     if !busy && Shim.start_tidy(h) == 0 { let _ = tidied(h, false) }
 }
 
-/// Notes the end of [[tidy_up]]. True if there was reason meanwhile to do it again.
 priv fn tidied(h: u64, well: bool) -> bool needs { std.tasks.Tasks } {
     let .Ok(held) = move (try claim(h, TABLE)) else { return false }
     let (lease, p) = move held
@@ -276,8 +236,6 @@ priv fn tidied(h: u64, well: bool) -> bool needs { std.tasks.Tasks } {
     again
 }
 
-/// What the thread does. Nobody is there to hear of a failure: the table is as it was, and is tidied once
-/// there is more reason to.
 priv fn tidy(h: u64) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, Shim, artery.storage.StoreOps } {
     loop {
         let done: Option<u64> = try with_table(h, .Build, .Tidy)
@@ -285,12 +243,10 @@ priv fn tidy(h: u64) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, Shim, a
     }
 }
 
-/// `optimize`, but closing the handle does not wait for more than what writes files.
 priv fn tidy_up(h: u64, lanes: std.sync.Shared<Lanes>, mut t: artery.engine.Table) -> u64 needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, Shim, artery.storage.StoreOps } fails { artery.core.Error } {
     t.refresh()?
     let before = std.u64.saturating_sub(time(), KEEP)
     if may_clean(h) && t.has_versions_before(before) {
-        // First, since that makes room.
         if !start_publishing(h, lanes) { return 0 }
         let cleaned = try { t.clean(before)? }
         end_publishing(lanes)
@@ -317,7 +273,6 @@ priv fn may_clean(h: u64) -> bool needs { std.tasks.Tasks } {
     cleans
 }
 
-/// False if the handle is being closed, and then nothing may be written any more.
 priv fn start_publishing(h: u64, lanes: std.sync.Shared<Lanes>) -> bool needs { std.tasks.Tasks, Shim } {
     std.sync.Shared.with(lanes, { l => l.publish.acquire(1) })
     Shim.note_lane(lane_number(.Publish))
@@ -339,7 +294,6 @@ priv fn end_publishing(lanes: std.sync.Shared<Lanes>) needs { Shim } {
     std.sync.Shared.with(lanes, { l => l.publish.release(1) })
 }
 
-/// What handle `h` is of: its database, table name, branch and whether new tables from it tidy.
 priv fn with_table_context(h: u64) -> (artery.engine.Database, str, Option<str>, bool) needs { std.tasks.Tasks } fails { BadHandle } {
     let (lease, p) = claim(h, TABLE)?
     let out = std.sync.Shared.with(p.shared, { l => (l.db.clone(), l.name.clone(), l.branch.clone(), l.auto) })
@@ -366,7 +320,6 @@ priv fn open_another(lanes: std.sync.Shared<Lanes>) -> artery.engine.Table needs
     }
 }
 
-/// Ends a call's use of its lane, if the call was stopped before it could.
 priv fn free_lane(h: u64, lane: Lane) needs { std.tasks.Tasks } {
     let .Ok(held) = move (try claim(h, TABLE)) else { return }
     let (lease, p) = move held
@@ -386,8 +339,6 @@ priv fn take_idle(h: u64) -> Option<artery.engine.Table> needs { std.tasks.Tasks
     found
 }
 
-/// Puts a table back, and closes the ones that still have segments open which it has seen replaced:
-/// their files take up space until nobody has them open.
 priv fn give_back(h: u64, move t: artery.engine.Table) needs {std.sys.Fs, std.tasks.Tasks, artery.storage.StoreOps} {
     match move (try claim(h, TABLE)) {
         .Ok(held) => {
@@ -397,12 +348,10 @@ priv fn give_back(h: u64, move t: artery.engine.Table) needs {std.sys.Fs, std.ta
             std.hot.box_restore(move lease, move p)
             if !ONE_THREAD { while take_older(h, now) is .Some(old) { let _ = try old.close() } }
         }
-        // The handle was closed meanwhile, and whoever did that may be removing the files.
         .Err(_) => t.abandon()
     }
 }
 
-/// Takes out a table that does not show state `now`.
 priv fn take_older(h: u64, now: u64) -> Option<artery.engine.Table> needs { std.tasks.Tasks } {
     let .Ok(held) = move (try claim(h, TABLE)) else { return .None }
     let (lease, p) = move held

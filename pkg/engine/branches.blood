@@ -118,7 +118,6 @@ priv fn empty_batch(schema: artery.core.Schema) -> artery.core.Batch {
     artery.core.Batch { schema: schema.clone(), rows: 0, columns }
 }
 
-/// Every live row of `t`, and the row id of each, in scan order.
 priv fn all_rows_with_ids(t: Table) -> (artery.core.Batch, Vec<artery.core.RowId>) fails { artery.core.Error } {
     let ids = matching_rows(t, .None)?
     let fields: Vec<(u64, u64)> = []
@@ -127,7 +126,6 @@ priv fn all_rows_with_ids(t: Table) -> (artery.core.Batch, Vec<artery.core.RowId
     (batch, ids)
 }
 
-/// A canonical byte string for one row, for comparing rows between versions without a primary key.
 priv fn row_key(b: artery.core.Batch, row: u32) -> Vec<u8> {
     let out = std.bytes.Bytes.new()
     let r = row.to_u64()
@@ -174,7 +172,6 @@ priv fn sorted_keyed(hashes: [u64]) -> Vec<Keyed> {
     out
 }
 
-/// Indices in `branch` not matched in `base`, and indices in `base` not matched in `branch`.
 priv fn diff_indices(base_hashes: [u64], branch_hashes: [u64]) -> (Vec<u32>, Vec<u32>) {
     let base = sorted_keyed(base_hashes)
     let branch = sorted_keyed(branch_hashes)
@@ -206,7 +203,6 @@ priv fn diff_indices(base_hashes: [u64], branch_hashes: [u64]) -> (Vec<u32>, Vec
     (added, deleted)
 }
 
-/// Takes the rows at `take` from `b`, in that order, consuming it.
 priv fn take_batch(move b: artery.core.Batch, take: [u32]) -> artery.core.Batch {
     let artery.core.Batch { schema, rows, columns } = move b
     let out: Vec<artery.core.Column> = []
@@ -214,7 +210,6 @@ priv fn take_batch(move b: artery.core.Batch, take: [u32]) -> artery.core.Batch 
     artery.core.Batch { schema, rows: take.len().to_u32(), columns: out }
 }
 
-/// Whether `target`, sorted, has every occurrence in `needed`, sorted.
 priv fn has_all_sorted(target: [u64], needed: [u64]) -> bool {
     let (i, j) = (0u64, 0u64)
     while j < needed.len() {
@@ -226,8 +221,6 @@ priv fn has_all_sorted(target: [u64], needed: [u64]) -> bool {
     true
 }
 
-/// Removes the first occurrence in `target`, sorted, of each hash in `needed`, sorted, collecting
-/// their indices. False if one is missing.
 priv fn take_matching(target: Vec<Keyed>, needed: [u64], mut out: Vec<u32>) -> bool {
     let i: u64 = 0
     for h in needed {
@@ -393,7 +386,6 @@ pub fn Table.cherry_pick_branch(mut t: Table, from_branch: str, dry_run: bool) -
             conflict: false
         }
     }
-    // Find the main rows to delete by content, once each, before changing anything.
     let (main_batch, main_ids) = all_rows_with_ids(t)?
     let main_hashes = row_hashes(main_batch)
     let keyed = sorted_keyed(main_hashes)

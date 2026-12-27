@@ -2,20 +2,15 @@
 /// [[artery.core.CellReader]], which keep each row's by themselves.
 namespace artery.capi
 
-/// A part of a record batch's body.
 @derive(Copy)
 priv struct Span { at: u64 = 0, len: u64 = 0 }
 
-/// An Arrow array inside a list, or the list itself, with every offset checked.
 priv struct Array {
-    /// 0 when the values take no fixed number of bytes.
     width: u64 = 0
     size: u64 = 0
     len: u64
     kind: ArrayKind
-    /// Empty when no value is null.
     valid: Vec<u8> = []
-    /// Where values start and end in `data` or in the array inside, one more than there are values.
     offsets: Vec<u64> = []
     data: Span = Span {}
     inside: Vec<Array> = []
@@ -24,10 +19,8 @@ priv struct Array {
 @derive(Copy)
 priv enum ArrayKind { Null, Bits, Fixed, Text, Struct, List }
 
-/// More values than this in one array would overflow the sums below, and no body holds them.
 priv const MAX_VALUES: u64 = 0xffff_ffff
 
-/// Reads the buffers of an array whose node, and bitmap `valid`, have been read.
 @inline(never) priv fn read_array(meta: [u8], mut c: Cursor, body: [u8], layout: Layout, len: u64, bitmap: [u8]) -> Array fails { artery.core.Error } {
     let valid = bitmap.to_vec()
     match layout {
@@ -58,7 +51,6 @@ priv const MAX_VALUES: u64 = 0xffff_ffff
     }
 }
 
-/// Reads an array from its node on. `len` is how many values it must have, if that is known.
 priv fn read_inside(meta: [u8], mut c: Cursor, body: [u8], layout: Layout, len: Option<u64>) -> Array fails { artery.core.Error } {
     let node = c
     let (got, _) = next_pair(meta, mut node.node, node.nodes_end)?
@@ -71,7 +63,6 @@ priv fn read_inside(meta: [u8], mut c: Cursor, body: [u8], layout: Layout, len: 
     read_array(meta, mut c, body, layout, got, valid)?
 }
 
-/// The next buffer, which must have at least `least` bytes.
 priv fn next_span(meta: [u8], mut c: Cursor, body: [u8], least: u64) -> Span fails { artery.core.Error } {
     let (at, len) = next_pair(meta, mut c.buffer, c.buffers_end)?
     let _ = part(body, at, len)?
@@ -80,7 +71,6 @@ priv fn next_span(meta: [u8], mut c: Cursor, body: [u8], least: u64) -> Span fai
 }
 
 priv fn read_offsets(meta: [u8], mut c: Cursor, body: [u8], width: u64, len: u64) -> Vec<u64> fails { artery.core.Error } {
-    // With no values the offsets may be missing.
     let span = next_span(meta, mut c, body, if len == 0 { 0 } else { (len + 1) * width })?
     if len == 0 { return [0] }
     let out: Vec<u64> = []
@@ -93,7 +83,6 @@ priv fn read_offsets(meta: [u8], mut c: Cursor, body: [u8], width: u64, len: u64
     out
 }
 
-/// Appends value `i`, which is not null, as `cells.blood` lays it out.
 @inline(never) priv fn put_cell(mut out: Vec<u8>, body: [u8], a: Array, i: u64) {
     match a.kind {
         .Null => ()
@@ -138,13 +127,10 @@ priv fn put_u32(mut out: Vec<u8>, x: u32) {
     for shift in [0u32, 8, 16, 24] { out.push(((x >> shift) & 0xff).to_u8()) }
 }
 
-/// An Arrow array being put together from cells.
 priv struct Builder {
     len: u64 = 0
     nulls: Vec<u64> = []
-    /// Where each value ends in `data` or in the array inside.
     ends: Vec<u32> = []
-    /// A byte for each `Bool`, and otherwise what goes in the buffer.
     data: std.bytes.Bytes
     inside: Vec<Builder> = []
 }
@@ -165,7 +151,6 @@ priv fn new_builder(fields: [artery.core.Field], i: u64) -> Builder {
     Builder { data: std.bytes.Bytes.new(), inside }
 }
 
-/// A column of lists as one array.
 @inline(never) priv fn build_lists(f: artery.core.Field, c: artery.core.Column) -> Builder fails { artery.core.Error } {
     let fields = [f.clone()]
     let out = new_builder(fields, 0)
@@ -249,7 +234,6 @@ priv fn push_list(mut b: Builder, name: str, size: u32, items: [artery.core.Fiel
     if size == 0 { b.ends.push(b.inside[0].len.to_u32()) }
 }
 
-/// Appends the node of each array, and returns how many buffers they have.
 @inline(never) priv fn count_arrays(b: Builder, fields: [artery.core.Field], i: u64, mut nodes: Vec<(u64, u64)>) -> u64 {
     nodes.push((b.len, b.nulls.len()))
     let n = buffer_count(fields[i])
@@ -267,7 +251,6 @@ priv fn push_list(mut b: Builder, name: str, size: u32, items: [artery.core.Fiel
     n
 }
 
-/// How many buffers Arrow has for a field, without those of what is in it.
 priv fn buffer_count(f: artery.core.Field) -> u64 {
     match f.meaning {
         .Some(.Null) => 0
@@ -329,7 +312,6 @@ priv fn buffer_count(f: artery.core.Field) -> u64 {
     end_buffer(mut out, mut body, from)
 }
 
-/// Arrow's offsets: 0, then where each value ends.
 priv fn put_ends(mut out: std.bytes.Bytes, ends: [u32]) {
     out.reserve(ends.len() * 4 + 4)
     out.push_u32_le(0)

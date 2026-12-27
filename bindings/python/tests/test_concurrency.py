@@ -177,7 +177,6 @@ def test_a_forked_child_writes_beside_its_parent(tmp_path):
 @needs_fork
 @quiet_fork
 def test_a_forked_child_does_not_use_its_parents_connection(tmp_path):
-    # A thread of the parent may have been using it at that moment, and then it stays in use.
     db = arterydb.connect(tmp_path)
     db.create_table("t", batch(0, 0))
     assert in_child(lambda: [db.table_names(), db.open_table("t").count_rows()]) == [["t"], BATCH]
@@ -462,7 +461,7 @@ def write_and_go_back(path, writer: int):
             try:
                 table.restore(table.list_versions()[-2]["version"])
             except (IndexError, arterydb.exceptions.NotFoundError):
-                pass  # cleaned up by another one
+                pass
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="one process at a time there")
@@ -491,7 +490,7 @@ def test_processes_read_old_versions_that_others_make_and_clean_up(tmp_path):
                 read += 1
             assert seen == {0: BATCH}
             if len(children) == 3 and time.monotonic() > end - 4:
-                children.pop().kill()  # The others go on.
+                children.pop().kill()
     finally:
         for child in children:
             child.kill()

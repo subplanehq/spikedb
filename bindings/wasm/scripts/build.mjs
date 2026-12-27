@@ -1,5 +1,3 @@
-// Bundles the package into one script beside the module that tools/build.sh made, which Binaryen
-// shrinks first, and reports their size against the README's target.
 import { execFileSync } from "node:child_process";
 import { readFileSync, rmSync, writeFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
@@ -34,14 +32,10 @@ const { module: linked, ranges } = sorted(readFileSync(at("../../../target/arter
 writeFileSync(whole, linked);
 binaryen(
   "wasm-opt", whole, whole, "-g",
-  // Nothing lives in the first kilobyte, the far end of the stack, so an address plus a small constant
-  // never wraps around and can go into the load itself. Do not add --ignore-implicit-traps or
-  // --traps-never-happen: they move loads ahead of the checks that keep them in bounds.
   "--low-memory-unused", "--one-caller-inline-max-function-size=0",
   "-Oz", "--flatten", "--rereloop", "-Oz", "-Oz",
 );
 binaryen("wasm-dis", whole, text);
-// The C ABI has more, such as old versions of a table, which are not kept here.
 const script = readFileSync(at("../src/engine.ts"), "utf8");
 const isUsed = (name) => new RegExp(`^  ${name}\\b`, "m").test(script);
 const files = { core: "arterydb.wasm", text: "arterydb-text.wasm", extras: "arterydb-extras.wasm", regex: "arterydb-regex.wasm" };
@@ -50,7 +44,7 @@ for (const [file, part] of Object.entries(split(readFileSync(text, "utf8"), rang
   writeFileSync(text, part);
   binaryen("wasm-as", text, module);
   writeFileSync(module, named(readFileSync(module)));
-  binaryen("wasm-opt", module, module, "--reorder-functions-by-name"); // Which also drops the names.
+  binaryen("wasm-opt", module, module, "--reorder-functions-by-name");
 }
 rmSync(whole);
 rmSync(text);

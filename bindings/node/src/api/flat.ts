@@ -1,9 +1,3 @@
-/**
- * The part of FlatBuffers that Arrow messages need. Arrow's own package is larger than the whole
- * engine, so it is loaded only by callers who ask for Arrow objects.
- */
-
-/** A value to place in a table: its size, and how to write it. `undefined` leaves the default. */
 type Slot = { size: number; write: (at: number) => void } | undefined;
 
 /** Builds back to front, as FlatBuffers does. A `Ref` is a distance from the end of the buffer. */
@@ -26,7 +20,6 @@ export class Builder {
     return this.bytes.length - this.used;
   }
 
-  /** Pads so that after `size` more bytes the position is a multiple of `to`. */
   private align(to: number, size = 0): void {
     this.widest = Math.max(this.widest, to);
     const pad = (to - ((this.used + size) % to)) % to;
@@ -61,7 +54,6 @@ export class Builder {
     return this.used;
   }
 
-  /** A vector of structs that are each two 64-bit integers, which is all Arrow has. */
   pairs(items: [number, number][]): Ref {
     this.align(8, items.length * 16);
     for (let i = items.length - 1; i >= 0; i--) {
@@ -90,7 +82,6 @@ export class Builder {
     this.view.setUint16(vtable, length, true);
     this.view.setUint16(vtable + 2, table - start, true);
     ends.forEach((end, i) => this.view.setUint16(vtable + 4 + i * 2, end === 0 ? 0 : table - end, true));
-    // Growing moves everything, so find the table again from the end.
     this.view.setInt32(this.bytes.length - table, this.used - table, true);
     return table;
   }

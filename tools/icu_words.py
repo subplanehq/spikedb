@@ -97,7 +97,6 @@ def words_in(trie):
                 if lead & 0x8000:
                     yield word + (unit,)
                 else:
-                    # The number says how far to go on.
                     low = lead & 0x7FFF
                     by = low if low < 0x4000 else low - 0x4000 << 16 | trie[at - 1] if low < 0x7FFF else trie[at - 2] << 16 | trie[at - 1]
                     todo.append((at + by, word + (unit,)))
@@ -157,7 +156,7 @@ def dictionaries(sources):
     for source in sources:
         for _, data in literals(source):
             if len(data) < 10_000:
-                continue  # the names
+                continue
             words = {struct.pack(f"<{len(w)}H", *w).decode("utf-16-le") for w in words_in(u16s(data))}
             seen = "".join(sorted(words)[: len(words) // 2])
             name = next((n for n, (low, high) in SCRIPTS.items() if all(low <= ord(c) <= high or ord(c) < 0x80 for c in seen[-1000:])), "cjdict")

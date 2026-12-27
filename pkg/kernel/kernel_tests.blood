@@ -14,7 +14,6 @@ test "scalar kernels compute small cases by hand" {
     assert artery.kernel.scalar.hamming(b"\xff\x01", b"\x0f\x03") == 5
 }
 
-/// Lengths cross every vector width and leave every tail.
 test "tuned kernels agree with the scalar ones at every length" (seed: u64) {
     let rng = std.tape.fresh(seed)
     for n in 0..200u64 {
@@ -84,7 +83,6 @@ test "dot_bits is exact at the widest vector" {
     assert artery.kernel.dot_bits(planes, code) == 65_536 * 15
 }
 
-/// The largest sum a column can produce: every product is 16,384 and no lane may wrap.
 test "dot_i8 is exact at the widest vector" {
     let a: Vec<u8> = Vec.filled(65_535, 0x80)
     assert artery.kernel.dot_i8(a, a) == 1_073_725_440
@@ -121,7 +119,6 @@ priv fn narrows(bits: u32) -> bool {
     soft == hard.to_bits() || (x.is_nan() && soft & 0x7fff > 0x7c00)
 }
 
-/// Every place rounding can turn: each `f16`, the midpoint above it, and their neighbors.
 test "plain f16 narrowing matches the hardware" (seed: u64) {
     for bits in 0..0x7c00u32 {
         let x = std.f16.from_bits(bits.to_u16()).to_f32()
@@ -137,7 +134,6 @@ test "plain f16 narrowing matches the hardware" (seed: u64) {
     for _ in 0..20_000u64 { assert narrows(rng.pick(0x1_0000_0000).to_u32()) }
 }
 
-/// Rows of every length up to three registers, with values that round in every direction.
 test "stored rows hold what each element rounds to" (seed: u64) {
     let rng = std.tape.fresh(seed)
     for n in 0..25u64 {

@@ -3,8 +3,6 @@ namespace artery.storage.tests
 
 priv const SHARED: artery.storage.Options = artery.storage.Options { shared: true }
 
-/// What [[Table.refresh]] or [[Table.begin]] brought: the first `id` of each logged insert, minus the
-/// rows of each delete, a change being both as in [[log_of]], or `.None` for another published state.
 priv fn news(move change: artery.storage.Change) -> Option<Vec<i64>> fails { artery.core.Error } {
     match move change {
         .None => .Some([])
@@ -23,7 +21,6 @@ priv fn news(move change: artery.storage.Change) -> Option<Vec<i64>> fails { art
     }
 }
 
-/// One whole write, as the engine makes them.
 priv fn write(mut t: artery.storage.Table, start: i64, n: u32) needs { std.sys.Fs, std.tasks.Tasks, artery.storage.StoreOps } fails { artery.core.Error } {
     let _ = t.begin()?
     let done = try { t.append(.Insert(rows(start, n)))? }
@@ -43,7 +40,6 @@ test "writers of a shared table see each other's writes and take turns" { provid
         assert news(b.refresh()?)? == .Some([1, 2]) && news(b.refresh()?)? == .Some([])
         write(mut b, 3, 200)?
         assert news(a.begin()?)? == .Some([3])
-        // While `a` writes nobody else can, but anyone can open the table and read.
         assert open_error(DIR) is .Some(.Locked { .. })
         let c = artery.storage.Table.open(DIR, SHARED)?
         defer c.close()?
@@ -109,7 +105,6 @@ test "a write that was read and then cut off again is taken back" { provide { st
         assert news(b.refresh()?)? == .Some([1, 2])
         cut_log(before)?
         assert news(b.refresh()?)? == .None && log_of(mut b)? == [1]
-        // Again, but by the time `b` looks there is another write in its place, as long or longer.
         for (seen, instead, n) in [(3i64, 4i64, 1u32), (5, 6, 90)] {
             write_once(seen, 1)?
             assert news(b.refresh()?)? == .Some([seen])
@@ -128,7 +123,6 @@ priv fn write_once(start: i64, n: u32) needs { std.sys.Fs, std.tasks.Tasks, arte
     write(mut t, start, n)?
 }
 
-/// What a writer whose flush failed does, which never got to note or seal anything.
 priv fn cut_log(len: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
     let fd = std.sys.Fs.open(log_file(), .ReadWrite)?
     defer std.sys.Fs.close_quiet(move fd)
@@ -146,7 +140,6 @@ test "whoever closes a shared table seals the live log only" { provide { std.sys
             write_once(2, 1)?
             sealed = std.sys.Fs.read(seal_file())?
         }
-        // `a` knew of less than the seal says.
         assert std.sys.Fs.read(seal_file())? == sealed
         let c = artery.storage.Table.open(DIR, SHARED)?
         defer c.close()?
@@ -157,10 +150,8 @@ test "whoever closes a shared table seals the live log only" { provide { std.sys
             c.publish([segment(0, 5)?], [], [], 2)?
             c.end()
         }
-        // And `b` of another log than the live one.
         assert !std.sys.Fs.exists(seal_file())?
         write_once(3, 1)?
-        // Damage to the last write, which the seal gives away though the note is gone too.
         let log = std.sys.Fs.read("$DIR/wal-2.log")?
         log.truncate(log.len() - NOTE - 8)
         std.sys.Fs.write("$DIR/wal-2.log", log)?
@@ -189,8 +180,6 @@ test "the next writer clears away what one that died left behind" { provide { st
     }
  } } }}
 
-/// Two processes take turns. After each step the other reads too. Answers what was acknowledged, and
-/// what the failed step, if any, may have left.
 priv fn take_turns(mut done: Vec<i64>, mut maybe: Option<i64>) needs { std.sys.Fs, std.tasks.Tasks, artery.storage.StoreOps } fails { artery.core.Error } {
     let a = match (try artery.storage.Table.open(DIR, SHARED)) {
         .Ok(t) => t
@@ -205,7 +194,6 @@ priv fn take_turns(mut done: Vec<i64>, mut maybe: Option<i64>) needs { std.sys.F
         done.push(step)
         maybe = .None
         if step % 3 == 0 {
-            // Trims all but the last write, so what was acknowledged is a segment and a log.
             let _ = a.begin()?
             let through = a.last_seq() - 1
             let made = try { a.publish([segment(1000 + step, 2)?], [], [], through)? }
@@ -232,7 +220,6 @@ test "a power loss at any write of two alternating processes keeps every acknowl
                     let maybe: Option<i64> = .None
                     let _ = try take_turns(mut done, mut maybe)
                     if crash % 2 == 1 {
-                        // The processes die first, and another writes on top of what they left.
                         let _ = std.sim.Disk.run(.Cut { at: 0, before: false })?
                         if std.sys.Fs.exists("$DIR/CURRENT")? {
                             let c = artery.storage.Table.open(DIR, SHARED)?
@@ -251,7 +238,6 @@ test "a power loss at any write of two alternating processes keeps every acknowl
                     let t = artery.storage.Table.open(DIR, SHARED)?
                     defer t.close()?
                     t.verify()?
-                    // Sequences count the writes, and the log holds the newest of them.
                     let n = t.last_seq()
                     assert n == done.len() || (maybe is .Some(_) && n == done.len() + 1)
                     if maybe is .Some(m) && n == done.len() + 1 { done.push(m) }
@@ -278,7 +264,6 @@ test "whoever stops while dropping a table has kept others out until its files w
             if std.sys.Fs.exists("/x/db/b.artery")? && !std.sys.Fs.exists("/x/db/b.artery/LOCK")? {
                 assert std.sys.Fs.list("/x/db/b.artery")?.is_empty()
             }
-            // Whatever is left is no table, and in nobody's way.
             if artery.storage.list_tables("/x/db")? == [] {
                 artery.storage.Table.create_with("/x/db/b.artery", schema(), [.Insert(rows(7, 1))], SHARED)?.close()?
                 artery.storage.drop_table("/x/db", "b", true)?
@@ -289,7 +274,6 @@ test "whoever stops while dropping a table has kept others out until its files w
     }
  } } }}
 
-/// Publishes a segment as a build does that others may write next to.
 priv fn publish_ahead(mut t: artery.storage.Table, add: [std.bytes.Bytes], through: u64) needs { std.sys.Fs, std.tasks.Tasks, artery.storage.StoreOps } fails { artery.core.Error } {
     t.begin_build()
     let done = try {
@@ -315,7 +299,6 @@ test "a segment is written before its publish has the lock, and what a crash lea
         a.begin_build()
         a.save_ahead([segment(0, 5)?])?
         assert new_files()? == [".seg-0.new"]
-        // Others leave it alone while it is needed, and write.
         let b = artery.storage.Table.open(DIR, SHARED)?
         defer b.close()?
         write(mut b, 2, 1)?
@@ -328,7 +311,6 @@ test "a segment is written before its publish has the lock, and what a crash lea
         a.end()
         a.verify()?
         assert a.segments().len() == 1 && log_of(mut a)? == [2]
-        // Whoever builds second writes later, and another file under the name is not mistaken for the segment.
         std.sys.Fs.write("$DIR/.seg-1.new", b"x")?
         publish_ahead(mut a, [segment(5, 1)?], 2)?
         a.verify()?
@@ -346,7 +328,6 @@ test "a table dropped while a segment is built is not found, and nothing is left
         artery.storage.drop_table("/x/db", "b", true)?
         assert (try { publish_ahead(mut a, [segment(0, 5)?], 1)? }) is .Err(.NotFound { .. })
         assert !std.sys.Fs.exists("/x/db/b.artery")?
-        // Another of its name keeps its files and nothing else.
         let b = artery.storage.Table.create("/x/db/b.artery", schema(), SHARED)?
         defer b.close()?
         let done = try { publish_ahead(mut a, [segment(0, 5)?], 1)? }
@@ -357,7 +338,6 @@ test "a table dropped while a segment is built is not found, and nothing is left
     }
  } } }}
 
-/// [[publish_ahead]], cut at every write, sync and rename.
 priv layer SavedAhead(): std.sim.CutSweepTarget needs { std.sys.Fs, std.tasks.Tasks, artery.storage.StoreOps } {
     fn setup() fails { std.sys.IoError } {
         try {

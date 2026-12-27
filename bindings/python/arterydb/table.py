@@ -34,7 +34,6 @@ class Table:
     def __init__(self, db: "DBConnection", shared: _handles.SharedTable):
         self._db = db
         self._latest = shared
-        # The version checked out, if any. The library refuses to change it.
         self._old: _handles.SharedTable | None = None
 
     @property

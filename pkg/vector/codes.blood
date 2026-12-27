@@ -7,47 +7,32 @@
 /// rescore what a search over codes finds.
 namespace artery.vector
 
-/// What comes after the bits in each row of a `VectorCodes` section.
 @derive(Copy)
 priv struct CodeSide {
-    /// Turns the dot product of the code and the query into a distance.
     gain: f32
-    /// The part of the distance that depends only on the row.
     base: f32
-    /// The sum of the row's code.
     total: f32
 }
 
 priv const CODE_SIDE_BYTES: u64 = 12
 
-/// Where rows start: after a 64-byte header, the mean, and the step and axis of each head, on a cache line.
 priv fn codes_start(dim: u32, heads: u32) -> u64 {
     let (n, k) = (dim.to_u64(), heads.to_u64())
     64 + ((n + k + n * k) * 4 + 63) / 64 * 64
 }
 
-/// Heads a code has if it has any, and the bytes they take: four bits each.
 priv const HEADS: u32 = 32
 priv const HEAD_BYTES: u64 = 16
 
-/// How many of the directions in which the rows vary most have a coordinate of their own in each code.
-/// Embeddings vary far more in some directions than others: of 768, the best 32 hold over a third of all
-/// variance, and what they hold adds nothing to the error of the bits.
 priv fn code_heads(dim: u32) -> u32 { if dim >= 192 { HEADS } else { 0 } }
 
-/// Bytes of one bit plane.
 @inline
 priv fn plane_bytes(dim: u32) -> u64 { (dim.to_u64() + 63) / 64 * 8 }
 
-/// Fewer elements average out less of the error, so short vectors keep more bits of each. Chosen on
-/// 100,000 text embeddings cut to each length, so that the fifty best codes hold 99% of the ten
-/// nearest.
 priv fn code_bits(dim: u32) -> u32 {
     if dim >= 512 { 1 } else if dim >= 192 { 2 } else if dim >= 96 { 3 } else { 4 }
 }
 
-/// Bytes from one row of codes to the next: whole cache lines when that adds at most an eighth, or a
-/// quarter without heads, as it did before there were any.
 priv fn code_stride(dim: u32, bits: u32, heads: u32) -> u64 {
     let row = plane_bytes(dim) * bits.to_u64() + CODE_SIDE_BYTES + heads.to_u64() / 2
     let lines = (row + 63) / 64 * 64
@@ -61,19 +46,14 @@ pub fn codes_help(encoding: artery.core.Encoding, dim: u32) -> bool {
     !(encoding is .Bit | .U8) && code_stride(dim, code_bits(dim), code_heads(dim)) * most <= artery.format.row_stride(encoding, dim)
 }
 
-/// The step between levels of a code of `bits` bits, in standard deviations: the best for a normal
-/// distribution. With one bit only the sign counts.
 priv fn code_step(bits: u32) -> f32 {
     match bits { 1 => 1.0, 2 => 0.996, 3 => 0.586, _ => 0.335 }
 }
 
-/// Scales a vector to length one for cosine, which makes it a dot product. A zero vector, or one
-/// that is not finite, stays as it is.
 priv fn unit(metric: artery.core.Metric, mut xs: [f32]) {
     if !(metric is .Cosine) { return }
     let norm2 = artery.kernel.norm2(xs)
     if !(norm2 >= LEAST_NORM2 && norm2 <= std.f32.MAX) {
-        // The square is out of range, but not once the largest element is 1.
         let top = artery.kernel.largest(xs)
         if top > 0.0 && top.is_finite() { for x in mut xs { x /= top } }
         norm2 = artery.kernel.norm2(xs)
@@ -82,7 +62,6 @@ priv fn unit(metric: artery.core.Metric, mut xs: [f32]) {
     if size > 0.0 && size.is_finite() { for x in mut xs { x /= size } }
 }
 
-/// Leaves in `out` row `doc` as codes see it: turned, and scaled for the metric.
 priv fn turned_row(v: Vectors, doc: u32, metric: artery.core.Metric, mut out: Vec<f32>) {
     out.clear()
     if v.header.turned {
@@ -91,7 +70,6 @@ priv fn turned_row(v: Vectors, doc: u32, metric: artery.core.Metric, mut out: Ve
         return
     }
     v.decode(doc, mut out)
-    // First, because the longest vectors would leave the range of `f32` when turned.
     unit(metric, mut out)
     turn(mut out)
 }
@@ -101,23 +79,18 @@ pub struct CodeMaker {
     priv vectors: Vectors
     priv bits: u32
     priv heads: u32
-    /// The section up to its first row.
     priv start: std.bytes.Bytes
     priv mean: Vec<f32>
     priv mean2: f32
 }
 
-/// Rows the mean and the axes are worked out from. More moved neither enough to notice.
 priv const SAMPLE_ROWS: u32 = 4096
-/// Rounds of looking for the axes. Each brings them nearer to the best, and few are enough for nearly all
-/// of what the best would hold.
 priv const AXIS_ROUNDS: u32 = 6
 
 /// Looks at the column as a whole. Its codes are for searches by the metric in its header.
 pub fn CodeMaker.new(v: Vectors) -> CodeMaker {
     let h = v.header
     let (n, bits, heads) = (h.dim.to_u64(), code_bits(h.dim), code_heads(h.dim))
-    // The sample, as little-endian rows of `f32`, less its mean.
     let sample = std.bytes.Bytes.new()
     let mean: Vec<f32> = Vec.filled(n, 0.0)
     let row: Vec<f32> = []
@@ -133,9 +106,20 @@ pub fn CodeMaker.new(v: Vectors) -> CodeMaker {
     let each = 1.0 / std.num.max(rows, 1).to_f32()
     for r in 0..rows { artery.kernel.add_f32(mut mean, each, sample.view_of()[r * n * 4..(r + 1) * n * 4]) }
     for r in 0..rows {
-        row.clear()
-        for i in 0..n { row.push(std.f32.from_bits(std.bytes.load_u32_le(sample, (r * n + i) * 4)) - mean[i]) }
-        artery.kernel.store_f32(row, mut sample.slice_mut(r * n * 4, (r + 1) * n * 4))
+        let part = sample.slice_mut(r * n * 4, (r + 1) * n * 4)
+        let i: u64 = 0
+        while i + 8 <= n {
+            let x = std.simd.f32x8.load(part, i * 4)
+            let m = std.simd.f32x8.load_slice(mean, i)
+            (x - m).store(mut part, i * 4)
+            i += 8
+        }
+        while i < n {
+            let at = i * 4
+            let word = (std.f32.from_bits(std.bytes.load_u32_le(part, at)) - mean[i]).to_bits()
+            for b in 0..4u64 { part[at + b] = (word >> (b * 8).to_u32()).to_u8() }
+            i += 1
+        }
     }
 
     let start = std.bytes.Bytes.new()
@@ -144,7 +128,6 @@ pub fn CodeMaker.new(v: Vectors) -> CodeMaker {
     for x in mean { start.push_u32_le(x.to_bits()) }
     if heads > 0 {
         let axes = strongest(sample, n, heads.to_u64())
-        // The steps of four-bit codes that suit what the sample has along each axis.
         for axis in 0..heads.to_u64() {
             let sum: f32 = 0.0
             for r in 0..rows {
@@ -159,8 +142,6 @@ pub fn CodeMaker.new(v: Vectors) -> CodeMaker {
     CodeMaker { vectors: v, bits, heads, start, mean2: artery.kernel.norm2(mean), mean }
 }
 
-/// The `count` directions, at right angles, in which `sample` varies most, or nearly so: rows of `n`
-/// little-endian `f32`s, as the sample's are. All zeros where the sample does not vary in that many.
 priv fn strongest(sample: [u8], n: u64, count: u64) -> std.bytes.Bytes {
     let axes = std.bytes.Bytes.new()
     axes.resize(count * n * 4, 0)
@@ -186,12 +167,7 @@ priv fn strongest(sample: [u8], n: u64, count: u64) -> std.bytes.Bytes {
     axes
 }
 
-/// Turns the axes among themselves so that each has about as much of what they hold together. Rounding
-/// what a row has along an axis is off by a share of how much rows vary along it, and a query multiplies
-/// that by what it has there itself, so one axis with most of the variance would blur every distance: on
-/// Cohere's passages one has half, and the best 200 codes held 7 of the 10 nearest rows.
 priv fn share(mut from: Vec<Vec<f32>>, mut axes: std.bytes.Bytes) {
-    // Not when some are missing, which would leave the others neither long enough nor at right angles.
     for xs in from { if artery.kernel.norm2(xs) < 0.5 { return } }
     let half = from.len() / 2
     while half > 0 {
@@ -208,12 +184,10 @@ priv fn share(mut from: Vec<Vec<f32>>, mut axes: std.bytes.Bytes) {
     straighten(mut from, mut axes)
 }
 
-/// Stores `from` in `axes` with each made to have length one, at right angles to those before it.
 priv fn straighten(mut from: Vec<Vec<f32>>, mut axes: std.bytes.Bytes) {
     for axis in 0..from.len() {
         let width = from[axis].len() * 4
         let before = artery.kernel.norm2(from[axis])
-        // Twice, because the first leaves an error as large as what it rounds off.
         for _ in 0..2u32 {
             for other in 0..axis {
                 let row = axes.view_of()[other * width..(other + 1) * width]
@@ -222,7 +196,6 @@ priv fn straighten(mut from: Vec<Vec<f32>>, mut axes: std.bytes.Bytes) {
             }
         }
         let size2 = artery.kernel.norm2(from[axis])
-        // What is left of a direction that the others already cover is rounding error.
         let scale = if size2 > before * 1.0e-9 && size2.is_finite() { 1.0 / size2.sqrt() } else { 0.0 }
         for x in mut from[axis] { x *= scale }
         artery.kernel.store_f32(from[axis], mut axes.slice_mut(axis * width, (axis + 1) * width))
@@ -240,14 +213,23 @@ pub fn CodeMaker.rows(m: CodeMaker, from: u32, to: u32) -> std.bytes.Bytes {
     let row: Vec<f32> = []
     for doc in from..to {
         turned_row(m.vectors, doc, metric, mut row)
-        let toward: f32 = 0.0
-        for i in 0..n {
+        let toward_v = std.simd.f32x8.splat(0.0)
+        let i: u64 = 0
+        while i + 8 <= n {
+            let mean_v = std.simd.f32x8.load_slice(m.mean, i)
+            let x_v = std.simd.f32x8.load_slice(row, i)
+            toward_v = toward_v + x_v * mean_v
+            (x_v - mean_v).store_slice(mut row, i)
+            i += 8
+        }
+        let toward: f32 = toward_v.reduce_add()
+        while i < n {
             toward += row[i] * m.mean[i]
             row[i] -= m.mean[i]
+            i += 1
         }
         let size2 = artery.kernel.norm2(row)
         let at = (doc - from).to_u64() * stride
-        // What rounding the heads takes off the row's dot product with itself, and so with any query near it.
         let lost: f32 = 0.0
         for head in 0..m.heads.to_u64() {
             let x = take_head(m.start, m.vectors.header.dim, m.heads, head, mut row)
@@ -261,7 +243,6 @@ pub fn CodeMaker.rows(m: CodeMaker, from: u32, to: u32) -> std.bytes.Bytes {
         let (gain, base) = match metric {
             .L2 => (-2.0 * side.gain, size2 - 2.0 * lost)
             .Cosine => (-side.gain, m.mean2 - toward - lost)
-            // By dot product, the queries that matter may be much shorter or longer than the row.
             .Dot | .Hamming => (-side.gain, m.mean2 - toward)
         }
         let usable = size2.is_finite() && gain.is_finite() && base.is_finite()
@@ -272,11 +253,9 @@ pub fn CodeMaker.rows(m: CodeMaker, from: u32, to: u32) -> std.bytes.Bytes {
     out
 }
 
-/// The step of `head` in a section that starts with `bytes`.
 @inline
 priv fn head_step(bytes: [u8], dim: u32, head: u64) -> f32 { std.f32.from_bits(std.bytes.load_u32_le(bytes, 64 + (dim.to_u64() + head) * 4)) }
 
-/// What `xs` has along the axis of `head`, which is taken away from it.
 @inline
 priv fn take_head(bytes: [u8], dim: u32, heads: u32, head: u64, mut xs: [f32]) -> f32 {
     let n = dim.to_u64()
@@ -303,22 +282,17 @@ pub fn encode_codes(v: Vectors) -> std.bytes.Bytes {
     maker.finish([move rows])
 }
 
-/// How many steps of `1 / per` each element is above `low`, with `add` added before cutting to a
-/// whole number, kept in `0..=top`.
 @inline(always)
 priv fn levels(xs: simd<f32, 8>, low: f32, per: f32, add: f32, top: f32) -> simd<i32, 8> {
     let at = (xs - std.simd.f32x8.splat(low)) * std.simd.f32x8.splat(per) + std.simd.f32x8.splat(add)
     artery.kernel.cut(std.simd.f32x8.min(std.simd.f32x8.max(at, std.simd.f32x8.splat(0.0)), std.simd.f32x8.splat(top)))
 }
 
-/// Bit `b` of each lane, as a byte.
 @inline(always)
 priv fn plane_byte(level: simd<i32, 8>, b: u32) -> u32 {
     std.simd.boolx8.bitmask((level & std.simd.i32x8.splat(1i32 << b.to_i32())) != std.simd.i32x8.splat(0))
 }
 
-/// Writes the code of `xs` to `planes`, which must be zero, lowest bits first. The side data is for the
-/// dot product of `xs` and a query, and has the squared length of `xs` as its `base`.
 priv fn write_planes(xs: [f32], bits: u32, mut planes: [u8]) -> CodeSide {
     let size2 = artery.kernel.norm2(xs)
     let step = code_step(bits) * (size2 / xs.len().to_f32()).sqrt()
@@ -345,8 +319,6 @@ priv fn write_planes(xs: [f32], bits: u32, mut planes: [u8]) -> CodeSide {
     CodeSide { gain: if sum > 0.0 { size2 / sum } else { 0.0 }, base: size2, total: total.to_f32() }
 }
 
-/// The only layout with turned rows. Codes from before that say 0: they have no heads, and their rows
-/// are not turned.
 priv const CODES_VERSION: u32 = 1
 
 /// A column's codes, borrowed from its `TurnedCodes` section, or the `VectorCodes` of an earlier build.
@@ -360,7 +332,6 @@ pub struct Codes {
     priv turned: bool
     priv docs: u32
     priv stride: u64
-    /// The section up to its first row.
     priv start: [u8]
     priv rows: [u8]
 }
@@ -389,15 +360,11 @@ pub fn Codes.open(bytes: [u8], dim: u32, docs: u32) -> Codes fails { artery.core
 /// A query prepared to be scored against a column's codes by the metric they were made for.
 pub struct CodeScorer {
     priv codes: Codes
-    /// The query as `artery.kernel.dot_bits` wants it.
     priv planes: Vec<u8>
-    /// A distance is `shift + base + gain * (step * dot + low * total)`, and what the heads add.
     priv step: f32
     priv low: f32
-    /// Stands for the middle of the code's levels: `(2^bits - 1) / 2` times the sum of the query.
     priv middle: f32
     priv shift: f32
-    /// What a level of each head adds to the distance, in units of `head_unit`.
     priv head: Vec<i16>
     priv head_unit: f32
 }
@@ -431,23 +398,30 @@ pub fn Codes.query_row(c: Codes, v: Vectors, doc: u32) -> CodeScorer {
     c.prepare(move row)
 }
 
-/// `xs` is a query as the codes see rows.
 priv fn Codes.prepare(c: Codes, move xs: Vec<f32>) -> CodeScorer {
-    let toward: f32 = 0.0
-    for i in 0..xs.len() {
-        let mean = std.f32.from_bits(std.bytes.load_u32_le(c.start, 64 + i * 4))
-        toward += xs[i] * mean
-        xs[i] -= mean
+    let toward_v = std.simd.f32x8.splat(0.0)
+    let pos: u64 = 0
+    while pos + 8 <= xs.len() {
+        let mean_v = std.simd.f32x8.load(c.start, 64 + pos * 4)
+        let x_v = std.simd.f32x8.load_slice(xs, pos)
+        toward_v = toward_v + x_v * mean_v
+        (x_v - mean_v).store_slice(mut xs, pos)
+        pos += 8
+    }
+    let toward: f32 = toward_v.reduce_add()
+    while pos < xs.len() {
+        let mean = std.f32.from_bits(std.bytes.load_u32_le(c.start, 64 + pos * 4))
+        toward += xs[pos] * mean
+        xs[pos] -= mean
+        pos += 1
     }
     let shift = match c.metric { .L2 => artery.kernel.norm2(xs), .Dot | .Cosine | .Hamming => 1.0 - toward }
 
-    // Taking the heads off leaves a query, too, at right angles to them.
     let adds: Vec<f32> = []
     let top: f32 = 0.0
     for head in 0..c.heads.to_u64() {
         let along = take_head(c.start, c.dim, c.heads, head, mut xs)
         let add = along * head_step(c.start, c.dim, head) * (if c.metric is .L2 { -2.0f32 } else { -1.0 })
-        // The middle of level `c` is `c - 7.5` steps out.
         shift -= 7.5 * add
         top = if add.abs() > top { add.abs() } else { top }
         adds.push(add)
@@ -457,17 +431,34 @@ priv fn Codes.prepare(c: Codes, move xs: Vec<f32>) -> CodeScorer {
 
     let sum: f32 = 0.0
     let (low, high) = (std.f32.INFINITY, -std.f32.INFINITY)
-    for x in xs {
+    let i: u64 = 0
+    if xs.len() >= 8 {
+        let sum_v = std.simd.f32x8.splat(0.0)
+        let low_v = std.simd.f32x8.load_slice(xs, 0)
+        let high_v = low_v
+        while i + 8 <= xs.len() {
+            let v = std.simd.f32x8.load_slice(xs, i)
+            sum_v = sum_v + v
+            low_v = std.simd.f32x8.min(low_v, v)
+            high_v = std.simd.f32x8.max(high_v, v)
+            i += 8
+        }
+        sum = sum_v.reduce_add()
+        low = low_v.reduce_min()
+        high = high_v.reduce_max()
+    }
+    while i < xs.len() {
+        let x = xs[i]
         sum += x
         low = if x < low { x } else { low }
         high = if x > high { x } else { high }
+        i += 1
     }
     let step = (high - low) / 15.0
     let per = if step > 0.0 { 1.0 / step } else { 0.0 }
     let planes: Vec<u8> = Vec.filled((c.dim.to_u64() + 255) / 256 * artery.kernel.BIT_BLOCK, 0)
-    let i: u64 = 0
+    i = 0
     while i < xs.len() {
-        // `low` pads with clear bits.
         let level = levels(artery.kernel.eight_of(xs, i, low), low, per, 0.5, 15.0)
         let at = i / 256 * artery.kernel.BIT_BLOCK + i % 256 / 8
         for b in 0..4u32 { planes[at + b.to_u64() * 32] = plane_byte(level, b).to_u8() }
@@ -481,7 +472,6 @@ priv fn Codes.prepare(c: Codes, move xs: Vec<f32>) -> CodeScorer {
 /// check `doc`.
 pub fn Codes.place(c: Codes, doc: u32) -> (u64, u64) { (c.start.len() + doc.to_u64() * c.stride, c.stride) }
 
-/// The bytes of row `doc`. Traps unless `doc < docs`.
 @inline(always)
 priv fn Codes.row(c: Codes, doc: u32) -> [u8] {
     assert doc < c.docs
@@ -489,8 +479,6 @@ priv fn Codes.row(c: Codes, doc: u32) -> [u8] {
     c.rows[at..at + c.stride]
 }
 
-/// Starts bringing the rows of `docs` into cache. Few instructions to a row, because the processor only
-/// looks some hundreds ahead for loads to run side by side. Rows it does not have are left out.
 @inline(always) @overflow(wrap)
 priv fn Codes.warm(c: Codes, docs: [u32]) {
     let (rows, stride) = (c.rows, c.stride)
@@ -515,8 +503,6 @@ priv fn Codes.warm(c: Codes, docs: [u32]) {
     let _ = seen.black_box()
 }
 
-/// Rows `dist_many` fetches side by side. More than the processor can have on their way at once
-/// gains nothing.
 priv const CODE_BATCH: u64 = 32
 
 @inline(always)
@@ -525,9 +511,11 @@ priv fn CodeScorer.estimate(s: CodeScorer, doc: u32) -> f32 {
     let row = c.row(doc)
     let plane = plane_bytes(c.dim)
     let dot = artery.kernel.dot_bits(s.planes, row[0..plane])
-    for b in 1..c.bits {
-        let at = b.to_u64() * plane
-        dot += artery.kernel.dot_bits(s.planes, row[at..at + plane]) << b
+    if c.bits > 1 {
+        for b in 1..c.bits {
+            let at = b.to_u64() * plane
+            dot += artery.kernel.dot_bits(s.planes, row[at..at + plane]) << b
+        }
     }
     let at = plane * c.bits.to_u64()
     let gain = std.f32.from_bits(std.bytes.load_u32_le(row, at))
@@ -547,7 +535,6 @@ impl artery.core.Scorer for CodeScorer {
         let at: u64 = 0
         while at < docs.len() {
             let end = std.num.min(at + CODE_BATCH, docs.len())
-            // The processor fetches neighboring rows ahead by itself.
             if docs[end - 1].wrapping_sub(docs[at]).to_u64() != end - 1 - at {
                 s.codes.warm(docs[at..end])
             }

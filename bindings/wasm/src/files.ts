@@ -1,17 +1,9 @@
-/**
- * The files the WebAssembly module sees. `pkg/webfs/webfs.blood` is the other side of `imports`: the
- * names, flags and error numbers here are shared with it.
- */
-
 /** One file's bytes. */
 export interface Blob {
   size(): number;
-  /** Fills `into` from `at` and returns how much of it the file had. */
   read(at: number, into: Uint8Array): number;
-  /** Writes all of `bytes`, leaving zeros between the old end and `at`. */
   write(at: number, bytes: Uint8Array): void;
   truncate(size: number): void;
-  /** Returns once everything written is on stable storage. */
   flush(): void;
 }
 
@@ -22,12 +14,9 @@ export interface Blob {
 export interface Store {
   readonly files: Map<string, Blob>;
   create(path: string): Blob;
-  /** Moves `from` over whatever is at `to`. */
   rename(from: string, to: string): void;
   remove(path: string): void;
-  /** Called when a removed or replaced file is no longer open. */
   recycle(blob: Blob): void;
-  /** Called between engine calls, where waiting is possible. */
   prepare(): Promise<void>;
   close(): void;
 }
@@ -117,7 +106,6 @@ export class FileSystem {
     this.recycle(blob);
   }
 
-  /** Closes every descriptor, as the end of a process would. */
   closeAll(): void {
     for (const fd of [...this.open.keys()]) this.close(fd);
   }
@@ -162,7 +150,6 @@ export class FileSystem {
     file.lock = mode;
   }
 
-  /** 0 for a file and 1 for a directory. */
   kind(path: string): number {
     if (this.dirs.has(path)) return 1;
     if (this.store.files.has(path)) return 0;
@@ -199,7 +186,6 @@ export class FileSystem {
     if (replaced) this.recycle(replaced);
   }
 
-  /** Entries of a directory, each `f` or `d` followed by the name. */
   list(path: string): string[] {
     if (!this.dirs.has(path)) throw new FileError(this.kind(path) === 0 ? NOT_DIR : NOT_FOUND);
     const names: string[] = [];
@@ -208,7 +194,6 @@ export class FileSystem {
     return names;
   }
 
-  /** The store moves one file at a time, so only an empty directory can move whole. */
   private renameDir(from: string, to: string): void {
     if (this.list(from).length > 0) throw new FileError(INVALID);
     this.mkdir(to);
@@ -226,7 +211,6 @@ export class FileSystem {
     return file;
   }
 
-  /** Gives a file's space back once no name and no descriptor leads to it. */
   private recycle(blob: Blob): void {
     for (const file of this.open.values()) if (file.blob === blob) return;
     for (const named of this.store.files.values()) if (named === blob) return;

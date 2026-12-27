@@ -1,10 +1,3 @@
-/*
- * Runs the ArteryDB C ABI on threads of its own. One JavaScript function, `run`, covers every
- * call: an operation, a handle and up to two byte arrays in, a number or bytes out.
- *
- * The library is loaded at run time, so this file needs no ArteryDB header and one build of it serves
- * any library with the same ABI version.
- */
 #define NAPI_VERSION 8
 #include <node_api.h>
 
@@ -21,7 +14,6 @@
 #include <stdlib.h>
 #include <string.h>
 
-/* The numbers are shared with src/driver.ts. */
 enum op {
   OP_CONNECT, OP_DISCONNECT, OP_TABLE_NAMES, OP_CREATE_TABLE, OP_OPEN_TABLE, OP_DROP_TABLE,
   OP_CLOSE_TABLE, OP_SCHEMA, OP_ADD, OP_DELETE, OP_COUNT, OP_OPTIMIZE, OP_CREATE_INDEX, OP_SEARCH,
@@ -86,16 +78,15 @@ static bool loaded = false;
 struct bytes {
   const uint8_t *data;
   size_t len;
-  napi_ref ref; /* keeps the JavaScript array alive while a worker reads it */
+  napi_ref ref;
 };
 
 struct call {
-  struct call *next; /* while it waits for a thread */
+  struct call *next;
   napi_deferred deferred;
   enum op op;
   uint64_t handle;
   struct bytes a, b;
-  /* Filled in by the worker. */
   int32_t status;
   uint64_t number, version;
   uint8_t *result;
@@ -103,7 +94,6 @@ struct call {
   char *error;
 };
 
-/* Status for a library trap: outside the ABI's codes, and kind "Trap" in src/api/errors.ts. */
 #define STATUS_TRAP 1000
 
 static bool returns_bytes(enum op op) {
@@ -112,12 +102,10 @@ static bool returns_bytes(enum op op) {
          op == OP_CURRENT_BRANCH || op == OP_BRANCHES || op == OP_BRANCH_DIFF || op == OP_BRANCH_CHERRY_PICK;
 }
 
-/* Whether the promise is for [answer, version] rather than the answer alone. */
 static bool returns_version(enum op op) {
   return op == OP_ADD || op == OP_DELETE || op == OP_UPDATE || op == OP_MERGE || op == OP_CHANGE_COLUMNS;
 }
 
-/* The number that src/driver.ts wrote as eight bytes. */
 static uint64_t eight(const uint8_t *from, size_t len) {
   uint64_t n = 0;
   if (len == sizeof n) memcpy(&n, from, sizeof n);
@@ -172,7 +160,6 @@ static int32_t dispatch(struct call *c, uint64_t *out) {
   return 1;
 }
 
-/* Copies out the message for the call that just failed on this thread. */
 static char *last_error(void) {
   size_t len = lib.last_error(NULL, 0);
   char *text = malloc(len + 1);
@@ -182,7 +169,6 @@ static char *last_error(void) {
   return text;
 }
 
-/* A trap makes any library call return zero, so success is only success once this says so. */
 static bool trapped(struct call *c) {
   int32_t code = lib.last_trap_code();
   if (code == 0) return false;
@@ -221,7 +207,6 @@ static void execute(struct call *c) {
   lib.result_free(out);
 }
 
-/* `env` is NULL once JavaScript has ended, and its references with it. */
 static void release(napi_env env, struct call *c) {
   if (env && c->a.ref) napi_delete_reference(env, c->a.ref);
   if (env && c->b.ref) napi_delete_reference(env, c->b.ref);
@@ -230,14 +215,12 @@ static void release(napi_env env, struct call *c) {
   free(c);
 }
 
-/* Settles the call's promise. */
 static void complete(napi_env env, struct call *c) {
   napi_value value = NULL;
   if (c->status != 0) {
     napi_value code, message;
     napi_create_int32(env, c->status, &code);
     napi_create_string_utf8(env, c->error ? c->error : "", NAPI_AUTO_LENGTH, &message);
-    /* [status, message]: src/driver.ts makes the error, which keeps its class in one place. */
     napi_create_array_with_length(env, 2, &value);
     napi_set_element(env, value, 0, code);
     napi_set_element(env, value, 1, message);
@@ -271,11 +254,6 @@ static void complete(napi_env env, struct call *c) {
   release(env, c);
 }
 
-/*
- * The threads. Node's own take turns, so a search would find what the last one left in memory in the
- * cache of another processor, which doubles its time. Here the thread that worked last works next,
- * and another one only starts or wakes when calls overlap.
- */
 #ifdef _WIN32
 typedef SRWLOCK lock_t;
 typedef CONDITION_VARIABLE signal_t;
@@ -309,7 +287,6 @@ static void signal_send(signal_t *s) { pthread_cond_signal(s); }
 static void thread_join(thread_t t) { pthread_join(t, NULL); }
 #endif
 
-/* As much as Node's threads have. macOS would give half a megabyte. */
 #define STACK_SIZE (8u << 20)
 
 struct worker {
@@ -320,18 +297,14 @@ struct worker {
   struct worker *next_idle, *next;
 };
 
-/* One for each JavaScript environment, of which every `Worker` is one. */
 struct pool {
   lock_t lock;
-  /* The worker idle for the shortest time comes first. */
   struct worker *idle;
   struct worker *all;
   uint32_t count, most;
-  /* Calls that wait because all `most` threads are busy. */
   struct call *first, *last;
   bool stopping;
   napi_threadsafe_function done;
-  /* Calls not settled yet. Used by JavaScript's thread only. */
   uint32_t open;
 };
 
@@ -346,7 +319,6 @@ static THREAD_RESULT work(void *data) {
     unlock(&pool->lock);
     execute(c);
     lock(&pool->lock);
-    /* Being ready again before the answer is out makes sure that the next call comes here. */
     me->job = pool->first;
     if (me->job) {
       pool->first = me->job->next;
@@ -376,7 +348,6 @@ static bool start(struct worker *w) {
 #endif
 }
 
-/* Gives `c` to a thread. False if there is none and none can be started. */
 static bool submit(struct pool *pool, struct call *c) {
   lock(&pool->lock);
   struct worker *w = pool->idle;
@@ -408,7 +379,6 @@ static bool submit(struct pool *pool, struct call *c) {
   return taken;
 }
 
-/* On JavaScript's thread, for each call that ended. */
 static void settle(napi_env env, napi_value unused, void *context, void *data) {
   (void)unused;
   struct pool *pool = context;
@@ -417,11 +387,9 @@ static void settle(napi_env env, napi_value unused, void *context, void *data) {
     return;
   }
   complete(env, data);
-  /* Only calls under way keep the process running. */
   if (--pool->open == 0) napi_unref_threadsafe_function(env, pool->done);
 }
 
-/* JavaScript ends: waits for the calls under way, which read its memory, and drops the others. */
 static void stop(void *data) {
   struct pool *pool = data;
   lock(&pool->lock);
@@ -463,7 +431,6 @@ static struct pool *new_pool(napi_env env, uint32_t most) {
     return NULL;
   }
   napi_unref_threadsafe_function(env, pool->done);
-  /* Runs before Node ends the function above, as the last hook added is the first to run. */
   napi_add_env_cleanup_hook(env, stop, pool);
   napi_set_instance_data(env, pool, NULL, NULL);
   return pool;
@@ -474,7 +441,6 @@ static napi_value fail(napi_env env, const char *message) {
   return NULL;
 }
 
-/* Reads a Uint8Array, or leaves `out` empty for null. */
 static bool take_bytes(napi_env env, napi_value value, struct bytes *out) {
   napi_valuetype type;
   if (napi_typeof(env, value, &type) != napi_ok) return false;
@@ -490,7 +456,6 @@ static bool take_bytes(napi_env env, napi_value value, struct bytes *out) {
   return napi_create_reference(env, value, 1, &out->ref) == napi_ok;
 }
 
-/* run(op: number, handle: bigint, a: Uint8Array | null, b: Uint8Array | null): Promise */
 static napi_value run(napi_env env, napi_callback_info info) {
   size_t argc = 4;
   napi_value argv[4];
@@ -526,7 +491,6 @@ static napi_value run(napi_env env, napi_callback_info info) {
   return promise;
 }
 
-/* Opens the library at a UTF-8 path. */
 static void *open_library(const char *path) {
 #ifdef _WIN32
   int len = MultiByteToWideChar(CP_UTF8, 0, path, -1, NULL, 0);
@@ -559,7 +523,6 @@ static const char *open_error(void) {
 #endif
 }
 
-/* load(path: string, threads: number): number, the library's ABI version. */
 static napi_value load(napi_env env, napi_callback_info info) {
   size_t argc = 2, len = 0;
   uint32_t threads = 0;

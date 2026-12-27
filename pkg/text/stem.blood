@@ -6,17 +6,13 @@
 /// Terms are stored, so a change here is a change of format.
 namespace artery.text
 
-/// Whole words with a stem of their own.
 priv const IRREGULAR: [(str, str); 15] = [
     ("andes", "andes"), ("atlas", "atlas"), ("bias", "bias"), ("cosmos", "cosmos"), ("early", "earli"),
     ("gently", "gentl"), ("howe", "howe"), ("idly", "idl"), ("news", "news"), ("only", "onli"),
     ("singly", "singl"), ("skies", "sky"), ("skis", "ski"), ("sky", "sky"), ("ugly", "ugli"),
 ]
-/// Beginnings after which the first region starts, wherever the vowels are.
 priv const BEGINNINGS: [str; 9] = ["arsen", "commun", "emerg", "gener", "inter", "later", "organ", "past", "univers"]
-/// Words ending in "ing" whose ending is not one, without it.
 priv const NOT_ING: [str; 6] = ["even", "cann", "inn", "earr", "herr", "out"]
-/// Endings and what replaces them, those before that they end in.
 priv const ENDINGS_2: [(str, str); 23] = [
     ("ational", "ate"), ("ization", "ize"), ("fulness", "ful"), ("iveness", "ive"), ("ousness", "ous"),
     ("biliti", "ble"), ("lessli", "less"), ("tional", "tion"), ("alism", "al"), ("aliti", "al"), ("ation", "ate"),
@@ -27,41 +23,51 @@ priv const ENDINGS_3: [(str, str); 8] = [
     ("ational", "ate"), ("tional", "tion"), ("alize", "al"), ("icate", "ic"), ("iciti", "ic"), ("ical", "ic"),
     ("ness", ""), ("ful", ""),
 ]
-/// Endings that go, those before that they end in.
 priv const ENDINGS_4: [str; 17] = [
     "ement", "able", "ance", "ence", "ible", "ment", "ant", "ate", "ent", "ism", "iti", "ive", "ize", "ous", "al",
     "er", "ic",
 ]
 
-/// The words LanceDB leaves out, once stemmed: so "other" and "others" go, but "because", which has become
-/// "becaus" by then, does not. Those with an apostrophe only come up when words are split at spaces.
-priv const STOP_WORDS: str = " a about above after again against all am an and any are as at be because been before being below between both but by can did do does doing down during each few for from further had has have having he he'd he'll her here hers herself he's him himself his how i i'd if i'll i'm in into is it it'd it'll it's its itself i've just me more most my myself now of off on once only or other our ours ourselves out over own re same she she'd she'll she's should should've so some such than that that'll the their theirs them themselves then there these they they'd they'll they're they've this those through to too under until up very was we we'd we'll we're were we've what when where which while who whom why will with you you'd you'll your you're yours yourself yourselves you've "
+priv const STOP_WORDS: str = " a about above after again against all am an and any are as at be because been before being below between both but by can did do does doing down during each few for from further had has have having he he'd he'll he's her here hers herself him himself his how i i'd i'll i'm i've if in into is it it'd it'll it's its itself just me more most my myself now of off on once only or other our ours ourselves out over own re same she she'd she'll she's should should've so some such than that that'll the their theirs them themselves then there these they they'd they'll they're they've this those through to too under until up very was we we'd we'll we're we've were what when where which while who whom why will with you you'd you'll you're you've your yours yourself yourselves "
 
 fn is_stop_word(word: [u8]) -> bool {
-    has_word(std.bytes.of_str(STOP_WORDS), word)
+    if word.is_empty() || word.len() > 10 { return false }
+    let all = std.bytes.of_str(STOP_WORDS)
+    let (lo, hi): (u64, u64) = (0, all.len())
+    while lo + 1 < hi {
+        let mid = lo + (hi - lo) / 2
+        let start = mid
+        while all[start - 1] != ' ' { start -= 1 }
+        let end = mid
+        while all[end] != ' ' { end += 1 }
+        match std.bytes.cmp(all[start..end], word) {
+            .Equal => return true
+            .Less => { lo = end }
+            .Greater => { hi = start }
+        }
+    }
+    false
 }
 
-/// Whether `word` is one of `all`, which have a space before and after each.
 fn has_word(all: [u8], word: [u8]) -> bool {
+    if word.is_empty() { return false }
+    let first = word[0]
+    let wlen = word.len()
     let at: u64 = 1
     while at < all.len() {
-        let end = at
-        while all[end] != ' ' { end += 1 }
-        if std.bytes.eq(all[at..end], word) { return true }
+        let end = std.bytes.find_byte(all, at, all.len(), ' ')
+        if end - at == wlen && all[at] == first && std.bytes.eq(all[at..end], word) { return true }
         at = end + 1
     }
     false
 }
 
-/// `Y` stands for a "y" that is a consonant.
 priv fn is_vowel(b: u8) -> bool { b == 'a' || b == 'e' || b == 'i' || b == 'o' || b == 'u' || b == 'y' }
 
 priv fn ends_in(w: std.bytes.Bytes, end: str) -> bool { std.bytes.ends_with(w.view_of(), std.bytes.of_str(end)) }
 
-/// Whether the first `to` bytes are `word`.
 priv fn is_whole(w: std.bytes.Bytes, to: u64, word: str) -> bool { std.bytes.eq(w.view_of()[0..to], std.bytes.of_str(word)) }
 
-/// Where the character before `at` starts.
 priv fn before(w: std.bytes.Bytes, at: u64) -> u64 {
     let i = at - 1
     while i > 0 && w.byte(i) & 0xc0 == 0x80 { i -= 1 }
@@ -73,7 +79,6 @@ priv fn has_vowel(w: std.bytes.Bytes, to: u64) -> bool {
     false
 }
 
-/// Past the first consonant that follows a vowel, from `from` on, or the word's length.
 priv fn next_region(w: std.bytes.Bytes, from: u64) -> u64 {
     let i = from
     while i < w.len() && !is_vowel(w.byte(i)) { i += 1 }
@@ -83,7 +88,6 @@ priv fn next_region(w: std.bytes.Bytes, from: u64) -> u64 {
     i
 }
 
-/// Whether the first `to` bytes end in a short syllable.
 priv fn is_short(w: std.bytes.Bytes, to: u64) -> bool {
     if to >= 4 && std.bytes.eq(w.view_of()[to - 4..to], std.bytes.of_str("past")) { return true }
     if to < 2 { return false }
@@ -94,13 +98,19 @@ priv fn is_short(w: std.bytes.Bytes, to: u64) -> bool {
     b != 'w' && b != 'x' && b != 'Y' && !is_vowel(w.byte(last - 2))
 }
 
-/// Replaces `w`, a word in lower case, with its stem.
 priv fn stem(mut w: std.bytes.Bytes) {
-    for pair in IRREGULAR {
-        if is_whole(w, w.len(), pair.0) {
-            w.clear()
-            w.push_str(pair.1)
-            return
+    if w.is_empty() { return }
+    if w.byte(0) != '\'' {
+        let last = w.byte(w.len() - 1)
+        if last >= 0x80 || (last < 'A' && last != '\'') { return }
+    }
+    if w.len() >= 3 && w.len() <= 6 {
+        for pair in IRREGULAR {
+            if is_whole(w, w.len(), pair.0) {
+                w.clear()
+                w.push_str(pair.1)
+                return
+            }
         }
     }
     let chars: u64 = 0
@@ -115,7 +125,9 @@ priv fn stem(mut w: std.bytes.Bytes) {
         }
     }
     let r1: u64 = 0
-    for start in BEGINNINGS { if std.bytes.starts_with(w.view_of(), std.bytes.of_str(start)) { r1 = start.len() } }
+    if w.len() >= 4 {
+        for start in BEGINNINGS { if std.bytes.starts_with(w.view_of(), std.bytes.of_str(start)) { r1 = start.len() } }
+    }
     if r1 == 0 { r1 = next_region(w, 0) }
     let r2 = next_region(w, r1)
     drop_plural(mut w)
@@ -125,9 +137,11 @@ priv fn stem(mut w: std.bytes.Bytes) {
         let i = before(w, n - 1)
         if i > 0 && !is_vowel(w.byte(i)) { w.set(n - 1, 'i') }
     }
-    replace_2(mut w, r1)
-    if ends_in(w, "ative") { swap(mut w, r2, "ative", "") } else { let _ = replace_any(mut w, r1, ENDINGS_3) }
-    drop_4(mut w, r2)
+    if r1 < w.len() {
+        replace_2(mut w, r1)
+        if ends_in(w, "ative") { swap(mut w, r2, "ative", "") } else { let _ = replace_any(mut w, r1, ENDINGS_3) }
+    }
+    if r2 < w.len() { drop_4(mut w, r2) }
     n = w.len()
     if n > 0 && w.byte(n - 1) == 'e' {
         if n - 1 >= r2 || (n - 1 >= r1 && !is_short(w, n - 1)) { w.truncate(n - 1) }
@@ -135,7 +149,6 @@ priv fn stem(mut w: std.bytes.Bytes) {
     if marked { for i in 0..w.len() { if w.byte(i) == 'Y' { w.set(i, 'y') } } }
 }
 
-/// Puts `by` in place of the ending `end`, which `w` has, if that is in the region from `from`.
 priv fn swap(mut w: std.bytes.Bytes, from: u64, end: str, by: str) {
     let at = w.len() - end.len()
     if at < from { return }
@@ -143,7 +156,6 @@ priv fn swap(mut w: std.bytes.Bytes, from: u64, end: str, by: str) {
     w.push_str(by)
 }
 
-/// [[swap]] for the first of `endings` that `w` has. Returns false if it has none.
 priv fn replace_any(mut w: std.bytes.Bytes, from: u64, endings: [(str, str)]) -> bool {
     for pair in endings {
         if ends_in(w, pair.0) {
@@ -155,23 +167,31 @@ priv fn replace_any(mut w: std.bytes.Bytes, from: u64, endings: [(str, str)]) ->
 }
 
 priv fn drop_plural(mut w: std.bytes.Bytes) {
-    for end in ["'s'", "'s", "'"] {
-        if ends_in(w, end) {
-            w.truncate(w.len() - end.len())
-            break
+    if w.is_empty() { return }
+    let tail = w.byte(w.len() - 1)
+    if tail == '\'' || tail == 's' {
+        for end in ["'s'", "'s", "'"] {
+            if ends_in(w, end) {
+                w.truncate(w.len() - end.len())
+                break
+            }
         }
     }
     let n = w.len()
+    if n == 0 { return }
+    let last = w.byte(n - 1)
+    if last != 's' && last != 'd' { return }
     if ends_in(w, "sses") { w.truncate(n - 2) } else if ends_in(w, "ied") || ends_in(w, "ies") {
-        // "ties" becomes "tie", and "cries" becomes "cri".
         w.truncate(if n > 3 && before(w, n - 3) > 0 { n - 2 } else { n - 1 })
     } else if ends_in(w, "s") && !ends_in(w, "ss") && !ends_in(w, "us") && n > 1 && has_vowel(w, before(w, n - 1)) {
         w.truncate(n - 1)
     }
 }
 
-/// The endings "ed" and "ing", and what they did to the word before them.
 priv fn drop_past(mut w: std.bytes.Bytes, r1: u64) {
+    if w.is_empty() { return }
+    let last = w.byte(w.len() - 1)
+    if last != 'y' && last != 'd' && last != 'g' { return }
     for end in ["eedly", "eed"] {
         if !ends_in(w, end) { continue }
         let at = w.len() - end.len()
@@ -189,7 +209,6 @@ priv fn drop_past(mut w: std.bytes.Bytes, r1: u64) {
     let at = w.len() - n
     if ends_in(w, "ing") {
         for word in NOT_ING { if is_whole(w, at, word) { return } }
-        // "dying" is from "die".
         if at > 1 && w.byte(at - 1) == 'y' && !is_vowel(w.byte(at - 2)) && before(w, at - 1) == 0 {
             w.truncate(at - 1)
             w.push_str("ie")

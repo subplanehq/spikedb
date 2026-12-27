@@ -16,28 +16,21 @@ export interface MergeResult {
 export class MergeInsertBuilder {
   private readonly options: Record<string, unknown> = {};
 
-  /** @internal */
   constructor(
     private readonly on: string[],
     private readonly run: (options: string, data: Data) => Promise<Changes>,
   ) {}
 
-  /**
-   * Replaces rows that match, except in columns the new rows lack. `where` limits which: it calls the stored
-   * row `target` and the new one `source`, as in `"target.version < source.version"`.
-   */
   whenMatchedUpdateAll(options?: { where?: string }): this {
     Object.assign(this.options, { update: true, update_where: options?.where });
     return this;
   }
 
-  /** Adds new rows that match nothing in the table. */
   whenNotMatchedInsertAll(): this {
     this.options.insert = true;
     return this;
   }
 
-  /** Deletes rows of the table that no new row matches, or those of them matching `where`. */
   whenNotMatchedBySourceDelete(options?: { where?: string }): this {
     Object.assign(this.options, { delete: true, delete_where: options?.where });
     return this;

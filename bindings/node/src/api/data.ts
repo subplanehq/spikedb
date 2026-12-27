@@ -68,7 +68,6 @@ export function noRows(schema: SchemaLike): Rows {
   return { fields: fieldsOf(schema), batches: [] };
 }
 
-// Arrow's type ids, spelled out so that a table made by another copy of apache-arrow works too.
 const ARROW = {
   dictionary: -1, null: 1, int: 2, float: 3, binary: 4, text: 5, bool: 6, decimal: 7, date: 8, time: 9, timestamp: 10,
   list: 12, struct: 13, fixedBinary: 15, fixedList: 16, map: 17, duration: 18, longBinary: 19, longText: 20,
@@ -100,7 +99,6 @@ function fieldsOf(schema: SchemaLike): ColumnField[] {
   return (schema.fields as unknown as ArrowField[]).map((f) => fieldOf(f, f.name, false));
 }
 
-/** `path` is what messages call the field. */
 function fieldOf(f: ArrowField, path: string, inList: boolean): ColumnField {
   const metadata = new Map<string, string>(f.metadata ?? NONE);
   return { name: f.name, kind: kindOf(path, f.type, metadata, inList), nullable: f.nullable, metadata };
@@ -138,10 +136,6 @@ function kindOf(name: string, type: ArrowType, metadata: Map<string, string>, in
   throw new ArteryError("Unsupported", `Unsupported type ${String(type)} in '${name}'`);
 }
 
-/**
- * LanceDB's rules: numbers are doubles, and a list of numbers is a vector if its name says so. Dates, which
- * it cannot infer, are timestamps in milliseconds.
- */
 function infer(rows: Record<string, unknown>[]): ColumnField[] {
   const names = new Set(rows.flatMap((row) => Object.keys(row)));
   return [...names].map((name) => inferField(name, name, rows.map((row) => row[name]), false));
@@ -149,13 +143,11 @@ function infer(rows: Record<string, unknown>[]): ColumnField[] {
 
 function inferField(name: string, path: string, values: unknown[], inList: boolean): ColumnField {
   const at = values.findIndex((value) => value !== null && value !== undefined);
-  // Values of other types are found, and reported better, when the column is filled.
   const kind = at < 0 ? null : inferKind(path, values, at, inList);
   if (!kind) throw new ArteryError("Invalid", `Cannot infer data type for field ${path}`);
   return { name, kind, nullable: true, metadata: new Map() };
 }
 
-/** The kind of `values`, of which the one at `at` is the first that is there. */
 function inferKind(path: string, values: unknown[], at: number, inList: boolean): Kind | null {
   const value = values[at];
   switch (typeof value) {
@@ -185,24 +177,19 @@ function inferKind(path: string, values: unknown[], at: number, inList: boolean)
   throw new ArteryError("Unsupported", `Cannot infer data type for field ${path} at row ${at}`);
 }
 
-/** Whether `value` can be a struct: an object with fields, and not one that means something else. */
 function isRecord(value: unknown): value is Record<string, unknown> {
   if (typeof value !== "object" || value === null || ArrayBuffer.isView(value)) return false;
   return !(value instanceof Date || value instanceof Map || value instanceof Set || items(value));
 }
 
-/** `value` as a list, if it is one. Arrow vectors have `toArray`. */
 function items(value: unknown): ArrayLike<unknown> | null {
   if (Array.isArray(value)) return value;
   if (ArrayBuffer.isView(value) && !(value instanceof DataView)) return value as unknown as ArrayLike<unknown>;
-  // An Arrow vector, which loses its nulls in `toArray`, but not when read one by one. A row of an Arrow
-  // struct has no `get`.
   const vector = value as { get?: unknown; toArray?: unknown } | null | undefined;
   if (typeof vector?.get === "function" && typeof vector.toArray === "function") return Array.from(value as Iterable<unknown>);
   return null;
 }
 
-/** `value` as a list of numbers, if it is one. Arrow vectors have `toArray`. */
 function numbers(value: unknown): ArrayLike<number> | null {
   if (value instanceof Float32Array || value instanceof Float64Array || value instanceof Uint8Array) return value;
   if (Array.isArray(value)) return typeof value[0] === "number" ? value : null;
@@ -226,7 +213,6 @@ function element(value: unknown, what: string): number {
   return value;
 }
 
-/** Refuses what TypeScript would: otherwise `[5]` is a row in which every column is missing. */
 function checkRows(rows: unknown): void {
   if (!Array.isArray(rows)) throw new ArteryError("Invalid", "Expected rows");
   const at = rows.findIndex((row) => typeof row !== "object" || row === null || Array.isArray(row));
@@ -259,7 +245,6 @@ function fromArrow(table: ArrowTable, fields: ColumnField[]): Rows {
   return { fields, batches: table.numRows === 0 ? [] : [{ rows: table.numRows, columns }] };
 }
 
-/** One column of `rows` values. A missing value is a null. `path` is what messages call it. */
 function fill({ name, kind }: ColumnField, rows: number, get: (row: number) => unknown, path = name): Column {
   const valid = new Uint8Array((rows + 7) >> 3);
   let nulls = 0;
@@ -286,7 +271,6 @@ function fill({ name, kind }: ColumnField, rows: number, get: (row: number) => u
       const number = toNumber(kind, value);
       if (number === null) return false;
       values[row] = number;
-      // A number that does not fit wraps around.
       return kind.type === "float" || values[row] === number;
     });
     return done({ values });
@@ -314,7 +298,6 @@ function fill({ name, kind }: ColumnField, rows: number, get: (row: number) => u
       each((value, row) => {
         const bytes = kind.type === "bytes" ? toBytes(value) : null;
         if (!bytes && (kind.type === "bytes" || typeof value !== "string")) return false;
-        // UTF-8 is at most three bytes for each UTF-16 unit.
         const most = bytes ? bytes.length : (value as string).length * 3;
         if (used + most > values.length) {
           const grown = new Uint8Array(Math.max(values.length * 2, used + most));
@@ -351,7 +334,6 @@ function fill({ name, kind }: ColumnField, rows: number, get: (row: number) => u
           throw new ArteryError("Dimension", `${path}[${row}]: expected ${kind.dim}, got ${list.length}`);
         }
         if (Array.isArray(list)) for (const n of list) element(n, path);
-        // A byte array would keep the low bits of any other number.
         if (kind.bytes && Array.prototype.some.call(list, (n: number) => !(n >= 0 && n <= 255 && Number.isInteger(n)))) {
           throw new ArteryError("Invalid", `${path}[${row}]: must be 0 to 255`);
         }
@@ -397,7 +379,6 @@ function fill({ name, kind }: ColumnField, rows: number, get: (row: number) => u
   throw new ArteryError("Unsupported", `Column '${path}'`);
 }
 
-/** `ends` has -1 for a null, which ends where the value before it does. */
 function setOffsets(offsets: Int32Array, ends: Int32Array): void {
   for (let row = 0; row < ends.length; row++) offsets[row + 1] = ends[row] === -1 ? offsets[row]! : ends[row]!;
 }
@@ -410,7 +391,6 @@ function toBytes(value: unknown): Uint8Array | null {
 const PER_SECOND = [1, 1e3, 1e6, 1e9] as const;
 const DAY = 86_400_000;
 
-/** What the column stores for `value`, or null if it cannot. A moment is a `Date` or its milliseconds, as in Arrow; a bigint counts in the column's unit. */
 function toNumber(kind: Kind, value: unknown): number | bigint | null {
   if (kind.type === "float") {
     if (typeof value !== "number") return null;
@@ -422,7 +402,6 @@ function toNumber(kind: Kind, value: unknown): number | bigint | null {
   if (typeof number === "number" && kind.type === "date" && kind.bits === 32) number = Math.floor(number / DAY);
   if (typeof number === "number" && kind.type === "timestamp") {
     if (!Number.isFinite(number)) return null;
-    // Whole milliseconds first, because nanoseconds since 1970 are past what a number can hold.
     const whole = Math.floor(number);
     if (kind.unit === 0) return BigInt(Math.floor(number / 1000));
     const scale = PER_SECOND[kind.unit] / 1000;
@@ -434,7 +413,6 @@ function toNumber(kind: Kind, value: unknown): number | bigint | null {
   return wide ? BigInt(number) : number;
 }
 
-/** The bits of the 16-bit float nearest to `value`, the even one of two as near. */
 function toHalf(value: number): number {
   const sign = value < 0 || Object.is(value, -0) ? 0x8000 : 0;
   const size = Math.abs(value);
@@ -444,7 +422,6 @@ function toHalf(value: number): number {
   const steps = size / 2 ** (exponent - 10);
   const low = Math.floor(steps);
   const up = steps - low > 0.5 || (steps - low === 0.5 && low % 2 === 1);
-  // A step past the last carries into the exponent, as it should.
   return sign | (((exponent + 14) << 10) + low + (up ? 1 : 0));
 }
 
@@ -455,7 +432,6 @@ function fromHalf(bits: number): number {
   return sign * (exponent === 0 ? steps * 2 ** -24 : (1024 + steps) * 2 ** (exponent - 25));
 }
 
-/** Little-endian bytes from decimal text, a number, or a whole bigint. */
 function toDecimal(kind: Kind & { type: "decimal" }, value: unknown): Uint8Array | null {
   if (ArrayBuffer.isView(value)) return toBytes(value);
   if (typeof value !== "string" && typeof value !== "number" && typeof value !== "bigint") return null;
@@ -509,7 +485,6 @@ export function toObjects(rows: Rows, picks: Pick[], skip = 0, take = Infinity):
   return out;
 }
 
-/** Assigning to `__proto__` would change the object's prototype instead of storing the value. */
 function put(object: Record<string, unknown>, name: string, value: unknown): void {
   if (name !== "__proto__") object[name] = value;
   else Object.defineProperty(object, name, { value, enumerable: true, configurable: true, writable: true });
@@ -521,9 +496,7 @@ function getter(kind: Kind, column: Column): (row: number) => unknown {
   return valid ? (row) => (bit(valid, row) ? read(row) : null) : read;
 }
 
-/** Numbers come back as Arrow's own package gives them: moments in milliseconds, 64-bit integers as bigint. */
 function reader(kind: Kind, { values, offsets, inside }: Column): (row: number) => unknown {
-  // Copies, so that keeping one row does not keep the whole result.
   const piece = (from: number, to: number): Uint8Array => (values as Uint8Array).slice(from, to);
   switch (kind.type) {
     case "null": return () => null;

@@ -95,7 +95,6 @@ pub fn remote_cache_root(options_json: str) -> str needs { std.sys.Env } fails {
     "${trims(tmp)}/arterydb-s3-cache"
 }
 
-/// Build the remote handle for table `name` in the S3 database `database_uri`.
 priv fn raw_remote_table(database_uri: str, options_json: str, name: str) -> Remote
     needs { std.sys.Env, std.sys.Fs } fails { artery.core.Error } {
     if std.os.target() is .Wasm { fail .Unsupported { what: "S3 storage is not supported on WebAssembly" } }
@@ -110,7 +109,6 @@ priv fn raw_remote_table(database_uri: str, options_json: str, name: str) -> Rem
     Remote { client, table_key: table_key.clone(), cache_dir }
 }
 
-/// A remote handle for a table whose key under the database prefix is already known.
 priv fn raw_remote_at(database_uri: str, options_json: str, table_key: str) -> Remote
     needs { std.sys.Env, std.sys.Fs } fails { artery.core.Error } {
     if std.os.target() is .Wasm { fail .Unsupported { what: "S3 storage is not supported on WebAssembly" } }
@@ -515,12 +513,10 @@ pub fn raw_unlock_remote(r: Remote, token: str) needs { http.Client, std.sys.Clo
 /// Delete remote table objects not named by main, any branch, its kept history, or tags.
 pub fn raw_remote_sweep(r: Remote, branch: Option<str>)
     needs { std.sys.Fs, http.Client, std.sys.Clock } fails { artery.core.Error } {
-    // Refresh heads and manifests into cache first.
     let listed = r.client.list("${r.table_key}/")?
     let names: Vec<str> = []
     for e in listed { names.push(relative_table_key(r, e.key)) }
     let live: Vec<str> = ["LOCK"]
-    // Main head.
     if names.contains("CURRENT") {
         let bytes = raw_remote_get_bytes(r, "CURRENT")?
         cache_write(r, "CURRENT", bytes.view_of())?
@@ -530,7 +526,6 @@ pub fn raw_remote_sweep(r: Remote, branch: Option<str>)
         for name in live_files(m) { if !live.contains(name) { live.push(name.clone()) } }
         live.push("CURRENT")
     }
-    // Every branch head.
     for name in names {
         if !name.starts_with("BRANCH-") { continue }
         if live.contains(name) { continue }
@@ -546,8 +541,6 @@ pub fn raw_remote_sweep(r: Remote, branch: Option<str>)
                         live.push(name.clone())
                     }
                     .Err(_) => {
-                        // A malformed head is not evidence for deleting its files; keep everything
-                        // that looks table-owned when any branch cannot be read.
                         return
                     }
                 }

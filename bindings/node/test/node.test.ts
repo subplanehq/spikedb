@@ -15,7 +15,6 @@ after(() => {
   try {
     rmSync(root, { recursive: true, force: true });
   } catch (error) {
-    // Windows keeps the files of tables that are still open, which some tests leave behind.
     if (process.platform !== "win32") throw error;
   }
 });
@@ -61,7 +60,6 @@ test("goes back to old versions, names them and cleans them up", async () => {
   await tags.create("shown");
   await tags.create("first", 1);
   assert.deepEqual(await tags.list(), { shown: { version: 2 }, first: { version: 1 } });
-  // Writes through another table go on meanwhile, and so do reads under way when the version changes.
   await other.add([{ id: 4, vector: [2, 2] }]);
   const reading = ids();
   await table.checkout("first");
@@ -166,7 +164,6 @@ test("calls made together with searches and optimize never see part of a write o
   let writing = true;
   const write = async (writer: number) => {
     for (let n = 0; n < 30; n++) {
-      // Not awaited: the count and the delete still come after it.
       const added = table.add(batch(writer, n));
       assert.equal(await table.countRows(`batch = ${writer * 100 + n}`), 5);
       if (n % 3 === 2) assert.equal((await table.delete(`batch = ${writer * 100 + n}`)).numDeletedRows, 5);
@@ -234,7 +231,6 @@ test("a process or worker may end in the middle of calls", async () => {
   const node = (code: string): string =>
     execFileSync(process.execPath, ["--input-type=module", "-e", code], { encoding: "utf8", timeout: 60_000 });
   assert.equal(node(`${start("exits")} console.log("calling"); process.exit(0);`), "calling\n");
-  // Calls under way keep a process running, and nothing else does.
   assert.equal(node(`${start("ends")} Promise.all(calls).then(() => console.log("answered"));`), "answered\n");
 
   const worker = new Worker(`(async () => { ${start("terminated")}
@@ -305,7 +301,6 @@ test("embedding registry persists metadata, auto-embeds on write, reopens, and s
   assert.ok(vecMeta);
   assert.deepEqual(JSON.parse(vecMeta), { name: "keyword-test", sourceColumn: "text", vectorColumn: "vector", options: { dim: 2 } });
 
-  // Only the two rows without explicit vectors were embedded.
   assert.deepEqual(seen.pop(), ["sleepy cat", "happy dog"]);
   const row3 = (await table.query().where("id = 3").toArray())[0]!;
   assert.deepEqual([...row3.vector], [0, 1]);
@@ -314,7 +309,6 @@ test("embedding registry persists metadata, auto-embeds on write, reopens, and s
   assert.deepEqual(seen.pop(), ["playful cat"]);
   await table.close();
 
-  // Reopen resolves the registered embedding function from persisted field metadata.
   const reopened = await db.openTable("pets");
   await reopened.add([{ id: 5, text: "loud dog" }]);
   assert.deepEqual(seen.pop(), ["loud dog"]);
@@ -334,12 +328,10 @@ test("embedding registry persists metadata, auto-embeds on write, reopens, and s
   const ftsHits = await reopened.search("sleepy", "fts").toArray();
   assert.deepEqual(ftsHits.map((r) => r.id), [1]);
 
-  // Empty table created via createEmptyTable also persists metadata and embeds on add.
   const empty = await db.createEmptyTable("empty_pets", schema);
   await empty.add([{ id: 10, text: "tiny cat" }]);
   assert.deepEqual((await empty.search("cat", "vector").limit(1).toArray()).map((r) => r.id), [10]);
 
-  // Also works with a subclass implementing only `embed`.
   class SimpleEmbed extends arterydb.EmbeddingFunction<string> {
     ndims(): number { return 2; }
     override async embed(batch: string[]): Promise<number[][]> {
@@ -352,7 +344,6 @@ test("embedding registry persists metadata, auto-embeds on write, reopens, and s
   const st = await db.createTable("simple", [{ id: 1, body: "x" }, { id: 2, body: "y" }], { schema: sSchema });
   assert.deepEqual((await st.search("x", "vector").limit(1).toArray()).map((r) => r.id), [1]);
 
-  // A table with no embedding config preserves FTS for `auto` and refuses `vector`/`hybrid`.
   const plain = await db.createTable("plain", [{ id: 1, text: "alpha" }], {
     schema: new Schema([new Field("id", new Int32(), false), new Field("text", new Utf8(), true)]),
   });
@@ -360,7 +351,6 @@ test("embedding registry persists metadata, auto-embeds on write, reopens, and s
   await assert.rejects(async () => plain.search("alpha", "vector").toArray(), { kind: "Unsupported" });
   await assert.rejects(async () => plain.search("alpha", "hybrid").toArray(), { kind: "Unsupported" });
 
-  // Unregistered embedding function fails cleanly on auto-embed.
   registry.reset();
   await assert.rejects(reopened.add([{ id: 6, text: "cat" }]), { kind: "NotFound" });
   await assert.rejects(reopened.search("cat", "vector").toArray(), { kind: "NotFound" });
@@ -421,7 +411,6 @@ test("branches fork copy-on-write, diff and cherry-pick", async () => {
   assert.deepEqual(await branches.list(), {});
   await assert.rejects(branches.checkout("dev"), { kind: "NotFound" });
 
-  // Conflict returns status failed instead of throwing, and leaves main alone.
   const changed = await branches.create("schema");
   await changed.addColumns([{ name: "twice", valueSql: "id * 2" }]);
   const conflicted = await branches.diff("schema");
@@ -431,7 +420,6 @@ test("branches fork copy-on-write, diff and cherry-pick", async () => {
   assert.equal(failed.status, "failed");
   assert.ok(failed.reason);
 
-  // forking from a tag and from an older version
   const table2 = await db.createTable("tags", [{ id: 1, vector: [1, 0] }]);
   await table2.add([{ id: 2, vector: [0, 1] }]);
   const tags = await table2.tags();

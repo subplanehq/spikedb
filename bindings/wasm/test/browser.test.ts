@@ -1,4 +1,3 @@
-/** Runs the built package in Chromium: from the page, and from a worker that keeps its files. */
 import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
 import { readFile } from "node:fs/promises";
@@ -13,7 +12,6 @@ const browserPath = [
 ].find((path) => path && existsSync(path));
 const skip = browserPath ? false : "no Chromium found; set ARTERYDB_CHROMIUM";
 
-/** Runs the body of a message in a worker, with the package as `arterydb`, and posts back the result. */
 const WORKER = `
 import * as arterydb from "/dist/index.js";
 let storage;
@@ -139,14 +137,13 @@ test("a worker's database survives closing the page, and only one worker has it"
 
   const second = await visit();
   assert.deepEqual(await ask(second, `return (await open()).tableNames();`), { error: "Locked" });
-  await page.close(); // Without closing the table, as pages do.
+  await page.close();
 
   const read = `
     const table = await (await open()).openTable("docs");
     const near = await table.search([499.6, 0]).limit(2).toArray();
     const text = await table.search("word42", "fts").toArray();
     return [await table.countRows(), near.map((row) => row.id), text.map((row) => row.id)];`;
-  // The browser lets go of a closed page's files a moment later.
   let found = await ask(second, read);
   for (let i = 0; i < 20 && found.error === "Locked"; i++) {
     await new Promise((wait) => setTimeout(wait, 100));

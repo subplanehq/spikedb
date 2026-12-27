@@ -3,10 +3,8 @@ import { beforeEach, test } from "node:test";
 import { FileSystem } from "../build-test/wasm/src/files.js";
 import { BrowserStorage } from "../build-test/wasm/src/opfs.js";
 
-/** Thrown at the write where the power goes. */
 class PowerCut extends Error {}
 
-/** One stored file: what is on disk, and the writes since that a power cut may lose or tear. */
 class Disk {
   durable = new Uint8Array(0);
   current = new Uint8Array(0);
@@ -14,9 +12,7 @@ class Disk {
 }
 
 const disks = new Map<string, Disk>();
-/** Writes and flushes left before the power goes. */
 let left = Infinity;
-/** How much of the write in progress reaches the disk, from 0 to 1. */
 let torn = 0;
 
 function spend(): void {
@@ -58,7 +54,6 @@ function handle(disk: Disk) {
   };
 }
 
-/** The page is gone: unflushed writes are lost and nothing is open. */
 function restart(): void {
   left = Infinity;
   for (const disk of disks.values()) {
@@ -154,7 +149,6 @@ test("only one page at a time, until it closes", async () => {
 });
 
 test("a power cut at any write leaves the old state or the new one", async () => {
-  // Each step's states before and after. The first two files exist throughout.
   const steps: [run: (fs: FileSystem) => void, after: Record<string, string>][] = [
     [(fs) => save(fs, "/tmp", "new"), { "/a": "old", "/b": "keep", "/tmp": "new" }],
     [(fs) => fs.rename("/tmp", "/a"), { "/a": "new", "/b": "keep" }],
@@ -190,12 +184,10 @@ test("a power cut at any write leaves the old state or the new one", async () =>
       }
       cuts++;
       const before = done === 0 ? { "/a": "old", "/b": "keep" } : steps[done - 1]![1];
-      // A file being written may be there with any part of its bytes. Names are never in between.
       const seen = JSON.stringify(blank(found));
       const allowed = [before, steps[done]![1]].map((state) => JSON.stringify(blank(state)));
       assert.ok(allowed.includes(seen), `cut ${budget} of step ${done}, torn ${torn}: ${seen}`);
 
-      // What survived must survive again: recovery itself wrote to the disk.
       restart();
       assert.deepEqual(load(await BrowserStorage.open()), found);
     }

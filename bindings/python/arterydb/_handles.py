@@ -63,8 +63,6 @@ class Database:
 
 
 def _close(key: "_Key", raw: int, released: threading.Event) -> None:
-    # Runs wherever the last user lets go, garbage collection included, so it must not wait for
-    # `_registry`: whoever holds that may be waiting for `released`.
     try:
         _native.call("artery_table_close", raw)
     finally:
@@ -104,14 +102,14 @@ class OpenTable:
             while self._calls:
                 self._changed.wait()
         self._finalizer()
-        self._released.wait()  # another thread may have got there first
+        self._released.wait()
 
     def close_after_fork(self) -> None:
         """Closes without waiting for threads, because the child has none of them."""
         self.closed = True
         self._calls = 0
         self._changed = threading.Condition()
-        with contextlib.suppress(ArteryError):  # a thread was using it, which leaves it busy here
+        with contextlib.suppress(ArteryError):
             self._finalizer()
 
 
@@ -120,9 +118,7 @@ _tables: weakref.WeakSet[OpenTable] = weakref.WeakSet()
 
 _Key = tuple[object, ...]
 _open: weakref.WeakValueDictionary[_Key, OpenTable] = weakref.WeakValueDictionary()
-# For every handle not yet closed, set once it has let go of the library's lock on the table.
 _closing: dict[_Key, threading.Event] = {}
-# Reentrant because collecting a dropped table can run a finalizer while this is held.
 _registry = threading.RLock()
 
 
@@ -132,7 +128,7 @@ def _current(key: _Key) -> OpenTable | None:
     if table is not None and not table.closed:
         return table
     if released := _closing.get(key):
-        released.wait()  # another thread is closing the last handle right now
+        released.wait()
     return None
 
 
@@ -157,10 +153,10 @@ def replace(db: Database, name: str, arguments: tuple[int, int]) -> OpenTable:
         except LockedError:
             if table is None:
                 raise
-            table.close()  # on Windows a table is open once, so ours has to go first
+            table.close()
             table, raw = None, make()
         if table is not None and not table.closed:
-            _native.call("artery_table_close", raw)  # the open one shows the new rows by itself
+            _native.call("artery_table_close", raw)
             return table
         table = _open[key] = OpenTable(key, raw)
         return table

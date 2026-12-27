@@ -58,7 +58,6 @@ priv fn write_counters(dir: str, c: Counters) needs { std.sys.Fs } fails { arter
     replace_file(counters_path(dir), encode_counters(c))?
 }
 
-/// The counters, made from the files there are if this table has none yet.
 priv fn ensure_counters(dir: str) needs { std.sys.Fs } fails { artery.core.Error } {
     if exists(counters_path(dir))? { return }
     let c = Counters { next_manifest: 1, next_log: 1, next_segment: 1 }
@@ -94,7 +93,6 @@ priv fn ensure_counters(dir: str) needs { std.sys.Fs } fails { artery.core.Error
     write_counters(dir, c)?
 }
 
-/// Reserves numbers from the counter file for a publish. `min_*` are floors for a counter that lags.
 priv fn allocate_counted(dir: str, min_manifest: u64, min_log: u64, min_segment: u64, new_log: bool, reserve: u32) -> Numbers needs { std.sys.Fs } fails { artery.core.Error } {
     let c = read_counters(dir)?
     let manifest = std.num.max(c.next_manifest, min_manifest)
@@ -124,8 +122,6 @@ priv fn check_branch_name(name: str) fails { artery.core.Error } {
     if !ok { fail .Invalid { what: "'$name' is not a branch name: use letters, digits, '_', '-' and '.' (not main or a device name)" } }
 }
 
-/// Whether Windows takes a file of this name for a device. Refused everywhere, so a database can move
-/// between computers.
 priv fn is_device_name(name: str) -> bool {
     let end = 0u64
     while end < name.len() && name.byte(end) != '.' { end += 1 }
@@ -201,7 +197,6 @@ priv fn read_branch_head(dir: str, name: str) -> BranchInfo needs { std.sys.Fs }
     decode_branch_head(bytes.view_of(), name)?
 }
 
-/// The manifest of branch `name`.
 priv fn read_branch_manifest(dir: str, name: str) -> Manifest needs { std.sys.Fs } fails { artery.core.Error } {
     let head = read_branch_head(dir, name)?
     manifest_numbered(dir, head.manifest)?
@@ -236,7 +231,6 @@ pub fn list_branch_infos(dir: str) -> Vec<BranchInfo> needs { std.sys.Fs } fails
     out
 }
 
-/// Files of main and all branches, with old versions and tags, sorted.
 priv fn live_files_all(dir: str) -> Vec<str> needs { std.sys.Fs } fails { artery.core.Error } {
     let names: Vec<str> = []
     if exists(current_path(dir))? {
@@ -263,7 +257,6 @@ pub fn head_path_of(dir: str, branch: Option<str>) -> str {
     current_path(dir)
 }
 
-/// Reads the bytes of the head file of `branch`.
 priv fn read_head_file(dir: str, branch: Option<str>) -> std.bytes.Bytes needs { std.sys.Fs } fails { artery.core.Error } {
     let path = head_path_of(dir, branch)
     let out = std.bytes.Bytes.new()
@@ -276,7 +269,6 @@ priv fn read_head_file(dir: str, branch: Option<str>) -> std.bytes.Bytes needs {
     out
 }
 
-/// The manifest that the head of `branch` names.
 priv fn read_head_manifest(dir: str, branch: Option<str>) -> Manifest needs { std.sys.Fs } fails { artery.core.Error } {
     if !CAN_BRANCH || branch is .None { return read_manifest(dir)? }
     let .Some(name) = branch else { return read_manifest(dir)? }
@@ -310,7 +302,6 @@ pub fn Table.create_branch(
         if StoreOps.remote_head_exists(r, .Some(name.clone()))? { fail .Exists { what: "branch '$name'" } }
         discard_file(ref_path)
     } else if exists(ref_path)? { fail .Exists { what: "branch '$name'" } }
-    // If the parent is the branch this handle shows, its latest operations must be on disk.
     t.flush()?
     let source: Option<str> = match from_ref {
         .Some(b) => if b == "main" { .None } else {
@@ -594,7 +585,6 @@ pub fn Table.open_related_head(t: Table, branch: Option<str>) -> Table
     }
 }
 
-/// Opens a branch's head, log and segments. Mirrors `open_files` for a branch head file.
 priv fn open_branch_files(dir: str, options: Options, move lock: Option<std.os.Fd>, version: Option<u64>, branch: str) -> Table needs { std.sys.Fs, std.tasks.Tasks } fails { artery.core.Error } {
     errdefer unlock(move lock)
     let repair = lock is .Some(_)
@@ -651,7 +641,6 @@ priv fn open_branch_files(dir: str, options: Options, move lock: Option<std.os.F
     }
 }
 
-/// Opens the live state of a branch as a reader, starting over if it changes while opening.
 priv fn open_reader_branch(dir: str, options: Options, branch: str) -> Table needs { std.sys.Fs, std.tasks.Tasks } fails { artery.core.Error } {
     let damaged: u32 = 0
     for _ in 0..READER_TRIES {

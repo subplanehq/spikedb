@@ -240,7 +240,7 @@ class AsyncTable:
                     found.column(qb._options["vector_column"])
                 return found
             return found.nearest_to_text(query, fts_columns, operator=operator)
-        self._table.search(query, vector_column_name, query_type, fts_columns, operator=operator)  # refuses bad arguments
+        self._table.search(query, vector_column_name, query_type, fts_columns, operator=operator)
         found = self.query()
         if query is None:
             return found
@@ -350,7 +350,6 @@ class AsyncQuery:
         self._steps.append((method, arguments, options))
         return self
 
-    # These are the methods of `QueryBuilder`, which checks the arguments when the query runs.
     def where(self, predicate: str) -> "AsyncQuery":
         return self._step("where", predicate)
 

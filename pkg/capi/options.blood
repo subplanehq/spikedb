@@ -2,9 +2,6 @@
 /// misspelt option cannot be silently ignored.
 namespace artery.capi
 
-/// JSON being read from front to back, each value once. The standard library's reader finds fields in
-/// any order, which nothing here needs and which would be a tenth of the WebAssembly module. `what`
-/// names the JSON in messages.
 priv struct Json { src: [u8], at: u64, what: str }
 
 priv fn Json.new(src: [u8], what: str) -> Json from { src } { Json { src, at: 0, what: what.clone() } }
@@ -13,7 +10,6 @@ priv fn Json.expected(j: Json, what: str) -> artery.core.Error {
     .Invalid { what: "the ${j.what} is not the JSON it should be: expected $what at byte ${j.at}" }
 }
 
-/// The next byte that is not space, or 0 at the end.
 priv fn Json.peek(mut j: Json) -> u8 {
     while j.at < j.src.len() {
         let b = j.src[j.at]
@@ -23,14 +19,12 @@ priv fn Json.peek(mut j: Json) -> u8 {
     0
 }
 
-/// Whether `b` is next, and past it if so.
 priv fn Json.eat(mut j: Json, b: u8) -> bool {
     let found = j.peek() == b
     if found { j.at += 1 }
     found
 }
 
-/// Into an array or object, or past a comma in it. False once past its end.
 priv fn Json.more(mut j: Json, mut first: bool, open: u8, close: u8) -> bool fails { artery.core.Error } {
     if first {
         if !j.eat(open) { fail j.expected(if open == '[' { "an array" } else { "an object" }) }
@@ -42,7 +36,6 @@ priv fn Json.more(mut j: Json, mut first: bool, open: u8, close: u8) -> bool fai
     true
 }
 
-/// The next key of an object whose value is not null. Its value has to be read next.
 priv fn Json.key(mut j: Json, mut first: bool) -> Option<str> fails { artery.core.Error } {
     while j.more(mut first, '{', '}')? {
         let key = j.text()?
@@ -54,7 +47,6 @@ priv fn Json.key(mut j: Json, mut first: bool) -> Option<str> fails { artery.cor
     .None
 }
 
-/// Nothing may follow the outermost object.
 priv fn Json.end(mut j: Json) fails { artery.core.Error } {
     let _ = j.peek()
     if j.at < j.src.len() { fail j.expected("the end") }
@@ -73,14 +65,12 @@ priv fn Json.text(mut j: Json) -> str fails { artery.core.Error } {
     std.text.from_utf8(out) catch { _ => fail j.expected("UTF-8") }
 }
 
-/// What a backslash starts.
 priv fn Json.escape(mut j: Json, mut out: Vec<u8>) fails { artery.core.Error } {
     let b = if j.at < j.src.len() { j.src[j.at] } else { 0 }
     j.at += 1
     if b == 'u' {
         let c = j.hex4()?
         if c & 0xfc00 == 0xd800 {
-            // The first half of a pair of UTF-16 surrogates.
             if j.at + 2 > j.src.len() || j.src[j.at] != '\\' || j.src[j.at + 1] != 'u' { fail j.expected("a surrogate") }
             j.at += 2
             let low = j.hex4()?
@@ -126,14 +116,12 @@ priv fn push_utf8(mut out: Vec<u8>, c: u32) {
     }
 }
 
-/// How many digits are next, and past them.
 priv fn Json.digits(mut j: Json) -> u64 {
     let from = j.at
     while j.at < j.src.len() && j.src[j.at] >= '0' && j.src[j.at] <= '9' { j.at += 1 }
     j.at - from
 }
 
-/// Past `b`, if it is the very next byte.
 priv fn Json.skip(mut j: Json, b: u8) -> bool {
     let found = j.at < j.src.len() && j.src[j.at] == b
     if found { j.at += 1 }
@@ -174,10 +162,8 @@ priv fn Json.flag(mut j: Json) -> bool fails { artery.core.Error } {
     fail j.expected("true or false")
 }
 
-/// Text searches in each other go no deeper than this.
 priv const MAX_WORDS_DEPTH: u32 = 32
 
-/// What to look for in text: a string, which is a phrase if it is in quotes, or an object.
 @inline(never) priv fn Json.words(mut j: Json, depth: u32) -> artery.core.Words fails { artery.core.Error } {
     if j.peek() == '"' {
         let text = j.text()?
@@ -197,7 +183,6 @@ priv const MAX_WORDS_DEPTH: u32 = 32
     let (columns, boosts): (Option<Vec<str>>, Option<Vec<f32>>) = (.None, .None)
     let (yes, less): (Option<artery.core.Words>, Option<artery.core.Words>) = (.None, .None)
     let (must, should, never): (Vec<artery.core.Words>, Vec<artery.core.Words>, Vec<artery.core.Words>) = ([], [], [])
-    // Which kinds of search the keys belong to: a bit each for match, phrase, best_of, positive, must and combined.
     let kinds: u32 = 63
     let first = true
     while j.key(mut first)? is .Some(key) {
@@ -276,7 +261,6 @@ priv fn Json.texts(mut j: Json) -> Vec<str> fails { artery.core.Error } {
     out
 }
 
-/// `{"name": "expression"}`, in order.
 priv fn Json.expressions(mut j: Json) -> Vec<artery.core.Expression> fails { artery.core.Error } {
     let out: Vec<artery.core.Expression> = []
     let first = true
@@ -284,19 +268,16 @@ priv fn Json.expressions(mut j: Json) -> Vec<artery.core.Expression> fails { art
     out
 }
 
-/// `{"versions": [[1, 1766590000000000]], "tags": {"first": 1}}`, with the time of each version.
 priv fn json_of_versions(versions: [(u64, u64)], tags: [(str, u64)]) -> std.bytes.Bytes {
     let out = std.bytes.Bytes.new()
     out.push_str("{\"versions\":[")
     for i in 0..versions.len() { out.push_str("${if i == 0 { "" } else { "," }}[${versions[i].0},${versions[i].1}]") }
     out.push_str("],\"tags\":{")
-    // Their names have nothing to escape.
     for i in 0..tags.len() { out.push_str("${if i == 0 { "" } else { "," }}\"${tags[i].0}\":${tags[i].1}") }
     out.push_str("}}")
     out
 }
 
-/// `{"tag": "name", "version": 3, "move": true}`: without a version the tag goes.
 priv fn read_tag_options(json: [u8]) -> TableCall fails { artery.core.Error } {
     let (name, version, move_it): (str, Option<u64>, bool) = ("", .None, false)
     let j = Json.new(json, "tag options")
@@ -351,7 +332,6 @@ priv fn push_json_opt_str(mut out: std.bytes.Bytes, s: Option<str>) {
     out
 }
 
-/// `names` as an array of strings.
 priv fn json_of(names: [str]) -> std.bytes.Bytes {
     let out = std.bytes.Bytes.new()
     out.push_str("[")
@@ -363,7 +343,6 @@ priv fn json_of(names: [str]) -> std.bytes.Bytes {
     out
 }
 
-/// `vector` is the query vector when the caller passed it outside the JSON.
 priv fn read_query(json: [u8], move vector: Option<Vec<f32>>) -> artery.core.Query fails { artery.core.Error } {
     let q = artery.core.Query { vector: move vector }
     if json.len() == 0 { return q }
@@ -428,8 +407,6 @@ priv fn read_query(json: [u8], move vector: Option<Vec<f32>>) -> artery.core.Que
     } else { fail unknown(j, key) }
 }
 
-/// `{"where": "..", "set": {"name": "expression"}}`. Without a `where`, or with an empty one, every row is
-/// updated.
 @inline(never) priv fn read_update_options(json: [u8]) -> (Option<str>, Vec<artery.core.Expression>) fails { artery.core.Error } {
     let (filter, sets): (Option<str>, Vec<artery.core.Expression>) = (.None, [])
     if json.len() == 0 { return (move filter, move sets) }
@@ -442,8 +419,6 @@ priv fn read_query(json: [u8], move vector: Option<Vec<f32>>) -> artery.core.Que
     (unless_empty(move filter), move sets)
 }
 
-/// One of `{"add": {"name": "expression"}}`, `{"drop": ["name"]}` and `{"alter": [{"path": "..", "rename":
-/// "..", "nullable": true, "type": ".."}]}`, whose types are the names of fields in `types`.
 priv fn read_column_options(json: [u8], types: artery.core.Schema) -> ColumnsCall fails { artery.core.Error } {
     let out: Option<ColumnsCall> = .None
     let j = Json.new(json, "column options")
@@ -501,12 +476,10 @@ priv fn unless_empty(move text: Option<str>) -> Option<str> { if text is .Some(t
     m
 }
 
-/// Reads a string into a field.
 priv fn Json.text_to(mut j: Json, mut out: Option<str>) fails { artery.core.Error } { out = .Some(j.text()?) }
 
 priv fn unknown(j: Json, key: str) -> artery.core.Error { .Invalid { what: "unknown field '$key' in the ${j.what}" } }
 
-/// `{"rrf": {"k": 60}}` or `{"linear": {"weight": 0.7}}`, whose numbers may be left out.
 @inline(never) priv fn read_fusion(mut j: Json) -> artery.core.Fusion fails { artery.core.Error } {
     let out: Option<artery.core.Fusion> = .None
     let first = true
@@ -525,7 +498,6 @@ priv fn unknown(j: Json, key: str) -> artery.core.Error { .Invalid { what: "unkn
     out ?? fail .Invalid { what: "fusion must be rrf or linear" }
 }
 
-/// An object whose only field is the number `key`, which may be left out.
 priv fn read_only(mut j: Json, key: str, fallback: f64) -> f64 fails { artery.core.Error } {
     let out = fallback
     let first = true
@@ -567,20 +539,17 @@ priv struct IndexOptions {
     o
 }
 
-/// The settings of [[read_text_rules]] that are on or off.
 priv const FLAGS: [str; 10] = [
     "lower_case", "stem", "drop_stop_words", "fold_accents", "prefix_only", "split_names", "split_digits", "keep_whole", "operators",
     "positions",
 ]
 
-/// How to index a string column. Whatever is left out is as in a new table.
 priv fn read_text_rules(mut j: Json) -> artery.core.TextRules fails { artery.core.Error } {
     let r = artery.core.TextRules {}
     let words = "letters"
     let (min, max, prefix) = (3u32, 3u32, false)
     let code = artery.core.CodeRules {}
     let stop_words: Option<Vec<str>> = .None
-    // Whether there were settings that only go with some `words`.
     let (grams, names) = (false, false)
     let first = true
     while j.key(mut first)? is .Some(key) {
@@ -592,7 +561,6 @@ priv fn read_text_rules(mut j: Json) -> artery.core.TextRules fails { artery.cor
         } else if key == "stop_words" { stop_words = .Some(j.texts()?)
         } else if key == "min_gram" || key == "max_gram" {
             let n = j.whole()?
-            // No longer run is a word the index can hold.
             if key == "min_gram" { min = n } else { max = std.num.min(n, artery.core.MAX_GRAM) }
             grams = true
         } else {
@@ -627,7 +595,6 @@ priv fn read_text_rules(mut j: Json) -> artery.core.TextRules fails { artery.cor
     r
 }
 
-/// A whole number that fits `u64`, read from the current position.
 priv fn Json.uint(mut j: Json) -> u64 fails { artery.core.Error } {
     let _ = j.peek()
     let from = j.at
@@ -637,7 +604,6 @@ priv fn Json.uint(mut j: Json) -> u64 fails { artery.core.Error } {
     n
 }
 
-/// `{"name": "dev", "from_ref": "main", "from_version": 2, "from_tag": "old"}`.
 priv struct BranchCreate { name: str, from_ref: Option<str>, from_version: Option<u64>, from_tag: Option<str> }
 
 priv fn read_branch_create(json: [u8]) -> BranchCreate fails { artery.core.Error } {
@@ -659,7 +625,6 @@ priv fn read_branch_create(json: [u8]) -> BranchCreate fails { artery.core.Error
     BranchCreate { name, from_ref, from_version, from_tag }
 }
 
-/// `{"name": "dev", "version": 3}`.
 priv struct BranchCheckout { name: str, version: Option<u64> }
 
 priv fn read_branch_checkout(json: [u8]) -> BranchCheckout fails { artery.core.Error } {
@@ -677,7 +642,6 @@ priv fn read_branch_checkout(json: [u8]) -> BranchCheckout fails { artery.core.E
     BranchCheckout { name, version }
 }
 
-/// `{"branch": "dev", "dry_run": true}`. For diff, only `branch` is read.
 priv struct BranchPick { branch: str, dry_run: bool }
 
 priv fn read_branch_pick(json: [u8], allow_dry_run: bool) -> BranchPick fails { artery.core.Error } {

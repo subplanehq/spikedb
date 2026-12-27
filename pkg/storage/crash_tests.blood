@@ -3,20 +3,17 @@
 /// as afterwards must be a state the model says was promised.
 namespace artery.storage.tests
 
-/// A segment as (id, first value, rows, deleted rows), and the log as [[log_of]] reads it.
 @derive(Eq, Show)
 priv struct Model {
     segments: Vec<(u32, i64, u32, u32)>, log: Vec<i64>, published: u64, next: u32, max_len: u32 = 40
     version: u64 = 1, old: Vec<Old> = [], tags: Vec<(str, u64)> = [], keep: bool = false
 }
 
-/// What an old version has to hold.
 @derive(Eq, Show)
 priv struct Old { version: u64, segments: Vec<(u32, i64, u32, u32)>, log: Vec<i64>, max_len: u32 }
 
 priv fn Model.as_old(m: Model) -> Old { Old { version: m.version, segments: m.segments.clone(), log: m.log.clone(), max_len: m.max_len } }
 
-/// Makes the next version.
 priv fn Model.count(mut m: Model, before: Model) {
     m.old.push(before.as_old())
     m.version += 1
@@ -24,38 +21,23 @@ priv fn Model.count(mut m: Model, before: Model) {
 
 @derive(Copy, Show)
 priv enum Step {
-    /// Rows whose values start here. Must be over zero to tell inserts from deletes in the log.
     Insert { start: i64, rows: u32 }
     Delete { rows: u32 }
-    /// A delete and an insert as one operation.
     Change { start: i64, rows: u32 }
-    /// An insert and then a change, written together.
     Several { start: i64, rows: u32 }
-    /// Trims all but the newest `keep` operations. Optionally adds a segment, drops the oldest one,
-    /// and deletes the first row of the newest.
     Publish { keep: u64, add: u32, drop: bool, delete: bool }
-    /// Publishes other rules for the text, with a segment that follows them if `add` is not 0.
     Rules { max_len: u32, add: u32 }
-    /// Replaces the log with one insert, and drops the oldest segment.
     Rewrite { start: i64, rows: u32 }
-    /// Replaces the whole table with one insert, or with nothing if `rows` is 0.
     Replace { start: i64, rows: u32 }
-    /// Puts another text column in place of the one there is, in a file beside each segment, and one
-    /// insert in place of the log. Optionally drops the oldest segment.
     Columns { max_len: u32, start: i64, rows: u32, drop: bool }
     Flush
     Reopen
-    /// Removes old versions but those with a name.
     Forget
-    /// Goes back this many versions, or to the oldest.
     Restore { back: u64 }
-    /// Names the version that many back.
     Tag { back: u64 }
     Untag
 }
 
-/// What the model expects. `allowed` holds every state a power loss may leave now; `.None` in it is
-/// no table at all.
 priv struct World { now: Model, allowed: Vec<Option<Model>>, durability: artery.storage.Durability, errors: u64, bad: Vec<str> }
 
 priv fn World.new(durability: artery.storage.Durability, keep: bool) -> World {
@@ -127,19 +109,16 @@ priv fn Model.after(m: Model, step: Step) -> Model {
         _ => ()
     }
     if !m.keep {
-        // Then the versions in the live log are all there are, and a new manifest leaves none of them.
         next.tags = []
         if !(step is .Insert { .. } | .Delete { .. } | .Change { .. } | .Tag { .. } | .Untag | .Flush | .Reopen) { next.old = [] }
     }
     next
 }
 
-/// The version that many back, or the oldest.
 priv fn Model.back(m: Model, back: u64) -> Old {
     if back == 0 || m.old.is_empty() { m.as_old() } else { m.old[std.u64.saturating_sub(m.old.len(), back)].clone() }
 }
 
-/// The table's state, with every checksum and stored value checked on the way.
 priv fn read_model(mut t: artery.storage.Table, keep: bool) -> Model needs { std.sys.Fs, std.tasks.Tasks } fails { artery.core.Error } {
     let now = read_state(mut t)?
     let version = t.version()
@@ -167,14 +146,12 @@ priv fn read_state(mut t: artery.storage.Table) -> Model needs { std.sys.Fs, std
     Model { segments, log: log_of(mut t)?, published: t.published_seq(), next: t.next_segment_id(), max_len: t.schema().fields[1].text.max_len, version: t.version() }
 }
 
-/// The table's schema with this limit on words.
 priv fn limited(t: artery.storage.Table, max_len: u32) -> artery.core.Schema {
     let out = t.schema().to_owned()
     out.fields[1].text.max_len = max_len
     out
 }
 
-/// [[rows]] and [[segment]] with the schema given.
 priv fn rows_as(schema: artery.core.Schema, start: i64, n: u32) -> artery.core.Batch {
     let out = rows(start, n)
     out.schema = schema.clone()
@@ -234,23 +211,19 @@ priv fn perform(mut t: artery.storage.Table, before: Model, step: Step) needs { 
     }
 }
 
-/// Its second column alone.
 priv fn text_only(b: artery.core.Batch) -> artery.core.Batch {
     artery.core.Batch { schema: artery.core.Schema { fields: [b.schema.fields[1].clone()] }, rows: b.rows, columns: [artery.core.Column { data: b.columns[1].data.clone(), valid: b.columns[1].valid.clone() }] }
 }
 
-/// Deletes `n` rows and adds as many.
 priv fn change(schema: artery.core.Schema, start: i64, n: u32) -> artery.storage.Op {
     .Change { gone: [artery.core.RowId { segment: 0, doc: i } for i in 0..n], rows: rows_as(schema, start, n) }
 }
 
-/// Runs one step and updates the model. Answers whether the table can still be used.
 priv fn World.step(mut w: World, mut t: artery.storage.Table, step: Step) -> bool needs { std.sys.Fs, std.tasks.Tasks, artery.storage.StoreOps } {
     let next = w.now.after(step)
     match (try perform(mut t, w.now, step)) {
         .Ok(_) => {
             let lazy = w.durability is .Lazy && step is .Insert { .. } | .Delete { .. } | .Change { .. }
-            // A step with nothing to do flushes nothing.
             let idle = next == w.now && !(step is .Flush)
             w.now = next.clone()
             if lazy { w.allowed.push(.Some(next)) } else if !idle { w.allowed = [.Some(next)] }
@@ -269,8 +242,6 @@ priv fn World.step(mut w: World, mut t: artery.storage.Table, step: Step) -> boo
     true
 }
 
-/// Runs the script until it ends or, with `stop`, until a table cannot be opened: the power is
-/// already out. Without `stop`, failures are passing ones and opening is tried again.
 priv fn World.run(mut w: World, script: [Step], stop: bool) needs { std.sys.Fs, std.tasks.Tasks, artery.storage.StoreOps } {
     let at: u64 = 0
     for _ in 0..script.len() + 4 {
@@ -308,10 +279,8 @@ priv fn open_or_create(durability: artery.storage.Durability, keep_old: bool) ->
     artery.storage.Table.create(DIR, schema(), .{ durability, keep_old })?
 }
 
-/// What went wrong first, which a failing assert shows. A list it does not.
 priv fn World.first_bad(w: World) -> str { if w.bad.is_empty() { "" } else { w.bad[0].clone() } }
 
-/// Both in short, from where they differ.
 priv fn difference(a: Model, b: Model) -> str {
     let (x, y) = ("$a", "$b")
     let (p, q) = (std.bytes.of_str(x), std.bytes.of_str(y))
@@ -320,7 +289,6 @@ priv fn difference(a: Model, b: Model) -> str {
     "found ..${x[at..std.num.min(at + 50, p.len())]}, expected ..${y[at..std.num.min(at + 50, q.len())]}"
 }
 
-/// Checks a state found on opening. From then on it is the only one.
 priv fn World.settle(mut w: World, move found: Option<Model>, when: str) {
     let fresh = Model { segments: [], log: [], published: 0, next: 0, keep: w.now.keep }
     let known = w.allowed.contains(found) || (found == .Some(fresh) && w.allowed.contains(.None))
@@ -337,7 +305,6 @@ priv fn World.lose_power(mut w: World, seed: u64) needs { std.sys.Fs, std.sim.Di
     if !std.sys.Fs.exists("$DIR/CURRENT")? { w.settle(.None, "crash") }
 }
 
-/// Cuts the power, then checks that the table opens as something allowed and still works.
 priv fn World.crash(mut w: World, seed: u64) needs { std.sys.Fs, std.sim.Disk, std.tasks.Tasks, artery.storage.StoreOps } fails { std.sys.IoError } {
     std.sim.Disk.faults(.{ eio_at: 0, space: 0 })
     w.lose_power(seed)?
@@ -345,7 +312,6 @@ priv fn World.crash(mut w: World, seed: u64) needs { std.sys.Fs, std.sim.Disk, s
     if w.now.log != [] { w.bad.push("the table stopped working after a crash") }
 }
 
-/// Every kind of step, with batches small enough to share a sector and large enough to span several.
 priv const SCRIPT: [Step; 41] = [
     .Insert { start: 1, rows: 1 }
     .Insert { start: 2, rows: 40 }
@@ -390,11 +356,8 @@ priv const SCRIPT: [Step; 41] = [
     .Insert { start: 14, rows: 2 }
 ]
 
-/// Power losses tried at each cut.
 priv const CRASHES: u64 = 6
 
-/// Runs [[SCRIPT]] with the power cut around every write, sync and rename. Answers how many there
-/// were and what went wrong.
 priv fn cut_everywhere(durability: artery.storage.Durability, keep: bool, part: u64, parts: u64) -> (u64, Vec<str>) needs { std.sys.Fs, std.sim.Disk, std.tasks.Tasks, artery.storage.StoreOps } fails { std.sys.IoError } {
     let w = World.new(durability, keep)
     let _ = std.sim.Disk.run(.Cut { at: 0, before: false })?
@@ -410,8 +373,6 @@ priv fn cut_everywhere(durability: artery.storage.Durability, keep: bool, part: 
                 let w = World.new(durability, keep)
                 w.run(SCRIPT, true)
                 if seed % 3 != 0 {
-                    // Only the process dies at first: the next one sees, and may build on, writes
-                    // that were never flushed. Then the power goes.
                     let _ = std.sim.Disk.run(.Cut { at: 0, before: false })?
                     w.run([if seed % 3 == 1 { .Insert { start: 66, rows: 20 } } else { .Reopen }], false)
                 }
@@ -445,8 +406,6 @@ test "a power loss at any write of a lazy table leaves a prefix" (seed: u64) { p
     }
  } } }}
 
-/// Fails the `at`th write, sync or truncate and carries on, for every `at` until none is reached. Some
-/// may fail without an error, such as notes, so only a few such in a row mean the end.
 priv fn fail_everywhere(durability: artery.storage.Durability, keep: bool, short: bool, part: u64, parts: u64) -> (u64, Vec<str>) needs { std.sys.Fs, std.sim.Disk, std.tasks.Tasks, artery.storage.StoreOps } fails { std.sys.IoError } {
     let bad: Vec<str> = []
     let (tried, silent) = (0u64, 0u64)
@@ -496,7 +455,6 @@ test "a disk error at any write is reported and loses nothing" (seed: u64) { pro
     }
  } } }}
 
-/// A step chosen at random. Values never repeat within a run, so no two states look alike.
 priv fn random_step(mut rng: std.Tape, at: u64) -> Step {
     match rng.pick(17) {
         0 | 1 | 2 => .Insert { start: at.to_i64() + 1, rows: rng.pick(60).to_u32() + 1 }
@@ -516,8 +474,6 @@ priv fn random_step(mut rng: std.Tape, at: u64) -> Step {
     }
 }
 
-/// Rounds of random work on one disk. Each may be cut short at any write, may meet a failing or full
-/// disk, and may lose only its process before it loses power.
 test "random sessions, crashes and disk errors never lose or invent anything" (seed: u64) { provide { std.sys.Env.Empty, artery.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } { provide { std.sys.Clock.Live } {
     let rng = std.tape.fresh(seed)
     let (cuts, errors, at) = (0u64, 0u64, 0u64)
@@ -559,7 +515,6 @@ test "random sessions, crashes and disk errors never lose or invent anything" (s
  } } }}
 
 
-/// Rows in a table, for tables with no deletes in their log: segments and logged inserts.
 priv fn live_rows(mut t: artery.storage.Table) -> u64 needs { std.sys.Fs } fails { artery.core.Error } {
     let n: u64 = 0
     for s in t.segments() {
@@ -590,7 +545,6 @@ priv fn make_branch_base() needs { std.sys.Fs, artery.storage.StoreOps, std.task
     let _ = t.create_branch("dev", .None, .None, .None)?
 }
 
-/// A branch create, cut at every write.
 priv layer BranchCreate(): std.sim.CutSweepTarget needs { std.sys.Fs, std.tasks.Tasks, artery.storage.StoreOps } {
     fn setup() fails { std.sys.IoError } {
         try {
@@ -632,7 +586,6 @@ test "a branch create is whole or absent after a power loss at any write" { prov
     assert sweep.passed()
  }}
 
-/// A write on a branch, cut at every write.
 priv layer BranchWrite(): std.sim.CutSweepTarget needs { std.sys.Fs, std.tasks.Tasks, artery.storage.StoreOps } {
     fn setup() fails { std.sys.IoError } {
         try { make_branch_base()? } catch { _ => fail std.sys.io_of(std.os.EIO, DIR) }
@@ -663,7 +616,6 @@ test "a write on a branch is the old rows or the new rows after a power loss at 
     assert sweep.passed()
  }}
 
-/// An optimize on a branch, cut at every write.
 priv layer BranchOptimize(): std.sim.CutSweepTarget needs { std.sys.Fs, std.tasks.Tasks, artery.storage.StoreOps } {
     fn setup() fails { std.sys.IoError } {
         try {
@@ -700,7 +652,6 @@ test "an optimize on a branch is whole after a power loss at any write" { provid
     assert sweep.passed()
  }}
 
-/// Deleting a branch that has its own segment, cut at every write.
 priv layer BranchDelete(): std.sim.CutSweepTarget needs { std.sys.Fs, std.tasks.Tasks, artery.storage.StoreOps } {
     fn setup() fails { std.sys.IoError } {
         try {
@@ -745,7 +696,6 @@ test "deleting a branch is whole or absent after a power loss at any write" { pr
     assert sweep.passed()
  }}
 
-/// A table and branch with segments shared between them and old versions on both.
 priv fn branch_gc_setup() needs { std.sys.Fs, std.tasks.Tasks, artery.storage.StoreOps } fails { artery.core.Error } {
     {
         let t = artery.storage.Table.create(DIR, schema(), .{ keep_old: true })?

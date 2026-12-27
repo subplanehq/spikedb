@@ -16,7 +16,6 @@ after(() => {
   try {
     rmSync(root, { recursive: true, force: true });
   } catch {
-    // Windows may keep files of a table that is still open.
   }
 });
 

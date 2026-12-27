@@ -18,7 +18,6 @@ def text(x: int) -> str:
     return "" if x == 0 else f"label {x}" * (1 + x % 3)
 
 
-# An item for each number, and the SQL for it.
 KINDS = {
     "string": (pa.string(), text, lambda x: f"'{text(x)}'"),
     "large_string": (pa.large_string(), text, lambda x: f"'{text(x)}'"),
@@ -54,7 +53,6 @@ def kept(table, where: str) -> list[int]:
     return sorted(table.search().where(where).select(["id"]).limit(ROWS).to_arrow()["id"].to_pylist())
 
 
-# Numbers in lists of a fixed length are vectors.
 CASES = [(kind, False) for kind in KINDS] + [(kind, True) for kind in ("string", "bool", "date")]
 
 
@@ -64,7 +62,6 @@ def test_index_and_scan_agree(tmp_path, kind, fixed):
     rng = random.Random(SEED)
 
     def number() -> int:
-        # A few common items, and thousands of rare ones.
         return rng.randrange(5) if rng.random() < 0.4 else rng.randrange(3000)
 
     def items():

@@ -82,7 +82,6 @@ pub fn CellReader.skip(mut r: CellReader, fields: [Field], i: u64) fails { Error
 
 priv fn CellReader.skip_list(mut r: CellReader, size: u32, items: [Field]) fails { Error } {
     let (n, optional) = r.list(size)?
-    // Items that take no bytes could otherwise claim to be any number.
     if !optional && n > 0 && takes_nothing(items) { fail bad_cell() }
     let width = cell_width(items[0])
     if !optional && width is .Some(w) && !(items[0].kind is .Bool) {
@@ -95,7 +94,6 @@ priv fn CellReader.skip_list(mut r: CellReader, size: u32, items: [Field]) fails
     }
 }
 
-/// Checks each value of a `Bytes` column against what the field says it is.
 priv fn check_cells(field: Field, ends: [u32], bytes: [u8], valid: Option<DocBits>) fails { Error } {
     if field.meaning is .None { return }
     let bad: Option<u64> = if field.meaning is .Some(.List { .. } | .Map { .. }) {

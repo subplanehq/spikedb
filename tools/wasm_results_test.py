@@ -203,7 +203,6 @@ def random_program(pick: random.Random, number: int) -> str:
         else:
             body += way_out(f"%p{i}", i, 8 * min(size[kind], 3))
         body += [f"ok{i}:"]
-        # Every place up to here has been filled on every way here.
         for j in pick.sample(range(i + 1), pick.randint(0, min(2, i + 1))):
             body += add(f"%p{j}", 8 * pick.randint(1, size[kinds[j]]))
         on = f"b{i + 1}" if i + 1 < count else "end"
@@ -218,8 +217,6 @@ def random_program(pick: random.Random, number: int) -> str:
     return function(f"f{number}", places, body)
 
 
-# Fills results by a sequence of its own, so that how often each call ran and in what order shows. A
-# result's unwritten words are not looked at: `kept` says how many of them an error or a value has.
 DRIVER = """
 #include <stdint.h>
 #include <stdio.h>

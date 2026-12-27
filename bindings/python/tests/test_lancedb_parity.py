@@ -288,7 +288,7 @@ def test_hybrid_search(table):
     query = table.search(query_type="hybrid").vector([1.0, 1.0]).text("red").limit(3)
     rows = query.to_list()
     assert {row["id"] for row in rows} == {0, 1, 2}
-    assert rows[0]["id"] == 0  # second by vector and first by text
+    assert rows[0]["id"] == 0
     assert rows[0]["_relevance_score"] == pytest.approx(1 / 62 + 1 / 61, rel=1e-3)
     assert "_distance" not in rows[0] and "_score" not in rows[0]
     assert ids(table.search(query_type="hybrid").vector([1.0, 1.0]).text("red").where("id = 2")) == [2]

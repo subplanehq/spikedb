@@ -195,7 +195,7 @@ def engine_text(query: "str | FullTextQuery", columns: list[str], operator: Full
     if phrase and not quoted:
         query = f'"{query}"'
     if len(columns) < 2 and operator is None:
-        return query  # The engine takes one in quotes for a phrase.
+        return query
     if (phrase or quoted) and len(query) > 1:
         return PhraseQuery(query[1:-1])._to_engine(columns)
     return MatchQuery(query, operator=operator or FullTextOperator.OR)._to_engine(columns)

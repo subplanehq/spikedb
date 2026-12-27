@@ -1,6 +1,5 @@
 namespace artery.vector.tests
 
-/// What the file format says, one element at a time.
 priv fn slow_turn(xs: [f32]) -> Vec<f32> {
     let n = xs.len()
     let most: u64 = 1
@@ -35,13 +34,11 @@ test "turning does what the format says, keeps lengths and can be undone" (seed:
     artery.vector.turn(mut none)
 }
 
-/// The pattern of signs is in every file.
 test "a stored row is the same bytes in every build" {
     let e = artery.vector.encode([((i * 37 % 101).to_f32() - 50.0) / 8.0 for i in 0..100u32], 100, .I8, .L2)?
     assert std.hash.xxh64(e.rows, 0) == 15979674650209634569 && std.hash.xxh64(e.side, 0) == 4321488119277446710
 }
 
-/// `rows` vectors of `dim` with a few elements that are large in every row, as embeddings have.
 priv fn lopsided(mut rng: std.Tape, rows: u64, dim: u64) -> Vec<f32> {
     let out = noise(mut rng, rows * dim)
     for r in 0..rows { for i in 0..4u64 { out[r * dim + i * 5] = 12.0 + out[r * dim + i * 5] } }
@@ -62,7 +59,6 @@ test "a few large elements do not spoil int8 rows" (seed: u64) {
         }
         let miss: f32 = 0.0
         for i in 0..values.len() { miss += (kept[i] - values[i]) * (kept[i] - values[i]) }
-        // Rounded as they are, a step would be 12 / 127 and the error a twelfth of its square an element.
         let plain = (12.0f32 / 127.0) * (12.0 / 127.0) / 12.0 * values.len().to_f32()
         assert miss * 3.0 < plain
         for d in 0..40u64 {
@@ -74,7 +70,6 @@ test "a few large elements do not spoil int8 rows" (seed: u64) {
             let s = v.query(values[0..dim], metric)?
             for d in 0..40u32 {
                 let want = exact(metric, values[0..dim], values[d.to_u64() * dim..(d.to_u64() + 1) * dim])
-                // `f32` holds an L2 distance only to a share of the lengths it is the difference of.
                 assert (s.dist(d) - want).abs() <= 0.01 * (1.0 + want.abs()) + 0.0003 * artery.kernel.norm2(values[0..dim])
             }
         }
@@ -106,7 +101,6 @@ test "turned rows of any size keep their direction" (seed: u64) {
     }
 }
 
-/// As segments written before version 3 have them.
 test "rows that were not turned are read, and turned when merged" (seed: u64) {
     let rng = std.tape.fresh(seed)
     let values = lopsided(mut rng, 3, 64)

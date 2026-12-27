@@ -2,14 +2,12 @@
 namespace artery.filter
 
 struct Patterns {
-    /// The last `LIKE` pattern, and it prepared.
     like_text: Vec<u8> = []
     like_pattern: Pattern = Pattern { steps: [], parts: [[]] }
     texts: Vec<Vec<u8>> = []
     matchers: Vec<regex.Matcher> = []
 }
 
-/// Past this many different regular expressions, as when each row brings its own, all are forgotten.
 priv const MOST_KEPT: u64 = 64
 
 fn Patterns.like(mut p: Patterns, pattern: [u8]) -> view Pattern {
@@ -20,7 +18,6 @@ fn Patterns.like(mut p: Patterns, pattern: [u8]) -> view Pattern {
     p.like_pattern
 }
 
-/// Where the regular expression is in `matchers`.
 @inline(never) fn Patterns.prepare(mut p: Patterns, pattern: [u8], flags: [u8]) -> u64 fails { artery.core.Error } {
     let text: Vec<u8> = []
     if flags.len() > 0 {
@@ -49,7 +46,6 @@ fn Patterns.like(mut p: Patterns, pattern: [u8]) -> view Pattern {
     regex.is_match_bytes(p.matchers[i], text)
 }
 
-/// Where every match in `text` starts, none overlapping the one before.
 @inline(never) fn Patterns.find_all(mut p: Patterns, text: [u8], pattern: [u8], flags: [u8]) -> Vec<u64> fails { artery.core.Error } {
     let i = p.prepare(pattern, flags)?
     let out: Vec<u64> = []
@@ -57,8 +53,6 @@ fn Patterns.like(mut p: Patterns, pattern: [u8]) -> view Pattern {
     out
 }
 
-/// Adds to the list in `out` the groups of the first match that took part in it, or the whole match if the pattern
-/// has none. False if nothing matches.
 @inline(never) fn Patterns.groups(mut p: Patterns, text: [u8], pattern: [u8], flags: [u8], mut out: Block) -> bool fails { artery.core.Error } {
     if std.bytes.find_byte_opt(flags, 'g') is .Some(_) { fail failed("only regexp_replace takes the flag 'g'") }
     let i = p.prepare(pattern, flags)?
@@ -73,8 +67,6 @@ fn Patterns.like(mut p: Patterns, pattern: [u8]) -> view Pattern {
     true
 }
 
-/// Replaces the first match, or with the flag `g` every one. In `to`, `$1`, `${1}` and `\1` stand for the
-/// first group, `${name}` for the one of that name and `$$` for a dollar.
 @inline(never) fn Patterns.replace(mut p: Patterns, text: [u8], pattern: [u8], to: [u8], flags: [u8], mut out: Vec<u8>) fails { artery.core.Error } {
     let i = p.prepare(pattern, [b for b in flags if b != 'g'])?
     let whole = std.text.from_utf8_lossy(text)
@@ -82,7 +74,6 @@ fn Patterns.like(mut p: Patterns, pattern: [u8]) -> view Pattern {
     let template = ""
     let digits = false
     for c in std.text.chars(std.text.from_utf8_lossy(to)) {
-        // `\1` becomes `${1}`; a backslash before anything else is itself.
         let digit = c >= '0' && c <= '9'
         if digits && !digit { template.push("}") }
         if digit && template.ends_with("\\") {

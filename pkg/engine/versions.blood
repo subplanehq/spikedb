@@ -31,7 +31,6 @@ pub fn Table.versions(mut t: Table) -> Vec<(u64, u64)> needs { std.sys.Fs, std.t
         match (try t.store.versions()) {
             .Ok(v) => return v.clone()
             .Err(e) => {
-                // Someone may have cleaned up just then.
                 t.refresh()?
                 if t.generation() == shown { fail e.clone() }
             }
@@ -45,7 +44,6 @@ pub fn Table.restore(mut t: Table, v: u64) needs { std.sys.Fs, std.tasks.Tasks, 
     let done = try {
         t.stale = true
         t.store.restore(v)?
-        // It is done by now. If this fails the next call tries it again.
         let _ = try reload(mut t, [])
     }
     t.store.end()

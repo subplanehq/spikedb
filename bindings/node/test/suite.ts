@@ -1,4 +1,3 @@
-/** What the package promises, whichever engine build is underneath. `bindings/wasm` runs it too. */
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
@@ -58,7 +57,6 @@ export function suite({
       ["score > 60.5", (r) => r.score === null ? null : r.score > 60.5],
       ["ok = true", (r) => r.ok],
     ];
-    // As SQL has it, a comparison with NULL is neither true nor false.
     const not = (a: boolean | null) => (a === null ? null : !a);
     const and = (a: boolean | null, b: boolean | null) => (a === false || b === false ? false : a === null || b === null ? null : true);
     const or = (a: boolean | null, b: boolean | null) => not(and(not(a), not(b)));
@@ -220,7 +218,6 @@ export function suite({
     });
     const rows = await table.query().toArray();
     assert.equal(rows.length, 4);
-    // Columns the new rows lack stay as they were.
     assert.notEqual(rows.find((r) => r.id === 2).text, null);
     assert.equal(rows.find((r) => r.id === 7).text, null);
     const sync = table.mergeInsert(["id"]).whenNotMatchedBySourceDelete({ where: "id < 7" });
@@ -329,7 +326,6 @@ export function suite({
     const find = async (query: arterydb.FullTextQuery | string, columns?: string[]) =>
       (await table.query().fullTextSearch(query, { columns }).toArray()).map((row) => [row.id, Math.round(row._score * 1000) / 1000]);
     const match = (words: string, options?: arterydb.MatchOptions) => new MatchQuery(words, "text", options);
-    // Numbers from running this on @lancedb/lancedb 0.42.1.
     assert.deepEqual(await find(match("quick fox")), [[0, 0.894], [2, 0.524], [1, 0.447]]);
     assert.deepEqual(await find(match("quick fox", { operator: Operator.And })), [[0, 0.894]]);
     assert.deepEqual(await find(match("quack", { fuzziness: 1 })), [[0, 0.447], [1, 0.447]]);
@@ -462,7 +458,6 @@ export function suite({
     const want = [Object.fromEntries(cases.map(([name, , , back]) => [name, back])), nulls];
     assert.deepEqual(await table.query().toArray(), want);
     assert.equal(String(await table.schema()), String(schema));
-    // Through Arrow and back. Its own rounding of microseconds is left out.
     const copy = await db.createTable("copy", await table.query().select(cases.map(([name]) => name).filter((name) => name !== "exact")).toArrow());
     const { exact: _, ...rest } = want[0]!;
     assert.deepEqual((await copy.query().toArray())[0], rest);
@@ -483,7 +478,6 @@ export function suite({
     assert.equal(await kept.countRows(), 3);
     const replaced = await db.createTable({ name: "docs", data: DOCS.slice(1), mode: "overwrite" });
     assert.equal(await replaced.countRows(), 2);
-    // Where a table can be open only once, replacing it closes the old one.
     if (table.isOpen()) assert.equal(await table.countRows(), 2);
     else await assert.rejects(table.countRows(), { kind: "Closed", message: "Table docs is closed" });
     await db.createTable("new", DOCS, { mode: "overwrite" });
@@ -511,7 +505,6 @@ export function suite({
     await Promise.all(again.map((table) => table.close()));
     const later = await db.openTable("docs");
     assert.equal(await later.countRows(), 4);
-    // Closing and opening at the same time never finds the table locked.
     for (let i = 0; i < 20; i++) {
       const [next] = await Promise.all([db.openTable("docs"), db.openTable("docs").then((t) => t.close())]);
       await next.close();
@@ -585,7 +578,6 @@ export function suite({
   test("refuses calls that TypeScript would, instead of guessing", async () => {
     const { table } = await withDocs();
     for (const rows of [[5], [null], [[1]], undefined, {}, "abc"]) await assert.rejects(table.add(rows as never), { kind: "Invalid" });
-    // A filter that went missing must not return every row.
     for (const where of [undefined, null, 5]) {
       assert.throws(() => table.query().where(where as never), { kind: "Invalid" });
       await assert.rejects(table.delete(where as never), { kind: "Invalid" });
@@ -615,25 +607,20 @@ export function suite({
 
   test("postfilter, fastSearch, and bypassVectorIndex on vector, fts, and hybrid", async () => {
     const { table } = await withDocs();
-    // Vector: top-1 for [1, 0] is id=1 (systems), so postfilter tag='storage' yields 0 matches while prefilter yields id=2.
     assert.deepEqual(await table.search([1, 0]).limit(1).where("tag = 'storage'").postfilter().toArray(), []);
     assert.deepEqual((await table.search([1, 0]).limit(2).where("tag = 'storage'").postfilter().toArray()).map((r) => r.id), []);
     assert.deepEqual((await table.search([1, 0]).limit(3).where("tag = 'storage'").postfilter().toArray()).map((r) => r.id), [2]);
     assert.deepEqual((await table.search([1, 0]).limit(1).fastSearch().bypassVectorIndex().toArray()).map((r) => r.id), [1]);
-    // FTS: "memory" matches id=1 and id=2; postfilter narrows after ranking.
     assert.deepEqual(await table.search("memory").limit(2).where("id = 3").postfilter().toArray(), []);
     assert.deepEqual((await table.search("memory").limit(2).where("tag = 'storage'").postfilter().toArray()).map((r) => r.id), [2]);
-    // Hybrid: top-1 for ([1, 0], "memory") is id=1 (systems).
     assert.deepEqual(await table.query().nearestTo([1, 0]).fullTextSearch("memory").limit(1).where("tag = 'storage'").postfilter().toArray(), []);
     assert.deepEqual((await table.query().nearestTo([1, 0]).fullTextSearch("memory").limit(3).where("tag = 'storage'").postfilter().toArray()).map((r) => r.id), [2]);
   });
 
   test("distanceRange filters inclusively below and exclusively above and expands limit", async () => {
     const table = await (await fresh()).createTable("range", Array.from({ length: 30 }, (_, id) => ({ id, vector: [id, 0] })));
-    // Distances from [0, 0] are id^2: 0, 1, 4, 9, 16, 25, 36, 49, 64, 81, 100, ...
     const got = await table.search([0, 0]).distanceRange(25, 100).limit(3).toArray();
     assert.deepEqual(got.map((r) => [r.id, r._distance]), [[5, 25], [6, 36], [7, 49]]);
-    // Window expansion when fewer than limit match in range (only 4, 9, 16 exist in [4, 25)).
     assert.deepEqual((await table.search([0, 0]).distanceRange(4, 25).limit(5).toArray()).map((r) => r.id), [2, 3, 4]);
     assert.deepEqual((await table.search([0, 0]).distanceRange(4, 25).offset(1).limit(2).toArray()).map((r) => r.id), [3, 4]);
     assert.deepEqual((await table.search([0, 0]).distanceRange(undefined, 9).limit(10).toArray()).map((r) => r.id), [0, 1, 2]);
@@ -694,14 +681,12 @@ export function suite({
       assert.equal(both._distance, 0);
       assert.ok(typeof both._score === "number" && both._score > 0);
       assert.equal(typeof both._relevance_score, "number");
-      // id=3 matches vector only, so _score is null.
       const vecOnly = byId.get(3)!;
       assert.equal(typeof vecOnly._rowid, "bigint");
       assert.equal(vecOnly._distance, 1);
       assert.equal(vecOnly._score, null);
       assert.equal(typeof vecOnly._relevance_score, "number");
     }
-    // Verify null _distance when a row only matches FTS.
     const ftsOnlyTable = await (await fresh()).createTable("ftsonly", [
       { id: 1, text: "alpha target", vector: [100, 100] },
       { id: 2, text: "beta", vector: [1, 0] },
@@ -1023,7 +1008,6 @@ export function suite({
     assert.equal(await table.countRows("array_has(nums, 9)"), 1);
     await assert.rejects(table.alterColumns([{ path: "nums", dataType: new ArrowList(new Field("item", new Int8(), true)) }]), { kind: "Invalid" });
 
-    // UInt64 -> Int64 fails atomically because row 2 exceeds i64::MAX.
     await assert.rejects(table.alterColumns([{ path: "u", dataType: new Int64() }]), { kind: "Invalid" });
     assert.equal(await table.countRows("u = 9223372036854788153"), 1);
   });

@@ -9,19 +9,13 @@ export { MemoryStorage } from "./memory.js";
 export { BrowserStorage } from "./opfs.js";
 
 export interface ConnectOptions {
-  /** The directory, within `storage`, that holds the tables. */
   uri: string;
-  /**
-   * Where files live. Without it they are in memory, shared by every connection in this page or
-   * worker and gone when it closes.
-   */
   storage?: MemoryStorage | BrowserStorage;
 }
 
 /** A `.wasm` file: where to fetch it, a response holding it, its bytes, or the compiled module. */
 export type ModuleSource = string | URL | Response | Promise<Response> | BufferSource | WebAssembly.Module;
 
-/** A module that is compiled when first asked for, and asked for again if that failed. */
 class Loaded {
   private module: Promise<WebAssembly.Module> | undefined;
   constructor(private source: () => ModuleSource) {}
@@ -84,7 +78,6 @@ async function compile(source: ModuleSource): Promise<WebAssembly.Module> {
   if (source instanceof WebAssembly.Module) return source;
   if (typeof source === "string" || source instanceof URL) {
     const url = String(source);
-    // Node's fetch does not read files.
     if (url.startsWith("file:")) return WebAssembly.compile(await readFile(new URL(url)));
     return compile(fetch(url));
   }

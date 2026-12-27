@@ -7,7 +7,6 @@ const ABI_VERSION = 1;
 type Num = number;
 type Handle = bigint;
 
-/** What the module exports. Pointers and lengths are 32 bits and handles 64; every output is 64. */
 interface Exports {
   memory: WebAssembly.Memory;
   __wasm_call_ctors?(): void;
@@ -41,11 +40,9 @@ interface Exports {
   ): Num;
   artery_result_data(result: Handle, length: Num): Num;
   artery_result_free(result: Handle): Num;
-  /** Says which files are there now, and returns which a call has missed since the last time. Bits, as in `FILES`. */
   artery_parts(there: Num): Num;
 }
 
-/** The files that are loaded when needed, each by a bit of its own. Each uses those before it. */
 const FILES = ["text", "extras", "regex"] as const;
 
 /** Loads the files that `connect` does not. */
@@ -55,10 +52,8 @@ export type Files = Record<(typeof FILES)[number], () => Promise<WebAssembly.Mod
 export class Engine implements Driver {
   private readonly fs: FileSystem;
   private readonly wasm: Exports;
-  /** What a file can import: the files there are, and `env`, what JavaScript supplies. */
   private readonly parts: WebAssembly.Imports = {};
   private stopped: ArteryError | null = null;
-  /** Files on their way, which later calls wait for so that calls keep their order. */
   private coming: Promise<void> | null = null;
 
   constructor(
@@ -77,15 +72,10 @@ export class Engine implements Driver {
     if (version !== ABI_VERSION) throw new Error(`arterydb.wasm has ABI version ${version}, expected ${ABI_VERSION}`);
   }
 
-  /** False after an internal error, when the module's memory can no longer be trusted. */
   get running(): boolean {
     return this.stopped === null;
   }
 
-  /**
-   * Copies `inputs` into the module's memory and makes one call with their positions and that of
-   * eight bytes for its output, which this returns. Eight more after them are free for `run` to use.
-   */
   private async call(
     inputs: (string | Uint8Array)[],
     run: (at: number[], length: number[], out: number) => number,
@@ -110,7 +100,6 @@ export class Engine implements Driver {
       bytes.forEach((part, i) => memory.set(part, at[i]));
       const lengths = bytes.map((part) => part.length);
       let status = run(at, lengths, out);
-      // A call that misses a file has done nothing yet, so it can be made again. Then it may miss another.
       for (let missed; status !== 0 && (missed = this.wasm.artery_parts(0)); ) {
         this.coming = this.addFiles(missed).finally(() => (this.coming = null));
         await this.coming;
@@ -120,7 +109,6 @@ export class Engine implements Driver {
       return new DataView(this.wasm.memory.buffer).getBigUint64(out, true);
     } catch (error) {
       if (error instanceof ArteryError) throw error;
-      // Anything else came from inside the module. As after a crash, only what is on disk counts.
       this.stopped = new ArteryError("Trap", `The engine stopped on an internal error (${String(error)}); connect again`);
       this.fs.closeAll();
       throw this.stopped;
@@ -129,20 +117,17 @@ export class Engine implements Driver {
     }
   }
 
-  /** Loads the file that the bits in `missed` stand for, after those it uses itself. */
   private async addFiles(missed: number): Promise<void> {
     const wanted = FILES.filter((_, bit) => missed >> bit > 0);
-    await Promise.all(wanted.map((name) => this.files[name]().catch(() => {}))); // Fetched together, and used in order.
+    await Promise.all(wanted.map((name) => this.files[name]().catch(() => {})));
     for (const [bit, name] of wanted.entries()) {
       if (this.parts[name]) continue;
       try {
         const module = await this.files[name]();
-        // Each uses the one before it, and none after that.
         const uses = new Set(WebAssembly.Module.imports(module).map((wanted) => wanted.module));
         if (!uses.has(FILES[bit - 1] ?? "core") || FILES.some((file, at) => at >= bit && uses.has(file))) throw new Error("this is another file");
         this.parts[name] = (await WebAssembly.instantiate(module, this.parts)).exports as WebAssembly.ModuleImports;
       } catch (error) {
-        // Not being there and being of another version than the core both end here.
         throw new ArteryError(
           "Io",
           `This call needs arterydb-${name}.wasm, which could not be loaded (${String(error)}). ` +
@@ -161,7 +146,6 @@ export class Engine implements Driver {
     return new TextDecoder().decode(new Uint8Array(this.wasm.memory.buffer, at, length));
   }
 
-  /** As `call`, for functions whose output is a result to read and free. */
   private async bytes(
     inputs: (string | Uint8Array)[],
     run: (at: number[], length: number[], out: number) => number,
@@ -179,13 +163,11 @@ export class Engine implements Driver {
     return copy;
   }
 
-  /** Makes a call that changes `table`, and answers the version that it made as well. */
   private async change<T>(
     table: bigint,
     make: (then: (status: number, out: number) => number) => Promise<T>,
   ): Promise<{ answer: T; version: number }> {
     let version = 0;
-    // Before any other call, which could change the table again.
     const answer = await make((status, out) => {
       if (status !== 0 || (status = this.wasm.artery_table_version(table, out + 8)) !== 0) return status;
       version = Number(new DataView(this.wasm.memory.buffer).getBigUint64(out + 8, true));
@@ -228,7 +210,6 @@ export class Engine implements Driver {
     await this.call([name], ([p], [n]) => this.wasm.artery_drop_table(db, p!, n!));
   }
   async closeTable(table: bigint): Promise<void> {
-    // A stopped engine has closed everything already.
     if (this.running) await this.call([], () => this.wasm.artery_table_close(table));
   }
   schema(table: bigint): Promise<Uint8Array> {

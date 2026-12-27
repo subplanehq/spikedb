@@ -1,23 +1,17 @@
 /// Runs a [[Value]] for many rows at once, one operation after another over whole columns.
 namespace artery.filter
 
-/// The values of one step, in the vector that fits its [[Kind]]: conditions are 0 or 1 in `ints`. With `one`
-/// there is a single value, which stands for every row.
 struct Block {
     one: bool = false
-    /// Which are not null. Empty when all are.
     valid: Vec<bool> = []
     ints: Vec<i64> = []
     floats: Vec<f64> = []
-    /// Text `i` is `bytes[ends[i - 1]..ends[i]]`.
     ends: Vec<u32> = []
     bytes: Vec<u8> = []
-    /// List `i` is `ends[i - 1]..ends[i]` of the only block in here, which holds `item`.
     items: Vec<Block> = []
     item: Kind = .Null
 }
 
-/// The most bytes of text one step may give, as in LanceDB.
 priv const MOST_TEXT: u64 = 0x7fff_ffff
 
 @inline fn Block.at(b: Block, i: u64) -> u64 { if b.one { 0 } else { i } }
@@ -30,14 +24,12 @@ fn Block.text(b: Block, i: u64) -> [u8] from { b } {
     b.bytes.view_of()[start..b.ends[at].to_u64()]
 }
 
-/// Adds `more` at the end.
 priv fn append(mut to: Vec<u8>, more: [u8]) {
     let at = to.len()
     to.resize_u8(at + more.len(), 0)
     to.copy_from_slice(at, more, 0, more.len())
 }
 
-/// Ends the text whose bytes were just added.
 fn Block.end_text(mut b: Block) fails { artery.core.Error } {
     if b.bytes.len() > MOST_TEXT { fail too_long() }
     b.ends.push(b.bytes.len().to_u32())
@@ -45,7 +37,6 @@ fn Block.end_text(mut b: Block) fails { artery.core.Error } {
 
 priv fn too_long() -> artery.core.Error { .Invalid { what: "an expression gives more than 2 GB of text" } }
 
-/// Adds what stands in for a null.
 fn Block.push_nothing(mut b: Block, kind: Kind) {
     match kind {
         .F32 | .F64 => b.floats.push(0.0)
@@ -55,7 +46,6 @@ fn Block.push_nothing(mut b: Block, kind: Kind) {
     }
 }
 
-/// Adds value `i` of `from`, which is not null.
 fn Block.push_from(mut b: Block, kind: Kind, from: Block, i: u64) fails { artery.core.Error } {
     match kind {
         .F32 | .F64 => b.floats.push(from.float(i))
@@ -88,7 +78,6 @@ priv fn block_of(value: Option<Literal>) -> Block {
             b.ends.push(b.bytes.len().to_u32())
         }
         .None => {
-            // It may be asked for as any type.
             b.ints.push(0)
             b.floats.push(0.0)
             b.ends.push(0)
@@ -98,7 +87,6 @@ priv fn block_of(value: Option<Literal>) -> Block {
     b
 }
 
-/// The single value of `b`, written out for `n` rows.
 priv fn repeated(b: Block, kind: Kind, n: u64) -> Block fails { artery.core.Error } {
     let out = Block { item: b.item }
     if kind is .List { out.items = [Block {}] }
@@ -107,7 +95,6 @@ priv fn repeated(b: Block, kind: Kind, n: u64) -> Block fails { artery.core.Erro
     out
 }
 
-/// The values of `v` for `docs`, of which there is at least one.
 priv fn run<C: artery.core.Columns>(v: Value, columns: C, docs: [u32], mut patterns: Patterns) -> Block fails { artery.core.Error } {
     match v.node {
         .Column(field) => if v.holds is .List { load_list(columns, v, field, docs)? } else if v.holds is .Map { load_map(columns, v, field, docs)? } else { load(columns, v.holds, field, docs) }
@@ -137,7 +124,6 @@ priv fn run<C: artery.core.Columns>(v: Value, columns: C, docs: [u32], mut patte
 priv fn load<C: artery.core.Columns>(columns: C, kind: Kind, field: u32, docs: [u32]) -> Block {
     let b = Block {}
     let n = docs.len()
-    // The nulls, a word of 64 at a time.
     let (word, nulls) = (std.u32.MAX, 0u64)
     for i in 0..n {
         if docs[i] / 64 != word {
@@ -168,7 +154,6 @@ priv fn load<C: artery.core.Columns>(columns: C, kind: Kind, field: u32, docs: [
             if b.has(i) { append(mut b.bytes, columns.bytes_at(field, docs[i])) }
             b.ends.push(b.bytes.len().to_u32())
         }
-        // Only its nulls are asked for.
         .List | .Map | .Vector | .Other | .Null => {}
     }
     b
@@ -179,7 +164,6 @@ priv fn ascending(docs: [u32]) -> bool {
     true
 }
 
-/// Applies `f` to `args`, the first of which holds `of`, giving `holds`.
 priv fn apply(f: Func, of: Kind, holds: Kind, args: [Block], docs: u64, mut patterns: Patterns) -> Block fails { artery.core.Error } {
     let out = Block { one: true }
     for arg in args { out.one = out.one && arg.one }
@@ -200,7 +184,6 @@ priv fn apply(f: Func, of: Kind, holds: Kind, args: [Block], docs: u64, mut patt
             let inside = args[0].items[0]
             let n = inside.values(args[0].item)
             let turned = if n == 0 { Block {} } else { apply(.ToFloat, args[0].item, kind, args[0].items, n, mut patterns)? }
-            // The bytes that said which are null still do.
             turned.valid = inside.valid.clone()
             out.items = [move turned]
             return out
@@ -258,7 +241,6 @@ priv fn apply(f: Func, of: Kind, holds: Kind, args: [Block], docs: u64, mut patt
     out
 }
 
-/// AND, or with `any` OR: decided by one argument that is false, or true, and otherwise unknown if any is.
 priv fn combine(args: [Block], n: u64, any: bool, mut out: Block) {
     let decides: i64 = if any { 1 } else { 0 }
     for i in 0..n {
@@ -276,7 +258,6 @@ priv fn combine(args: [Block], n: u64, any: bool, mut out: Block) {
     }
 }
 
-/// A bit for each of less, equal and greater, set where the operator holds.
 priv fn outcomes(op: Compare) -> i64 {
     match op { .Eq => 2, .Ne => 5, .Lt => 1, .Le => 3, .Gt => 4, .Ge => 6 }
 }
@@ -301,7 +282,6 @@ priv fn compare_floats(op: Compare, a: Block, b: Block, mut out: [i64]) {
     for i in 0..out.len() {
         let (p, q) = (x[i * sa], y[i * sb])
         let (np, nq) = (p != p, q != q)
-        // NaN is above every number and equals itself.
         let above = p > q || np && !nq
         let below = p < q || nq && !np
         let order = 1 + (if above { 1i64 } else { 0 }) - (if below { 1i64 } else { 0 })
@@ -309,7 +289,6 @@ priv fn compare_floats(op: Compare, a: Block, b: Block, mut out: [i64]) {
     }
 }
 
-/// These wrap around, as in LanceDB.
 @overflow(wrap)
 priv fn whole_numbers(f: Func, a: Block, b: Block, mut out: [i64]) {
     let (x, y) = (a.ints.view_of(), b.ints.view_of())
@@ -336,12 +315,10 @@ priv fn fractions(f: Func, a: Block, b: Block, mut out: [f64]) {
     }
 }
 
-/// `x % y` for fractions, exactly, with the sign of `x`.
 priv fn remainder(x: f64, y: f64) -> f64 {
     let (a, b) = (x.abs(), y.abs())
     if !(a < std.f64.INFINITY) || b == 0.0 || b.is_nan() { return std.f64.NAN }
     if !(b < std.f64.INFINITY) || a < b { return x }
-    // Long division in base 2: take off the largest `b * 2^k` that fits until none does.
     while a >= b {
         let part = b
         let step = (a.to_bits() >> 52) - std.num.min(b.to_bits() >> 52, a.to_bits() >> 52)
@@ -356,7 +333,6 @@ priv fn remainder(x: f64, y: f64) -> f64 {
     std.f64.copysign(a, x)
 }
 
-/// How value `i` of `a` compares with value `j` of `b`, neither being null.
 priv fn order(kind: Kind, a: Block, i: u64, b: Block, j: u64) -> std.Ordering {
     match kind {
         .F32 | .F64 => float_key(a.float(i)).cmp(float_key(b.float(j)))
@@ -366,7 +342,6 @@ priv fn order(kind: Kind, a: Block, i: u64, b: Block, j: u64) -> std.Ordering {
     }
 }
 
-/// As functions compare in LanceDB, unlike operators: -0 is less than 0.
 priv fn strict_order(kind: Kind, a: Block, i: u64, b: Block, j: u64) -> std.Ordering {
     let by = order(kind, a, i, b, j)
     if !(by is .Equal && is_float(kind)) { return by }
@@ -376,8 +351,6 @@ priv fn strict_order(kind: Kind, a: Block, i: u64, b: Block, j: u64) -> std.Orde
 
 priv fn failed(what: str) -> artery.core.Error { .Invalid { what: what.clone() } }
 
-/// Works out row `i` and adds it to `out`, except that a text is left for the caller to end. False, having
-/// added nothing, if it is null.
 priv fn one_row(f: Func, of: Kind, holds: Kind, args: [Block], i: u64, mut out: Block, mut patterns: Patterns) -> bool fails { artery.core.Error } {
     match f {
         .Not => out.ints.push(1 - args[0].int(i))
@@ -484,7 +457,6 @@ priv fn one_row(f: Func, of: Kind, holds: Kind, args: [Block], i: u64, mut out: 
     true
 }
 
-/// Adds value `i` of `from`, leaving a text for the caller to end.
 priv fn push_value(kind: Kind, from: Block, i: u64, mut out: Block) {
     match kind {
         .F32 | .F64 => out.floats.push(from.float(i))
@@ -493,14 +465,12 @@ priv fn push_value(kind: Kind, from: Block, i: u64, mut out: Block) {
     }
 }
 
-/// A text as an error quotes it.
 priv fn quote(text: [u8]) -> str {
     let end = char_at(text, 40)
     let more = if end < text.len() { "..." } else { "" }
     "'${std.text.from_utf8_lossy(text[0..end])}$more'"
 }
 
-/// Adds nothing if it fails.
 priv fn cast_row(of: Kind, to: Target, from: Block, i: u64, mut out: Block) fails { artery.core.Error } {
     match to {
         .Str => push_shown(of, from, i, mut out.bytes)
@@ -564,12 +534,10 @@ priv fn cast_row(of: Kind, to: Target, from: Block, i: u64, mut out: Block) fail
             }
             out.floats.push(x)
         }
-        // These go through `to_time` or `CastDecimal`.
         .Date | .Stamp | .Decimal { .. } => {}
     }
 }
 
-/// Adds value `i` of `from` as text.
 priv fn push_shown(of: Kind, from: Block, i: u64, mut out: Vec<u8>) {
     match of {
         .Str => append(mut out, from.text(i))
@@ -587,7 +555,6 @@ priv fn trimmed(text: [u8]) -> [u8] from { text } {
     text[from..to]
 }
 
-/// Any beginning of these that belongs to only one of the two, as in LanceDB.
 priv fn read_bool(text: [u8]) -> Option<bool> {
     let word = std.text.from_utf8_lossy(trimmed(text))
     for w in ["t", "tr", "tru", "true", "y", "ye", "yes", "on", "1"] { if same_word(word, w) { return .Some(true) } }

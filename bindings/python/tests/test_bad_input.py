@@ -46,7 +46,6 @@ def table(db):
     return db.create_table("t", pa.table({"id": [1, 2, 3], "s": ["a", "b c", None], "v": vectors}))
 
 
-# The C interface
 
 
 def test_queries_that_are_not_what_they_should_be(table):
@@ -88,7 +87,6 @@ def test_handles_that_are_not_open(table):
         assert raw("artery_result_free", handle) == BAD_HANDLE
 
 
-# Names and rows
 
 
 @pytest.mark.parametrize("name", ["", ".", "..", "../up", "a/b", "a\\b", "a b", "é", "nul\0", "x" * 201])
@@ -142,7 +140,6 @@ def test_long_queries_take_time_in_proportion(table):
     words = " ".join(f"w{i}" for i in range(100_000)) + " same" * 100_000
     start = time.monotonic()
     assert table.search(words + " b").select(["id"]).to_list()[0]["id"] == 2
-    # Comparing every word to every other took over a minute.
     assert time.monotonic() - start < 20
     assert table.count_rows("id IN (" + ",".join(map(str, range(50_000))) + ")") == 3
     assert table.count_rows("id = 1" + " OR id = 2" * 20_000) == 2
@@ -150,7 +147,6 @@ def test_long_queries_take_time_in_proportion(table):
         table.count_rows("(" * 10_000 + "id = 1" + ")" * 10_000)
 
 
-# Random input
 
 
 def test_damaged_arrow_streams(db):
@@ -162,7 +158,7 @@ def test_damaged_arrow_streams(db):
     end = time.monotonic() + SECONDS
     while time.monotonic() < end:
         n = rng.choice([0, 1, 3, 9, 70])
-        maybe = lambda make: [None if rng.random() < 0.2 else make() for _ in range(n)]  # noqa: E731
+        maybe = lambda make: [None if rng.random() < 0.2 else make() for _ in range(n)]
         rows = pa.table({
             "b": pa.array(maybe(lambda: rng.random() < 0.5), pa.bool_()),
             "i": pa.array(maybe(lambda: rng.randrange(99)), pa.int8()),
@@ -215,9 +211,8 @@ def random_number(rng: random.Random, depth: int, kind: str = "") -> str:
     kind = kind or rng.choice("if")
     if not depth or rng.random() < 0.3:
         return rng.choice([kind, kind, str(rng.choice([1, 2, -3, 10] if kind == "i" else [1.5, -0.25, 100.0]))])
-    inner = lambda: random_number(rng, depth - 1, kind)  # noqa: E731
+    inner = lambda: random_number(rng, depth - 1, kind)
     choices = [f"{rng.choice(['coalesce', 'nullif', 'greatest', 'least'])}({inner()}, {inner()})"]
-    # Nothing that makes a NaN: to LanceDB it is the least or the greatest number, depending on its sign.
     choices += [f"({inner()} {rng.choice('+-*/')} {rng.choice(['3', '-7'] if kind == 'i' else ['1.5', '-0.25'])})"]
     if kind == "i":
         choices += [f"({inner()} {rng.choice('+-*')} {inner()})", f"({inner()} % {rng.choice(['3', '-7'])})"]
@@ -230,7 +225,7 @@ def random_number(rng: random.Random, depth: int, kind: str = "") -> str:
 def random_string(rng: random.Random, depth: int) -> str:
     if not depth or rng.random() < 0.3:
         return rng.choice(["s", "s", "'a'", "'é'", "' b '"])
-    inner = lambda: random_string(rng, depth - 1)  # noqa: E731
+    inner = lambda: random_string(rng, depth - 1)
     return rng.choice([
         f"{rng.choice(['lower', 'upper', 'btrim', 'reverse', 'initcap'])}({inner()})",
         f"{rng.choice(['left', 'right', 'substr'])}({inner()}, {rng.randint(-3, 5)})",
@@ -302,7 +297,7 @@ def test_random_filters(tmp_path, db):
     """The log, segments and a mix keep the same rows, which are LanceDB's where it takes the filter too."""
     rng = random.Random(SEED)
     n = 300
-    pick = lambda values: [None if rng.random() < 0.15 else rng.choice(values) for _ in range(n)]  # noqa: E731
+    pick = lambda values: [None if rng.random() < 0.15 else rng.choice(values) for _ in range(n)]
     rows = pa.table({
         "k": range(n),
         "i": pa.array(pick(INTS), pa.int64()),
@@ -341,7 +336,6 @@ def test_random_filters(tmp_path, db):
         found = kept(logged, text)
         assert kept(stored, text) == found and kept(mixed, text) == found, (SEED, text)
         assert broken or found is not None, (SEED, text)
-        # LanceDB takes `x NOT IN (..) OR x NOT IN (..)` to be true for nulls, so leave out what joins them.
         if lance is not None and not broken and text.count(" IN ") < 2:
             theirs = lance.search().where(text).select(["k"]).limit(n).to_arrow()["k"].to_pylist()
             assert sorted(theirs) == found, (SEED, text)

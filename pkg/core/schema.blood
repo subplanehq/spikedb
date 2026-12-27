@@ -124,7 +124,6 @@ pub fn TextRules.details(r: TextRules) -> u32 {
     }
 }
 
-/// Whether the words left out are those of English, unless the column has its own.
 priv fn TextRules.has_english_list(r: TextRules) -> bool { r.drop_stop_words && r.language == .English && !(r.words is .Icu { .. }) }
 
 pub fn TextRules.from_tag(tag: u32, details: u32) -> Option<TextRules> {
@@ -348,7 +347,6 @@ pub fn Column.validate(c: Column, field: Field, rows: u32) fails { Error } {
                 ends.len()
             } else {
             if !std.bytes.is_valid_utf8(bytes) { fail .Invalid { what: "'${field.name}' is not UTF-8" } }
-            // Whole, the text can be UTF-8 while a row's end cuts a character in two.
             for end in ends {
                 if end < last && bytes[end.to_u64()] & 0xc0 == 0x80 { fail .Invalid { what: "'${field.name}' has offsets inside a character" } }
             }
@@ -453,7 +451,6 @@ impl Columns for Batch {
     }
     fn null_word(s: Self, field: u32, i: u32) -> u64 {
         match s.columns[field.to_u64()].valid {
-            // `word` is 0 past the end, where nothing is null.
             .Some(valid) => AllDocs { n: s.rows }.word(i) & ~valid.word(i)
             .None => 0
         }

@@ -24,16 +24,12 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 WINDOWS = os.name == "nt"
 LIBRARY = {"darwin": "libarterydb.dylib", "win32": "arterydb.dll"}.get(sys.platform, "libarterydb.so")
-# Kept beside the version and sums of tools/install-blood.sh, which has no Windows.
 BLOOD = "0.0.22"
 BLOOD_WINDOWS_SHA256 = "52292dd17861f8f33edab7b8f395e52487d184c5da01c6e2392d2cb2132cfbff"
 WINDOWS_SETUP = """Install what is missing, open a new terminal and run this again:
   winget install LLVM.LLVM
   winget install Microsoft.VisualStudio.2022.BuildTools --override "--passive --wait --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended"
 and add C:\\Program Files\\LLVM\\bin to PATH."""
-
-
-# The checks. They run in a process of their own, with the package and its dependencies importable.
 
 
 def rows(start, end):
@@ -108,7 +104,6 @@ def check_kill(base):
         while time.time() < end:
             acknowledged = int(writer.stdout.readline())
         writer.kill()
-        # What it printed before it died was acknowledged too.
         for line in writer.stdout:
             if line.endswith("\n"):
                 acknowledged = int(line)
@@ -186,14 +181,11 @@ def run_checks():
     for name, check in CHECKS.items():
         try:
             print(f"PASS {name}: {check(base) or 'ok'}", flush=True)
-        except Exception as error:  # Every kind of failure belongs in the report.
+        except Exception as error:
             failed = True
             print(f"FAIL {name}: {type(error).__name__}: {error}", flush=True)
     shutil.rmtree(base, ignore_errors=True)
     sys.exit(failed)
-
-
-# Building, and running everything.
 
 
 class Report:

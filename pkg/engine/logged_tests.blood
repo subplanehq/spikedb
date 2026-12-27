@@ -1,6 +1,5 @@
 namespace artery.engine
 
-/// `count` vectors in clusters, so that some are near each other, times `size`.
 priv fn clusters(mut rng: std.rand.Rng, count: u64, dim: u32, size: f32) -> Vec<Vec<f32>> {
     let centers = [[rng.unit_f32() - 0.5 for _ in 0..dim] for _ in 0..8]
     [[(x + (rng.unit_f32() - 0.5) * 0.2) * size for x in centers[i % 8]] for i in 0..count]
@@ -17,7 +16,6 @@ test "scanning codes gives exactly the answer of scoring every vector" { provide
     provide { std.tasks.PoolTasks } {
         let rng = std.rand.seeded(5)
         let dims: [u32; 6] = [1, 7, 8, 33, 100, 768]
-        // Squares of the last two leave the range of `f32`, or nearly.
         let sizes: [f32; 5] = [1.0, 1.0e-3, 1.0e4, 1.0e-18, 1.0e18]
         for dim in dims {
             for size in sizes {
@@ -50,7 +48,6 @@ test "a scan split between threads gives the same answer" { provide { artery.sto
         let rng = std.rand.seeded(6)
         let log = new_vector_log(256)?
         for v in clusters(mut rng, 40_000, 256, 1.0) { log.rows.push(v)? }
-        // Copies tie, and the first must win wherever the threads divide the rows.
         for i in 0..40u32 { log.rows.push(log.open()?.values(i * 991))? }
         log.encode()?
         let docs = artery.core.DocBits.all(40_040)
@@ -102,7 +99,6 @@ test "text added a little at a time scores as if it were added at once" { provid
         for size in sizes {
             parts.add(sample(at, at + size))?
             at += size
-            // Searching between writes is what divides the index into runs.
             assert scores(mut parts, "number88 number90", .None)?.len() == 2
         }
         assert at == 200 && parts.logged.texts[2].len() > 1
@@ -139,7 +135,6 @@ test "a hybrid search answers the same on one thread and on two" { provide { art
                 assert one.len() == 10
             }
         }
-        // A side that fails is reported, and the next search is unharmed.
         let short = artery.core.Query { vector: .Some([1.0]), text: .Some(artery.core.Words.any("row")), limit: 1 }
         assert (try t.search(short)) is .Err(.Dimension { .. })
         assert t.search(artery.core.Query { vector: .Some(circle(20.0)), text: .Some(artery.core.Words.any("number20")), limit: 1 })?.rows == 1
@@ -157,7 +152,6 @@ test "rows that come and go do not pile up in a table that is never optimized" {
             t.optimize()?
             for i in 1..30u32 {
                 t.add(points(i * 3000, i * 3000 + 500, .I8))?
-                // Searching makes the codes that then have to follow the rows.
                 assert near_ids(mut t, (i * 3000).to_f32() + 100.1, 1, .Some("id >= ${i * 3000}"))? == [(i * 3000 + 100).to_i64()]
                 assert t.delete("id >= 3000 AND id < ${i * 3000}")? == if i == 1 { 0 } else { 500 }
                 assert t.delete("id = $i")? == 1
@@ -191,7 +185,6 @@ test "deleting all the rows of a segment frees its space at once, and keeps how 
         let other = db.open_table("t")?
         defer other.close()?
         assert t.delete("id = 4500")? == 1
-        // Every row of the segment, and some of the logged ones.
         assert t.delete("id < 4100")? == 4100
         assert t.store.segments().is_empty() && t.logged.rows.len == 899
         let kind: artery.core.ColumnType = .Vector { dim: 4, encoding: .I8, metric: .Cosine }
@@ -201,7 +194,6 @@ test "deleting all the rows of a segment frees its space at once, and keeps how 
         other.add(points(5000, 7000, .F32))?
         t.optimize()?
         assert t.store.segments().len() == 1 && t.schema().fields[1].kind == kind
-        // A few rows are logged instead, until this.
         assert t.delete("id < 6000")? == 1899 && t.delete("id >= 6000")? == 1000
         assert t.store.segments().len() == 1
         t.optimize()?

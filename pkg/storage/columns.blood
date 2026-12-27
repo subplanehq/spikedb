@@ -58,12 +58,10 @@ pub fn Mapped.with_parts(m: Mapped, schema: artery.core.Schema, move parts: Vec<
     artery.format.encode_segment(m.head.docs, parts)
 }
 
-/// Whether this is a vector column without its values.
 priv fn is_left_out(c: artery.core.Column, field: artery.core.Field) -> bool {
     c.data is .Vector { values, .. } && field.kind is .Vector { .. } && values.is_empty()
 }
 
-/// One column's bytes. `valid` is empty when it has no nulls.
 @derive(Copy)
 priv struct StoredColumn { kind: artery.core.ColumnType, data: [u8], valid: [u8] }
 
@@ -71,7 +69,6 @@ priv struct StoredColumn { kind: artery.core.ColumnType, data: [u8], valid: [u8]
 /// below leaves its section whatever the bytes are.
 pub struct SegmentColumns { priv docs: u32, priv columns: Vec<StoredColumn> }
 
-/// Where a column's data and validity are in file `file` of the segment, each as start and end.
 @derive(Copy)
 priv struct ColumnPlace { file: u32, kind: artery.core.ColumnType, data: (u64, u64), valid: (u64, u64) }
 
@@ -83,7 +80,6 @@ pub fn SegmentColumns.open(head: artery.format.Segment, file: [u8]) -> SegmentCo
     SegmentColumns { docs: head.docs, columns }
 }
 
-/// Reads the schema and looks up each column's sections, which lie in the file: `head` was checked.
 priv fn find_columns(head: artery.format.Segment, file: [u8]) -> Vec<ColumnPlace> fails { artery.core.Error } {
     let schema = decode_schema(head.bytes(file, .Schema, 0)?)?
     let out: Vec<ColumnPlace> = Vec.with_capacity(schema.fields.len())
@@ -101,7 +97,6 @@ priv fn place(head: artery.format.Segment, kind: artery.format.SectionKind, fiel
     (s.offset, s.offset + s.len)
 }
 
-/// Checks that column `i` has the size `docs` rows take.
 priv fn open_column(docs: u32, p: ColumnPlace, i: u64, file: [u8]) -> StoredColumn from { file } fails { artery.core.Error } {
     let (data, valid) = (file[p.data.0..p.data.1], file[p.valid.0..p.valid.1])
     let sized = match p.kind {
@@ -118,7 +113,6 @@ priv fn open_column(docs: u32, p: ColumnPlace, i: u64, file: [u8]) -> StoredColu
     StoredColumn { kind: p.kind, data, valid }
 }
 
-/// Where each of the table's columns is.
 priv fn find_layout(m: Mapped, schema: artery.core.Schema) -> Vec<ColumnPlace> fails { artery.core.Error } {
     let own = find_columns(m.head, m.bytes())?
     if m.places.is_empty() { return own }
@@ -134,7 +128,6 @@ priv fn find_layout(m: Mapped, schema: artery.core.Schema) -> Vec<ColumnPlace> f
     out
 }
 
-/// Whether columns of the two types are stored alike, but for vectors, whose header says how they are.
 priv fn same_layout(a: artery.core.ColumnType, b: artery.core.ColumnType) -> bool {
     match a { .Vector { dim, .. } => b is .Vector { dim: other, .. } && dim == other, _ => a == b }
 }
@@ -161,7 +154,6 @@ impl artery.core.Columns for SegmentColumns {
         assert c.kind is .F64 && doc < s.docs
         std.f64.from_bits(std.bytes.load_u64_le(c.data, doc.to_u64() * 8))
     }
-    /// Offsets that make no sense read as empty text: only a checksum can tell which row is damaged.
     fn bytes_at(s: Self, field: u32, doc: u32) -> [u8] {
         let c = s.columns[field.to_u64()]
         assert c.kind is .Str | .Bytes && doc < s.docs
@@ -184,7 +176,6 @@ impl artery.core.Columns for SegmentColumns {
         let at = i.to_u64() * 64
         let out: u64 = 0
         if at + 64 <= c.data.len() {
-            // Any byte but 0 is true.
             let low = std.simd.u8x32.in_range(std.simd.u8x32.load(c.data, at), 1, 255).bitmask()
             let high = std.simd.u8x32.in_range(std.simd.u8x32.load(c.data, at + 32), 1, 255).bitmask()
             return low.to_u64() | (high.to_u64() << 32)

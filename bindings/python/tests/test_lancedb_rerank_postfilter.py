@@ -51,7 +51,6 @@ def _by_id(result: pa.Table) -> dict[int, dict]:
 
 
 def test_postfilter_vector_fts_and_order_independence(table):
-    # Vector: raw top-2 for [0.0, 1.0] are ids [0, 1].
     assert _ids(table.search([0.0, 1.0]).where("id = 4", prefilter=False).limit(2).to_arrow()) == []
     assert _ids(table.search([0.0, 1.0]).limit(2).where("id = 4", prefilter=False).to_arrow()) == []
     assert _ids(table.search([0.0, 1.0]).where("id >= 1", prefilter=False).limit(2).to_arrow()) == [1]
@@ -63,29 +62,24 @@ def test_postfilter_vector_fts_and_order_independence(table):
     )
     assert _ids(table.search([0.0, 1.0]).where("id >= 1").where("id <= 4", prefilter=False).limit(2).to_arrow()) == [1]
 
-    # FTS: "red" matches ids 0 and 2.
     assert _ids(table.search("red", query_type="fts").where("id = 3", prefilter=False).limit(2).to_arrow()) == []
     assert _ids(table.search("red", query_type="fts").limit(1).where("id = 2", prefilter=False).to_arrow()) in ([], [2])
 
 
 def test_postfilter_hybrid_zero_and_partial(pair):
     lt, at = pair
-    # Zero match outside raw top-2 fused hits.
     l_zero = lt.search(query_type="hybrid").vector([0.0, 1.0]).text("red").where("id = 4", prefilter=False).limit(2).to_arrow()
     a_zero = at.search(query_type="hybrid").vector([0.0, 1.0]).text("red").where("id = 4", prefilter=False).limit(2).to_arrow()
     assert _ids(a_zero) == _ids(l_zero) == []
 
-    # Partial match on ArteryDB keeps only matching rows from the fused top-2 (and matches prefilter distinction).
     a_part = at.search(query_type="hybrid").vector([0.0, 1.0]).text("red").where("id >= 1", prefilter=False).limit(2).to_arrow()
     a_pre = at.search(query_type="hybrid").vector([0.0, 1.0]).text("red").where("id >= 1", prefilter=True).limit(2).to_arrow()
     assert _ids(a_part) == [2]
     assert len(a_pre) == 2 and all(i >= 1 for i in _ids(a_pre))
 
-    # Postfilter works in either call order with limit().
     a_flip = at.search(query_type="hybrid").vector([0.0, 1.0]).text("red").limit(2).where("id >= 1", prefilter=False).to_arrow()
     assert _ids(a_flip) == _ids(a_part)
 
-    # Postfilter combined with return_score="all".
     l_rrf = importlib.import_module("lancedb.rerankers").RRFReranker(return_score="all")
     a_rrf = importlib.import_module("arterydb.rerankers").RRFReranker(return_score="all")
     a_all = (
@@ -116,7 +110,6 @@ def test_fast_search_bypass_vector_index_and_to_df(module, table):
     df = table.search([1.0, 1.0]).bypass_vector_index().limit(2).to_df()
     assert list(df["id"]) == [1, 0]
     fast = _ids(table.search([1.0, 1.0]).fast_search().limit(2).to_arrow())
-    # LanceDB skips unindexed rows on fast_search(); ArteryDB treats it as a no-op.
     assert fast == ([1, 0] if module.__name__ == "arterydb" else [])
 
 
@@ -127,16 +120,13 @@ def test_async_postfilter_hybrid_and_noops(module, tmp_path):
         index = importlib.import_module(f"{module.__name__}.index")
         await table.create_index("text", config=index.FTS())
 
-        # Postfilter on AsyncQuery (both orders relative to where()).
         assert _ids(await table.query().nearest_to([0.0, 1.0]).where("id = 4").postfilter().limit(2).to_arrow()) == []
         assert _ids(await table.query().nearest_to([0.0, 1.0]).postfilter().where("id >= 1").limit(2).to_arrow()) == [1]
 
-        # fast_search / bypass_vector_index on AsyncQuery.
         assert _ids(await table.query().nearest_to([1.0, 1.0]).bypass_vector_index().limit(2).to_arrow()) == [1, 0]
         fast = _ids(await table.query().nearest_to([1.0, 1.0]).fast_search().limit(2).to_arrow())
         assert fast == ([1, 0] if module.__name__ == "arterydb" else [])
 
-        # AsyncTable.search(query_type="hybrid") contracts.
         hybrid = await table.search(query_type="hybrid")
         assert hybrid is not None
         with pytest.raises(ValueError, match="no registered embedding function"):
@@ -166,7 +156,6 @@ def test_rrf_and_linear_return_score_all_query_parity(pair):
     l_rerankers = importlib.import_module("lancedb.rerankers")
     a_rerankers = importlib.import_module("arterydb.rerankers")
 
-    # RRF return_score="all"
     l_rrf = (
         lt.search(query_type="hybrid")
         .vector([2.5, 1.0])
@@ -195,7 +184,6 @@ def test_rrf_and_linear_return_score_all_query_parity(pair):
         assert a_map[row_id]["_relevance_score"] == pytest.approx(l_map[row_id]["_relevance_score"], abs=1e-6)
     assert a_map[1]["_score"] is None and a_map[3]["_score"] is None
 
-    # select(["id"]) preserves return_score="all" columns.
     a_sel = (
         at.search(query_type="hybrid")
         .vector([2.5, 1.0])
@@ -207,7 +195,6 @@ def test_rrf_and_linear_return_score_all_query_parity(pair):
     )
     assert set(a_sel.column_names) == {"id", "_rowid", "_distance", "_score", "_relevance_score"}
 
-    # LinearCombinationReranker return_score="all" (fill=1.0 native, ef=limit to match LanceDB leg size).
     l_lin = (
         lt.search(query_type="hybrid")
         .vector([2.5, 1.0])
@@ -233,7 +220,6 @@ def test_rrf_and_linear_return_score_all_query_parity(pair):
         assert a_map[row_id]["_score"] == pytest.approx(l_map[row_id]["_score"], abs=1e-5)
         assert a_map[row_id]["_relevance_score"] == pytest.approx(l_map[row_id]["_relevance_score"], abs=1e-6)
 
-    # LinearCombinationReranker with fill != 1.0 routes through Python and matches LanceDB exactly.
     l_fill = (
         lt.search(query_type="hybrid")
         .vector([2.5, 1.0])
@@ -285,14 +271,12 @@ def test_rerankers_direct_rerank_hybrid_parity():
                 assert a_map[row_id]["_distance"] == pytest.approx(l_map[row_id]["_distance"], abs=1e-6)
                 assert a_map[row_id]["_score"] == pytest.approx(l_map[row_id]["_score"], abs=1e-6)
 
-    # One-leg-empty cases for LinearCombinationReranker.
     for v_in, f_in in ((vt.slice(0, 0), ft), (vt, ft.slice(0, 0)), (vt.slice(0, 0), ft.slice(0, 0))):
         l_res = l_rerankers.LinearCombinationReranker(weight=0.7, fill=1.0, return_score="all").rerank_hybrid("q", v_in, f_in)
         a_res = a_rerankers.LinearCombinationReranker(weight=0.7, fill=1.0, return_score="all").rerank_hybrid("q", v_in, f_in)
         assert set(a_res.column_names) == set(l_res.column_names)
         assert _ids(a_res) == _ids(l_res)
 
-    # Missing _rowid raises ValueError; invalid params raise ValueError.
     no_rid = vt.drop_columns(["_rowid"])
     with pytest.raises(ValueError, match="_rowid"):
         a_rerankers.RRFReranker().rerank_hybrid("q", no_rid, ft)
@@ -318,7 +302,6 @@ def test_custom_reranker_and_lancedb_reranker_interop(pair):
             def rerank_hybrid(self, query, vector_results, fts_results):
                 self.seen_queries.append(("hybrid", query))
                 combined = self.merge_results(vector_results, fts_results)
-                # Prefer rows whose text contains "cat" or "blue", otherwise preserve order.
                 scores = [
                     10.0 if ("cat" in t or "blue" in t) else float(i)
                     for i, t in enumerate(combined["text"].to_pylist())
@@ -341,7 +324,6 @@ def test_custom_reranker_and_lancedb_reranker_interop(pair):
 
         return Custom()
 
-    # Hybrid with custom subclass on ArteryDB.
     custom = make_custom(a_rerankers.Reranker, return_score="all")
     res = at.search(query_type="hybrid").vector([0.0, 1.0]).text("red").limit(4).rerank(custom).to_arrow()
     assert custom.seen_queries == [("hybrid", "red")]
@@ -349,7 +331,6 @@ def test_custom_reranker_and_lancedb_reranker_interop(pair):
     assert set(_ids(res)[:2]) == {1, 3}
     assert _by_id(res)[3]["_score"] is None
 
-    # Hybrid with custom subclass + postfilter + select (top-2 after custom reranking are ids {1, 3}).
     pf_miss = (
         at.search(query_type="hybrid")
         .vector([0.0, 1.0])
@@ -376,7 +357,6 @@ def test_custom_reranker_and_lancedb_reranker_interop(pair):
     assert set(pf_hit.column_names) == {"id", "_relevance_score"}
     assert _ids(pf_hit) == [1]
 
-    # Real lancedb.rerankers.RRFReranker instance passed directly into ArteryDB.
     l_rrf = l_rerankers.RRFReranker(K=10, return_score="all")
     l_res = lt.search(query_type="hybrid").vector([2.5, 1.0]).text("red").limit(4).rerank(l_rrf).to_arrow()
     a_res = at.search(query_type="hybrid").vector([2.5, 1.0]).text("red").limit(4).rerank(l_rrf).to_arrow()
@@ -386,7 +366,6 @@ def test_custom_reranker_and_lancedb_reranker_interop(pair):
     for row_id in l_map:
         assert a_map[row_id]["_relevance_score"] == pytest.approx(l_map[row_id]["_relevance_score"], abs=1e-6)
 
-    # Vector-only requires query_string on both LanceDB and ArteryDB.
     for target, base in ((lt, l_rerankers.Reranker), (at, a_rerankers.Reranker)):
         with pytest.raises(ValueError, match="not a string"):
             target.search([0.0, 1.0]).limit(3).rerank(make_custom(base)).to_list()
@@ -402,12 +381,10 @@ def test_custom_reranker_and_lancedb_reranker_interop(pair):
         assert _ids(fr) == [2, 0]
         assert "_relevance_score" in fr.column_names
 
-    # Base Reranker unimplemented vector/fts methods raise NotImplementedError.
     with pytest.raises(NotImplementedError, match="rerank_vector"):
         a_rerankers.RRFReranker().rerank_vector("q", pa.table({"id": [1]}))
     with pytest.raises(NotImplementedError, match="rerank_fts"):
         a_rerankers.RRFReranker().rerank_fts("q", pa.table({"id": [1]}))
 
-    # Non-reranker object refused immediately.
     with pytest.raises(TypeError):
         at.search(query_type="hybrid").rerank(object())

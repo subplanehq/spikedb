@@ -2,10 +2,8 @@
 /// download. For WebAssembly these types stand in for all the others, so there is one of each.
 namespace artery.engine
 
-/// Whether to use them.
 const SINGLE: bool = std.os.target() is .Wasm
 
-/// Columns being put together, given by a caller, or in a mapped segment.
 @derive(Copy)
 priv enum AnyColumns { Logged { span: Span }, Given { batch: view artery.core.Batch }, Stored { columns: view artery.storage.SegmentColumns } }
 
@@ -84,34 +82,50 @@ impl artery.core.Columns for AnyColumns {
     }
 }
 
-/// Distances from a query, from its code, or from a stored row.
-priv enum AnyScorer {
+priv enum SearchScorer {
     Exact { scorer: artery.vector.QueryScorer }
     Coarse { scorer: artery.vector.CodeScorer }
-    Row { vectors: artery.vector.Vectors, doc: u32 }
 }
 
-impl artery.core.Scorer for AnyScorer {
+impl artery.core.Scorer for SearchScorer {
     fn len(s: Self) -> u32 {
-        match s { .Exact { scorer } => scorer.len(), .Coarse { scorer } => scorer.len(), .Row { vectors, .. } => vectors.len() }
+        match s { .Exact { scorer } => scorer.len(), .Coarse { scorer } => scorer.len() }
     }
     fn dist(s: Self, doc: u32) -> f32 {
-        match s { .Exact { scorer } => scorer.dist(doc), .Coarse { scorer } => scorer.dist(doc), .Row { vectors, doc: from } => vectors.dist_between(from, doc) }
+        match s { .Exact { scorer } => scorer.dist(doc), .Coarse { scorer } => scorer.dist(doc) }
     }
     fn dist_many(s: Self, docs: [u32], mut out: [f32]) {
         match s {
             .Exact { scorer } => scorer.dist_many(docs, mut out)
+            .Coarse { scorer } => scorer.dist_many(docs, mut out)
+        }
+    }
+}
+
+priv enum BuildScorer {
+    Coarse { scorer: artery.vector.CodeScorer }
+    Row { vectors: artery.vector.Vectors, doc: u32 }
+}
+
+impl artery.core.Scorer for BuildScorer {
+    fn len(s: Self) -> u32 {
+        match s { .Coarse { scorer } => scorer.len(), .Row { vectors, .. } => vectors.len() }
+    }
+    fn dist(s: Self, doc: u32) -> f32 {
+        match s { .Coarse { scorer } => scorer.dist(doc), .Row { vectors, doc: from } => vectors.dist_between(from, doc) }
+    }
+    fn dist_many(s: Self, docs: [u32], mut out: [f32]) {
+        match s {
             .Coarse { scorer } => scorer.dist_many(docs, mut out)
             .Row { vectors, doc } => vectors.dist_from(doc, docs, mut out)
         }
     }
 }
 
-/// Finds a stored row's neighbors by the codes of its column if there are any, or by the row.
 priv struct AnyProbes { codes: Option<artery.vector.Codes>, vectors: artery.vector.Vectors }
 
-impl artery.graph.Probes<AnyScorer> for AnyProbes {
-    fn probe(s: Self, doc: u32) -> AnyScorer {
+impl artery.graph.Probes<BuildScorer> for AnyProbes {
+    fn probe(s: Self, doc: u32) -> BuildScorer {
         match s.codes {
             .Some(codes) => .Coarse { scorer: codes.query_row(s.vectors, doc) }
             .None => .Row { vectors: s.vectors, doc }

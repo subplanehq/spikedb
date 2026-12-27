@@ -53,7 +53,6 @@ class UnsupportedError(ArteryError, NotImplementedError):
     """The library does not build this feature yet."""
 
 
-# Status codes are permanent; see `Error.code` in pkg/core/error.blood.
 BY_CODE = {
     1: InvalidInputError,
     2: DimensionError,

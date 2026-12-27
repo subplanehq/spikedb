@@ -10,7 +10,6 @@ import arterydb
 from arterydb.exceptions import NotFoundError
 from session import rows, vector
 
-# The ids in the table, or None for no table.
 State = frozenset | None
 
 
@@ -26,7 +25,6 @@ def after(state: State, step: list) -> State:
         return state | frozenset(range(*arguments))
     if what == "delete":
         return state - frozenset(range(*arguments))
-    # Branch operations never change main's rows.
     return state
 
 
@@ -95,10 +93,10 @@ def check_versions(table) -> list[str]:
     for version in versions:
         old.checkout(version)
         old.verify()
-        ids = frozenset(map(int, old.to_arrow()["id"].to_pylist()))  # Node stores them as floats
+        ids = frozenset(map(int, old.to_arrow()["id"].to_pylist()))
         if len(ids) != old.count_rows():
             bad.append(f"version {version} counts {old.count_rows()} rows and has {len(ids)}")
-        if (version - table.version) % 3 == 1:  # Some, as this takes most of the time.
+        if (version - table.version) % 3 == 1:
             bad += [f"version {version}: {b}" for b in answers(old, ids)]
     old.checkout_latest()
     return bad
@@ -132,10 +130,9 @@ def check(root: Path, states: set[State], use: bool = True) -> list[str]:
             now = next((s for s in states if s is not None and len(s) == count), None)
             if now is None:
                 return [f"{count} rows, allowed {[s if s is None else len(s) for s in states]}"]
-        # A branch that survived a crash must be readable and pass its own checks.
         try:
             branch_names = list(table.branches.list())
-        except Exception as e:  # noqa: BLE001
+        except Exception as e:
             return [f"listing branches: {type(e).__name__}: {e}"]
         for name in branch_names:
             try:
@@ -143,7 +140,7 @@ def check(root: Path, states: set[State], use: bool = True) -> list[str]:
                 branch.verify()
                 branch.to_arrow()
                 branch.close()
-            except Exception as e:  # noqa: BLE001
+            except Exception as e:
                 return [f"branch {name}: {type(e).__name__}: {e}"]
         bad = answers(table, now)
         if use and not bad:
@@ -165,5 +162,5 @@ def check(root: Path, states: set[State], use: bool = True) -> list[str]:
                 bad.append(f"files left over: {files}")
         table.close()
         return bad
-    except Exception as e:  # noqa: BLE001 - whatever it is, it is the finding
+    except Exception as e:
         return [f"{type(e).__name__}: {e}"]

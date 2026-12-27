@@ -1,7 +1,6 @@
 /// One table open several times over, as by several processes.
 namespace artery.engine
 
-/// The ids a table holds, by the way a search reads them.
 priv fn all_ids(mut t: Table) -> Vec<i64> needs { std.sys.Fs, std.tasks.Tasks, artery.storage.StoreOps } fails { artery.core.Error } {
     t.refresh()?
     let out = ids(t.search(artery.core.Query { limit: 100_000, select: .Some(["id"]) })?)
@@ -24,7 +23,6 @@ test "every open table sees what the others wrote, whatever was optimized" { pro
         a.refresh()?
         check_answers(mut a, 100)?
         a.optimize()?
-        // `b` has not looked since, and deletes a row that was in the log when it did.
         assert b.delete("id = 99")? == 1 && b.delete("id = 99")? == 0
         b.add(sample(99, 120))?
         a.refresh()?
@@ -48,7 +46,6 @@ test "rows added and deleted while a segment is built are neither lost nor doubl
         defer a.close()?
         let b = db.open_table("docs")?
         defer b.close()?
-        // So that deletes write the log anew, too.
         a.tidy_at = 20
         b.tidy_at = 20
         let (want, next) = (span(0, 40), 40u32)
@@ -57,12 +54,10 @@ test "rows added and deleted while a segment is built are neither lost nor doubl
             a.add(sample(next, next + n))?
             for i in next..next + n { want.push(i.to_i64()) }
             next += n
-            // What `optimize` does, stopped between building and publishing.
             let mine = round % 3 != 2
             let groups: Vec<Vec<u64>> = [[i for i in 0..a.live.len() if rng.pick(2) == 0]]
             if round % 4 == 1 { groups = group_all(segment_sizes(a), logged_text(a.logged), 900) }
             let schema = a.schema.clone()
-            // Half the time with other rules for the text, which copies the rest of the segments.
             let split_again: Option<u32> = .None
             if rng.pick(2) == 0 {
                 schema.fields[2].text.stem = !schema.fields[2].text.stem
@@ -77,7 +72,6 @@ test "rows added and deleted while a segment is built are neither lost nor doubl
                     for i in next..next + 5 { want.push(i.to_i64()) }
                     next += 5
                 } else {
-                    // Rows from segments that move, from ones that stay, and from both logs.
                     let m = rng.pick(7) + 2
                     let r = rng.pick(m)
                     let hit = [i for i in want if i % m.to_i64() == r.to_i64()]
@@ -91,7 +85,6 @@ test "rows added and deleted while a segment is built are neither lost nor doubl
             a.store.end()
             assert published? == (b.generation() == before)
             assert all_ids(mut a)? == want && all_ids(mut b)? == want
-            // "samples" is "sample" only by some of the rules, and they are those the index was made with.
             assert found(mut a, "samples")? == if a.schema.fields[2].text.stem { want.clone() } else { [] }
             assert found(mut b, "sample")? == want
             let c = db.open_table("docs")?
@@ -101,7 +94,6 @@ test "rows added and deleted while a segment is built are neither lost nor doubl
     }
  } }}
 
-/// A filter that keeps exactly `ids`.
 priv fn either(ids: [i64]) -> str {
     let out = "id < 0"
     for i in ids { out.push(" OR id = $i") }
@@ -139,7 +131,6 @@ test "a replaced table is whole at once, for whoever has it open too" { provide 
         assert all_ids(mut a)? == span(0, 80)
         let b = db.replace_table("docs", points(0, 5, .F32))?
         defer b.close()?
-        // Rows for the old columns are refused, and rows for the new ones taken, before `a` has looked.
         assert (try a.add(sample(0, 1))) is .Err(.Invalid { .. })
         a.add(points(5, 9, .F32))?
         assert all_ids(mut a)? == span(0, 9) && all_ids(mut b)? == span(0, 9)
@@ -200,7 +191,6 @@ test "deletes do not publish while a segment is built, and tidy up afterwards" {
         a.store.end()
         assert published?
         assert all_ids(mut a)? == span(30, 100) && all_ids(mut b)? == span(30, 100)
-        // The build is over, whether or not it published anything.
         a.store.begin_build()
         assert b.store.is_building()
         a.store.end_build()
@@ -237,7 +227,6 @@ test "naming a version and removing old ones cost neither a build nor a reload" 
         let want = [i for i in span(0, 80) if i != 3 && i != 4 && i != 45 && i != 70]
         assert all_ids(mut a)? == want && all_ids(mut b)? == want
         assert a.store.tags().len() == 2
-        // Making the table what it was does move rows, so a segment built meanwhile is of no use.
         let again = plan_rewrite(a, [[0]], schema, a.filter_fields, .None)?
         b.restore(b.version())?
         let too_late = try { publish_rewrite(mut a, move again, schema)? }
@@ -258,14 +247,12 @@ test "optimize in two halves, with others writing in between" { provide { artery
         defer b.close()?
         assert a.wants_optimize(40) && !a.wants_optimize(41)
         let .Some(built) = a.build()? else { fail std.NotFound {} }
-        // One at a time.
         assert b.build()? is .None
         b.add(sample(40, 50))?
         assert b.delete("id < 2")? == 2
         assert a.publish(move built)?
         assert all_ids(mut a)? == span(2, 50) && all_ids(mut b)? == span(2, 50)
         assert !b.store.is_building() && b.wants_optimize(10) && !b.wants_optimize(11)
-        // Thrown away, or too late, it changes nothing.
         let .Some(_) = b.build()? else { fail std.NotFound {} }
         b.discard()
         let before = a.generation()
@@ -274,7 +261,6 @@ test "optimize in two halves, with others writing in between" { provide { artery
         b.optimize()?
         assert !a.publish(move late)?
         assert all_ids(mut a)? == span(2, 50) && a.build()? is .None
-        // Deleted rows count once they are a fifth of a segment.
         assert b.delete("id < 6")? == 4 && !b.wants_optimize(1)
         assert b.delete("id < 14")? == 8 && b.wants_optimize(12)
         b.optimize()?

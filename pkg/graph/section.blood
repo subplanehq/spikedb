@@ -1,22 +1,16 @@
 namespace artery.graph
 
-/// Fills the unused end of a neighbor row, and stands for "no slot".
 priv const NONE: u32 = 0xffff_ffff
 priv const MAX_M: u32 = 256
 priv const HEADER: u64 = 64
-/// Upper layers a graph may have. The header has room for this many counts.
 priv const MAX_UPPER: u32 = 8
 priv const COUNTS_AT: u64 = 24
-/// The only layout there is. Graphs written before there was a version say 0 and are the same.
 priv const VERSION: u32 = 1
 priv const VERSION_AT: u64 = 56
 priv const ALIKE_AT: u64 = 60
-/// Most cells a bottom row may have for links within its group.
 priv const MAX_ALIKE: u32 = 512
-/// Zeros at the end, so that eight bytes can be read from wherever a neighbor starts.
 priv const TAIL: u64 = 8
 
-/// Bits a neighbor takes: enough for any document's number, with all ones left over for `NONE`.
 priv fn id_bits(docs: u32) -> u32 { 32 - docs.leading_zeros() }
 
 /// A graph borrowed from its section. Opening copies nothing.
@@ -25,16 +19,11 @@ pub struct Graph {
     priv bytes: [u8]
     priv docs: u32
     priv m: u32
-    /// Where searches start: a slot in the top layer.
     priv entry: u32
-    /// Layers above the bottom one.
     priv upper: u32
     priv bits: u32
-    /// Cells a bottom row has for links within its group.
     priv alike: u32
-    /// Whether the filter keeps documents of one group only.
     priv one_group: bool
-    /// Whether distances are in proportion.
     priv proportional: bool
 }
 
@@ -89,34 +78,21 @@ pub fn Graph.with_proportional(g: Graph) -> Graph {
     out
 }
 
-/// Neighbors a row has room for: twice as many on the bottom layer, where recall is decided.
 priv fn row_width(m: u32, layer: u32) -> u64 { if layer == 0 { m.to_u64() * 2 } else { m.to_u64() } }
 
-/// Neighbors are packed low bits first, and each row starts on a whole byte.
 priv fn row_bytes(cells: u64, bits: u32) -> u64 { (cells * bits.to_u64() + 7) / 8 }
 
-/// One layer's links. Nodes are numbered by slot, `0..count()`; on the bottom layer a slot is the
-/// document number itself.
 priv trait Links {
     fn count(s: Self) -> u32;
     fn width(s: Self) -> u64;
-    /// Writes the neighbors of `slot` to `out` and returns how many there are. They are unchecked:
-    /// see `Scratch.read`. Traps unless `slot < count()` and `out` holds `width()`.
-    fn read(s: Self, slot: u32, mut out: [u32]) -> u64;
-    /// Writes the neighbors of `slot` that share its group to `out` and returns how many there are,
-    /// unchecked. `held` is what `read` returned for `slot`. None unless the search is in one group.
+    fn read(s: Self, slot: u32, mut out: [u32]) -> (u64, u32);
     fn alike(s: Self, slot: u32, held: u64, mut out: [u32]) -> u64;
-    /// Most of those a row holds.
     fn alike_width(s: Self) -> u64;
-    /// The document at `slot`, unchecked. Traps unless `slot < count()`.
     fn doc(s: Self, slot: u32) -> u32;
-    /// Whether this is the bottom layer, where `doc(slot)` is `slot`.
     fn is_bottom(s: Self) -> bool;
-    /// Starts bringing `slot`'s row into cache. Traps unless `slot < count()`.
     fn warm(s: Self, slot: u32);
 }
 
-/// A layer read in place from the section.
 @derive(Copy)
 priv struct StoredLayer { bytes: [u8], count: u32, width: u64, alike: u64, bits: u64, row_bytes: u64, below: u32, docs_at: u64, down_at: u64, rows_at: u64 }
 
@@ -136,7 +112,6 @@ priv fn stored_layer(g: Graph, layer: u32) -> StoredLayer {
     StoredLayer { bytes: g.bytes, count, width, alike: if g.one_group { more } else { 0 }, bits: g.bits.to_u64(), row_bytes: row_bytes(width + more, g.bits), below, docs_at, down_at: docs_at + count.to_u64() * 4, rows_at }
 }
 
-/// The slot one layer down that holds the same document.
 priv fn slot_below(l: StoredLayer, slot: u32) -> u32 fails { artery.core.Error } {
     let at = l.down_at + slot.to_u64() * 4
     let down = std.bytes.load_u32_le(l.bytes, at)
@@ -147,23 +122,24 @@ priv fn slot_below(l: StoredLayer, slot: u32) -> u32 fails { artery.core.Error }
 impl Links for StoredLayer {
     @inline fn count(s: Self) -> u32 { s.count }
     @inline fn width(s: Self) -> u64 { s.width }
-    /// Sums cannot overflow: rows lie inside `bytes`, which `Graph.open` measured.
     @inline(always) @overflow(wrap)
-    fn read(s: Self, slot: u32, mut out: [u32]) -> u64 {
+    fn read(s: Self, slot: u32, mut out: [u32]) -> (u64, u32) {
         let at = s.rows_at + slot.to_u64() * s.row_bytes
         let row = s.bytes[at..at + s.row_bytes + TAIL]
         assert out.len() >= s.width
         let none = (1u64 << s.bits) - 1
         let bit: u64 = 0
+        let top: u32 = 0
         for i in 0..s.width {
             let id = (std.bytes.load_u64_le(row, bit >> 3) >> (bit & 7)) & none
-            if id == none { return i }
-            out[i] = id.to_u32()
+            if id == none { return (i, top) }
+            let v = id.to_u32()
+            out[i] = v
+            if v > top { top = v }
             bit += s.bits
         }
-        s.width
+        (s.width, top)
     }
-    /// They follow the cell that ends the row's own links, and take what room those left.
     @inline(always) @overflow(wrap)
     fn alike(s: Self, slot: u32, held: u64, mut out: [u32]) -> u64 {
         if s.alike == 0 { return 0 }
@@ -187,7 +163,6 @@ impl Links for StoredLayer {
     @inline fn is_bottom(s: Self) -> bool { s.docs_at == 0 }
     @inline fn warm(s: Self, slot: u32) {
         let row = s.rows_at + slot.to_u64() * s.row_bytes
-        // A row starts on any byte, so it may reach one line further than its length.
         let last = row + s.row_bytes - 1
         let (at, seen) = (row, s.bytes[last])
         while at < last {

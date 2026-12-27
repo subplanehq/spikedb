@@ -16,8 +16,6 @@ import numpy as np
 from data import Data
 
 
-# How many rows of each ranking a hybrid search merges, the same for every engine: deeper lists cost
-# more and find rows that are middling in both. ArteryDB merges as many as its `ef`, so at least this.
 FUSED = 64
 
 
@@ -36,14 +34,12 @@ class ArteryDB:
             "vector", pa.list_(pa.float32(), data.dim), metadata={"artery.encoding": "i8", "artery.metric": "cosine"}
         )
         schema = pa.schema([("id", pa.int64()), vector, ("tag", pa.string()), ("text", pa.string())])
-        # A bulk load is one build, not a background build after each batch.
         table = arterydb.connect(path, auto_optimize=False).create_table("bench", schema=schema)
         for rows in _arrow_batches(data):
             table.add(rows)
         self._index(table)
 
     def _index(self, table) -> None:
-        # Disk is measured once the table has its final indexes, without the history of the build.
         table.optimize(cleanup_older_than=timedelta(0))
 
     def open(self, path: Path) -> None:
@@ -103,7 +99,6 @@ class LanceDB:
         table.create_scalar_index("tag", index_type="BITMAP")
         table.create_fts_index("text", stem=False, remove_stop_words=False)
         with warnings.catch_warnings():
-            # Nobody else has this build directory open, so keep only the final version.
             warnings.filterwarnings("ignore", message="optimize\\(cleanup_older_than=0\\)", category=UserWarning)
             table.optimize(cleanup_older_than=timedelta(0))
 
@@ -114,7 +109,6 @@ class LanceDB:
 
     def _tune(self, query, effort, k, limit):
         nprobes, refine = effort
-        # It scores `refine` times `limit` candidates again. Keep that many the same when `limit` grows.
         return query.nprobes(nprobes).refine_factor(-(-refine * k // limit))
 
     def search(self, k, effort, vector, where=None, text=None) -> list[int]:
@@ -124,7 +118,6 @@ class LanceDB:
             query = self.table.search(query_type="hybrid").vector(vector).text(text)
         if where is not None:
             query = query.where(f"tag = '{where}'")
-        # LanceDB merges as many rows of each ranking as it is asked to return.
         limit = k if text is None else FUSED
         return self._tune(query, effort, k, limit).select(["id"]).limit(limit).to_arrow().column("id").to_pylist()[:k]
 
@@ -181,8 +174,6 @@ class QdrantEdge:
     module = "qdrant_edge"
     index = "HNSW, int8, re-scored if needed"
     kinds = ("vector", "filtered", "hybrid")
-    # (ef, how many times `k` candidates to score again with the original vectors, or 0). Its int8
-    # scores alone stop short of 95% recall on some data, whatever the ef.
     efforts = ((16, 0), (64, 0), (16, 2), (32, 2), (64, 2), (64, 4), (128, 4), (256, 4))
 
     def build(self, path: Path, data: Data) -> None:

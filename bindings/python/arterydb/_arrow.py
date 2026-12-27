@@ -88,7 +88,7 @@ def stored_type(kind: pa.DataType, name: str) -> pa.DataType:
         types.is_null(kind) or types.is_boolean(kind) or types.is_integer(kind) or types.is_floating(kind)
         or types.is_date(kind) or types.is_time(kind) or types.is_timestamp(kind) or types.is_duration(kind)
         or types.is_fixed_size_binary(kind)
-    ):  # fmt: skip
+    ):
         return kind
     raise InvalidInputError(f"column '{name}' has type {kind}, which ArteryDB does not store")
 
@@ -109,7 +109,7 @@ def _embedding_raw(schema: pa.Schema) -> bytes | None:
     meta = schema.metadata
     if not meta:
         return None
-    raw = meta.get(EMBEDDING_SCHEMA_KEY, meta.get("embedding_functions"))  # type: ignore[arg-type]
+    raw = meta.get(EMBEDDING_SCHEMA_KEY, meta.get("embedding_functions"))
     if raw is None:
         return None
     return raw if isinstance(raw, bytes) else raw.encode("utf-8")
@@ -278,7 +278,7 @@ def _repair(table: pa.Table, schema: pa.Schema | None, how: str, fill_value: flo
                 keep[j] = keep[j] and how != "drop"
         kind = target.type if is_vector(target.type) else pa.list_(pa.float32(), dim)
         if at < 0 and pa.types.is_integer(field.type.value_type) and float(fill_value).is_integer() and _suggests_vector(field.name):
-            kind = pa.list_(pa.int64())  # Whole numbers may turn out to be bytes: see `_infer`.
+            kind = pa.list_(pa.int64())
         try:
             table = table.set_column(i, field.name, pa.array(rows, kind))
         except (pa.ArrowInvalid, pa.ArrowTypeError, OverflowError) as error:
@@ -293,7 +293,7 @@ def _read(data: Any, schema: pa.Schema | None) -> pa.Table:
         return pa.Table.from_batches([data])
     if isinstance(data, pa.RecordBatchReader):
         return data.read_all()
-    if hasattr(data, "to_arrow"):  # polars, and result builders
+    if hasattr(data, "to_arrow"):
         table = data.to_arrow()
         return table.read_all() if isinstance(table, pa.RecordBatchReader) else table
     if type(data).__module__.partition(".")[0] == "pandas":
@@ -417,7 +417,6 @@ def altered(schema: pa.Schema, path: str, field: pa.Field) -> pa.Field:
             existing[b"artery.encoding"] = b"f16"
             return stored.with_metadata(existing)
         if path in schema.names and schema.field(path).type == stored.type:
-            # It may be stored in a smaller encoding, which is not what this is about.
             return stored.with_metadata(existing)
     return stored
 
@@ -435,7 +434,7 @@ def assignment(values: Mapping[str, Any], schema: pa.Schema) -> pa.Table:
 
 
 def _one(value: Any, field: pa.Field) -> pa.Array:
-    if hasattr(value, "tolist"):  # NumPy
+    if hasattr(value, "tolist"):
         value = value.tolist()
     if value is None or is_vector(field.type):
         value = None if value is None else list(value)
@@ -464,13 +463,13 @@ def query_vector(value: Any) -> array:
     """
     if isinstance(value, (pa.Array, pa.ChunkedArray)):
         value = value.to_pylist()
-    if hasattr(value, "astype"):  # NumPy: copy the memory, not the numbers one by one
+    if hasattr(value, "astype"):
         if value.ndim != 1:
             raise InvalidInputError(f"a query vector has one dimension, not {value.ndim}")
         vector = array("f")
         vector.frombytes(value.astype("float32").tobytes())
         return vector
-    if isinstance(value, (bytes, bytearray, memoryview)):  # array() would take these as raw floats
+    if isinstance(value, (bytes, bytearray, memoryview)):
         raise TypeError(f"Unsupported query type: {type(value)}")
     try:
         return array("f", value)

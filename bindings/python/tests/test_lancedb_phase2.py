@@ -48,9 +48,6 @@ def _make_dummy_cls(base_cls: type, calls: list[tuple[str, Any]] | None = None):
     return DeterministicDummy
 
 
-# ---------------------------------------------------------------------------
-# 1. index_stats & enriched list_indices()
-# ---------------------------------------------------------------------------
 
 
 def test_index_stats_and_list_indices(tmp_path):
@@ -72,19 +69,16 @@ def test_index_stats_and_list_indices(tmp_path):
     l_tbl.create_index("tags", config=lancedb.index.LabelList())
     l_tbl.create_index("text", config=lancedb.index.FTS())
 
-    # Dataclass schema matches LanceDB 0.42.1's exact 5 fields.
     from arterydb.index import IndexConfig, IndexStatistics
     from lancedb.table import IndexStatistics as LanceIndexStatistics
 
     assert [f.name for f in dataclasses.fields(IndexStatistics)] == [
         f.name for f in dataclasses.fields(LanceIndexStatistics)
     ]
-    # Positional IndexConfig(name, index_type, columns) remains backward-compatible.
     pos_cfg = IndexConfig("id_idx", "BTree", ["id"])
     assert (pos_cfg.name, pos_cfg.index_type, pos_cfg.columns) == ("id_idx", "BTree", ["id"])
     assert pos_cfg.num_indexed_rows is None
 
-    # All four index kinds + unknown name -> None + column-name lookup.
     for name, expected_type, expected_dist in [
         ("vector_idx", "Graph", "l2"),
         ("text_idx", "FTS", None),
@@ -100,7 +94,6 @@ def test_index_stats_and_list_indices(tmp_path):
         assert stats.num_unindexed_rows == 0
         assert stats.num_indices >= 1
         assert stats["num_indexed_rows"] == 12
-        # Column name alias works too.
         assert a_tbl.index_stats(name.removesuffix("_idx")) == stats
 
     for name in ("id_idx", "text_idx", "tags_idx"):
@@ -114,7 +107,6 @@ def test_index_stats_and_list_indices(tmp_path):
     assert l_tbl.index_stats("missing_idx") is None
     assert a_tbl.index_stats("raw_idx") is None
 
-    # Enriched list_indices() carries stats matching index_stats.
     by_name = {idx.name: idx for idx in a_tbl.list_indices()}
     assert set(by_name) == {"id_idx", "text_idx", "tags_idx", "vector_idx"}
     for name, cfg in by_name.items():
@@ -123,7 +115,6 @@ def test_index_stats_and_list_indices(tmp_path):
         assert cfg.num_unindexed_rows == stats.num_unindexed_rows
         assert cfg.num_segments == stats.num_indices
 
-    # Before & after add and optimize.
     extra = [{"id": 100 + i, "text": f"extra {i}", "tags": ["new"], "vector": [float(i), 2.0], "raw": b"cd"} for i in range(3)]
     a_tbl.add(extra)
     l_tbl.add(extra)
@@ -160,9 +151,6 @@ def test_index_stats_async(tmp_path):
     asyncio.run(run())
 
 
-# ---------------------------------------------------------------------------
-# 2. order_by
-# ---------------------------------------------------------------------------
 
 
 def test_order_by_parity(tmp_path):
@@ -206,16 +194,13 @@ def test_order_by_parity(tmp_path):
     for a_ord, l_ord in cases:
         assert a_tbl.search().order_by(a_ord).to_list() == l_tbl.search().order_by(l_ord).to_list()
 
-    # Clearing with None or [] works.
     assert len(a_tbl.search().order_by(("id", "desc")).order_by(None).to_list()) == 6
     assert len(a_tbl.search().order_by(("id", "desc")).order_by([]).to_list()) == 6
 
-    # Combined with where + limit + offset.
     a_page = a_tbl.search().where("score IS NOT NULL").order_by([("score", "asc"), ("id", "desc")]).offset(1).limit(2).to_list()
     l_page = l_tbl.search().where("score IS NOT NULL").order_by([("score", "asc"), ("id", "desc")]).offset(1).limit(2).to_list()
     assert a_page == l_page
 
-    # Validation errors match LanceDB 0.42.1.
     for bad, exc in [
         ("", ValueError),
         (("id", "sideways"), ValueError),
@@ -229,7 +214,6 @@ def test_order_by_parity(tmp_path):
         with pytest.raises(exc):
             l_tbl.search().order_by(bad)
 
-    # Async parity.
     async def run():
         a_conn = await arterydb.connect_async(tmp_path / "artery_async")
         a_atbl = await a_conn.create_table("t", rows, schema=schema)
@@ -245,9 +229,6 @@ def test_order_by_parity(tmp_path):
     asyncio.run(run())
 
 
-# ---------------------------------------------------------------------------
-# 3. CombinedFieldsQuery
-# ---------------------------------------------------------------------------
 
 
 def test_combined_fields_query_parity(tmp_path):
@@ -311,7 +292,6 @@ def test_combined_fields_query_parity(tmp_path):
         for ar, lr in zip(a_res, l_res):
             assert ar["_score"] == pytest.approx(lr["_score"], abs=1e-4)
 
-    # Hybrid search with CombinedFieldsQuery text leg.
     a_hyb = (
         a_tbl.search(query_type="hybrid")
         .vector([1.0, 0.0])
@@ -329,7 +309,6 @@ def test_combined_fields_query_parity(tmp_path):
     assert [r["id"] for r in a_hyb] == [r["id"] for r in l_hyb]
     assert len(a_hyb) >= 2
 
-    # Validation errors.
     with pytest.raises(ValueError, match="no columns"):
         ACombined("rust", [])
     with pytest.raises(ValueError, match="match the number of columns"):
@@ -340,9 +319,6 @@ def test_combined_fields_query_parity(tmp_path):
         ACombined("rust", ["title", "body"], boosts=[float("nan"), 1.0])
 
 
-# ---------------------------------------------------------------------------
-# 4. Embeddings & auto-embedding
-# ---------------------------------------------------------------------------
 
 
 def test_import_arterydb_is_lazy():
@@ -432,11 +408,9 @@ def test_embeddings_parity_end_to_end(tmp_path):
         text: str = l_func.SourceField()
         vector: list[float] = l_func.VectorField()
 
-    # VectorField defaults to None so LanceModel instances can omit it before auto-embedding.
     model_instance = ADoc(id=1, text="alpha cat")
     assert model_instance.vector is None
 
-    # Schema metadata matches LanceDB 0.42.1 byte-for-byte.
     a_schema = ADoc.to_arrow_schema()
     l_schema = LDoc.to_arrow_schema()
     assert a_schema.metadata[b"embedding_functions"] == l_schema.metadata[b"embedding_functions"]
@@ -444,7 +418,6 @@ def test_embeddings_parity_end_to_end(tmp_path):
     a_db = arterydb.connect(tmp_path / "artery")
     l_db = lancedb.connect(tmp_path / "lance")
 
-    # create_table with data missing vector column auto-embeds.
     seed = [
         {"id": 1, "text": "alpha cat"},
         {"id": 2, "text": "beta dog"},
@@ -463,17 +436,14 @@ def test_embeddings_parity_end_to_end(tmp_path):
         l_tbl.to_arrow().to_pylist(), key=lambda r: r["id"]
     )
 
-    # add() with LanceModel instances omitting vector auto-embeds.
     a_tbl.add([ADoc(id=4, text="alpha dog")])
     l_tbl.add([{"id": 4, "text": "alpha dog"}])
 
-    # add() with explicit vector does NOT overwrite it.
     calls_before = len(a_calls)
     a_tbl.add([{"id": 5, "text": "gamma cat", "vector": [9.0, 9.0, 9.0, 9.0]}])
     l_tbl.add([{"id": 5, "text": "gamma cat", "vector": [9.0, 9.0, 9.0, 9.0]}])
     assert len(a_calls) == calls_before
 
-    # merge_insert() auto-embeds missing/all-None vectors.
     merge_rows = [{"id": 2, "text": "alpha beta dog"}, {"id": 6, "text": "gamma bird"}]
     a_tbl.merge_insert("id").when_matched_update_all().when_not_matched_insert_all().execute(merge_rows)
     l_tbl.merge_insert("id").when_matched_update_all().when_not_matched_insert_all().execute(merge_rows)
@@ -482,7 +452,6 @@ def test_embeddings_parity_end_to_end(tmp_path):
         l_tbl.to_arrow().to_pylist(), key=lambda r: r["id"]
     )
 
-    # optimize + reopen preserves embedding_functions metadata and clean field metadata.
     a_tbl.create_fts_index("text")
     l_tbl.create_index("text", config=lancedb.index.FTS())
     a_tbl.optimize()
@@ -493,7 +462,6 @@ def test_embeddings_parity_end_to_end(tmp_path):
     assert b"artery.embedding_function" not in (a_reopened.schema.field("vector").metadata or {})
     assert list(a_reopened.embedding_functions.keys()) == ["vector"]
 
-    # search("text", query_type=...) for auto / vector / hybrid / fts.
     a_auto = a_reopened.search("alpha cat").limit(3).to_list()
     l_auto = l_tbl.search("alpha cat").limit(3).to_list()
     assert [r["id"] for r in a_auto] == [r["id"] for r in l_auto]
@@ -514,20 +482,17 @@ def test_embeddings_parity_end_to_end(tmp_path):
     calls_before_fts = len(a_calls)
     a_fts = a_reopened.search("gamma", query_type="fts").limit(3).to_list()
     l_fts = l_tbl.search("gamma", query_type="fts").limit(3).to_list()
-    assert len(a_calls) == calls_before_fts  # FTS must NOT call embedding function.
+    assert len(a_calls) == calls_before_fts
     assert sorted(r["id"] for r in a_fts) == sorted(r["id"] for r in l_fts) == [3, 5, 6]
     assert a_fts[0]["_score"] == pytest.approx(l_fts[0]["_score"], abs=1e-4)
 
-    # operator= on auto with embedding function raises ValueError (resolves to vector).
     with pytest.raises(ValueError, match="operator requires"):
         a_reopened.search("alpha cat", query_type="auto", operator="AND")
 
-    # alter_columns(data_type=float16) preserves embedding metadata.
     a_reopened.alter_columns({"path": "vector", "data_type": pa.list_(pa.float16(), 4)})
     assert a_reopened.schema.metadata[b"embedding_functions"] == l_tbl.schema.metadata[b"embedding_functions"]
     assert b"artery.embedding_function" not in (a_reopened.schema.field("vector").metadata or {})
 
-    # Async table parity: embedding_functions() coroutine & search(auto/vector/hybrid/fts).
     async def run():
         a_ac = await arterydb.connect_async(tmp_path / "artery")
         a_atbl = await a_ac.open_table("docs")

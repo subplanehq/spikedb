@@ -1,9 +1,7 @@
 /// Writes roaring bitmaps in the portable format, straight from the documents.
 namespace artery.filter
 
-/// Documents below 2^32 to encode, one container of 65,536 at a time.
 struct RoaringWriter {
-    /// Key, cardinality less one, whether it holds runs, and where its bytes end in `body`.
     heads: Vec<(u16, u16, bool, u64)>
     body: std.bytes.Bytes
     window: Vec<u64>
@@ -13,7 +11,6 @@ fn RoaringWriter.new() -> RoaringWriter {
     RoaringWriter { heads: [], body: std.bytes.Bytes.new(), window: Vec.filled(bitmap.BITSET_WORDS, 0) }
 }
 
-/// Appends the bitmap of `docs`, which ascend. Answers its length.
 fn RoaringWriter.docs(mut w: RoaringWriter, docs: [u32], mut out: std.bytes.Bytes) -> u64 {
     let from: u64 = 0
     while from < docs.len() {
@@ -37,7 +34,6 @@ fn RoaringWriter.docs(mut w: RoaringWriter, docs: [u32], mut out: std.bytes.Byte
     w.finish(mut out)
 }
 
-/// Appends the bitmap of the bits set in `words`. Answers its length.
 fn RoaringWriter.words(mut w: RoaringWriter, words: [u64], mut out: std.bytes.Bytes) -> u64 {
     let from: u64 = 0
     while from < words.len() {
@@ -47,7 +43,6 @@ fn RoaringWriter.words(mut w: RoaringWriter, words: [u64], mut out: std.bytes.By
             let x = words[i]
             w.window[i - from] = x
             count += x.popcount()
-            // A run starts at each bit whose lower neighbor is clear.
             runs += (x & ~((x << 1) | last)).popcount()
             last = x >> 63
         }
@@ -57,7 +52,6 @@ fn RoaringWriter.words(mut w: RoaringWriter, words: [u64], mut out: std.bytes.By
     w.finish(mut out)
 }
 
-/// Writes the container in `window`, as whichever kind is smallest, and clears it.
 priv fn RoaringWriter.whole(mut w: RoaringWriter, key: u32, count: u64, runs: u64) {
     let plain = if count <= bitmap.ARRAY_MAX_LEN { count * 2 } else { bitmap.BITSET_BYTES }
     let as_runs = 2 + runs * 4 < plain
@@ -85,7 +79,6 @@ priv fn RoaringWriter.whole(mut w: RoaringWriter, key: u32, count: u64, runs: u6
     w.end(key, count, as_runs)
 }
 
-/// The first bit from `at` that is set, or clear if `flip` is all ones. 65,536 if there is none.
 priv fn RoaringWriter.next(w: RoaringWriter, at: u64, flip: u64) -> u64 {
     let i = at / 64
     let mask = ~0u64 << (at % 64)
@@ -102,7 +95,6 @@ priv fn RoaringWriter.end(mut w: RoaringWriter, key: u32, count: u64, runs: bool
     w.heads.push((key.to_u16(), (count - 1).to_u16(), runs, w.body.len()))
 }
 
-/// The header, then the containers written since the last one.
 priv fn RoaringWriter.finish(mut w: RoaringWriter, mut out: std.bytes.Bytes) -> u64 {
     let start = out.len()
     let n = w.heads.len()

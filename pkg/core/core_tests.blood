@@ -77,7 +77,6 @@ test "document bits can be built from words" {
     assert artery.core.DocBits.from_words([], 0).count() == 0
 }
 
-/// Distance to document `d` is `d`'s gap from `at`.
 @derive(Copy) struct Line { n: u32, at: u32 }
 
 impl artery.core.Scorer for Line {
@@ -159,7 +158,6 @@ test "a batch that breaks its schema is refused" {
     let cut = sample()
     cut.columns[1] = artery.core.Column { data: .Str { ends: [1u32, 3, 4].to_vec(), bytes: std.bytes.of_str("aéb") } }
     cut.validate()?
-    // The second row would start in the middle of the character.
     cut.columns[1] = artery.core.Column { data: .Str { ends: [2u32, 3, 4].to_vec(), bytes: std.bytes.of_str("aéb") } }
     assert (try cut.validate()) is .Err(.Invalid { .. })
 
@@ -168,7 +166,6 @@ test "a batch that breaks its schema is refused" {
     assert (try twice.validate()) is .Err(.Invalid { .. })
 }
 
-/// Every third document, with the default `word`.
 @derive(Copy) struct Thirds { n: u32 }
 
 impl artery.core.DocSet for Thirds {
@@ -194,7 +191,6 @@ test "document sets read back a word at a time" {
     }
 }
 
-/// A batch that keeps the default block reads.
 struct Plain { batch: artery.core.Batch }
 
 impl artery.core.Columns for Plain {
@@ -279,10 +275,8 @@ test "a cell is read only if it is whole and nothing is left over" {
     assert is_cell(list_of(small, 2), good[4..])
     for cut in 0..good.len() { assert !is_cell(list_of(small, 0), good[..cut]) }
     assert !is_cell(list_of(small, 0), b"\x02\0\0\0\x01\x01\x05\0\0\0")
-    // Two items that are there take four bytes, and a null needs a list that says it may have some.
     assert is_cell(list_of(small, 0), b"\x02\0\0\0\0\x05\0\x06\0")
     assert !is_cell(list_of(artery.core.Field { name: "item", kind: .I64, meaning: small.meaning }, 0), good)
-    // Nothing takes no bytes, so this could go on for ever.
     let nothing = artery.core.Field { name: "item", kind: .Bool, nullable: true, meaning: .Some(.Null) }
     assert !is_cell(list_of(nothing, 0), b"\xff\xff\xff\xff\0")
     assert is_cell(list_of(nothing, 0), b"\x02\0\0\0\x01\0\0")

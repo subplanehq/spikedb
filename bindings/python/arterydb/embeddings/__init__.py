@@ -1,6 +1,6 @@
 """Embedding functions and registry, matching `lancedb.embeddings`."""
 
-from . import builtins as _builtins  # noqa: F401 - registers lazy built-in adapters
+from . import builtins as _builtins
 from .base import EmbeddingFunction, EmbeddingFunctionConfig, TextEmbeddingFunction
 from .registry import EmbeddingFunctionRegistry, get_registry, register
 

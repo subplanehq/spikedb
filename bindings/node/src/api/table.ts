@@ -17,7 +17,6 @@ import type { History, OptimizeOptions, Tags, Version, WriteResult } from "./ver
 export class Shared {
   private users = 0;
   private closing: Promise<void> | null = null;
-  /** Old versions of this table that are open. They close with it. */
   private readonly old = new Set<Shared>();
   fields!: ColumnField[];
 
@@ -36,7 +35,6 @@ export class Shared {
     return this.closing === null;
   }
 
-  /** Takes the handle of an old version, for the one `Table` that checks it out. */
   async withOld(handle: bigint): Promise<Shared> {
     const shared: Shared = new Shared(this.driver, handle, () => this.old.delete(shared));
     this.old.add(shared);
@@ -87,7 +85,6 @@ export interface ColumnAlteration {
   path: string;
   rename?: string;
   nullable?: boolean;
-  /** Another type of the same kind, such as `Int32` for an `Int64`, or `Float16` items for a vector. */
   dataType?: DataType;
 }
 
@@ -106,12 +103,10 @@ export interface EmbedHook {
   query(text: string, fields: ColumnField[]): { column: string; vector: Promise<Float32Array> } | null;
 }
 
-/** Closes a table whose last `Table` was dropped without `close`. */
 const dropped = new FinalizationRegistry<Shared>((shared) => {
   shared.release().catch(() => {});
 });
 
-/** Closes an old version that its table no longer shows. */
 function letGo(old: Shared): Promise<void> {
   dropped.unregister(old);
   return old.release();
@@ -129,10 +124,8 @@ const unindexed = (k: Kind): boolean =>
 
 export class Table implements AsyncDisposable {
   private isClosed = false;
-  /** The version checked out, if any. */
   private old: Shared | null = null;
 
-  /** @internal */
   constructor(
     readonly name: string,
     private readonly driver: Driver,
@@ -148,7 +141,6 @@ export class Table implements AsyncDisposable {
     return !this.isClosed && this.shared.open;
   }
 
-  /** Releases the table. LanceDB returns nothing here; awaiting this one waits for the files to close. */
   async close(): Promise<void> {
     if (this.isClosed) return;
     this.isClosed = true;
@@ -164,13 +156,11 @@ export class Table implements AsyncDisposable {
     return `Table(${this.name})`;
   }
 
-  /** The table's columns, as an Arrow schema. Needs the `apache-arrow` package. */
   async schema(): Promise<Schema> {
     const { fields } = await this.reload();
     return (await toArrow({ fields, batches: [] }, fields.map(({ name }, from) => ({ from, name })))).schema;
   }
 
-  /** Adds rows, or replaces every row with `mode: "overwrite"`. They are on disk, and searchable, when this resolves. */
   async add(data: Data, options?: { mode?: "append" | "overwrite" }): Promise<WriteResult & { numRows: number }> {
     const { handle } = this.live();
     const mode = options?.mode ?? "append";
@@ -199,33 +189,25 @@ export class Table implements AsyncDisposable {
     });
   }
 
-  /** Sends rows made for the table's columns, and again if those turn out to have changed. */
   private async withFields<T>(send: (fields: ColumnField[]) => Promise<T>): Promise<T> {
     const { fields } = this.live();
     try {
       return await send(fields);
     } catch (error) {
-      // Another process may have replaced the table by one with other columns.
       const now = await this.reload().catch(() => null);
       if (!now || sameFields(now.fields, fields)) throw error;
       return send(now.fields);
     }
   }
 
-  /**
-   * Reads the columns again.
-   * @internal
-   */
   async reload(): Promise<Shared> {
     return this.live().load();
   }
 
-  /** How many rows there are, or how many match a `where` expression. */
   async countRows(filter = ""): Promise<number> {
     return this.driver.count(this.live().handle, filter);
   }
 
-  /** Deletes the rows matching a `where` expression. */
   async delete(predicate: string): Promise<WriteResult & { numDeletedRows: number }> {
     const { handle } = this.live();
     if (typeof predicate !== "string" || predicate.trim() === "") throw new ArteryError("Invalid", "Empty filter");
@@ -233,12 +215,7 @@ export class Table implements AsyncDisposable {
     return { version, numDeletedRows: deleted };
   }
 
-  /**
-   * Sets columns of the rows matching `where`, all in one step. The rows move to the end of the table, and
-   * searches scan them until the next `optimize`.
-   */
   update(options: UpdateOptions): Promise<UpdateResult>;
-  /** The same as `update({ valuesSql, where })`. */
   update(valuesSql: Map<string, string> | Record<string, string>, options?: { where?: string }): Promise<UpdateResult>;
   async update(first: UpdateOptions | Map<string, string> | Record<string, string>, second?: { where?: string }): Promise<UpdateResult> {
     const { handle } = this.live();
@@ -255,11 +232,6 @@ export class Table implements AsyncDisposable {
     return { version, rowsUpdated: updated };
   }
 
-  /**
-   * Updates, adds and deletes rows by comparing new ones to the table on the columns `on`. To replace rows
-   * that exist and add the others:
-   * `table.mergeInsert("id").whenMatchedUpdateAll().whenNotMatchedInsertAll().execute(rows)`.
-   */
   mergeInsert(on: string | string[]): MergeInsertBuilder {
     return new MergeInsertBuilder(typeof on === "string" ? [on] : [...on], async (options, data) => {
       const { handle } = this.live();
@@ -267,10 +239,6 @@ export class Table implements AsyncDisposable {
     });
   }
 
-  /**
-   * Adds columns: made by expressions from the ones there are, or as Arrow fields, which start out null in
-   * every row. Stored rows are not written again.
-   */
   async addColumns(columns: AddColumnsSql[] | Field | Field[] | Schema): Promise<WriteResult> {
     const given = Array.isArray(columns) ? columns : "fields" in columns ? columns.fields : [columns];
     const sql = given.filter((c): c is AddColumnsSql => "valueSql" in c);
@@ -281,7 +249,6 @@ export class Table implements AsyncDisposable {
     return this.changeColumns({ add });
   }
 
-  /** Renames columns, changes their type to another of the same kind, or whether they may hold nulls. */
   async alterColumns(alterations: ColumnAlteration[]): Promise<WriteResult> {
     const types: { name: string; type: DataType; nullable: boolean; metadata: Map<string, string> }[] = [];
     const alter = alterations.map(({ path, rename, nullable, dataType }, i) => {
@@ -295,7 +262,6 @@ export class Table implements AsyncDisposable {
     return this.changeColumns({ alter }, types.length > 0 ? ({ fields: types } as unknown as Schema) : undefined);
   }
 
-  /** Drops columns. `struct.field` drops a part of a struct. `optimize` frees their space once it is worth it. */
   async dropColumns(columnNames: string[]): Promise<WriteResult> {
     return this.changeColumns({ drop: columnNames });
   }
@@ -308,30 +274,22 @@ export class Table implements AsyncDisposable {
     return { version };
   }
 
-  /** The version that the table shows. */
   async version(): Promise<number> {
     return this.driver.version(this.live().handle);
   }
 
-  /** The branch this handle is scoped to, or `null` for `main`. */
   currentBranch(): string | null {
     return null;
   }
 
-  /** Branches of this table: `const branches = await table.branches(); await branches.create("dev")`. */
   async branches(): Promise<Branches> {
     throw new ArteryError("Unsupported", "");
   }
 
-  /** Every version there still is, oldest first. */
   async listVersions(): Promise<Version[]> {
     return this.history().list(this.shared.handle);
   }
 
-  /**
-   * Shows the table as it was at a version, given by number or tag. It cannot be changed meanwhile. This is
-   * about this `Table` alone, and `checkoutLatest` goes back to the present.
-   */
   async checkout(version: number | string): Promise<void> {
     const old = await this.shared.withOld(await this.history().open(this.shared.handle, version));
     if (this.isClosed) return old.close();
@@ -342,21 +300,18 @@ export class Table implements AsyncDisposable {
     if (before) await letGo(before);
   }
 
-  /** Shows the newest version again, and each one after it. */
   async checkoutLatest(): Promise<void> {
     const { old } = this;
     this.old = null;
     if (old) await letGo(old);
   }
 
-  /** Makes the table what it was at `version`, or at the version checked out, as a new version. */
   async restore(version?: number | string): Promise<void> {
     await this.history().restore(this.shared.handle, version, this.live().handle);
     await this.checkoutLatest();
     await this.reload();
   }
 
-  /** Names for versions: `await (await table.tags()).create("before-import")`. */
   async tags(): Promise<Tags> {
     return this.history().tags(() => ({ shown: this.live().handle, latest: this.shared.handle }));
   }
@@ -367,12 +322,10 @@ export class Table implements AsyncDisposable {
     return this.driver.history;
   }
 
-  /** Every row, until you narrow it. */
   query(): Query {
     return new Query({ search: async (query, vector) => this.driver.search(this.live().handle, query, vector) });
   }
 
-  /** Searches by vector, or by text if `query` is a string or a full-text query. For both: `query().nearestTo(v).fullTextSearch(s)`. */
   search(query: string | FullTextQuery, queryType?: "auto" | "fts", ftsColumns?: string | string[]): Query;
   search(query: string, queryType: "vector" | "hybrid", ftsColumns?: string | string[]): VectorQuery;
   search(query: IntoVector, queryType?: "auto" | "vector"): VectorQuery;
@@ -396,10 +349,6 @@ export class Table implements AsyncDisposable {
     return this.query().nearestTo(vector);
   }
 
-  /**
-   * Builds the index for a column, and chooses how a vector column is compared and stored. Searching
-   * works without one, by scanning.
-   */
   async createIndex(column: string, options?: Partial<IndexOptions>): Promise<void> {
     const { fields, handle } = await this.reload();
     const field = fields.find((f) => f.name === column);
@@ -415,7 +364,6 @@ export class Table implements AsyncDisposable {
     }
   }
 
-  /** One entry for each indexed column. */
   async listIndices(): Promise<{ name: string; indexType: string; columns: string[] }[]> {
     const { fields } = await this.reload();
     return fields.filter((f) => !unindexed(f.kind)).map(({ name, kind: k }) => ({
@@ -425,7 +373,6 @@ export class Table implements AsyncDisposable {
     }));
   }
 
-  /** Statistics for an index by column or `<column>_idx` name, or `null` if none matches. */
   async indexStats(name: string): Promise<IndexStatistics | null> {
     const { handle } = this.live();
     if (!this.driver.indexStats) throw new ArteryError("Unsupported", "No indexStats");
@@ -439,13 +386,8 @@ export class Table implements AsyncDisposable {
     } : null;
   }
 
-  /** Resolves immediately; indexes are ready when created. */
   async waitForIndex(): Promise<void> {}
 
-  /**
-   * Indexes rows added since the last time and drops deleted ones. Also removes the versions older than 7
-   * days, or made before `cleanupOlderThan`, and the files only they use. The newest and those with a tag stay.
-   */
   async optimize(options: Partial<OptimizeOptions> = {}): Promise<void> {
     const { handle } = this.live();
     const { cleanupOlderThan } = options;
@@ -453,16 +395,10 @@ export class Table implements AsyncDisposable {
     return cleanupOlderThan && history ? history.optimize(handle, cleanupOlderThan) : this.driver.optimize(handle);
   }
 
-  /**
-   * Reads the whole table and checks it for damage by the disk, which searches do not: until this or
-   * `optimize` runs, they can return damaged rows. Rejects with kind `Corrupt` if there is any.
-   * `createIndex` on a vector column repairs damaged indexes; damaged rows have to come from a copy.
-   */
   async verify(): Promise<void> {
     await this.driver.verify(this.live().handle);
   }
 
-  /** The whole table. Needs the `apache-arrow` package. */
   async toArrow(): Promise<ArrowTable> {
     return this.query().toArrow();
   }
@@ -476,7 +412,6 @@ export class Table implements AsyncDisposable {
 
 /** What a branch fork records. */
 export interface BranchMetadata {
-  /** Source branch, omitted for `main`. */
   parentBranch?: string;
   parentVersion: number;
   manifestSize: number;
@@ -520,17 +455,12 @@ export interface CherryPickResult {
 /** Branch manager for a {@link Table}. Node replaces its methods with the full implementation; \
  * other engines have none and fail `Unsupported`. */
 export interface Branches {
-  /** Every branch but main, mapping name to its metadata. */
   list(): Promise<Record<string, BranchMetadata>>;
-  /** Creates a branch and returns a handle scoped to it. */
   create(name: string, options: CreateBranchOptions): Promise<Table>;
   create(name: string, fromRef?: string, fromVersion?: number): Promise<Table>;
-  /** Opens a branch handle, or a pinned read-only handle at `version`. */
   checkout(name: string, version?: number): Promise<Table>;
   delete(name: string): Promise<void>;
-  /** Compares a branch with its fork point and main. */
   diff(fromBranch: string): Promise<BranchDiff>;
-  /** Cherry-picks a branch onto main, or previews it with `dryRun`. */
   cherryPick(fromBranch: string, dryRun?: boolean): Promise<CherryPickResult>;
 }
 

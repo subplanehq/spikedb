@@ -2,7 +2,6 @@ namespace artery.vector.codes.tests
 
 priv const METRICS: [artery.core.Metric; 3] = [.L2, .Cosine, .Dot]
 
-/// Points around 20 centers, as embeddings are, far enough from the origin that the mean matters.
 priv struct Points { rows: Vec<f32>, queries: Vec<f32>, dim: u64 }
 
 priv fn points(mut rng: std.Tape, dim: u64, rows: u64, queries: u64) -> Points {
@@ -14,7 +13,6 @@ priv fn points(mut rng: std.Tape, dim: u64, rows: u64, queries: u64) -> Points {
     Points { rows: near, queries: asked, dim }
 }
 
-/// Dimensions on each side of where the number of bits changes, and one that fills no word.
 priv const DIMS: [u32; 5] = [70, 130, 200, 500, 768]
 
 test "the ten nearest are among the fifty that codes rank first" {
@@ -49,8 +47,6 @@ priv fn strong_row(mut rng: std.Tape, strong: [f32], dim: u64) -> Vec<f32> {
     row
 }
 
-/// Rows that vary mostly in a few directions, none of them an element's, with some elements far larger than
-/// the rest: what embeddings are like, and what a sign for each element describes worst.
 test "a few strong directions do not blur the rest" {
     let rng = std.tape.fresh(21)
     let (dim, rows): (u64, u64) = (512, 1500)
@@ -83,8 +79,6 @@ test "a few strong directions do not blur the rest" {
     }
 }
 
-/// Rows on two sides, as Cohere's passages are: which side they are on is half of all variance, and no
-/// two rows are near enough for an error of that size not to matter.
 test "one direction with half the variance does not hide the nearest" {
     let rng = std.tape.fresh(23)
     let (dim, rows): (u64, u64) = (512, 3000)
@@ -125,7 +119,6 @@ test "codes made in parts are the same" {
     for i in 0..whole.len() { assert joined.byte(i) == whole.byte(i) }
 }
 
-/// Errors on both sides cancel out over many queries, so estimates mean what exact distances do.
 test "estimates are on the scale of the exact distance and unbiased" {
     let rng = std.tape.fresh(5)
     for dim in DIMS {
@@ -135,7 +128,6 @@ test "estimates are on the scale of the exact distance and unbiased" {
             let v = artery.vector.Vectors.open(e.rows, e.side, 400)?
             let bytes = artery.vector.encode_codes(v)
             let codes = artery.vector.Codes.open(bytes, dim, 400)?
-            // How far distances spread is what an error has to be small beside.
             let (error, spread, n) = (0.0f64, 0.0f64, 0.0f64)
             for q in 0..40u64 {
                 let query = p.queries.view_of()[q * p.dim..(q + 1) * p.dim]
@@ -216,7 +208,6 @@ test "damaged codes are refused or score something, and never trap" (seed: u64) 
     assert (try artery.vector.Codes.open(later, 70, 8)) is .Err(.Version { found: 2, supported: 1 })
     for _ in 0..200u64 {
         let bad = good.clone()
-        // The header half the time, since most of the bytes are not in it.
         let at = if rng.pick(2) == 0 { rng.pick(24) } else { rng.pick(good.len()) }
         bad.set(at, rng.pick(256).to_u8())
         let .Ok(codes) = try artery.vector.Codes.open(bad, 70, 8) else { continue }

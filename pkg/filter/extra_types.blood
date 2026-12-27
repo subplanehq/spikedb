@@ -4,14 +4,12 @@ namespace artery.filter
 
 priv const TWO_64: f64 = 18446744073709551616.0
 
-/// An unsigned 64-bit integer literal, built in the extras chunk of the WebAssembly package.
 @inline(never) priv fn uint_const(n: u64, at: u64) -> Value {
     let raw = std.bytes.Bytes.new()
     raw.push_u64_le(n)
     Value { node: .RawConst(raw.into_vec()), holds: .U64, nullable: false, at, depth: 0, meaning: .Some(.Int { bits: 64, signed: false }) }
 }
 
-/// Parses an `X'...'` or `x'...'` hex byte literal.
 priv fn hex_literal(text: str, at: u64) -> Value fails { artery.core.Error } {
     let src: [u8] = text
     if src.len() % 2 != 0 { fail bad("hex literal has odd length", at) }
@@ -58,7 +56,6 @@ priv fn f64_to_u64_checked(x: f64) -> Option<u64> {
     if t < 0.0 || t >= TWO_64 { .None } else { .Some(f64_to_u64_trunc(t)) }
 }
 
-/// Signed-magnitude representation of an arbitrary-width integer (little-endian `u32` words, no trailing zeros).
 priv struct Dec { neg: bool, words: Vec<u32> }
 
 priv fn dec_trim(mut words: Vec<u32>) {
@@ -171,7 +168,6 @@ priv fn dec_fits(d: Dec, bits: u32, precision: u32) -> bool {
     let bl = dec_bit_len(d.words)
     if bl <= limit { return true }
     if !d.neg || bl != bits.to_u64() { return false }
-    // Exactly -2^(bits - 1): top word is 0x8000_0000 and all lower words are 0.
     let top = d.words.len() - 1
     if d.words[top] != 0x8000_0000 { return false }
     for i in 0..top { if d.words[i] != 0 { return false } }
@@ -188,7 +184,6 @@ priv fn dec_cmp_raw(a: [u8], scale_a: i32, b: [u8], scale_b: i32) -> std.Orderin
     let ord: std.Ordering = if scale_a == scale_b {
         dec_cmp_mag(da.words, db.words)
     } else {
-        // Compare exact base-10 orders of magnitude first so huge scale gaps never allocate.
         let exp_a = dec_digits(da.words).to_i64() - scale_a.to_i64()
         let exp_b = dec_digits(db.words).to_i64() - scale_b.to_i64()
         if exp_a != exp_b {
@@ -204,7 +199,6 @@ priv fn dec_cmp_raw(a: [u8], scale_a: i32, b: [u8], scale_b: i32) -> std.Orderin
     if da.neg { flip_ord(ord) } else { ord }
 }
 
-/// Parses a decimal number string into an unscaled signed-magnitude value and its scale.
 priv fn parse_dec_text(text: [u8]) -> Option<(Dec, i32)> {
     let t = trimmed(text)
     if t.is_empty() { return .None }
@@ -246,7 +240,6 @@ priv fn parse_dec_text(text: [u8]) -> Option<(Dec, i32)> {
     dec_trim(mut words)
     if words.is_empty() { return .Some((Dec { neg: false, words }, 0)) }
     let scale = frac - exp
-    // Strip trailing base-10 zeros so '1.500' carries minimal scale.
     while !words.is_empty() {
         let copy = words.clone()
         if dec_div_small(mut copy, 10) != 0 { break }
@@ -273,7 +266,6 @@ priv fn dec_scale_to(move d: Dec, from_scale: i32, to_bits: u32, to_precision: u
             let cur_digits = dec_digits(d.words)
             if steps > cur_digits {
                 if exact { fail .Invalid { what: "decimal rescale would lose precision" } }
-                // Even rounding 0.499... gives 0; check whether the first fractional digit is >= 5.
                 let round_up = false
                 if steps == cur_digits + 1 {
                     let top_d: u32 = 0
@@ -339,7 +331,6 @@ priv fn dec_scale_of(v: Value) -> i32 {
     if v.meaning is .Some(.Decimal { scale, .. }) { scale } else { 0 }
 }
 
-/// Exact comparison between values where at least one is `U64`, `Decimal`, or `Bytes` (or any scalar in `element_at`).
 priv fn cmp_extra(kind_a: Kind, scale_a: i32, a: Block, i: u64, kind_b: Kind, scale_b: i32, b: Block, j: u64) -> std.Ordering {
     match (kind_a, kind_b) {
         (.U64, .U64) => a.int(i).cast_unsigned().cmp(b.int(j).cast_unsigned())
@@ -401,7 +392,6 @@ priv fn is_arith_sign(tok: view Token) -> bool {
     tok is .Sign(.Plus | .Minus | .Star | .Slash | .Percent | .ShiftLeft | .ShiftRight)
 }
 
-/// Converts a plain numeric literal into an exact decimal `.RawConst` using its original token text when available.
 priv fn exact_decimal(p: Parser, move v: Value) -> Value {
     if v.holds is .U64 && v.node is .RawConst(bs) {
         let u = std.bytes.load_u64_le(bs, 0)
@@ -527,7 +517,6 @@ priv fn distinct_extra(p: Parser, move left: Value, move right: Value) -> Value 
     call(.CmpExtra { op: .Eq, a: ka, b: kb, scale_a: sa, scale_b: sb, distinct: true }, [move a, move b], .Bool, at)?
 }
 
-/// Evaluates `cast_decimal` for row `i`.
 priv fn cast_decimal_row(of: Kind, from_scale: i32, bits: u32, precision: u32, scale: i32, from: Block, i: u64, mut out: Block) fails { artery.core.Error } {
     let bytes: Vec<u8> = match of {
         .Decimal => dec_scale_to(dec_decode(from.text(i)), from_scale, bits, precision, scale, false)?
@@ -546,7 +535,6 @@ priv fn cast_decimal_row(of: Kind, from_scale: i32, bits: u32, precision: u32, s
     append(mut out.bytes, bytes)
 }
 
-/// Reads one cell of `fields[at]` into `target` (which has element kind `kind`).
 priv fn read_cell_into(mut target: Block, kind: Kind, fields: [artery.core.Field], at: u64, mut r: artery.core.CellReader) fails { artery.core.Error } {
     if kind is .Other {
         r.skip(fields, at)?
@@ -577,7 +565,6 @@ priv fn cell_kind_of(field: artery.core.Field) -> (Kind, Option<artery.core.Mean
     }
 }
 
-/// Loads a `Map<K, V>` column into a Block with `items[0]` = entry keys and `items[1]` = entry values.
 priv fn load_map<C: artery.core.Columns>(columns: C, v: Value, field: u32, docs: [u32]) -> Block fails { artery.core.Error } {
     let out = load(columns, .Other, field, docs)
     let .Some(.Map { items, .. }) = v.meaning else { return out }
@@ -609,7 +596,6 @@ priv fn load_map<C: artery.core.Columns>(columns: C, v: Value, field: u32, docs:
     out
 }
 
-/// Handles `element_at(map, key)` returning `List<value_type>` of all values matching `key`.
 priv fn map_call(name: str, mut args: Vec<Value>, at: u64) -> Option<Value> fails { artery.core.Error } {
     if !same_word(name, "element_at") { return .None }
     if args.len() != 2 { fail bad("$name does not take ${args.len()} arguments", at) }
@@ -639,7 +625,6 @@ priv fn map_call(name: str, mut args: Vec<Value>, at: u64) -> Option<Value> fail
     } else if key_kind is .U64 {
         if !(key_arg.holds is .U64 | .I64 | .F32 | .F64 | .Null) { fail bad("${describe(key_arg)} cannot match this map's unsigned integer keys", key_arg.at) }
     } else if key_kind is .I64 && key_arg.holds is .U64 {
-        // Handled directly by cmp_extra.
     } else if key_kind is .Time && key_meaning is .Some(km) {
         key_arg = to_time(move key_arg, km, false)?
     } else {
@@ -664,7 +649,6 @@ priv fn map_call(name: str, mut args: Vec<Value>, at: u64) -> Option<Value> fail
     .Some(v)
 }
 
-/// Evaluates `ElementAt` for row `i`, appending all matching values into `out.items[0]`.
 priv fn map_row(f: Func, args: [Block], i: u64, mut out: Block) -> Option<bool> fails { artery.core.Error } {
     let .ElementAt { key, arg_key, val, scale_a, scale_b } = f else { return .None }
     let map = args[0]

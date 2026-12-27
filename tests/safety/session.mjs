@@ -1,4 +1,3 @@
-// What session.py does, through the Node package.
 import { openSync, writeSync } from "node:fs";
 import { connect, Index } from "../../bindings/node/dist/index.js";
 
@@ -72,7 +71,6 @@ for (const [at, [what, ...args]] of JSON.parse(steps).entries()) {
     }
     note(`done ${at}`);
   } catch (e) {
-    // A drop that fails may have got as far as removing the table.
     const word = e.kind === "Poisoned" || what === "drop" ? "unknown" : "failed";
     note(`${word} ${at} ${e.kind ?? e.name}: ${e.message}`);
   }

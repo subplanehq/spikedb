@@ -18,19 +18,9 @@ export {
 } from "./embeddings.js";
 
 export interface ConnectOptions {
-  /** The directory that holds the tables. */
   uri: string;
-  /**
-   * Whether tables run `optimize` by themselves, on one thread in the background, once 10,000 new rows wait
-   * for it. On by default. It counts for a table that is not open in this process yet.
-   */
   autoOptimize?: boolean;
-  /** S3 client options (credentials, endpoint, allow_http, cache_dir, ...) for s3:// URIs. */
   storageOptions?: Record<string, string>;
-  /**
-   * Whether tables opened from this connection check every segment's section checksums while opening.
-   * Off by default, when opening checks only the log, manifest and segment headers.
-   */
   verifyOnOpen?: boolean;
 }
 

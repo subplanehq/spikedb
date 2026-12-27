@@ -1,8 +1,6 @@
 /// What opening makes of a log whose bytes are cut short or damaged.
 namespace artery.storage.tests
 
-/// A table of three committed inserts; answers the log as it was before closing, which is what a process
-/// that dies leaves. The last [[NOTE]] bytes are the note that everything before them was flushed.
 priv fn three_inserts() -> Vec<u8> needs { std.sys.Fs, artery.storage.StoreOps, std.tasks.Tasks } fails { artery.core.Error, std.sys.IoError } {
     let t = artery.storage.Table.create(DIR, schema(), .{})?
     defer t.close()?
@@ -20,10 +18,8 @@ priv fn logged() -> Vec<i64> needs { std.sys.Fs, std.tasks.Tasks, artery.storage
     log_of(mut t)?
 }
 
-/// What closing the table of [[three_inserts]] leaves beside the log.
 priv fn seal_file() -> str { "$DIR/wal-1.end" }
 
-/// Puts `log` in place of the log, as left by a process that died or, with `seal`, by one that closed it.
 priv fn leave(log: [u8], seal: Vec<u8>) needs { std.sys.Fs } fails { std.sys.IoError } {
     std.sys.Fs.write(log_file(), log.to_vec())?
     if !seal.is_empty() { std.sys.Fs.write(seal_file(), seal)? } else if std.sys.Fs.exists(seal_file())? { std.sys.Fs.remove(seal_file())? }
@@ -53,7 +49,6 @@ test "a closed log that was cut short does not open" { provide { std.sys.Env.Emp
             leave(whole.view_of()[0..len], seal)?
             if len + NOTE >= whole.len() { assert logged()? == [1, 2, 3] } else { assert open_error(DIR) is .Some(.Corrupt { .. }) }
         }
-        // A seal that is itself cut short or damaged says nothing.
         for at in 0..seal.len() {
             leave(whole, seal.view_of()[0..at].to_vec())?
             assert logged()? == [1, 2, 3]
@@ -65,8 +60,6 @@ test "a closed log that was cut short does not open" { provide { std.sys.Env.Emp
     }
  } } }}
 
-/// Flips a bit in every byte in turn, and checks that this goes unreported only from `last` on, where
-/// it may lose the third operation if `loses`.
 priv fn flip_all(whole: [u8], seal: Vec<u8>, last: u64, loses: bool) needs { std.sys.Fs, std.tasks.Tasks, artery.storage.StoreOps } fails { artery.core.Error, std.sys.IoError } {
     for at in 0..whole.len() {
         let bad = whole.to_vec()
@@ -88,12 +81,8 @@ test "damage to flushed operations is reported, never dropped" { provide { std.s
         let whole = three_inserts()?
         let seal = std.sys.Fs.read(seal_file())?
         let noted = whole.len() - NOTE
-        // After the process died, only damage to the note itself passes, and that loses nothing.
         flip_all(whole, [], noted, false)?
-        // With the note gone too, the seal knows.
         flip_all(whole.view_of()[0..noted], seal, noted, false)?
-        // Without either, as when the process dies between the flush and the note, the last operation
-        // can be mistaken for an unfinished write.
         flip_all(whole.view_of()[0..noted], [], noted - (noted - 40) / 3, true)?
     }
  } } }}
@@ -110,7 +99,6 @@ test "a table made with rows has them or does not exist" { provide { std.sys.Env
         for at in 1..=edges {
             for how in 0..10u64 {
                 let _ = std.sim.Disk.run(.Reset)?
-                // Half the time the write fails, and then the power goes; otherwise it goes at once.
                 let fails = how % 2 == 0
                 std.sim.Disk.faults(.{ eio_at: if fails { at } else { 0 }, space: 0 })
                 let _ = std.sim.Disk.run(.Cut { at: if fails { 0 } else { at }, before: how % 4 == 1 })?
@@ -137,8 +125,6 @@ test "what an unfinished write left does not mix with later writes" { provide { 
     provide { std.sys.MemFs, std.tasks.PoolTasks } {
         let whole = three_inserts()?
         let size = (whole.len() - 40 - NOTE) / 3
-        // A lazy log can lose the sector where the second operation starts and keep the third, which
-        // does not claim that the second was durable.
         std.sys.Fs.remove_tree(DIR)?
         {
             let t = artery.storage.Table.create(DIR, schema(), .{ durability: .Lazy })?
@@ -155,7 +141,6 @@ test "what an unfinished write left does not mix with later writes" { provide { 
             let t = artery.storage.Table.open(DIR, .{})?
             defer t.close()?
             assert log_of(mut t)? == [1]
-            // As long as the lost one, so the old third operation would follow it in place.
             let _ = t.append(.Insert(rows(4, 12)))?
         }
         assert logged()? == [1, 4]
@@ -172,7 +157,6 @@ test "a write whose first sector never landed is unfinished, wherever it starts"
                 let t = artery.storage.Table.create(DIR, schema(), .{})?
                 defer t.close()?
                 let _ = t.append(.Insert(rows(1, 70)))?
-                // A row id takes 8 bytes, so the operation after this one starts at every multiple of 8.
                 let _ = t.append(.Delete([artery.core.RowId { segment: artery.storage.LOG_SEGMENT, doc } for doc in 0..size]))?
                 if ops == 2 { let _ = t.append(.Insert(rows(2, 12)))? }
                 logs.push(std.sys.Fs.read(log_file())?)
@@ -190,7 +174,6 @@ test "a write whose first sector never landed is unfinished, wherever it starts"
     }
  } } }}
 
-/// `log` as version 1 had it: without the time of each operation.
 priv fn as_version_1(log: [u8]) -> std.bytes.Bytes {
     let out = std.bytes.Bytes.new()
     out.push_bytes(log[0..8])

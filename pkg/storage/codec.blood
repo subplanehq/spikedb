@@ -19,20 +19,14 @@ priv fn need_bytes(mut r: std.bytes.Reader, len: u64, what: str) -> [u8] from { 
     x
 }
 
-/// On-disk tags for column types. Never renumber.
 priv const TYPE_BOOL: u32 = 0
 priv const TYPE_I64: u32 = 1
 priv const TYPE_F64: u32 = 2
 priv const TYPE_STR: u32 = 3
 priv const TYPE_VECTOR: u32 = 4
 priv const TYPE_BYTES: u32 = 5
-/// Added to a type when [[push_details]] follows the field's name.
 priv const DETAILED: u32 = 256
 
-/// Field count, then for each field: type, nullable, dimension, encoding, metric and name length as
-/// `u32`, the name, and [[push_details]] if there are any. For text, the dimension is the tag of its rules
-/// and the encoding their details. The metric is 0, or one more than the number of its own stop words, which
-/// come right after the name.
 priv fn encode_schema(schema: artery.core.Schema) -> std.bytes.Bytes {
     let out = std.bytes.Bytes.new()
     push_fields(mut out, schema.fields, false)
@@ -65,8 +59,6 @@ priv fn push_fields(mut out: std.bytes.Bytes, fields: [artery.core.Field], in_li
     }
 }
 
-/// The meaning's tag as `u32`, never renumbered, and what goes with it; then the number of notes, and each
-/// note's key and value.
 priv fn push_details(mut out: std.bytes.Bytes, field: artery.core.Field) {
     match field.meaning {
         .None => out.push_u32_le(0)
@@ -180,7 +172,6 @@ priv fn read_fields(mut r: std.bytes.Reader, depth: u32) -> Vec<artery.core.Fiel
             _ => fail corrupt("unknown column type $tag")
         }
         let field = artery.core.Field { name, kind, nullable }
-        // What is in a list is not indexed, so it has no rules.
         if kind is .Str && depth == 0 {
             field.text = artery.core.TextRules.from_tag(dim, encoding) ?? fail corrupt("unknown text rules $dim")
             if metric > 0 {
@@ -198,7 +189,6 @@ priv fn read_fields(mut r: std.bytes.Reader, depth: u32) -> Vec<artery.core.Fiel
     fields
 }
 
-/// The bytes of a `ColumnData` section, or of a vector column in the log.
 priv fn push_data(mut out: std.bytes.Bytes, data: artery.core.ColumnData) {
     match data {
         .Bool(v) => {
@@ -216,8 +206,6 @@ priv fn push_data(mut out: std.bytes.Bytes, data: artery.core.ColumnData) {
     }
 }
 
-// Blood has no view of numbers as bytes. These go through a buffer that stays in the fastest cache,
-// 32 bytes at a time, and so touch the large side only once.
 priv const CHUNK: u64 = 2048
 
 priv fn push_floats(mut out: std.bytes.Bytes, from: [f32]) {
@@ -250,7 +238,6 @@ priv fn push_ints(mut out: std.bytes.Bytes, from: [i64]) {
     let at: u64 = 0
     while at + CHUNK / 8 <= from.len() {
         for i in 0..CHUNK / 32 {
-            // The same bits by another name: there is no vector of `i64`.
             let j = at + i * 4
             let four: [f64; 4] = [as_double(from[j]), as_double(from[j + 1]), as_double(from[j + 2]), as_double(from[j + 3])]
             std.simd.f64x4.from_array(four).store(mut chunk, i * 32)
@@ -265,31 +252,36 @@ priv fn push_ints(mut out: std.bytes.Bytes, from: [i64]) {
 
 priv fn read_floats(from: [u8]) -> Vec<f32> {
     let n = from.len() / 4
-    let out: Vec<f32> = Vec.with_capacity(n)
-    let chunk: Vec<f32> = Vec.filled(CHUNK / 4, 0.0)
-    while out.len() + CHUNK / 4 <= n {
-        let (at, to) = (out.len() * 4, chunk.view_of_mut())
-        for i in 0..CHUNK / 32 { std.simd.f32x8.load(from, at + i * 32).store_slice(mut to, i * 8) }
-        out.append_copy(chunk)
+    let out: Vec<f32> = Vec.filled(n, 0.0)
+    let to = out.slice_mut(0, n)
+    let i: u64 = 0
+    while i + 8 <= n {
+        std.simd.f32x8.load(from, i * 4).store_slice(mut to, i)
+        i += 8
     }
-    for i in out.len()..n { out.push(std.f32.from_bits(std.bytes.load_u32_le(from, i * 4))) }
+    while i < n {
+        to[i] = std.f32.from_bits(std.bytes.load_u32_le(from, i * 4))
+        i += 1
+    }
     out
 }
 
 priv fn read_doubles(from: [u8]) -> Vec<f64> {
     let n = from.len() / 8
-    let out: Vec<f64> = Vec.with_capacity(n)
-    let chunk: Vec<f64> = Vec.filled(CHUNK / 8, 0.0)
-    while out.len() + CHUNK / 8 <= n {
-        let (at, to) = (out.len() * 8, chunk.view_of_mut())
-        for i in 0..CHUNK / 32 { std.simd.f64x4.load(from, at + i * 32).store_slice(mut to, i * 4) }
-        out.append_copy(chunk)
+    let out: Vec<f64> = Vec.filled(n, 0.0)
+    let to = out.slice_mut(0, n)
+    let i: u64 = 0
+    while i + 4 <= n {
+        std.simd.f64x4.load(from, i * 8).store_slice(mut to, i)
+        i += 4
     }
-    for i in out.len()..n { out.push(std.f64.from_bits(std.bytes.load_u64_le(from, i * 8))) }
+    while i < n {
+        to[i] = std.f64.from_bits(std.bytes.load_u64_le(from, i * 8))
+        i += 1
+    }
     out
 }
 
-/// How long [[push_data]] makes a column of `rows` rows, or `.None` if that depends on the text in it.
 priv fn data_len(kind: artery.core.ColumnType, rows: u32) -> Option<u64> {
     let n = rows.to_u64()
     match kind {
@@ -318,6 +310,7 @@ priv fn read_data(raw: [u8], kind: artery.core.ColumnType, rows: u32) -> artery.
 }
 
 priv fn push_bits(mut out: std.bytes.Bytes, bits: artery.core.DocBits) {
+    out.reserve(bits.words().len() * 8)
     for word in bits.words() { out.push_u64_le(word) }
 }
 
@@ -330,8 +323,6 @@ priv fn read_bits(raw: [u8], n: u32) -> artery.core.DocBits fails { artery.core.
     artery.core.DocBits.from_words(move words, n)
 }
 
-/// Rows, then for each column: whether a validity bitmap follows, the bitmap, the data's length and
-/// the data.
 priv fn push_batch(mut out: std.bytes.Bytes, batch: artery.core.Batch) {
     out.push_u32_le(batch.rows)
     for column in batch.columns {

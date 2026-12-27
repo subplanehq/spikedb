@@ -16,13 +16,11 @@ if importlib.util.find_spec("lancedb") is None:
     collect_ignore_glob = ["test_*.py"]
 
 ENGINES = ("lancedb", "arterydb")
-# What a missing feature raises. A gap that gives a wrong answer instead says `raises=AssertionError`.
 _MISSING = (AttributeError, ImportError, NotImplementedError, TypeError, ValueError)
 _times = defaultdict(lambda: defaultdict(list))
 
 
 def pytest_configure(config):
-    # LanceDB warns about the older calls that existing code makes, which are the ones to test.
     config.addinivalue_line("filterwarnings", "ignore::DeprecationWarning")
     config.addinivalue_line("filterwarnings", "ignore::UserWarning")
     config.addinivalue_line(

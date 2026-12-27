@@ -49,14 +49,12 @@ pub fn narrow_f16(x: f32) -> u16 {
     let half: u32 = if size > 0x7f80_0000 {
         0x7e00
     } else if size >= 0x477f_f000 {
-        // 65,520 and up rounds past the largest `f16`.
         0x7c00
     } else if size >= 0x3880_0000 {
         let moved = size - 0x3800_0000
         let (kept, lost) = (moved >> 13, moved & 0x1fff)
         if lost > 0x1000 || (lost == 0x1000 && kept & 1 == 1) { kept + 1 } else { kept }
     } else {
-        // Subnormal: a count of 2^-24 steps.
         (x.abs() * 16_777_216.0).round_ties_even().to_u32()
     }
     (sign | half).to_u16()
@@ -65,23 +63,18 @@ pub fn narrow_f16(x: f32) -> u16 {
 /// `f16` bits to `f32` in plain arithmetic. `f16_at` uses the hardware where there is some.
 @inline
 pub fn widen_f16(bits: u16) -> f32 {
-    // Moving the exponent field over leaves it 112 too small, which a multiply corrects even for
-    // subnormals. Infinities and NaN come out at 65,536 or more, and need the exponent filled.
     let size = std.f32.from_bits((bits & 0x7fff).to_u32() << 13) * std.f32.from_bits(0x7780_0000)
     let fill: u32 = if size >= 65_536.0 { 0x7f80_0000 } else { 0 }
     std.f32.from_bits(size.to_bits() | fill | (bits & 0x8000).to_u32() << 16)
 }
 
 /// `widen_f16` for the eight elements from byte `at` on, which is what WebAssembly scans with.
-@inline(always)
 pub fn widen_f16x8(row: [u8], at: u64) -> simd<f32, 8> {
-    // Each element goes in the top half of a 32-bit lane. An index past 15 gives a zero byte.
     let two = std.simd.u8x16.load(row, at)
     let bytes: [u8; 32] = [0; 32]
     two.swizzle(std.simd.u8x16.from_array([16, 16, 0, 1, 16, 16, 2, 3, 16, 16, 4, 5, 16, 16, 6, 7])).store(mut bytes, 0)
     two.swizzle(std.simd.u8x16.from_array([16, 16, 8, 9, 16, 16, 10, 11, 16, 16, 12, 13, 16, 16, 14, 15])).store(mut bytes, 16)
     let high = std.simd.i32x8.load(bytes, 0)
-    // As in `widen_f16`, with the sign carried through the multiply.
     let small = as_f32(((high >> 3) & std.simd.i32x8.splat(0x0fff_e000)) | (high & std.simd.i32x8.splat(std.i32.MIN)))
     let size = as_i32(small * std.simd.f32x8.splat(std.f32.from_bits(0x7780_0000)))
     let top = (size & std.simd.i32x8.splat(std.i32.MAX)) >= std.simd.i32x8.splat(0x4780_0000)
@@ -128,14 +121,29 @@ pub fn warm(row: [u8]) {
 pub fn dot_i8(a: [u8], b: [u8]) -> i32 {
     let n = a.len()
     let y = b[0..n]
-    let sums = Sums.new()
     let i: u64 = 0
-    while i + 32 <= n {
-        let (p, q) = (a[i..i + 32], y[i..i + 32])
-        sums.add(widen(p, 0).madd(widen(q, 0)), widen(p, 16).madd(widen(q, 16)))
-        i += 32
+    let sum: i32 = 0
+    if !FEW_REGISTERS {
+        let (s0, s1) = (std.simd.i32x8.splat(0), std.simd.i32x8.splat(0))
+        while i + 64 <= n {
+            s0 = std.simd.i8x32.sdot(s0, std.simd.i8x32.load(a, i), std.simd.i8x32.load(y, i))
+            s1 = std.simd.i8x32.sdot(s1, std.simd.i8x32.load(a, i + 32), std.simd.i8x32.load(y, i + 32))
+            i += 64
+        }
+        while i + 32 <= n {
+            s0 = std.simd.i8x32.sdot(s0, std.simd.i8x32.load(a, i), std.simd.i8x32.load(y, i))
+            i += 32
+        }
+        sum = s0.wrapping_add(s1).reduce_add()
+    } else {
+        let sums = Sums.new()
+        while i + 32 <= n {
+            let (p, q) = (a[i..i + 32], y[i..i + 32])
+            sums.add(widen(p, 0).madd(widen(q, 0)), widen(p, 16).madd(widen(q, 16)))
+            i += 32
+        }
+        sum = sums.finish()
     }
-    let sum = sums.finish()
     while i < n {
         sum += a[i].to_i8().to_i32() * y[i].to_i8().to_i32()
         i += 1
@@ -166,11 +174,6 @@ pub fn dot_i8_wide(q: [i16], row: [u8]) -> i32 {
 @inline(always)
 priv fn widen(row: [u8], at: u64) -> simd<i16, 16> { std.simd.i16x16.widen_i8(std.simd.i8x16.load(row, at)) }
 
-/// Adds up `madd` results. Blood 0.0.22 writes `madd` as multiplies, shuffles and an add, and counts on
-/// LLVM to see the one instruction in them. In a shared library LLVM first reorders a chain of
-/// additions, which hides it and makes the loop three times slower. It leaves alone a value used
-/// twice, so `mix` uses each one again. Look for `vpmaddwd` in the built library, not in `blood bench`.
-/// WebAssembly has the instruction by name and needs none of this.
 priv struct Sums { a: simd<i32, 8>, b: simd<i32, 8>, mix: simd<i32, 8> }
 
 @inline(always)
@@ -213,7 +216,6 @@ pub fn dot_bits(planes: [u8], code: [u8]) -> u32 {
         let p1 = (c & std.simd.u8x32.load(block, 32)).popcount()
         let p2 = (c & std.simd.u8x32.load(block, 64)).popcount()
         let p3 = (c & std.simd.u8x32.load(block, 96)).popcount()
-        // p0 + 2 * (p1 + 2 * (p2 + 2 * p3)), at most 120 a byte.
         let upper = p2.wrapping_add(p3).wrapping_add(p3)
         let middle = p1.wrapping_add(upper).wrapping_add(upper)
         let pairs = std.simd.i16x16.load(p0.wrapping_add(middle).wrapping_add(middle).to_array(), 0)
@@ -235,7 +237,6 @@ pub fn dot_bits(planes: [u8], code: [u8]) -> u32 {
     sum.to_u32()
 }
 
-/// The sums of neighboring lanes, none of which is negative.
 @inline(always)
 priv fn add_pairs(xs: simd<i16, 16>) -> simd<i32, 8> {
     let bytes: [u8; 32] = [0; 32]
@@ -259,6 +260,16 @@ pub fn hamming(a: [u8], b: [u8]) -> u32 {
     let y = b[0..n]
     let sum: u64 = 0
     let i: u64 = 0
+    if !(std.os.target() is .Wasm) && n >= 32 {
+        let acc = std.simd.i32x8.splat(0)
+        let ones = std.simd.i8x32.splat(1)
+        while i + 32 <= n {
+            let x = (std.simd.u8x32.load(a, i) ^ std.simd.u8x32.load(y, i)).popcount()
+            acc = std.simd.u8x32.usdot(acc, x, ones)
+            i += 32
+        }
+        sum = acc.reduce_add().to_u64()
+    }
     while i + 8 <= n {
         sum += (std.bytes.load_u64_le(a, i) ^ std.bytes.load_u64_le(y, i)).popcount()
         i += 8
@@ -270,11 +281,7 @@ pub fn hamming(a: [u8], b: [u8]) -> u32 {
     sum.to_u32()
 }
 
-
-/// A vector the float loops can read eight lanes at a time.
 priv trait Lanes {
-    /// The `STEP` elements from `i` on. Cutting a block out checks its bounds once, and the compiler then
-    /// drops the check on each load from it.
     fn block(s: Self, i: u64) -> Self from { s };
     fn eight(s: Self, i: u64) -> simd<f32, 8>;
     fn one(s: Self, i: u64) -> f32;
@@ -305,20 +312,14 @@ impl Lanes for Row16 {
     @inline(always) fn one(s: Self, i: u64) -> f32 { f16_at(s.bytes, i) }
 }
 
-/// `a * b + c`. WebAssembly has no fused form, and emulating one is far slower.
 @inline(always)
 priv fn mul_add(a: simd<f32, 8>, b: simd<f32, 8>, c: simd<f32, 8>) -> simd<f32, 8> {
     if std.os.target_os() == 3u8 { a * b + c } else { a.fma(b, c) }
 }
 
-/// WebAssembly splits each `f32x8` in two, and engines on x86-64 give it 16 registers: eight sums would
-/// not fit beside what is being added to them.
 priv const FEW_REGISTERS: bool = std.os.target_os() == 3u8
-/// How many elements a turn of the float loops takes: eight for each sum.
 priv const STEP: u64 = if FEW_REGISTERS { 32 } else { 64 }
 
-/// The float loops keep eight sums going: a fused multiply-add takes about four cycles and two can
-/// start in each, so fewer sums would leave the processor waiting for itself.
 @inline(always)
 priv fn total(a: simd<f32, 8>, b: simd<f32, 8>, c: simd<f32, 8>, d: simd<f32, 8>) -> simd<f32, 8> { (a + b) + (c + d) }
 

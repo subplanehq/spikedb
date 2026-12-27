@@ -7,20 +7,16 @@ namespace artery.webfs
 pub shareable extern service Host {
     fn open(path: [u8], flags: u32) -> i32 = "artery_fs_open";
     fn close(fd: i32) -> i32 = "artery_fs_close";
-    /// `at` is a byte offset, or `CURSOR` to continue from the descriptor's own position.
     fn read(fd: i32, at: f64, mut into: [u8]) -> i32 = "artery_fs_read";
     fn write(fd: i32, at: f64, bytes: [u8]) -> i32 = "artery_fs_write";
     fn size(fd: i32) -> f64 = "artery_fs_size";
     fn truncate(fd: i32, len: f64) -> i32 = "artery_fs_truncate";
     fn sync(fd: i32) -> i32 = "artery_fs_sync";
     fn lock(fd: i32, mode: u32) -> i32 = "artery_fs_lock";
-    /// 0 is a file and 1 a directory.
     fn kind(path: [u8]) -> i32 = "artery_fs_kind";
     fn remove(path: [u8]) -> i32 = "artery_fs_remove";
     fn rename(from: [u8], to: [u8]) -> i32 = "artery_fs_rename";
     fn mkdir(path: [u8]) -> i32 = "artery_fs_mkdir";
-    /// Each entry is `f` or `d`, its name, then a zero byte. Returns the length of them all and
-    /// writes them only if they fit.
     fn list(path: [u8], mut into: [u8]) -> i32 = "artery_fs_list";
 }
 
@@ -33,7 +29,6 @@ priv const NEW: u32 = 8
 priv const TRUNCATE: u32 = 16
 priv const APPEND: u32 = 32
 
-/// The most one call moves, so its count fits the `i32` it comes back in.
 priv const CHUNK: u64 = 1_073_741_824
 
 priv fn kind_of(code: i32) -> std.sys.IoKind {
@@ -83,7 +78,6 @@ priv fn size_of(raw: i32) -> u64 needs { Host } fails { std.sys.IoError } {
     n.to_u64()
 }
 
-/// Fills `into` from `at` and returns how much of it the file had.
 priv fn fill(raw: i32, at: u64, mut into: [u8]) -> u64 needs { Host } fails { std.sys.IoError } {
     let done: u64 = 0
     while done < into.len {
@@ -121,7 +115,6 @@ priv fn read_path(path: str) -> Vec<u8> needs { Host } fails { std.sys.IoError }
     try { whole(raw)? } catch { e => fail std.sys.io(e.kind, path) }
 }
 
-/// A sibling file, flushed and then renamed over `path`.
 priv fn save(path: str, bytes: [u8]) needs { Host } fails { std.sys.IoError } {
     let tmp = "$path.tmp"
     let raw = std.os.into_raw(open_at(tmp, .Truncate)?)
@@ -234,7 +227,6 @@ pub layer WebFs: std.sys.Fs needs { Host } {
         let mode: u32 = match how {
             .Unlock => 0
             .Shared | .SharedNonBlocking => 1
-            // With one thread, nobody could release a lock while this waited, so it does not wait.
             .Exclusive | .ExclusiveNonBlocking => 2
             _ => fail unsupported("")
         }
@@ -244,7 +236,6 @@ pub layer WebFs: std.sys.Fs needs { Host } {
     fn read_at(fd: std.os.Fd, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
         let raw = fd.borrow().raw_fd()
         let size = size_of(raw)?
-        // Never reserve more than the file has: `len` may come from a damaged file.
         let want = if at >= size { 0 } else { std.num.min(len, size - at) }
         let start = into.len()
         into.resize(start + want, 0)
@@ -292,7 +283,6 @@ pub layer WebFs: std.sys.Fs needs { Host } {
         let p = os_str(path)?
         let _ = check(Host.mkdir(p), p)?
     }
-    /// Creating, renaming and removing are durable by themselves on the other side.
     fn sync_dir_os(_dir: std.path.OsPath) fails { std.sys.IoError } {}
     fn mmap_ro_os(path: std.path.OsPath) -> std.ReadMap fails { std.sys.IoError } {
         std.ReadMap.from_vec(read_path(os_str(path)?)?)

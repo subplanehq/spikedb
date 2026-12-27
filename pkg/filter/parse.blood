@@ -4,16 +4,12 @@ namespace artery.filter
 
 @derive(Eq)
 priv enum Token {
-    /// A keyword or a bare column name.
     Word(str)
-    /// A column name in backticks.
     Name(str)
     Text(str)
-    /// What stands in double quotes: a column name or a text, as [[Quotes]] says.
     Quoted(str)
     Number(str)
     Op(Compare)
-    /// `~`, `~*`, `!~` and `!~*`.
     Regexp { fold: bool, not: bool }
     Sign(Sign)
     End
@@ -21,13 +17,10 @@ priv enum Token {
 
 priv struct Spanned { token: Token, at: u64 }
 
-/// Parentheses and `NOT`s may nest this deep, so hostile input cannot exhaust the stack.
 priv const MAX_DEPTH: u32 = 100
 
 priv const RESERVED: [str; 12] = ["AND", "OR", "NOT", "IN", "IS", "LIKE", "ILIKE", "BETWEEN", "NULL", "TRUE", "FALSE", "CASE"]
 
-/// What double quotes stand for. LanceDB has it both ways: a name in `where`, a text in `select`,
-/// `update` and `add_columns`.
 @derive(Copy, Eq)
 priv enum Quotes { Name, Text }
 
@@ -145,7 +138,6 @@ priv fn tokenize(text: str) -> Vec<Spanned> fails { artery.core.Error } {
     out
 }
 
-/// Reads the quoted run starting at `i` and leaves `i` past it.
 priv fn quoted(src: [u8], mut i: u64) -> str fails { artery.core.Error } {
     let start = i
     let quote = src[i]
@@ -155,7 +147,6 @@ priv fn quoted(src: [u8], mut i: u64) -> str fails { artery.core.Error } {
         if src[i] == quote {
             i += 1
             if i >= src.len() || src[i] != quote {
-                // Quotes are ASCII, so cutting valid UTF-8 at them leaves valid UTF-8.
                 return try { std.text.from_utf8(body)? } catch { std.Malformed { .. } => fail bad("not UTF-8", start) }
             }
         }
@@ -183,7 +174,6 @@ priv fn number_end(src: [u8], from: u64) -> u64 {
     i
 }
 
-/// Whether two words are equal but for the case of their ASCII letters.
 priv fn same_word(s: str, word: str) -> bool {
     let a: [u8] = s
     let b: [u8] = word
@@ -198,7 +188,6 @@ priv fn Parser.peek(p: Parser) -> view Token { p.tokens[p.pos].token }
 
 priv fn Parser.at(p: Parser) -> u64 { p.tokens[p.pos].at }
 
-/// Stays on `End`, so `peek` always has a token.
 priv fn Parser.advance(mut p: Parser) { if p.pos + 1 < p.tokens.len() { p.pos += 1 } }
 
 priv fn Parser.eat_word(mut p: Parser, word: str) -> bool {
@@ -220,7 +209,6 @@ priv fn Parser.enter(mut p: Parser, at: u64) fails { artery.core.Error } {
     p.depth += 1
 }
 
-// How tightly operators bind, loosest first.
 priv const OR: u32 = 5
 priv const AND: u32 = 10
 priv const NOT: u32 = 15
@@ -233,7 +221,6 @@ priv const PRODUCT: u32 = 40
 priv const CAST: u32 = 50
 priv const ITEM: u32 = 60
 
-/// How tightly the next token binds what is before it, 0 if it does not.
 priv fn Parser.binding(p: Parser) -> u32 {
     match p.peek() {
         .Op(_) | .Regexp { .. } => COMPARE
@@ -257,7 +244,6 @@ priv fn Parser.binding(p: Parser) -> u32 {
     }
 }
 
-/// Reads on for as long as operators bind tighter than `floor`.
 priv fn Parser.expression(mut p: Parser, floor: u32) -> Value fails { artery.core.Error } {
     let left = p.operand()?
     loop {
@@ -265,7 +251,6 @@ priv fn Parser.expression(mut p: Parser, floor: u32) -> Value fails { artery.cor
         if bind <= floor { return left }
         let at = p.at()
         if bind == OR || bind == AND {
-            // One long list, however many there are, rather than each inside the next.
             let parts: Vec<Value> = [condition(move left)?]
             let word = if bind == OR { "OR" } else { "AND" }
             while p.eat_word(word) { parts.push(condition(p.expression(bind)?)?) }
@@ -297,7 +282,6 @@ priv fn Parser.expression(mut p: Parser, floor: u32) -> Value fails { artery.cor
 
 priv fn is_extra_kind(k: Kind) -> bool { k is .U64 | .Decimal | .Bytes | .Map }
 
-/// `left` and the operator that comes next, for those that no index or scan answers.
 @inline(never) priv fn Parser.worked_out(mut p: Parser, move left: Value, bind: u32) -> Value fails { artery.core.Error } {
     let at = p.at()
     match p.next() {
@@ -335,7 +319,6 @@ priv fn is_extra_kind(k: Kind) -> bool { k is .U64 | .Decimal | .Bytes | .Map }
     }
 }
 
-/// `IS`, or `[NOT] IN`, `BETWEEN`, `LIKE` or `ILIKE`.
 priv fn Parser.predicate(mut p: Parser, move left: Value) -> Value fails { artery.core.Error } {
     if p.eat_word("IS") { return p.is(move left)? }
     let not = p.eat_word("NOT")
@@ -378,7 +361,6 @@ priv fn Parser.predicate(mut p: Parser, move left: Value) -> Value fails { arter
     if not { negate(move out)? } else { out }
 }
 
-/// After `IS`. `x IS NOT TRUE` keeps nulls, unlike `x != TRUE`.
 priv fn Parser.is(mut p: Parser, move left: Value) -> Value fails { artery.core.Error } {
     let not = p.eat_word("NOT")
     if !p.eat_word("NULL") {
@@ -389,12 +371,10 @@ priv fn Parser.is(mut p: Parser, move left: Value) -> Value fails { artery.core.
     if not { negate(move same)? } else { same }
 }
 
-/// After `IS` or `IS NOT`, whatever is not `NULL`.
 @inline(never) priv fn Parser.is_same(mut p: Parser, move left: Value, not: bool) -> Value fails { artery.core.Error } {
     let at = p.at()
     if p.eat_word("DISTINCT") {
         if !p.eat_word("FROM") { fail p.unexpected("FROM") }
-        // LanceDB lets an AND after this belong to the right side, which nobody can mean.
         let right = p.expression(COMPARE)?
         let differ = if is_extra_kind(left.holds) || is_extra_kind(right.holds) {
             distinct_extra(p, move left, move right)?
@@ -411,14 +391,12 @@ priv fn Parser.is(mut p: Parser, move left: Value) -> Value fails { artery.core.
     if not { differ } else { negate(move differ)? }
 }
 
-/// What follows an open parenthesis or bracket, up to and with the one that closes it.
 priv fn Parser.list(mut p: Parser, close: Sign) -> Vec<Value> fails { artery.core.Error } {
     let out: Vec<Value> = []
     if p.eat_sign(close) { return out }
     loop {
         out.push(p.expression(0)?)
         if p.eat_sign(close) { return out }
-        // `substring(s FROM 2 FOR 3)`
         if !p.eat_sign(.Comma) && !p.eat_word("FROM") && !p.eat_word("FOR") { fail p.unexpected(if close is .CloseList { "',' or ']'" } else { "',' or ')'" }) }
     }
 }
@@ -429,7 +407,6 @@ priv fn Parser.next(mut p: Parser) -> Token {
     token
 }
 
-/// A value, with the signs and `NOT`s before it.
 priv fn Parser.operand(mut p: Parser) -> Value fails { artery.core.Error } {
     let at = p.at()
     let start = p.pos
@@ -454,7 +431,6 @@ priv fn Parser.operand(mut p: Parser) -> Value fails { artery.core.Error } {
         }
         .Sign(sign) if sign is .OpenList | .Minus | .Plus => {
             if sign is .Minus && p.peek() is .Number(digits) {
-                // Read as one, because the least whole number has no positive counterpart.
                 let value = number(digits, true, at)?
                 p.advance()
                 return constant(.Some(value), at)
@@ -488,7 +464,6 @@ priv fn Parser.operand(mut p: Parser) -> Value fails { artery.core.Error } {
     }
 }
 
-/// A value that is written with more than a name or a constant: a call, a date, a list or a sign.
 @inline(never) priv fn Parser.made(mut p: Parser) -> Value fails { artery.core.Error } {
     let at = p.at()
     let start = p.pos
@@ -571,7 +546,6 @@ priv fn Parser.dec_scale(mut p: Parser) -> i32 fails { artery.core.Error } {
     fail bad("expected a decimal scale", at)
 }
 
-/// The type after `CAST(x AS` or `::`.
 priv fn Parser.target(mut p: Parser) -> Target fails { artery.core.Error } {
     let at = p.at()
     let token = p.next()
@@ -601,7 +575,6 @@ priv fn Parser.target(mut p: Parser) -> Target fails { artery.core.Error } {
     fail bad("expected a type: boolean, tinyint, smallint, int, bigint, float, double, string, binary, decimal, date or timestamp", at)
 }
 
-/// The column whose name is at token `start`. A name with dots is one name first.
 priv fn Parser.column(mut p: Parser, start: u64) -> Value fails { artery.core.Error } {
     p.pos = start
     let at = p.at()
@@ -635,7 +608,6 @@ priv fn Parser.column(mut p: Parser, start: u64) -> Value fails { artery.core.Er
     v
 }
 
-/// Whole numbers too big for an `i64` become an `f64`, which still compares correctly.
 priv fn number(digits: str, minus: bool, at: u64) -> Literal fails { artery.core.Error } {
     if artery.core.parse_u64(digits) is .Some(n) {
         if n <= std.i64.MAX.to_u64() { return .I64(if minus { -n.to_i64() } else { n.to_i64() }) }

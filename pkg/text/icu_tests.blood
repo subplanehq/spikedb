@@ -16,7 +16,6 @@ test "words are found by dictionaries and by Unicode's rules" {
         assert tokenize("Can't foo.bar 3.14, a_b -> 한국어", icu(false), data)? == ["can't", "foo.bar", "3.14", "a_b", "한국어"]
         assert tokenize("Can't foo.bar 3.14, a_b", icu(true), data)? == ["can", "t", "foo", "bar", "3", "14", "a", "b"]
         assert tokenize("", icu(false), data)?.is_empty() && tokenize("。、 ->", icu(false), data)?.is_empty()
-        // Stop words of every language, whichever the stems are for, before accents go.
         let all = artery.core.TextRules { words: .Icu { split: false } }
         assert tokenize("the 的 für Cafés 和 bridges", all, data)? == ["cafe", "和", "bridg"]
         assert tokenize("the les élèves", artery.core.TextRules { language: .French, ..all }, data)? == ["elev"]
@@ -37,7 +36,6 @@ test "every text is cut into words that are in it" (seed: u64) {
     provide { std.sys.Host } {
         let data = std.sys.Fs.read("data/$ICU_DATA")?
         let rng = std.tape.fresh(seed)
-        // Where scripts with and without a dictionary, marks and symbols start.
         let places: [u32; 14] = [0x20, 0x300, 0x5d0, 0x900, 0xe01, 0xe80, 0x1000, 0x1780, 0x200b, 0x3040, 0x4e00, 0xac00, 0x1f1e6, 0x20000]
         for _ in 0..200u32 {
             let text = std.bytes.Bytes.new()

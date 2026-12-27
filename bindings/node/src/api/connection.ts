@@ -6,7 +6,6 @@ import { encode, type Rows } from "./ipc.js";
 import { type EmbedHook, Shared, Table } from "./table.js";
 
 export interface CreateTableOptions {
-  /** What to do if the table exists: fail (`create`), replace it, or open it as it is. */
   mode: "create" | "overwrite" | "exist_ok";
   existOk: boolean;
   schema?: SchemaLike;
@@ -17,16 +16,12 @@ export interface TableNamesOptions {
   limit?: number;
 }
 
-/** Tables open in this process, by database and name. Opening one waits for its predecessor to close. */
 const opened = new WeakMap<Driver, Map<string, Promise<Shared>>>();
 
-/** The last replacement under way of a table. They take turns, since each may have to close what the last one opened. */
 const replacing = new Map<string, Promise<unknown>>();
 
 export interface ConnectOptions {
-  /** Whether tables opened from this connection check every segment's sections while opening. */
   verifyOnOpen?: boolean;
-  /** S3 client options (credentials, endpoint, allow_http, cache_dir, ...) for s3:// URIs. */
   storageOptions?: Record<string, string>;
 }
 
@@ -48,7 +43,6 @@ export async function connectWith(
 export class Connection implements AsyncDisposable {
   private isClosed = false;
 
-  /** @internal */
   constructor(
     private readonly driver: Driver,
     private readonly path: string,
@@ -62,7 +56,6 @@ export class Connection implements AsyncDisposable {
     return !this.isClosed;
   }
 
-  /** Closes the connection. Tables opened from it stay open. */
   async close(): Promise<void> {
     if (this.isClosed) return;
     this.isClosed = true;
@@ -77,7 +70,6 @@ export class Connection implements AsyncDisposable {
     return `Connection(${this.path})`;
   }
 
-  /** Table names in order. */
   async tableNames(options: TableNamesOptions = {}): Promise<string[]> {
     const names = (await this.driver.tableNames(this.live())).sort();
     const { startAfter, limit } = options;
@@ -90,7 +82,6 @@ export class Connection implements AsyncDisposable {
     return this.share(name, () => this.driver.openTable(db, name));
   }
 
-  /** Creates a table from rows. Their types come from the values unless you pass a `schema`. */
   async createTable(name: string, data: Data, options?: Partial<CreateTableOptions>): Promise<Table>;
   async createTable(options: { name: string; data: Data } & Partial<CreateTableOptions>): Promise<Table>;
   async createTable(
@@ -134,7 +125,6 @@ export class Connection implements AsyncDisposable {
     return this.share(name, () => this.driver.createTable(db, name, arrow));
   }
 
-  /** The table is the old one or the new one at any moment. `Table`s open on it go on with the new one. */
   private replace(db: bigint, name: string, arrow: Uint8Array): Promise<Table> {
     const key = this.key(name);
     const table = (replacing.get(key) ?? Promise.resolve()).then(() => this.replaceNow(db, name, arrow));
@@ -148,7 +138,6 @@ export class Connection implements AsyncDisposable {
   private async replaceNow(db: bigint, name: string, arrow: Uint8Array): Promise<Table> {
     const made = await this.driver.replaceTable(db, name, arrow).catch(async (error) => {
       if (error?.kind !== "Locked") throw error;
-      // In a browser and on Windows a table is open once, so the open one has to go first.
       await this.closeShared(name);
       return this.driver.replaceTable(db, name, arrow);
     });
@@ -172,7 +161,6 @@ export class Connection implements AsyncDisposable {
     return `${this.path}\0${name}`;
   }
 
-  /** The open table called `name`, or the one `open` makes. */
   private async share(name: string, open: () => Promise<bigint>): Promise<Table> {
     const key = this.key(name);
     const wrap = (shared: Shared): Table => new Table(name, this.driver, shared, (arrow) => this.replace(this.live(), name, arrow), this.embed);
@@ -181,7 +169,6 @@ export class Connection implements AsyncDisposable {
       if (!current) break;
       const shared = await current.catch(() => null);
       if (shared?.open) return wrap(shared);
-      // It is closing, or never opened. Wait for it to be out of the way.
       await shared?.close().catch(() => {});
       if (this.tables.get(key) === current) this.tables.delete(key);
     }

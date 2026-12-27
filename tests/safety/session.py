@@ -115,7 +115,6 @@ def main(root: str, steps: list) -> None:
         except PoisonedError:
             note(f"unknown {at}")
         except (arterydb.exceptions.ArteryError, AttributeError) as e:
-            # A drop that fails may have got as far as removing the table.
             note(f"{'unknown' if what == 'drop' else 'failed'} {at} {type(e).__name__}: {e}")
         if table is not None:
             try:

@@ -98,7 +98,6 @@ test "S3 options parse, defaults, aliases, JSON and environment fallbacks" { pro
         assert ce.access_key_id == "ENVAK" && ce.secret_access_key == "ENVSK" && ce.session_token == "ENVTOK"
         assert ce.aws_region == "ap-south-1" && ce.endpoint == "http://127.0.0.1:9001"
         assert !ce.virtual_hosted && !ce.skip_signature
-        // Options win over environment variables.
         let co = S3Config.from_options("s3://envbucket", [("allow_http", "true"), ("access_key_id", "OPT")])?
         assert co.access_key_id == "OPT"
     }
@@ -125,7 +124,6 @@ test "AWS Signature V4 matches official test vectors and signing key" { provide 
     assert signed.authorization == "AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20130524/us-east-1/s3/aws4_request, SignedHeaders=host;range;x-amz-content-sha256;x-amz-date, Signature=f0e8bdb87c964420e857bd35b5d6ed310bd44f0170aba48dd91039c6036bdb41"
     assert signed.string_to_sign == "AWS4-HMAC-SHA256\n20130524T000000Z\n20130524/us-east-1/s3/aws4_request\n7344ae5b7ee6c3e7e6b0fe0640412a37625d1fbfff95c48bbb2dc43964946972"
 
-    // PUT example: canonical URI encodes `$` in the raw key path.
     let put_hash = sigv4_payload_hash("Welcome to Amazon S3.")
     let put_headers: Vec<(str, str)> = [
         ("host", "examplebucket.s3.amazonaws.com"),
@@ -136,7 +134,6 @@ test "AWS Signature V4 matches official test vectors and signing key" { provide 
     assert put_signed.canonical_request.starts_with("PUT\n/test%24file.text\n\n")
     assert put_signed.signature == "1e15d288c066d54cc20d8f664ade3fa96e6744b2861304671f6eb633045a2d4a"
 
-    // Query sorting, RFC 3986 escaping and header normalization.
     assert canonical_query([("b", "2"), ("a", "x y"), ("uploads", ""), ("a", "!")]) == "a=%21&a=x%20y&b=2&uploads="
     assert wire_query([("uploads", ""), ("partNumber", "1")]) == "partNumber=1&uploads"
     assert encode_path("a b/c~") == "a%20b/c~"
@@ -243,14 +240,11 @@ priv fn live_s3_checks(cfg0: S3Config) -> () needs { http.Client, std.sys.Clock 
     let c = S3Client.new(move cfg)
     c.create_bucket()?
 
-    // Clean keys from any earlier aborted run.
     let old = c.list("")?
     for e in old {
-        // The bucket is dedicated to this test; only delete keys under the configured prefix.
         if e.key.starts_with("live-test-root/") { c.delete(rel_key(e.key))? }
     }
 
-    // PUT + GET + HEAD + range + GET If-None-Match.
     let body: [u8] = b"hello world"
     let etag = c.put("obj", body)?
     assert !etag.is_empty()
@@ -272,7 +266,6 @@ priv fn live_s3_checks(cfg0: S3Config) -> () needs { http.Client, std.sys.Clock 
     let missing_head = c.head("missing")?
     assert missing_head is .None
 
-    // Conditional PUTs: If-None-Match and If-Match.
     let created = c.put_if_none_match("created", b"one")?
     assert created is .Ok { .. }
     assert c.put_if_none_match("created", b"two")? is .PreconditionFailed
@@ -286,12 +279,10 @@ priv fn live_s3_checks(cfg0: S3Config) -> () needs { http.Client, std.sys.Clock 
     let updated_body = c.get("created")?
     assert updated_body.body == b"updated".to_vec()
 
-    // DELETE is idempotent, including 404.
     c.delete("created")?
     assert c.head("created")? is .None
     c.delete("created")?
 
-    // Multipart uploads (S3 requires non-final parts of at least 5 MiB), direct and through put.
     let total: u64 = 5_242_880 + 100
     let big: Vec<u8> = Vec.filled(total, 65u8)
     big[0] = 1u8
@@ -305,20 +296,17 @@ priv fn live_s3_checks(cfg0: S3Config) -> () needs { http.Client, std.sys.Clock 
     let auto_got = c.get("auto-multi")?
     assert auto_got.body == big
 
-    // Paginated ListObjectsV2 (page size 2, five keys).
     let keys = ["list/a", "list/b", "list/c", "list/d", "list/e"]
     for k in keys { let _ = c.put(k, b"x")? }
     let listed = c.list("list/")?
     assert listed.len() == 5
     let names: Vec<str> = []
     for e in listed { names.push(e.key.clone()) }
-    // Listings are ordered by key; all five must be present and decoded relative to the prefix.
     for k in keys {
         let full = "live-test-root/$k"
         assert names.contains(full)
     }
 
-    // Keys outside the configured prefix are not touched by listing.
     let all = c.list("")?
     assert all.len() >= 5
 }
@@ -329,7 +317,6 @@ priv fn rel_key(full: str) -> str {
 }
 
 test "S3 mock fault-injection classification: retries skip permanent errors" { provide { std.sys.Clock.Live, std.sys.Env.Empty, http.Client.Stub(http.ClientStubConfig.empty()), artery.storage.StoreOps.Off } {
-    // Permanent statuses stay permanent, transient statuses retry.
     let statuses: [(u16, bool); 6] = [(400, false), (403, false), (404, false), (412, false), (429, true), (503, true)]
     for pair in statuses {
         assert is_retryable_status(pair.0) == pair.1
@@ -338,8 +325,6 @@ test "S3 mock fault-injection classification: retries skip permanent errors" { p
     assert perm is .Io { .. }
  }}
 
-/// Test clock that flips the mock HTTP routes from a transient failure to a successful PUT on
-/// the first retry sleep, so the retry path can be tested without sockets.
 priv layer FlipOnSleepClock: std.sys.Clock needs { http.ClientStubCtrl } {
     let flipped: std.sync.Mutex<bool> = std.sync.Mutex.new<bool>(false)
     fn now() -> u64 { 0u64 }

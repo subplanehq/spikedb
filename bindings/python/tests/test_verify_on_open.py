@@ -21,7 +21,7 @@ def corrupt_segment(root):
     count = struct.unpack_from("<I", data, 12)[0]
     for i in range(count):
         kind, _field, offset, length = struct.unpack_from("<IIQQ", data, 64 + i * 40)
-        if kind != 1 and length > 0:  # anything but the schema section
+        if kind != 1 and length > 0:
             data[offset + length // 2] ^= 0x10
             segment.write_bytes(bytes(data))
             return
@@ -41,7 +41,7 @@ def test_verify_on_open_catches_damage_but_default_open_skips_sections(tmp_path)
     corrupt_segment(path)
 
     lazy = arterydb.connect(path, auto_optimize=False)
-    opened = lazy.open_table("t")  # default verify_on_open=False does not read sections
+    opened = lazy.open_table("t")
     with pytest.raises(CorruptError):
         opened.verify()
     opened.close()

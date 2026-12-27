@@ -1,7 +1,3 @@
-// Chooses the order of a module's functions. gzip finds what repeats only within 32 KB, and much of
-// the engine is the same steps over other types, so functions that share the most go side by side.
-
-/** Bytes in the runs compared. */
 const RUN = 5;
 const WINDOW = 32_000;
 
@@ -15,7 +11,6 @@ export function number(bytes, at) {
   }
 }
 
-/** The bytes of `value` as WebAssembly writes numbers. */
 function written(value) {
   const out = [];
   for (; value > 127; value = Math.floor(value / 128)) out.push((value % 128) | 128);
@@ -31,7 +26,6 @@ export function* sections(module) {
   }
 }
 
-/** The body of each function in `module`. */
 function bodies(module) {
   const code = [...sections(module)].find(({ kind }) => kind === 10);
   let [count, at] = number(module, code.start);
@@ -42,7 +36,6 @@ function bodies(module) {
   });
 }
 
-/** How many functions `module` imports. */
 function imported(module) {
   const section = [...sections(module)].find(({ kind }) => kind === 2);
   if (!section) return 0;
@@ -63,7 +56,7 @@ function imported(module) {
     if (kind === 0) functions++, skip();
     else if (kind === 1) at++, limits();
     else if (kind === 2) limits();
-    else at += 2; // A global: its type, and whether it changes.
+    else at += 2;
   }
   return functions;
 }

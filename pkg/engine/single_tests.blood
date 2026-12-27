@@ -66,10 +66,15 @@ test "the scorer that stands for all others scores as they do" { provide { arter
     let docs: Vec<u32> = [i * 7 % 40 for i in 0..40u32]
     let (got, want): (Vec<f32>, Vec<f32>) = (Vec.filled(40, 0.0), Vec.filled(40, 0.0))
 
-    let exact = AnyScorer.Exact { scorer: vectors.query(query, .L2)? }
+    let exact = SearchScorer.Exact { scorer: vectors.query(query, .L2)? }
     exact.dist_many(docs, mut got)
     vectors.query(query, .L2)?.dist_many(docs, mut want)
     assert got == want && exact.len() == 40 && exact.dist(docs[5]) == want[5]
+
+    let search_coarse = SearchScorer.Coarse { scorer: codes.query(query)? }
+    search_coarse.dist_many(docs, mut got)
+    codes.query(query)?.dist_many(docs, mut want)
+    assert got == want && search_coarse.len() == 40 && search_coarse.dist(docs[5]) == want[5]
 
     let coarse = AnyProbes { codes: .Some(codes), vectors }.probe(9)
     coarse.dist_many(docs, mut got)

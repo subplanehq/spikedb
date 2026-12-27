@@ -13,7 +13,7 @@ def pictures():
     rng = np.random.default_rng(4)
     subjects = rng.normal(size=(100, DIM))
     vectors = (subjects[rng.integers(0, 100, IMAGES)] + 0.5 * rng.normal(size=(IMAGES, DIM))).astype("float32")
-    vectors[IMAGES // 2 + 1] = vectors[17]  # the same picture uploaded twice
+    vectors[IMAGES // 2 + 1] = vectors[17]
     return vectors
 
 
@@ -54,7 +54,6 @@ def caption_recall(vectors, search):
         rows = search(caption).metric("cosine").limit(10).to_list()
         last = vectors[nearest(vectors, caption, 10)[-1]]
         farthest = 1 - last @ caption / np.linalg.norm(last) / np.linalg.norm(caption)
-        # Copies of a picture are equally near, so any of them is right.
         found.append([i for i, row in enumerate(rows) if row["_distance"] <= farthest + 0.002])
         exact.append(list(range(10)))
     return recall(found, exact)
