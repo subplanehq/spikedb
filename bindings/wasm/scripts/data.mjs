@@ -180,7 +180,10 @@ export function sorted(module) {
   for (const file of FILES) {
     const start = at;
     const own = moving.filter((one) => fileOf(one) === file).map((group) => [group, alignment(from.address + group.start, group.end - group.start)]);
-    for (const [group, align] of own.sort(([, a], [, b]) => b - a)) {
+    own.sort(([, a], [, b]) => b - a);
+    while (own.length > 0) {
+      const fits = own.findIndex(([, align]) => (from.address + at) % align === 0);
+      const [[group, align]] = own.splice(Math.max(fits, 0), 1);
       at += (align - ((from.address + at) % align)) % align;
       module.copy(bytes, at, from.at + group.start, from.at + group.end);
       for (const { index } of group.members) moved.set(index, at - group.start);
