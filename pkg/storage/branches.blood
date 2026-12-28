@@ -22,6 +22,7 @@ priv struct Counters { next_manifest: u64, next_log: u64, next_segment: u64 }
 
 priv const BRANCH_MAGIC: [u8; 8] = b"ARTERYB1"
 priv const BRANCH_VERSION: u32 = 1
+priv const BRANCHES_SINCE: u32 = 8
 priv const COUNTERS_MAGIC: [u8; 8] = b"ARTERYCT"
 priv const COUNTERS_VERSION: u32 = 1
 priv const COUNTERS_SIZE: u64 = 48
@@ -280,9 +281,18 @@ pub fn Table.directory(t: Table) -> str { t.dir.clone() }
 
 pub fn Table.branch(t: Table) -> Option<str> { t.branch.clone() }
 
+priv fn Table.raise_manifest(mut t: Table) needs { std.sys.Fs, StoreOps } fails { artery.core.Error } {
+    let bytes = read_file(manifest_path(t.dir, t.manifest))?
+    if std.bytes.load_u32_le(bytes, 8) >= BRANCHES_SINCE { return }
+    let m = plan(t, [], [], [], t.published, t.schema, false, 0)?
+    let _ = commit(mut t, m, [], [], [], Turn { counts: false })?
+}
+
 /// Creates branch `name`, forked from `from_ref` (main when `.None`) at `from_version` or `from_tag`.
 /// Copies no segments: the branch manifest names the parent's files. Fails `Exists` if the name is
 /// taken, `Invalid` for a bad name, and `NotFound` for a missing source branch, version or tag.
+/// The table of an earlier version is published anew first, so that builds which know no branches, and
+/// would remove their files, refuse it from then on.
 pub fn Table.create_branch(
     mut t: Table,
     name: str,
@@ -320,6 +330,7 @@ pub fn Table.create_branch(
         if fetched.changed || !has_cached(r, head_name(target)) { StoreOps.sync_head_tree(r, target)? }
         let _ = cached_branch
     }
+    if remote_r is .None && t.branch is .None { t.raise_manifest()? }
     let live_m = match source.clone() { .Some(b) => read_branch_manifest(t.dir, b)?, .None => read_manifest(t.dir)? }
     let path = log_path(t.dir, live_m.log)
     let live_log = open_file(path, .Read)?
