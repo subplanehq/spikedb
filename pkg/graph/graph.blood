@@ -40,13 +40,16 @@ pub fn search<S: artery.core.Scorer, D: artery.core.DocSet>(g: Graph, scorer: S,
 priv fn walk_exact<S: artery.core.Scorer, D: artery.core.DocSet>(g: Graph, scorer: S, docs: D, want: u64, keep: u64, mut t: Scratch) fails { artery.core.Error } {
     let walked = collect(g, scorer, docs, want, keep, EXACT_WALK, EXACT_GROUP, mut t)?
     take_found(mut t)
-    if walked && g.proportional && keep < WIDE && misses_many(scorer, t.found, keep) {
-        let _ = collect(g, scorer, docs, want, WIDE, EXACT_WALK, EXACT_GROUP, mut t)?
+    let wide = if walked && g.proportional { width_needed(scorer, t.found, keep) } else { keep }
+    if wide > keep {
+        let _ = collect(g, scorer, docs, want, wide, EXACT_WALK, EXACT_GROUP, mut t)?
         take_found(mut t)
     }
 }
 
 priv const WIDE: u64 = 256
+
+priv const WIDE_STRANGER: u64 = 144
 
 priv const WIDE_COARSE: u64 = 384
 
@@ -60,11 +63,12 @@ priv const CROWDED: f32 = 0.03
 
 priv const CROWDED_STRANGER: f32 = 0.06
 
-priv fn misses_many<S: artery.core.Scorer>(scorer: S, found: [u64], keep: u64) -> bool {
-    if found.len() < keep || keep < 8 { return false }
+priv fn width_needed<S: artery.core.Scorer>(scorer: S, found: [u64], keep: u64) -> u64 {
+    if found.len() < keep || keep < 8 || keep >= WIDE { return keep }
     let (near, far) = (key_dist(found[keep / 4 - 1]), key_dist(found[keep - 1]))
-    if near <= 0.0 { return false }
-    is_crowded(near, far, CROWDED) || (is_crowded(near, far, CROWDED_STRANGER) && is_stranger(scorer, near))
+    if near <= 0.0 { return keep }
+    if is_crowded(near, far, CROWDED) { return WIDE }
+    if keep < WIDE_STRANGER && is_crowded(near, far, CROWDED_STRANGER) && is_stranger(scorer, near) { WIDE_STRANGER } else { keep }
 }
 
 priv fn is_crowded(near: f32, far: f32, limit: f32) -> bool { far < near * (1.0 + limit * 1.4) }
