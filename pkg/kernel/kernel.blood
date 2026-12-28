@@ -116,6 +116,10 @@ pub fn warm(row: [u8]) {
     let _ = seen.black_box()
 }
 
+/// Whether every processor this is built for multiplies and adds bytes in one instruction, as Apple's do.
+/// Then two `dot_i8` beat one `dot_i8_wide`. Elsewhere that would be put together from many instructions.
+pub const HAS_BYTE_DOT: bool = std.os.target() is .MacOs
+
 /// `sum(a[i] * b[i])` over signed bytes. Exact: 65,535 elements cannot overflow an `i32`. L2 and
 /// cosine over `i8` come from this and the stored norms.
 pub fn dot_i8(a: [u8], b: [u8]) -> i32 {
@@ -123,7 +127,7 @@ pub fn dot_i8(a: [u8], b: [u8]) -> i32 {
     let y = b[0..n]
     let i: u64 = 0
     let sum: i32 = 0
-    if !FEW_REGISTERS {
+    if HAS_BYTE_DOT {
         let (s0, s1) = (std.simd.i32x8.splat(0), std.simd.i32x8.splat(0))
         while i + 64 <= n {
             s0 = std.simd.i8x32.sdot(s0, std.simd.i8x32.load(a, i), std.simd.i8x32.load(y, i))
@@ -260,7 +264,7 @@ pub fn hamming(a: [u8], b: [u8]) -> u32 {
     let y = b[0..n]
     let sum: u64 = 0
     let i: u64 = 0
-    if !(std.os.target() is .Wasm) && n >= 32 {
+    if HAS_BYTE_DOT && n >= 32 {
         let acc = std.simd.i32x8.splat(0)
         let ones = std.simd.i8x32.splat(1)
         while i + 32 <= n {

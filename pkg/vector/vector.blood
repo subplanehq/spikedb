@@ -283,7 +283,7 @@ pub fn Vectors.query(v: Vectors, query: [f32], metric: artery.core.Metric) -> Qu
             let scale = i8_scale(floats)? * (127.0 / steps)
             if scale == 0.0 { scale = 1.0 }
             let squares: i64 = 0
-            if std.os.target() is .Wasm {
+            if !artery.kernel.HAS_BYTE_DOT {
                 wide = [(x / scale).round().to_i16() for x in floats]
                 for x in wide { squares += x.to_i64() * x.to_i64() }
             } else {
@@ -420,7 +420,7 @@ priv fn QueryScorer.far(s: QueryScorer, row: [u8], side: Side) -> f32 {
 
 @inline
 priv fn QueryScorer.dot_i8_row(s: QueryScorer, row: [u8]) -> f32 {
-    if std.os.target() is .Wasm {
+    if !artery.kernel.HAS_BYTE_DOT {
         artery.kernel.dot_i8_wide(s.wide, row).to_f32()
     } else {
         let n = s.vectors.header.dim.to_u64()

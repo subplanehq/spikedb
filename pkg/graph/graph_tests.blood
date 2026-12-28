@@ -206,6 +206,31 @@ impl artery.core.Scorer for CosineCounted {
     }
 }
 
+test "queries like what is stored do not widen though the nearest are about equally far" {
+    let cloud = clustered(9, 6000, 128, 6)
+    let lent: view Cloud = cloud
+    let section = provide { std.tasks.PoolTasks } { artery.graph.build(CosineCloud { cloud: lent }, artery.graph.BuildOptions {})? }
+    let g = artery.graph.Graph.open(section, 6000)?.with_proportional()
+    let every = artery.core.AllDocs { n: 6000 }
+    let scratch = artery.graph.Scratch.new()
+    let rng = std.rand.seeded(10)
+    let (asked, wide_asked, crowded): (u64, u64, u64) = (0, 0, 0)
+    for _ in 0..20 {
+        let query = query_near(cloud, mut rng)
+        let scorer = CosineCounted { cloud: lent, query, asked: std.sync.Atomic.new(0) }
+        let near = artery.core.flat_search(scorer, every, 64)
+        if near[63].dist < near[15].dist * 1.084 { crowded += 1 }
+        scorer.asked.store(0, .Relaxed)
+        let _ = artery.graph.search(g, scorer, every, 10, 64, mut scratch)?
+        asked += scorer.asked.load(.Relaxed)
+        scorer.asked.store(0, .Relaxed)
+        let _ = artery.graph.search(g, scorer, every, 10, 256, mut scratch)?
+        wide_asked += scorer.asked.load(.Relaxed)
+    }
+    assert crowded > 12
+    assert asked < wide_asked
+}
+
 test "out-of-distribution 64d cosine queries widen at default ef while in-distribution queries do not" {
     let cloud = clustered(4, 5000, 64, 50)
     let lent: view Cloud = cloud

@@ -174,7 +174,7 @@ priv fn Scan.new(log: VectorLog, query: [f32], metric: artery.core.Metric) -> Sc
     let code = std.bytes.Bytes.new()
     let dim = query.len().to_u32()
     let mark = push_code_floats(mut code, query)
-    let wide: Vec<i16> = if std.os.target() is .Wasm { [b.to_i8().to_i16() for b in code.view_of()] } else { [] }
+    let wide: Vec<i16> = if !artery.kernel.HAS_BYTE_DOT { [b.to_i8().to_i16() for b in code.view_of()] } else { [] }
     let lent: view VectorLog = log
     Scan { log: lent, exact: log.open()?.query(query, metric)?, metric, code, wide, mark, slack: rounding(dim) }
 }
@@ -205,7 +205,7 @@ priv fn Scan.run<D: artery.core.DocSet>(s: Scan, docs: D, from: u32, to: u32, k:
         next += 1
         let at = doc.to_u64() * stride
         let m = s.log.marks[doc.to_u64()]
-        let raw_dot = if std.os.target() is .Wasm { artery.kernel.dot_i8_wide(wide, codes[at..at + stride]) } else { artery.kernel.dot_i8(code, codes[at..at + stride]) }
+        let raw_dot = if artery.kernel.HAS_BYTE_DOT { artery.kernel.dot_i8(code, codes[at..at + stride]) } else { artery.kernel.dot_i8_wide(wide, codes[at..at + stride]) }
         let dot = raw_dot.to_f32() * q.scale * m.scale
         let beyond = match s.metric {
             .L2 => {
