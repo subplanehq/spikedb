@@ -350,7 +350,7 @@ priv fn narrow_by_index<C: artery.core.Columns>(x: Index, leaf: Leaf, columns: C
             if s.whole { whole_rows += x.rows(b + 1) } else { split += x.rows(b + 1) }
         }
     }
-    if whole_rows + split == 0 {
+    if !(std.os.target() is .Wasm) && whole_rows + split == 0 {
         if leaf.want {
             for r in mut rows { r = 0 }
             return
@@ -363,7 +363,7 @@ priv fn narrow_by_index<C: artery.core.Columns>(x: Index, leaf: Leaf, columns: C
             return
         }
     }
-    if leaf.want && whole_rows + split <= rows.len() / 2 {
+    if !(std.os.target() is .Wasm) && leaf.want && whole_rows + split <= rows.len() / 2 {
         let kept: Vec<u32> = []
         let docs: Vec<u32> = Vec.with_capacity(whole_rows + split)
         for s in spans {
@@ -385,7 +385,7 @@ priv fn narrow_by_index<C: artery.core.Columns>(x: Index, leaf: Leaf, columns: C
         for doc in kept { rows[(doc / 64).to_u64()] |= 1u64 << (doc % 64) }
         return
     }
-    if !leaf.want && whole_rows + split + x.rows(0) <= rows.len() / 2 {
+    if !(std.os.target() is .Wasm) && !leaf.want && whole_rows + split + x.rows(0) <= rows.len() / 2 {
         let docs: Vec<u32> = Vec.with_capacity(whole_rows + split + x.rows(0))
         if x.rows(0) > 0 {
             if !list_roaring(x.set(0)?, x.docs, mut docs) { fail .Corrupt { what: "column index bitmap", at: entry_at(0) } }

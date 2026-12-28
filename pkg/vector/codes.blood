@@ -409,7 +409,7 @@ pub fn Codes.query_row(c: Codes, v: Vectors, doc: u32) -> CodeScorer {
 priv fn Codes.prepare(c: Codes, move xs: Vec<f32>) -> CodeScorer {
     let toward_v = std.simd.f32x8.splat(0.0)
     let pos: u64 = 0
-    while pos + 8 <= xs.len() {
+    while !(std.os.target() is .Wasm) && pos + 8 <= xs.len() {
         let mean_v = std.simd.f32x8.load(c.start, 64 + pos * 4)
         let x_v = std.simd.f32x8.load_slice(xs, pos)
         toward_v = toward_v + x_v * mean_v
@@ -442,7 +442,7 @@ priv fn Codes.prepare(c: Codes, move xs: Vec<f32>) -> CodeScorer {
     let sum: f32 = 0.0
     let (low, high) = (std.f32.INFINITY, -std.f32.INFINITY)
     let i: u64 = 0
-    if xs.len() >= 8 {
+    if !(std.os.target() is .Wasm) && xs.len() >= 8 {
         let sum_v = std.simd.f32x8.splat(0.0)
         let low_v = std.simd.f32x8.load_slice(xs, 0)
         let high_v = low_v

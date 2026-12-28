@@ -119,7 +119,8 @@ fn text_fields(schema: artery.core.Schema, name: Option<str>) -> Vec<u64> fails 
 pub fn Table.search(mut t: Table, query: artery.core.Query) -> artery.core.Batch needs { std.sys.Fs, std.tasks.Tasks } fails { artery.core.Error } {
     let plan = plan(t.schema, query)?
     let hybrid = query.vector is .Some(_) && query.text is .Some(_)
-    let post = query.postfilter && query.filter is .Some(_)
+    let is_ranked = query.vector is .Some(_) || query.text is .Some(_)
+    let post = is_ranked && query.postfilter && query.filter is .Some(_)
     let all_scores = hybrid && query.all_scores
     let ordered = !query.order_by.is_empty()
     if post || all_scores || ordered { artery.core.need_extras()? }
@@ -174,48 +175,38 @@ pub fn Table.search(mut t: Table, query: artery.core.Query) -> artery.core.Batch
         }
     }
     t.scratch = move scratch
-    if hybrid {
-        if all_scores {
-            let merged = artery.fusion.fuse_all(near, matches, query.fusion, query.limit)?
-            if post { merged = postfilter_fused(t, allowed, move merged) }
-            if cold && !(std.os.target() is .Wasm) { warm_values(t, plan.read, [s.row for s in merged])? }
-            let batch = gather_all_scores(t, plan, merged)?
-            return if ordered { order_results(t, move batch, [s.row for s in merged], query.order_by, query.limit)? } else { move batch }
-        }
-        let merged = artery.fusion.fuse(near, matches, query.fusion, query.limit)?
-        let hits = [(s.row, s.score) for s in merged]
-        if post { hits = postfilter_hits(t, allowed, move hits) }
-        if cold && !(std.os.target() is .Wasm) { warm_values(t, plan.read, [h.0 for h in hits])? }
-        let batch = gather(t, plan, hits)?
-        return if ordered { order_results(t, move batch, [h.0 for h in hits], query.order_by, query.limit)? } else { move batch }
+    let is_warming = cold && !(std.os.target() is .Wasm)
+    if all_scores {
+        let merged = artery.fusion.fuse_all(near, matches, query.fusion, query.limit)?
+        if post { merged = postfilter_fused(t, allowed, move merged) }
+        let ids = [s.row for s in merged]
+        if is_warming { warm_values(t, plan.read, ids)? }
+        let batch = gather_all_scores(t, plan, merged)?
+        return if ordered { order_results(t, move batch, ids, query.order_by, query.limit)? } else { move batch }
     }
-    if query.vector is .Some(_) {
-        if post { near = postfilter_hits(t, allowed, move near) }
-        if cold && !(std.os.target() is .Wasm) { warm_values(t, plan.read, [hit.0 for hit in near])? }
-        let batch = gather(t, plan, near)?
-        return if ordered { order_results(t, move batch, [hit.0 for hit in near], query.order_by, query.limit)? } else { move batch }
+    let hits: Vec<(artery.core.RowId, f32)> = if hybrid {
+        [(s.row, s.score) for s in artery.fusion.fuse(near, matches, query.fusion, query.limit)?]
+    } else if is_ranked { if query.vector is .Some(_) { move near } else { move matches } } else {
+        leading_rows(t, allowed, if ordered { std.u64.MAX } else { query.limit.to_u64() })
     }
-    if query.text is .Some(_) {
-        if post { matches = postfilter_hits(t, allowed, move matches) }
-        let batch = gather(t, plan, matches)?
-        return if ordered { order_results(t, move batch, [hit.0 for hit in matches], query.order_by, query.limit)? } else { move batch }
-    }
+    if post { hits = postfilter_hits(t, allowed, move hits) }
+    if is_warming { warm_values(t, plan.read, [h.0 for h in hits])? }
+    let batch = gather(t, plan, hits)?
+    if ordered { order_results(t, move batch, [h.0 for h in hits], query.order_by, query.limit)? } else { move batch }
+}
+
+priv fn leading_rows(t: Table, allowed: [Option<artery.core.DocBits>], limit: u64) -> Vec<(artery.core.RowId, f32)> {
     let hits: Vec<(artery.core.RowId, f32)> = []
     for i in 0..allowed.len() {
         let segment = source_id(t, i)
-        let docs = if ordered {
-            live_docs(allowed[i], source_docs(t, i))
-        } else {
-            let room = query.limit.to_u64() - hits.len()
-            match allowed[i] {
-                .Some(bits) => first_docs(bits, room)
-                .None => [doc for doc in 0..std.num.min(source_docs(t, i).to_u64(), room).to_u32()]
-            }
+        let room = limit - hits.len()
+        let docs = match allowed[i] {
+            .Some(bits) => first_docs(bits, room)
+            .None => [doc for doc in 0..std.num.min(source_docs(t, i).to_u64(), room).to_u32()]
         }
         for doc in docs { hits.push((artery.core.RowId { segment, doc }, 0.0)) }
     }
-    let batch = gather(t, plan, hits)?
-    if ordered { order_results(t, move batch, [hit.0 for hit in hits], query.order_by, query.limit)? } else { move batch }
+    hits
 }
 
 priv fn search_vectors(

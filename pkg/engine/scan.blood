@@ -97,67 +97,6 @@ priv fn push_code(mut out: std.bytes.Bytes, row: [u8], dim: u32) -> Mark {
     }
 }
 
-priv fn push_code_floats(mut out: std.bytes.Bytes, query: [f32]) -> Mark {
-    let dim = query.len().to_u32()
-    let n = dim.to_u64()
-    let start = out.len()
-    out.resize(start + code_stride(dim), 0)
-    let whole = n / 8 * 8
-    let most = std.simd.f32x8.splat(0.0)
-    let i: u64 = 0
-    while i < whole {
-        most = most.max(std.simd.f32x8.load_slice(query, i).abs())
-        i += 8
-    }
-    let top = most.reduce_max()
-    while i < n {
-        top = std.num.max(top, query[i].abs())
-        i += 1
-    }
-    let scale = top / 127.0
-    let inverse = 1.0 / scale
-    if !(inverse <= std.f32.MAX) {
-        scale = 0.0
-        inverse = 0.0
-    }
-    let code = out.slice_mut(start, start + n)
-    let (off2, length2, size2): (f32, f32, i64) = (0.0, 0.0, 0)
-    let (miss, size) = (std.simd.f32x8.splat(0.0), std.simd.f32x8.splat(0.0))
-    let sum = std.simd.i32x8.splat(0)
-    i = 0
-    while i < whole {
-        let x = std.simd.f32x8.load_slice(query, i)
-        let c = (x * std.simd.f32x8.splat(inverse) + std.simd.f32x8.splat(128.5)).to_i32().wrapping_sub(std.simd.i32x8.splat(128)).clamp(-127, 127)
-        let gap = x - c.to_f32() * std.simd.f32x8.splat(scale)
-        miss = miss + gap * gap
-        size = size + x * x
-        sum = sum.wrapping_add(c * c)
-        let lanes = c.to_array()
-        for j in 0..8u64 { code[i + j] = lanes[j].to_u8() }
-        i += 8
-    }
-    while i < n {
-        let x = query[i]
-        let c = std.num.clamp((x * inverse + 128.5).to_i32() - 128, -127, 127)
-        let gap = x - c.to_f32() * scale
-        off2 += gap * gap
-        length2 += x * x
-        size2 += (c * c).to_i64()
-        code[i] = c.to_u8()
-        i += 1
-    }
-    let length = (length2 + size.reduce_add()).sqrt()
-    size2 += sum.reduce_add().to_i64()
-    let slack = rounding(dim)
-    let off = (off2 + miss.reduce_add()).sqrt() * (1.0 + slack) + length * slack
-    Mark {
-        scale
-        off: if length > 1.0e-15 && off <= std.f32.MAX { off } else { std.f32.INFINITY }
-        size2: size2.to_f32() * scale * scale
-        length
-    }
-}
-
 priv fn float_at(row: [u8], i: u64) -> f32 { std.f32.from_bits(std.bytes.load_u32_le(row, i * 4)) }
 
 priv struct Scan {
@@ -173,7 +112,9 @@ priv struct Scan {
 priv fn Scan.new(log: VectorLog, query: [f32], metric: artery.core.Metric) -> Scan from { log } fails { artery.core.Error } {
     let code = std.bytes.Bytes.new()
     let dim = query.len().to_u32()
-    let mark = push_code_floats(mut code, query)
+    let row: Vec<u8> = Vec.filled(query.len() * 4, 0)
+    artery.kernel.store_f32(query, mut row)
+    let mark = push_code(mut code, row, dim)
     let wide: Vec<i16> = if !artery.kernel.HAS_BYTE_DOT { [b.to_i8().to_i16() for b in code.view_of()] } else { [] }
     let lent: view VectorLog = log
     Scan { log: lent, exact: log.open()?.query(query, metric)?, metric, code, wide, mark, slack: rounding(dim) }

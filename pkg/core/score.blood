@@ -41,7 +41,6 @@ pub fn flat_search<S: Scorer, D: DocSet>(scorer: S, docs: D, k: u64) -> Vec<Near
     let dists: Vec<f32> = Vec.filled(SCAN_BATCH + 64, 0.0)
     let n = scorer.len().to_u64()
     let words = (n + 63) / 64
-    let worst: Option<Near> = .None
     for w in 0..words {
         let word = docs.word(w.to_u32())
         if w * 64 + 64 > n { word &= (1u64 << (n - w * 64)) - 1 }
@@ -49,29 +48,21 @@ pub fn flat_search<S: Scorer, D: DocSet>(scorer: S, docs: D, k: u64) -> Vec<Near
             batch.push((w * 64 + word.trailing_zeros()).to_u32())
             word &= word - 1
         }
-        if batch.len() < SCAN_BATCH { continue }
+        if batch.len() < SCAN_BATCH && w + 1 < words { continue }
         scorer.dist_many(batch, mut dists)
-        for i in 0..batch.len() {
-            let near = Near { doc: batch[i], dist: dists[i] }
-            if top.is_full() && worst is .Some(lim) && near >= lim { continue }
-            if top.push(near) && top.is_full() {
-                if top.worst() is .Some(lim) { worst = .Some(lim) }
-            }
-        }
-        batch.clear()
-    }
-    if !batch.is_empty() {
-        scorer.dist_many(batch, mut dists)
-        for i in 0..batch.len() {
-            let near = Near { doc: batch[i], dist: dists[i] }
-            if top.is_full() && worst is .Some(lim) && near >= lim { continue }
-            if top.push(near) && top.is_full() {
-                if top.worst() is .Some(lim) { worst = .Some(lim) }
-            }
-        }
+        keep_nearest(batch, dists, mut top)
         batch.clear()
     }
     top.finish()
+}
+
+priv fn keep_nearest(docs: [u32], dists: [f32], mut top: TopK<Near>) {
+    let worst: Option<Near> = if top.is_full() { top.worst() } else { .None }
+    for i in 0..docs.len() {
+        let near = Near { doc: docs[i], dist: dists[i] }
+        if worst is .Some(limit) && near >= limit { continue }
+        if top.push(near) && top.is_full() { worst = top.worst() }
+    }
 }
 
 priv const SCAN_BATCH: u64 = 64
