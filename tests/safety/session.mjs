@@ -1,4 +1,3 @@
-// What session.py does, through the Node package.
 import { openSync, writeSync } from "node:fs";
 import { connect, Index } from "../../bindings/node/dist/index.js";
 
@@ -30,7 +29,7 @@ const versionWith = async (table, count) => {
   }
 };
 
-let db, table;
+let db, table, branch;
 for (const [at, [what, ...args]] of JSON.parse(steps).entries()) {
   note(`begin ${at}`);
   try {
@@ -42,10 +41,21 @@ for (const [at, [what, ...args]] of JSON.parse(steps).entries()) {
       table = undefined;
       await db.dropTable("t");
     } else if (what === "reopen" || what === "heal") {
+      const oldBranch = branch;
+      branch = undefined;
+      await oldBranch?.close();
       const old = table;
       table = undefined;
       await old?.close();
       table = await db.openTable("t");
+    } else if (what === "branch_create") branch = await (await table.branches()).create(args[0]);
+    else if (what === "branch_add") await branch.add(rows(...args));
+    else if (what === "branch_optimize") await branch.optimize();
+    else if (what === "branch_delete") {
+      const old = branch;
+      branch = undefined;
+      await old?.close();
+      await (await table.branches()).delete(args[0]);
     } else if (what === "add") await table.add(rows(...args));
     else if (what === "delete") await table.delete(`id >= ${args[0]} and id < ${args[1]}`);
     else if (what === "merge" || what === "replace") {
@@ -61,7 +71,6 @@ for (const [at, [what, ...args]] of JSON.parse(steps).entries()) {
     }
     note(`done ${at}`);
   } catch (e) {
-    // A drop that fails may have got as far as removing the table.
     const word = e.kind === "Poisoned" || what === "drop" ? "unknown" : "failed";
     note(`${word} ${at} ${e.kind ?? e.name}: ${e.message}`);
   }

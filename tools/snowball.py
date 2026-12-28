@@ -13,7 +13,6 @@ import re
 import sys
 from pathlib import Path
 
-# In the order of `artery.core.Language`, English left out: it has a stemmer of its own.
 LANGUAGES = (
     "arabic danish dutch finnish french german greek hungarian italian norwegian portuguese romanian russian "
     "spanish swedish tamil turkish"
@@ -64,7 +63,6 @@ class Compiler:
                     for t, r, f in re.findall(r'Among\(\s*("[^"]*"),\s*-?\d+,\s*(-?\d+),\s*(None|Some\(&\w+\)),?\s*\)', body)
                 ]
                 assert len(self.amongs[name]) == body.count("Among("), name
-                # The longest that fits is wanted, so it comes first.
                 self.amongs[name].sort(key=lambda entry: -len(entry[0]))
             else:
                 self.groups[name] = bytes(int(x) for x in re.findall(r"\d+", body))
@@ -75,8 +73,6 @@ class Compiler:
         self.code, self.marks, self.fixes = bytearray(), {}, []
         for name, body in sorted(bodies, key=lambda f: f[0] != "stem"):
             self.function(name, body)
-
-    # Output
 
     def op(self, name, *arguments):
         self.code.append(CODE[name])
@@ -104,8 +100,6 @@ class Compiler:
             return PLACES[name]
         key = name if name.startswith("context.") else (self.current, name)
         return self.registers.setdefault(key, SCRATCH + 3 + len(self.registers))
-
-    # Input
 
     def peek(self, ahead=0):
         return self.t[self.at + ahead] if self.at + ahead < len(self.t) else None
@@ -341,12 +335,10 @@ class Compiler:
         while self.peek() != "{":
             self.at += 1
         if "as_bytes" in self.t[start : self.at]:
-            # A quick look at one byte, to skip a search that is sure to fail.
             letters = [int(self.t[i + 1]) for i in range(start, self.at) if self.t[i] == "!="]
             body = self.at
             quick = self.skip_block()
             if self.eat("env", ".", "cursor", "-=", "1", ";"):
-                # Not quick but all of it: whether one of these letters is next.
                 after, found = self.at, self.mark()
                 for letter in letters:
                     self.op("MATCH_BACK", bytes((letter,)))
@@ -374,7 +366,6 @@ class Compiler:
         """What a quick look does on failure has to be what the search after it does."""
         rest = self.t[self.at : self.at + 400]
         if rest[0] == "else":
-            # `if quick { among_var = N } else { among_var = find }`, where the search finds "" as N.
             self.next("else")
             self.next("{")
             among = self.t[self.at + 6]

@@ -11,7 +11,6 @@ test "RRF adds one over k plus rank from each list" {
     assert hits[0].row == row(3) && hits[1].row == row(1)
     assert hits[0].score == (1.0f64 / 63.0 + 1.0 / 61.0).to_f32()
     assert hits[1].score == (1.0f64 / 61.0).to_f32()
-    // Rows 2 and 4 tie on rank 2: the lower row id goes first.
     assert hits[2].score == hits[3].score && hits[2].row < hits[3].row
     assert docs(artery.fusion.fuse(vector, text, .Rrf { k: 60.0 }, 1)?) == [3u32].to_vec()
     assert artery.fusion.fuse(vector, text, .Rrf { k: 60.0 }, 0)?.is_empty()
@@ -53,5 +52,40 @@ test "unusable settings are refused" {
     }
     for weight in [-0.1f32, 1.1, nan] {
         assert (try artery.fusion.fuse(none, none, .Linear { weight }, 9)) is .Err(.Invalid { .. })
+        assert (try artery.fusion.fuse_all(none, none, .Linear { weight }, 9)) is .Err(.Invalid { .. })
     }
+}
+
+test "fuse_all preserves raw distance and text score for RRF and linear fusion" {
+    let vector = [(row(1), 0.1f32), (row(2), 0.2), (row(3), 0.3)]
+    let text = [(row(3), 9.0f32), (row(4), 8.0)]
+    let rrf = artery.fusion.fuse_all(vector, text, .Rrf { k: 60.0 }, 10)?
+    let plain_rrf = artery.fusion.fuse(vector, text, .Rrf { k: 60.0 }, 10)?
+    assert rrf.len() == plain_rrf.len()
+    for i in 0..rrf.len() {
+        assert rrf[i].row == plain_rrf[i].row && rrf[i].score == plain_rrf[i].score
+    }
+    assert rrf[0].row == row(3) && rrf[0].distance == .Some(0.3) && rrf[0].text_score == .Some(9.0)
+    assert rrf[1].row == row(1) && rrf[1].distance == .Some(0.1) && rrf[1].text_score is .None
+    for i in 2..4u64 {
+        if rrf[i].row == row(2) { assert rrf[i].distance == .Some(0.2) && rrf[i].text_score is .None }
+        if rrf[i].row == row(4) { assert rrf[i].distance is .None && rrf[i].text_score == .Some(8.0) }
+    }
+    let lv = [(row(1), 1.0f32), (row(2), 2.0), (row(3), 5.0)]
+    let lt = [(row(3), 10.0f32), (row(2), 5.0), (row(4), 0.0)]
+    let lin = artery.fusion.fuse_all(lv, lt, .Linear { weight: 0.75 }, 10)?
+    let plain_lin = artery.fusion.fuse(lv, lt, .Linear { weight: 0.75 }, 10)?
+    assert lin.len() == plain_lin.len()
+    for i in 0..lin.len() {
+        assert lin[i].row == plain_lin[i].row && lin[i].score == plain_lin[i].score
+    }
+    assert lin[0].distance == .Some(1.0) && lin[0].text_score is .None
+    assert lin[1].distance == .Some(2.0) && lin[1].text_score == .Some(5.0)
+    assert lin[2].distance == .Some(5.0) && lin[2].text_score == .Some(10.0)
+    assert lin[3].distance is .None && lin[3].text_score == .Some(0.0)
+    let dup = [(row(1), 1.0f32), (row(2), 2.0), (row(1), 9.0)]
+    let dup_t = [(row(1), 7.0f32), (row(2), 3.0), (row(1), 1.0)]
+    let merged = artery.fusion.fuse_all(dup, dup_t, .Rrf { k: 1.0 }, 9)?
+    assert merged.len() == 2 && merged[0].distance == .Some(1.0) && merged[0].text_score == .Some(7.0)
+    assert artery.fusion.fuse_all(dup, dup_t, .Rrf { k: 1.0 }, 0)?.is_empty()
 }

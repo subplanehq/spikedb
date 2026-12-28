@@ -32,6 +32,11 @@ The contract `artery.capi` exports and every binding calls.
   Opening a table and reading it removes no versions. After a failure, as on a full disk, it tries again when twice as many rows wait. `artery_set_auto_optimize`
   with 0 turns this off for tables that are created or opened through `db` afterwards. Tables on Windows and
   in browsers never do it, and in browsers the function fails `11`.
+- Opening a table checks the log, manifest and segment headers but not each segment's sections. `artery_set_verify_on_open`
+  with a non-zero value makes tables opened through `db` afterwards read every live segment and check every section
+  checksum during `artery_open_table` (and old versions or branches opened from them), failing `6` (`Corrupt`) at once if
+  any section is damaged. It is off by default so opening stays fast; `artery_table_verify` checks a table that is
+  already open, with the same result. In browsers the function fails `11`.
 - After `fork`, a table the parent opened fails `1` in the child, for everything but
   `artery_table_close`, which frees it there and leaves the parent's table and lock alone.
 - An empty filter counts every row in `artery_table_count`, and an empty query or options string means
@@ -44,8 +49,12 @@ uint32_t artery_abi_version(void);
 size_t  artery_last_error(uint8_t *out, size_t cap);
 
 int32_t artery_connect(const uint8_t *path, size_t path_len, uint64_t *db);
+/* Like artery_connect, with a URI and a JSON object of storage options. */
+int32_t artery_connect_with(const uint8_t *uri, size_t uri_len,
+                            const uint8_t *options_json, size_t options_len, uint64_t *db);
 int32_t artery_disconnect(uint64_t db);
 int32_t artery_set_auto_optimize(uint64_t db, uint32_t on);
+int32_t artery_set_verify_on_open(uint64_t db, uint32_t on);
 int32_t artery_table_names(uint64_t db, uint64_t *result);            /* JSON array */
 int32_t artery_create_table(uint64_t db, const uint8_t *name, size_t name_len,
                             const uint8_t *arrow, size_t arrow_len, uint64_t *table);
@@ -80,7 +89,22 @@ int32_t artery_table_tag(uint64_t table, const uint8_t *options, size_t options_
 int32_t artery_table_clean(uint64_t table, uint64_t age, uint64_t *result);                 /* JSON */
 int32_t artery_table_optimize_only(uint64_t table);
 
+/* Branches. Handles are scoped to a branch; see below. */
+int32_t artery_table_current_branch(uint64_t table, uint64_t *result);              /* JSON */
+int32_t artery_table_branches(uint64_t table, uint64_t *result);                    /* JSON */
+int32_t artery_table_create_branch(uint64_t table, const uint8_t *options, size_t options_len,
+                                   uint64_t *branch);
+int32_t artery_table_checkout_branch(uint64_t table, const uint8_t *options, size_t options_len,
+                                     uint64_t *branch);
+int32_t artery_table_delete_branch(uint64_t table, const uint8_t *name, size_t name_len);
+int32_t artery_table_branch_diff(uint64_t table, const uint8_t *options, size_t options_len,
+                                 uint64_t *result);                                 /* JSON */
+int32_t artery_table_branch_cherry_pick(uint64_t table, const uint8_t *options, size_t options_len,
+                                        uint64_t *result);                          /* JSON */
+
 int32_t artery_table_create_index(uint64_t table, const uint8_t *options, size_t options_len);
+int32_t artery_table_index_stats(uint64_t table, const uint8_t *name, size_t name_len,
+                                 uint64_t *result);                       /* JSON */
 int32_t artery_table_search(uint64_t table, const uint8_t *query, size_t query_len,
                             uint64_t *result);                        /* Arrow */
 /* The same, with the query vector as `dim` floats in place of the JSON's "vector". */
@@ -98,6 +122,46 @@ int32_t artery_result_array(uint64_t result, const uint8_t *columns, size_t colu
 const uint8_t *artery_result_data(uint64_t result, uint64_t *len);
 int32_t artery_result_free(uint64_t result);
 ```
+
+## Connections and storage options
+
+`artery_connect` opens a local directory, keeping its original behaviour. On native builds, both it and
+`artery_connect_with` accept a local path, a `file:///abs/path` (or `file://localhost/abs/path`) URI, or an
+`s3://bucket/prefix` database. Percent escapes in `file://` paths such as `%20` are decoded.
+`artery_connect_with` also takes the JSON object of storage options described below; `artery_connect`
+uses the environment defaults.
+
+For `s3://` databases, `artery_connect_with` takes a JSON object in `options_json` (an empty string or `{}`
+uses defaults). Supported keys:
+
+- `endpoint` (or `endpoint_url`, `aws_endpoint`, `aws_endpoint_url`): base URL, such as
+  `http://127.0.0.1:9000`; `AWS_ENDPOINT_URL`, `AWS_ENDPOINT` and `AWS_ENDPOINT_URL_S3` are the
+  environment fallbacks.
+- `aws_region` (or `region`, `AWS_REGION`, `AWS_DEFAULT_REGION`), default `us-east-1`.
+- `aws_access_key_id` (or `access_key_id`, `aws_access_key`, `AWS_ACCESS_KEY_ID`),
+  `aws_secret_access_key` (or `secret_access_key`, `aws_secret_key`, `AWS_SECRET_ACCESS_KEY`) and
+  `aws_session_token` (or `session_token`, `aws_security_token`, `AWS_SESSION_TOKEN`).
+- `allow_http` (or `aws_allow_http`, default `false`), `virtual_hosted_style_request`
+  (or `aws_virtual_hosted_style_request` / `virtual_hosted_style`, default `true` for the AWS endpoint
+  and `false` for a custom endpoint), `skip_signature` (or `aws_skip_signature`; requests without
+  credentials are unsigned too), `max_retries` (or `aws_max_retries`), `timeout_ms` (or
+  `aws_timeout_ms`), `list_page_size`, `multipart_threshold` and `part_size` (or `multipart_part_size`).
+- `cache_dir`: the local mirror of the table's S3 files (segments, manifests, logs and cached heads),
+  which searches map and read at native `mmap` speed. Without it, the cache lives under
+  `$TMPDIR/arterydb-s3-cache/<hash>`; the hash is deterministic from endpoint, bucket, prefix and table.
+  Downloads are atomic, so processes may share one cache directory.
+
+Every write on S3 is linearizable across processes: writers take a conditional lease on the table's
+`LOCK` object, publish new immutable `seg-*`, `wal-*` and `MANIFEST-*` objects, and replace `CURRENT`
+(or `BRANCH-<name>`) with an ETag `If-Match` conditional PUT. On `412 Precondition Failed` the head is
+refreshed and the operation retried (bounded with jitter). Creating a table claims `CURRENT` with
+`If-None-Match: *`, so concurrent creation fails `Exists` instead of racing. Warm `refresh` sends
+`If-None-Match` with the cached ETag and gets a fast `304 Not Modified` when nothing changed.
+
+On WebAssembly `artery_connect_with` fails `Unsupported` (`11`). The JavaScript binding resolves a
+`file://` URI to a local path before calling `artery_connect`; `s3://` fails with `Unsupported` and the
+message "S3 storage is not supported on WebAssembly". No S3, HTTP, TLS or XML code is linked into the
+WebAssembly module.
 
 ## Many searches
 
@@ -125,7 +189,7 @@ In the WebAssembly module, `artery_end_turn` does nothing and the others fail `1
 | In | Stored and returned as |
 |---|---|
 | `Bool` | `Bool` |
-| `Int8` to `Int64`, `UInt8` to `UInt32` | the same |
+| `Int8` to `Int64`, `UInt8` to `UInt64` | the same |
 | `Float16`, `Float32`, `Float64` | the same |
 | `Date`, `Time`, `Timestamp`, `Duration` | the same |
 | `Decimal` of 128 or 256 bits, `FixedSizeBinary`, `Null` | the same |
@@ -135,11 +199,14 @@ In the WebAssembly module, `artery_end_turn` does nothing and the others fail `1
 | `Struct` | the same; its fields are nullable if it is |
 | `List`, `LargeList` of any of these | `List` |
 | `FixedSizeList` of any other of these | the same |
+| `Map` | the same (`keysSorted` preserved) |
 
 `artery_table_add` also takes integers and floats of another width than the column's, if the values fit,
 and `Null` for any nullable column. A struct may leave out nullable fields. Filters and `select` name a
-field of a struct by its path, `address.city`. Filters can compare numbers, text, booleans,
-dates and times, and look into lists; on other columns they can only ask `IS NULL`. Either kind of vector inside a list is a list, not a vector.
+field of a struct by its path, `address.city`. Filters can compare numbers (including unsigned 64-bit
+integers and exact 128/256-bit decimals), text, binary bytes (including `X'...'` hex literals), booleans,
+dates and times, and look into lists and maps (`element_at`); on other columns they can only ask `IS NULL`.
+Either kind of vector inside a list is a list, not a vector.
 
 NaN and infinities are refused in vectors, as are values over 65,504 in an `f16` column. One text may
 have up to 1 GB, one call 4 GB, and a string column 4 GB between two calls of `optimize`.
@@ -159,7 +226,9 @@ A search result's `_rowid` is `UInt64` and its score column `Float32`. A `_rowid
 
 `artery_table_update` takes `{"where": "id = 3"}`, and changes every row without one. It answers
 `{"updated": 1}`. In place of the Arrow row, which is then empty, `"set": {"price": "price * 0.9"}` gives SQL
-expressions for the columns to set. They see each row as it was.
+expressions for the columns to set. They see each row as it was. Runtime arithmetic errors such as division
+or modulo by zero in `"set"` expressions are evaluated lazily: if zero rows match, the call returns `0`
+without error and leaves the version unchanged.
 
 `artery_table_merge` compares the rows it is given with those of the table, on the columns `on`:
 
@@ -193,7 +262,10 @@ Each call happens completely or not at all, also in a crash. A changed row gets 
 - `{"alter": [{"path": "id", "rename": "key", "nullable": false, "type": "0"}]}` changes columns. All but `path` may
   be left out, though not all three. `type` is the name of the field in the Arrow schema that has the new type.
 
-A type can change to another width of integer or of float, a vector to another `artery.encoding`, and a time to
+A type can change to another width of integer (checking signed/unsigned bounds for `UInt64`) or of float,
+a decimal to another width, precision or scale (failing `1` if scaling down would leave a remainder or
+overflow precision/width), a list of numeric scalars to another width of the same kind (`Int` to `Int` or
+`Float` to `Float`, rejecting cross-kind changes), a vector to another `artery.encoding`, and a time to
 another unit, or between date and timestamp. Floats are rounded. Anything else that does not fit, such as a
 number too large or a timestamp with a time of day that is to become a date, fails `1` and changes nothing.
 
@@ -227,6 +299,41 @@ and after it.
 
 In the WebAssembly module only the newest version is kept, and its number can be asked. The rest fails `Unsupported`.
 The history of a table that was copied there from elsewhere goes with the next publish.
+
+## Branches
+
+A branch is a copy-on-write fork of a table. Its handle is a table handle scoped to that branch:
+reads and writes through it see and change only that branch's head, while segments are shared with
+main and other branches. Main is the default branch; `artery_table_current_branch` answers its name
+as JSON (`null` for main, or `"name"` for a branch).
+
+- `artery_table_branches` answers a JSON object mapping branch name to
+  `{"parent_branch": null|"name", "parent_version": 1, "manifest_size": 123}`. Main is not listed.
+- `artery_table_create_branch` takes `{"name": "dev", "from_ref": "main", "from_version": 2,
+  "from_tag": "tag"}`; all but `name` may be left out. `from_ref` defaults to main, `from_version`
+  to its latest version, and `from_tag` cannot be combined with the other two. It answers a new
+  writable handle scoped to the branch, initially at the fork version.
+- `artery_table_checkout_branch` takes `{"name": "dev", "version": 3}` and answers a new handle
+  scoped to that branch. With `version`, the handle is pinned read-only to that version, like an old
+  version of the branch; without it, it tracks the branch head and is writable. `"main"` checks out
+  the main branch.
+- `artery_table_delete_branch` deletes a branch by name. `"main"` and a branch still referenced as
+  another branch's parent fail `1`; a missing branch fails `4`.
+- `artery_table_branch_diff` takes `{"branch": "dev"}` and answers JSON with `branch`,
+  `parent_branch`, `base_version`, `branch_version`, `main_version`, `schema_changed`, `rows_added`,
+  `rows_deleted`, `conflict` and `reason` (`null` when there is none). It compares the branch's
+  changes since its fork point with main's head; a schema divergence or a deleted row main no longer
+  has is a conflict.
+- `artery_table_branch_cherry_pick` takes `{"branch": "dev", "dry_run": false}` and applies the
+  branch's delta to main in one step, or previews it with `dry_run`. It answers JSON with `status`
+  (`"applied"`, `"dry_run"` or `"failed"`), `reason`, `branch`, `parent_branch`, `base_version`,
+  `branch_version`, `main_version`, `version`, `schema_changed`, `rows_added`, `rows_deleted`,
+  `rows_updated` and `conflict`. A conflicting cherry-pick resolves with `status: "failed"` rather
+  than failing the call. `artery_table_version` and `artery_table_versions` on a branch handle
+  describe that branch's history; `artery_table_open_version`, restore, tags and cleaning stay on
+  the branch the handle is scoped to.
+
+In the WebAssembly module branches are not built: these functions fail `11` (`Unsupported`).
 
 ## Index options
 
@@ -270,13 +377,21 @@ words that differ only in case, until this call. It takes empty tables too, and 
 `{}` rebuilds every index from the stored rows, also in a table without a vector column. It does not
 read the old indexes, so it repairs a damaged one.
 
+`artery_table_index_stats` looks up an index by column name or `<column>_idx` and returns JSON:
+`{"found":false}` if no indexed column matches (including `UInt64`, bytes, fixed-size binary, decimal, null, struct,
+map, and unindexed lists), or
+`{"found":true,"name":"v_idx","column":"v","index_type":"Graph","distance_type":"cosine","encoding":"i8","num_indexed_rows":10,"num_unindexed_rows":2,"num_indices":1}`.
+`index_type` is `"Graph"` (vectors), `"FTS"` (strings), `"LabelList"` (indexed lists), or `"BTree"`
+(other scalars). `distance_type` and `encoding` are set for `"Graph"` and `null` otherwise.
+
 ## Damage
 
 Opening a table checks its log, its manifest and the header of every segment, but not the rows and
 indexes inside segments: **a search can return damaged rows, or miss some, without an error**.
-`artery_table_verify` reads the whole table and fails `6` if any of it is damaged. `artery_table_optimize`
-and `artery_table_create_index` fail `6` rather than copy damaged rows. Index options of `{}` repair
-damaged indexes; damaged rows have to come from a copy.
+`artery_table_verify` reads the whole table and fails `6` if any of it is damaged, spreading the section
+checks over the cores where there are several. `artery_table_optimize` and `artery_table_create_index`
+fail `6` rather than copy damaged rows. Index options of `{}` repair damaged indexes; damaged rows have
+to come from a copy.
 
 ## A full disk
 
@@ -305,7 +420,10 @@ The fields of `artery.core.Query`, all optional:
   "ef": 64,
   "fusion": {"rrf": {"k": 60}},
   "select": ["id", "text"],
-  "compute": {"days": "hours / 24", "closeness": "1 - _distance"}
+  "compute": {"days": "hours / 24", "closeness": "1 - _distance"},
+  "postfilter": false,
+  "return_score": "relevance",
+  "order_by": ["id", {"column": "days", "ascending": false, "nulls_first": false}]
 }
 ```
 
@@ -314,6 +432,16 @@ that few rows pass, it also sets how many of them are scored.
 
 `metric` is `l2`, `cosine` or `dot`, or `hamming` for a vector of `UInt8`, whose query is whole numbers
 from 0 to 255. `fusion` is `{"rrf": {"k": 60}}` or `{"linear": {"weight": 0.7}}`.
+`postfilter` applies `filter` after ranking instead of before, so vector, text and hybrid queries rank
+all live rows first and then keep only matching results.
+`return_score` is `"relevance"` (default) or `"all"`. With `"all"` on a hybrid query, results carry
+nullable `_distance` and `_score` (`Float32`, null when a row came from only one leg) alongside
+`_relevance_score`, and computed columns may reference any of the three.
+`order_by` is an array of column names or expressions, each either a string (ascending, nulls last) or
+`{"column": "...", "ascending": true, "nulls_first": false}`. It may reference `_rowid`, score columns,
+computed columns, SQL expressions, or table columns omitted from `select`. For unranked scans all
+matching rows are sorted before `limit` is applied; for ranked searches the top `limit` results are
+re-ordered. Floats sort `NaN` last; vectors, structs, lists and maps are refused with `1`.
 Without `text_column` the string columns picked by a `text` index are searched, or all when none is, and a row gets its best column's score.
 
 `text` may also be one of these, each with an optional `"column"`:
@@ -326,6 +454,11 @@ Without `text_column` the string columns picked by a `text` index are searched, 
 - `{"phrase": "quick fox", "slop": 0}`: rows where the words follow each other, each with up to `slop` more before
   it. A stop word stands for any word. The column needs `positions`, or the call fails `1`. A string in double
   quotes, `"\"quick fox\""`, is a phrase too.
+- `{"combined": "quick fox", "columns": ["title", "body"], "boosts": [1, 1], "operator": "or"}`:
+  scores `columns` as a single BM25F virtual field (`k1 = 1.2`, `b = 0.75`), with `boosts` optional
+  (defaulting to `1` per column; every boost must be at least `1`). `"and"` requires each unique query
+  term to appear in at least one listed column of the row. All listed columns must be strings sharing the
+  same tokenizer rules (ignoring `picked` and `positions`).
 
 or put several of them, or strings, together:
 
@@ -336,8 +469,9 @@ or put several of them, or strings, together:
   score that `negative` gives them.
 
 `"select": []` returns no table columns, and a query with neither `vector` nor `text` returns rows in
-storage order. Results carry the selected columns, then the computed ones in the order given, then `_rowid`,
-then `_distance`, `_score` or `_relevance_score`. A computed column is an expression, or the exact name of a
+storage order unless `order_by` is given. Results carry the selected columns, then the computed ones in the order given, then `_rowid`,
+then `_distance`, `_score` or `_relevance_score` (or all three, in that order, for a hybrid query with
+`"return_score": "all"`). A computed column is an expression, or the exact name of a
 column to give it another one, and may use what the search adds. With only `compute` wanted, pass `"select": []`.
 
 ## Expressions
@@ -347,16 +481,21 @@ column to give it another one, and may use what the search adds. With only `comp
 - `+ - * / %`, `<< >>`, `||`, comparisons between any two values, `AND`, `OR`, `NOT`, `[NOT] IN`,
   `[NOT] BETWEEN`, `[NOT] LIKE`, `[NOT] ILIKE`, `IS [NOT] NULL`, `IS [NOT] TRUE`, `IS [NOT] DISTINCT FROM`, and
   `~`, `~*`, `!~`, `!~*` for regular expressions. Whole numbers wrap around, and dividing them by zero fails.
-- `CAST(x AS type)`, `TRY_CAST` and `x::type`, to `boolean`, `tinyint`, `smallint`, `int`, `bigint`, `float`,
-  `double`, `string`, `date` or `timestamp`.
+- `CAST(x AS type)`, `TRY_CAST` and `x::type`, to `boolean`, `tinyint`, `smallint`, `int`, `bigint` (with
+  optional `UNSIGNED`), `float`, `double`, `string`, `binary`, `varbinary`, `decimal(p, s)`, `date` or `timestamp`.
+- Hex byte literals `X'...'` / `x'...'` for `Binary` and `FixedSizeBinary`, and exact comparisons on `UInt64`,
+  `Decimal128`/`Decimal256`, `Binary`, and `FixedSizeBinary` columns (`=`, `!=`, `<`, `<=`, `>`, `>=`, `IN`,
+  `BETWEEN`, `IS [NOT] DISTINCT FROM`).
 - `date '2024-01-31'` and `timestamp '2024-01-31 10:20:30'`, which may end in `Z` or an offset like `+01:00`. Without
   one it is the time in the column's own zone; if that has a name other than UTC, such as `Europe/Paris`, write the
   offset, because the rules of time zones are not built in. A text without the word in front does not compare with
   a date. Dates less dates give days, and timestamps less timestamps a duration.
 - `to_date`, `to_timestamp`, `to_timestamp_seconds`, `_millis`, `_micros` and `_nanos`, `from_unixtime`, `to_unixtime`,
   `date_part` and `date_trunc`.
-- On lists: `array_has`, `array_has_any`, `array_has_all`, `array_length`, `empty`, `array_position`, `array_to_string`,
-  `l[1]` for an item, counted from 1 or, if negative, from the end, and `['a', 'b']` or `make_array` for a new list.
+- On lists and maps: `array_has`, `array_has_any`, `array_has_all`, `array_length`, `empty`, `array_element`,
+  `array_position`, `array_to_string`, `l[1]` for an item, counted from 1 or, if negative, from the end,
+  `['a', 'b']` or `make_array` for a new list, and `element_at(m, key)` returning `List<value_type>` of entries
+  whose key equals `key`.
   Of a list of lists, structs or bytes only the length can be asked. The first three use an index when they look for
   the same in every row of a list column, unless its items are fractions.
 - `lower`, `upper`, `length`, `octet_length`, `btrim`, `trim`, `ltrim`, `rtrim`, `substr`, `left`, `right`,
@@ -370,5 +509,6 @@ column to give it another one, and may use what the search adds. With only `comp
 Text takes single quotes and names that are not plain words take backticks. Double quotes hold a column name in
 `filter` and text in `compute`, as in LanceDB. `CASE` is not supported.
 
-An expression that fails for a row, as a division by zero does, fails the search with `1`, but only for rows
-that are not deleted and that the other conditions joined by `AND` keep.
+An expression that fails for a row, as a division or modulo by zero does, fails with `1` only when evaluated on
+rows that are not deleted and that the other conditions joined by `AND` keep (so constant `1 / 0` is deferred
+until evaluation runs on at least one row).

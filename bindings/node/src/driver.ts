@@ -8,24 +8,22 @@ import { ArteryError, errorOf } from "./api/errors.js";
 import { History, type HistoryDriver } from "./api/versions.js";
 
 const ABI_VERSION = 1;
-/** So that a few slow calls, such as `optimize`, leave room for searches on a small machine. */
 const LEAST_THREADS = 4;
 
-/** What a call answers. Calls that change rows or columns answer the version that they made, too. */
 type Answer = bigint | Uint8Array;
 
-/** `native/addon.c`. A failed `run` rejects with `[status, message]`. */
 interface Addon {
   load(path: string, threads: number): number;
   run(op: number, handle: bigint, a: Uint8Array | null, b: Uint8Array | null): Promise<Answer | [Answer, bigint]>;
 }
 
-/** The numbers are shared with `native/addon.c`. */
 const Op = {
   connect: 0, disconnect: 1, tableNames: 2, createTable: 3, openTable: 4, dropTable: 5, closeTable: 6,
   schema: 7, add: 8, delete: 9, count: 10, optimize: 11, createIndex: 12, search: 13, searchVector: 14,
   verify: 15, replaceTable: 16, update: 17, merge: 18, changeColumns: 19,
-  optimizeOnly: 20, clean: 21, version: 22, versions: 23, openVersion: 24, restore: 25, tag: 26, setAutoOptimize: 27,
+  optimizeOnly: 20, clean: 21, version: 22, versions: 23, openVersion: 24, restore: 25, tag: 26, setAutoOptimize: 27, indexStats: 28,
+  currentBranch: 29, branches: 30, createBranch: 31, checkoutBranch: 32, deleteBranch: 33, branchDiff: 34, branchCherryPick: 35,
+  connectWith: 36, setVerifyOnOpen: 37,
 } as const;
 
 const here = (path: string): string => fileURLToPath(new URL(path, import.meta.url));
@@ -43,20 +41,16 @@ function findLibrary(): string {
 const encoder = new TextEncoder();
 const utf8 = (text: string): Uint8Array => encoder.encode(text);
 const json = (bytes: Answer) => JSON.parse(new TextDecoder().decode(bytes as Uint8Array));
-/** A number as the addon takes one: eight bytes in this machine's order. */
 const eight = (n: number): Uint8Array => new Uint8Array(new BigUint64Array([BigInt(n)]).buffer);
 
-/** What waits for the calls made before it on the same handle, and what later calls wait for. */
 interface Queue {
-  /** The last call that changed something. */
   change: Promise<void>;
-  /** Every call so far. */
   all: Promise<void>;
 }
 
-/** Ops that change nothing a later call could see, so nothing waits for them. */
 const FREE: ReadonlySet<number> = new Set([
-  Op.schema, Op.count, Op.search, Op.searchVector, Op.optimize, Op.optimizeOnly, Op.verify, Op.version, Op.versions, Op.openVersion,
+  Op.schema, Op.count, Op.search, Op.searchVector, Op.optimize, Op.optimizeOnly, Op.verify, Op.version, Op.versions, Op.openVersion, Op.indexStats,
+  Op.currentBranch, Op.branches, Op.branchDiff,
 ]);
 
 /**
@@ -66,7 +60,6 @@ const FREE: ReadonlySet<number> = new Set([
 export class NativeDriver implements Driver, HistoryDriver {
   readonly history = new History(this);
   private readonly addon: Addon;
-  /** For each handle with calls that have not ended. */
   private readonly busy = new Map<bigint, Queue>();
 
   constructor() {
@@ -112,17 +105,24 @@ export class NativeDriver implements Driver, HistoryDriver {
 
   resolve(uri: string): string {
     if (uri.startsWith("file://")) return fileURLToPath(uri);
+    if (uri.startsWith("s3://")) return uri;
     if (/^[a-z][a-z0-9+.-]+:\/\//i.test(uri)) {
-      throw new ArteryError("Unsupported", `ArteryDB opens directories on this machine, not ${uri}`);
+      throw new ArteryError("Unsupported", `ArteryDB opens local paths, file:// and s3://, not ${uri}`);
     }
     return resolve(uri);
   }
 
-  connect(path: string): Promise<bigint> {
+  connect(path: string, storageOptions?: Record<string, string>): Promise<bigint> {
+    if (storageOptions !== undefined || path.startsWith("s3://")) {
+      return this.number(Op.connectWith, 0n, utf8(path), utf8(JSON.stringify(storageOptions ?? {})));
+    }
     return this.number(Op.connect, 0n, utf8(path));
   }
   async setAutoOptimize(db: bigint, on: boolean): Promise<void> {
     await this.run(Op.setAutoOptimize, db, eight(Number(on)));
+  }
+  async setVerifyOnOpen(db: bigint, on: boolean): Promise<void> {
+    await this.run(Op.setVerifyOnOpen, db, eight(Number(on)));
   }
   async disconnect(db: bigint): Promise<void> {
     await this.run(Op.disconnect, db);
@@ -198,6 +198,30 @@ export class NativeDriver implements Driver, HistoryDriver {
   }
   async createIndex(table: bigint, options: string): Promise<void> {
     await this.run(Op.createIndex, table, utf8(options));
+  }
+  async indexStats(table: bigint, name: string): Promise<string> {
+    return new TextDecoder().decode(await this.bytes(Op.indexStats, table, utf8(name)));
+  }
+  async currentBranch(table: bigint): Promise<string | null> {
+    return json(await this.bytes(Op.currentBranch, table));
+  }
+  async branches(table: bigint) {
+    return json(await this.bytes(Op.branches, table));
+  }
+  createBranch(table: bigint, options: string): Promise<bigint> {
+    return this.number(Op.createBranch, table, utf8(options));
+  }
+  checkoutBranch(table: bigint, options: string): Promise<bigint> {
+    return this.number(Op.checkoutBranch, table, utf8(options));
+  }
+  async deleteBranch(table: bigint, name: string): Promise<void> {
+    await this.run(Op.deleteBranch, table, utf8(name));
+  }
+  async branchDiff(table: bigint, branch: string): Promise<Record<string, unknown>> {
+    return json(await this.bytes(Op.branchDiff, table, utf8(JSON.stringify({ branch }))));
+  }
+  async branchCherryPick(table: bigint, branch: string, dryRun: boolean): Promise<Record<string, unknown>> {
+    return json(await this.bytes(Op.branchCherryPick, table, utf8(JSON.stringify({ branch, dry_run: dryRun }))));
   }
   search(table: bigint, query: string, vector: Float32Array | null): Promise<Uint8Array> {
     if (!vector) return this.bytes(Op.search, table, utf8(query));

@@ -8,6 +8,7 @@ Other types are stored as they are. Anything that would lose information is refu
 time and searching does not need it.
 """
 
+import json
 from array import array
 from collections import Counter
 from collections.abc import Iterable, Mapping
@@ -18,6 +19,9 @@ import pyarrow as pa
 
 from .exceptions import DimensionError, InvalidInputError
 
+EMBEDDING_FIELD_KEY = b"artery.embedding_function"
+EMBEDDING_SCHEMA_KEY = b"embedding_functions"
+
 
 def is_vector(kind: pa.DataType) -> bool:
     return pa.types.is_fixed_size_list(kind) and (pa.types.is_float32(kind.value_type) or pa.types.is_uint8(kind.value_type))
@@ -27,8 +31,15 @@ def is_unindexed(kind: pa.DataType) -> bool:
     """Whether filters have to read the column."""
     if is_list(kind) and not is_vector(kind):
         item = kind.value_type
-        return pa.types.is_floating(item) or is_list(item) or is_unindexed(item)
-    plain = pa.types.is_binary(kind) or pa.types.is_fixed_size_binary(kind) or pa.types.is_decimal(kind) or pa.types.is_null(kind)
+        return pa.types.is_floating(item) or is_list(item) or (is_unindexed(item) and not pa.types.is_uint64(item))
+    plain = (
+        pa.types.is_uint64(kind)
+        or pa.types.is_binary(kind)
+        or pa.types.is_fixed_size_binary(kind)
+        or pa.types.is_decimal(kind)
+        or pa.types.is_null(kind)
+        or pa.types.is_map(kind)
+    )
     return plain or (pa.types.is_nested(kind) and not is_vector(kind))
 
 
@@ -48,21 +59,25 @@ def _suggests_vector(name: str) -> bool:
 
 def stored_type(kind: pa.DataType, name: str) -> pa.DataType:
     """The type a column or anything in it is stored as: the same but for the layouts of one type that
-    Arrow has several of, and unsigned 64-bit integers, which become signed."""
+    Arrow has several of."""
     types = pa.types
     if isinstance(kind, pa.BaseExtensionType):
         storage = stored_type(kind.storage_type, name)
         return kind if storage == kind.storage_type and not is_vector(storage) else storage
     if types.is_dictionary(kind):
         return stored_type(kind.value_type, name)
-    if types.is_uint64(kind):
-        return pa.int64()
     if types.is_string(kind) or types.is_large_string(kind) or types.is_string_view(kind):
         return pa.string()
     if types.is_binary(kind) or types.is_large_binary(kind) or types.is_binary_view(kind):
         return pa.binary()
     if types.is_struct(kind):
         return pa.struct([field.with_type(stored_type(field.type, f"{name}.{field.name}")) for field in kind])
+    if types.is_map(kind):
+        return pa.map_(
+            kind.key_field.with_type(stored_type(kind.key_type, f"{name}.key")),
+            kind.item_field.with_type(stored_type(kind.item_type, f"{name}.value")),
+            keys_sorted=kind.keys_sorted,
+        )
     if types.is_fixed_size_list(kind):
         return pa.list_(kind.value_field.with_type(stored_type(kind.value_type, name)), kind.list_size)
     if types.is_list(kind) or types.is_large_list(kind) or types.is_list_view(kind) or types.is_large_list_view(kind):
@@ -73,7 +88,7 @@ def stored_type(kind: pa.DataType, name: str) -> pa.DataType:
         types.is_null(kind) or types.is_boolean(kind) or types.is_integer(kind) or types.is_floating(kind)
         or types.is_date(kind) or types.is_time(kind) or types.is_timestamp(kind) or types.is_duration(kind)
         or types.is_fixed_size_binary(kind)
-    ):  # fmt: skip
+    ):
         return kind
     raise InvalidInputError(f"column '{name}' has type {kind}, which ArteryDB does not store")
 
@@ -90,9 +105,109 @@ def as_schema(schema: Any) -> pa.Schema:
     return schema.to_arrow_schema() if hasattr(schema, "to_arrow_schema") else schema
 
 
+def _embedding_raw(schema: pa.Schema) -> bytes | None:
+    meta = schema.metadata
+    if not meta:
+        return None
+    raw = meta.get(EMBEDDING_SCHEMA_KEY, meta.get("embedding_functions"))
+    if raw is None:
+        return None
+    return raw if isinstance(raw, bytes) else raw.encode("utf-8")
+
+
+def embed_metadata(schema: pa.Schema) -> pa.Schema:
+    """Copy table-level `b"embedding_functions"` configs onto each vector field under `b"artery.embedding_function"`."""
+    raw = _embedding_raw(schema)
+    if raw is None:
+        return schema
+    configs = json.loads(raw.decode("utf-8"))
+    by_vec = {
+        cfg["vector_column"]: json.dumps(cfg, separators=(",", ":")).encode("utf-8")
+        for cfg in configs
+    }
+    fields = []
+    for field in schema:
+        encoded = by_vec.get(field.name)
+        if encoded is not None:
+            meta = dict(field.metadata or {})
+            meta[EMBEDDING_FIELD_KEY] = encoded
+            field = field.with_metadata(meta)
+        fields.append(field)
+    return pa.schema(fields, metadata=schema.metadata)
+
+
+def restore_metadata(schema: pa.Schema) -> pa.Schema:
+    """Reconstruct table-level `b"embedding_functions"` from field notes and strip internal keys."""
+    configs = []
+    fields = []
+    found = False
+    for field in schema:
+        meta = field.metadata
+        if meta and EMBEDDING_FIELD_KEY in meta:
+            found = True
+            cfg = json.loads(meta[EMBEDDING_FIELD_KEY].decode("utf-8"))
+            configs.append(cfg)
+            cleaned = {k: v for k, v in meta.items() if k != EMBEDDING_FIELD_KEY}
+            field = field.with_metadata(cleaned or None)
+        fields.append(field)
+    if not found:
+        return schema
+    table_meta = dict(schema.metadata or {})
+    table_meta[EMBEDDING_SCHEMA_KEY] = json.dumps(configs, indent=2).encode("utf-8")
+    return pa.schema(fields, metadata=table_meta)
+
+
+def embed_data(data: Any, schema: pa.Schema) -> Any:
+    """Populate missing or all-null vector columns using registered embedding functions."""
+    raw = _embedding_raw(schema)
+    if raw is None:
+        return data
+    from .embeddings import EmbeddingFunctionRegistry
+
+    configs = EmbeddingFunctionRegistry.get_instance().parse_functions(
+        {EMBEDDING_SCHEMA_KEY: raw}
+    )
+    if not configs:
+        return data
+    table = _read(data, schema)
+    if table.num_rows == 0:
+        return table
+    changed = False
+    for vec_col, conf in configs.items():
+        src_col = conf.source_column
+        if src_col not in table.column_names:
+            continue
+        has_vec = vec_col in table.column_names
+        if has_vec and table.column(vec_col).null_count < table.num_rows:
+            continue
+        sources = table.column(src_col).to_pylist()
+        vectors = conf.function.compute_source_embeddings(sources)
+        dim = (
+            schema.field(vec_col).type.list_size
+            if vec_col in schema.names and pa.types.is_fixed_size_list(schema.field(vec_col).type)
+            else conf.function.ndims()
+        )
+        rows = [
+            None if v is None else (v.tolist() if hasattr(v, "tolist") else list(v))
+            for v in vectors
+        ]
+        arr = pa.array(rows, type=pa.list_(pa.float32(), dim))
+        if has_vec:
+            table = table.set_column(table.column_names.index(vec_col), vec_col, arr)
+        else:
+            table = table.append_column(vec_col, arr)
+        changed = True
+    if changed and schema.metadata and _embedding_raw(table.schema) is None:
+        meta = dict(table.schema.metadata or {})
+        meta[EMBEDDING_SCHEMA_KEY] = raw
+        table = table.replace_schema_metadata(meta)
+    return table
+
+
 def stored_schema(schema: pa.Schema) -> pa.Schema:
     """`schema` in stored types, keeping nullability and per-field metadata."""
-    return pa.schema([_stored_field(field) for field in schema])
+    persisted = embed_metadata(schema)
+    return pa.schema([_stored_field(field) for field in persisted])
 
 
 def to_table(
@@ -163,7 +278,7 @@ def _repair(table: pa.Table, schema: pa.Schema | None, how: str, fill_value: flo
                 keep[j] = keep[j] and how != "drop"
         kind = target.type if is_vector(target.type) else pa.list_(pa.float32(), dim)
         if at < 0 and pa.types.is_integer(field.type.value_type) and float(fill_value).is_integer() and _suggests_vector(field.name):
-            kind = pa.list_(pa.int64())  # Whole numbers may turn out to be bytes: see `_infer`.
+            kind = pa.list_(pa.int64())
         try:
             table = table.set_column(i, field.name, pa.array(rows, kind))
         except (pa.ArrowInvalid, pa.ArrowTypeError, OverflowError) as error:
@@ -178,7 +293,7 @@ def _read(data: Any, schema: pa.Schema | None) -> pa.Table:
         return pa.Table.from_batches([data])
     if isinstance(data, pa.RecordBatchReader):
         return data.read_all()
-    if hasattr(data, "to_arrow"):  # polars, and result builders
+    if hasattr(data, "to_arrow"):
         table = data.to_arrow()
         return table.read_all() if isinstance(table, pa.RecordBatchReader) else table
     if type(data).__module__.partition(".")[0] == "pandas":
@@ -232,7 +347,8 @@ def _infer(table: pa.Table) -> pa.Table:
         field = _stored_field(field)
         fields.append(field)
         columns.append(_convert(column, field))
-    return pa.table(columns, schema=pa.schema(fields))
+    inferred = pa.schema(fields, metadata=table.schema.metadata if _embedding_raw(table.schema) is not None else None)
+    return pa.table(columns, schema=embed_metadata(inferred))
 
 
 def _are_bytes(column: pa.ChunkedArray) -> bool:
@@ -269,6 +385,9 @@ def _check_names(given: pa.DataType, wanted: pa.DataType, name: str) -> None:
             _check_names(field.type, wanted.field(field.name).type, f"{name}.{field.name}")
     elif is_list(given) and is_list(wanted):
         _check_names(given.value_type, wanted.value_type, name)
+    elif pa.types.is_map(given) and pa.types.is_map(wanted):
+        _check_names(given.key_type, wanted.key_type, f"{name}.key")
+        _check_names(given.item_type, wanted.item_type, f"{name}.value")
 
 
 def _check_vectors(column: pa.ChunkedArray, field: pa.Field) -> None:
@@ -291,11 +410,14 @@ def altered(schema: pa.Schema, path: str, field: pa.Field) -> pa.Field:
     half = pa.types.is_fixed_size_list(field.type) and pa.types.is_float16(field.type.value_type)
     stored = _stored_field(field)
     if is_vector(stored.type):
+        existing = {
+            k: v for k, v in (schema.field(path).metadata or {}).items() if k.startswith(b"artery.")
+        } if path in schema.names else {}
         if half:
-            return stored.with_metadata({"artery.encoding": "f16"})
+            existing[b"artery.encoding"] = b"f16"
+            return stored.with_metadata(existing)
         if path in schema.names and schema.field(path).type == stored.type:
-            # It may be stored in a smaller encoding, which is not what this is about.
-            return stored.with_metadata({k: v for k, v in (schema.field(path).metadata or {}).items() if k.startswith(b"artery.")})
+            return stored.with_metadata(existing)
     return stored
 
 
@@ -312,7 +434,7 @@ def assignment(values: Mapping[str, Any], schema: pa.Schema) -> pa.Table:
 
 
 def _one(value: Any, field: pa.Field) -> pa.Array:
-    if hasattr(value, "tolist"):  # NumPy
+    if hasattr(value, "tolist"):
         value = value.tolist()
     if value is None or is_vector(field.type):
         value = None if value is None else list(value)
@@ -341,13 +463,13 @@ def query_vector(value: Any) -> array:
     """
     if isinstance(value, (pa.Array, pa.ChunkedArray)):
         value = value.to_pylist()
-    if hasattr(value, "astype"):  # NumPy: copy the memory, not the numbers one by one
+    if hasattr(value, "astype"):
         if value.ndim != 1:
             raise InvalidInputError(f"a query vector has one dimension, not {value.ndim}")
         vector = array("f")
         vector.frombytes(value.astype("float32").tobytes())
         return vector
-    if isinstance(value, (bytes, bytearray, memoryview)):  # array() would take these as raw floats
+    if isinstance(value, (bytes, bytearray, memoryview)):
         raise TypeError(f"Unsupported query type: {type(value)}")
     try:
         return array("f", value)

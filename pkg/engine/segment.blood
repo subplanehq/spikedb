@@ -1,10 +1,7 @@
 namespace artery.engine
 
-/// Segments smaller than this get no graph: scanning them is as fast.
 priv const GRAPH_MIN_DOCS: u32 = 1024
 
-/// The `Vectors` a segment stores for column `field`, as they are in the file. Use [[column_vectors]]
-/// for anything that reads a row.
 priv fn stored_vectors(m: artery.storage.Mapped, field: u32) -> artery.vector.Vectors from { m } fails { artery.core.Error } {
     let rows = m.part(.Vectors, field)?
     let side = m.part(.VectorSide, field)?
@@ -12,16 +9,12 @@ priv fn stored_vectors(m: artery.storage.Mapped, field: u32) -> artery.vector.Ve
     artery.vector.Vectors.open(rows, side, if hollow { 0 } else { m.head.docs })?
 }
 
-/// Whether these are the vectors of a column that was added without values, for which no rows are stored:
-/// all are null. A segment with no documents at all is never written.
 priv fn is_hollow(v: artery.vector.Vectors) -> bool { v.len() == 0 }
 
-/// Appends the vectors of `docs`, zeros where [[is_hollow]].
 priv fn decode_rows(v: artery.vector.Vectors, docs: [u32], mut out: Vec<f32>) {
     if is_hollow(v) { for _ in 0..docs.len() * v.header.dim.to_u64() { out.push(0.0) } } else { for doc in docs { v.decode(doc, mut out) } }
 }
 
-/// `text` is the most bytes any string column takes.
 @derive(Copy)
 priv struct SegmentSize { docs: u32, live: u32, text: u64 = 0, outdated: bool = false }
 
@@ -34,7 +27,6 @@ priv fn stored_text(m: artery.storage.Mapped, schema: artery.core.Schema) -> u64
     most
 }
 
-/// A string column of one segment stays under this: its offsets are 32 bits.
 priv const MOST_TEXT: u64 = 0xffff_ffff
 
 priv fn segment_sizes(t: Table) -> Vec<SegmentSize> {
@@ -58,9 +50,6 @@ priv fn logged_text(logged: Logged) -> u64 {
     most
 }
 
-/// Divides every segment into as few groups of neighbors as keep a string column under `most` bytes.
-/// The last group has room for logged rows with `fresh_text`, so it may be empty. A segment too large
-/// to share is a group by itself, where it fits as it did before.
 priv fn group_all(sizes: [SegmentSize], fresh_text: u64, most: u64) -> Vec<Vec<u64>> {
     let groups: Vec<Vec<u64>> = []
     let group: Vec<u64> = []
@@ -78,18 +67,7 @@ priv fn group_all(sizes: [SegmentSize], fresh_text: u64, most: u64) -> Vec<Vec<u
     groups
 }
 
-/// Which segments to fold into the one `optimize` is about to write for `fresh` new rows, whose
-/// largest string column has `fresh_text` bytes.
-///
-/// A segment joins when it is at most twice what has been gathered so far, smallest first. Segment
-/// sizes then grow geometrically, so there are only ever a few to search and each row is rewritten
-/// a logarithmic number of times. One that is a fifth deleted is always rewritten, since searches
-/// still walk through its deleted rows, and so is one whose indexes an earlier version left unusable, or a
-/// fifth of which is columns that the table no longer has.
-///
-/// None joins that could take a string column past the 4 GB one segment can hold.
 priv fn choose_merge(fresh: u64, fresh_text: u64, sizes: [SegmentSize]) -> Vec<u64> {
-    // Live rows above, position below: sorting these sorts by size.
     let order = [(sizes[i].live.to_u64() << 32) | i for i in 0..sizes.len()]
     artery.core.sort(mut order)
     let gathered = fresh
@@ -100,7 +78,6 @@ priv fn choose_merge(fresh: u64, fresh_text: u64, sizes: [SegmentSize]) -> Vec<u
         let live = x >> 32
         let worn = sizes[i].outdated || (sizes[i].docs - sizes[i].live).to_u64() * 5 >= sizes[i].docs.to_u64()
         let small = live <= gathered * 2
-        // By itself a segment always fits, even if its offsets take `text` over the limit.
         let fits = gathered == 0 || text + sizes[i].text < MOST_TEXT
         if (worn || small) && fits && gathered + live < std.u32.MAX.to_u64() {
             joins[i] = true
@@ -111,7 +88,6 @@ priv fn choose_merge(fresh: u64, fresh_text: u64, sizes: [SegmentSize]) -> Vec<u
     [i for i in 0..joins.len() if joins[i]]
 }
 
-/// The set documents of `0..docs`, less those not in `live`.
 priv fn live_docs(live: Option<artery.core.DocBits>, docs: u32) -> Vec<u32> {
     match live {
         .Some(bits) => docs_of(bits)
@@ -121,7 +97,6 @@ priv fn live_docs(live: Option<artery.core.DocBits>, docs: u32) -> Vec<u32> {
 
 priv fn docs_of(bits: artery.core.DocBits) -> Vec<u32> { first_docs(bits, artery.core.DocBits.count(bits).to_u64()) }
 
-/// The first `most` set documents.
 priv fn first_docs(bits: artery.core.DocBits, most: u64) -> Vec<u32> {
     let out: Vec<u32> = Vec.with_capacity(std.num.min(most, artery.core.DocBits.count(bits).to_u64()))
     let words = bits.words()
@@ -136,20 +111,14 @@ priv fn first_docs(bits: artery.core.DocBits, most: u64) -> Vec<u32> {
     out
 }
 
-/// A vector column on its way into a segment.
 priv struct VectorColumn { field: u32, encoding: artery.core.Encoding, data: artery.vector.Encoded }
 
-/// Whether to build a column's graph from codes, even if they are too large to keep in the file. They
-/// pay for themselves once a row is several times the size of its code. `Bit` and `U8` rows are cheap to compare
-/// as they are.
 priv fn codes_speed_builds(h: artery.format.VectorHeader) -> bool {
     artery.vector.codes_help(h.encoding, h.dim) || (!(h.encoding is .Bit | .U8) && h.stride >= 512)
 }
 
-/// Rows whose codes one task makes.
 priv const CODES_TASK: u32 = 8192
 
-/// [[artery.vector.encode_codes]] on every core.
 priv fn encode_codes(v: artery.vector.Vectors) -> std.bytes.Bytes needs { std.tasks.Tasks } {
     if std.os.target() is .Wasm { return artery.vector.encode_codes(v) }
     let maker = artery.vector.CodeMaker.new(v)
@@ -158,7 +127,6 @@ priv fn encode_codes(v: artery.vector.Vectors) -> std.bytes.Bytes needs { std.ta
     maker.finish(move parts)
 }
 
-/// The `Regions` section of a column, made on every core.
 priv fn encode_regions(codes: artery.vector.Codes) -> std.bytes.Bytes needs { std.tasks.Tasks } {
     let maker = artery.vector.RegionMaker.new(codes)
     let starts: Vec<u32> = [i * CODES_TASK for i in 0..codes.len() / CODES_TASK + 1]
@@ -166,15 +134,12 @@ priv fn encode_regions(codes: artery.vector.Codes) -> std.bytes.Bytes needs { st
     maker.finish(move parts)
 }
 
-/// Finds a stored row's neighbors by the codes of its column.
 priv struct RowProbes { codes: artery.vector.Codes, vectors: artery.vector.Vectors }
 
 impl artery.graph.Probes<artery.vector.CodeScorer> for RowProbes {
     fn probe(s: Self, doc: u32) -> artery.vector.CodeScorer { s.codes.query_row(s.vectors, doc) }
 }
 
-/// The file for one segment holding the live rows of the segments at positions `merge`, then, if
-/// `with_logged`, the live logged rows. `.None` when there are none.
 priv fn build_segment(t: Table, merge: [u64], with_logged: bool, schema: artery.core.Schema, filter_fields: [Option<u32>]) -> Option<std.bytes.Bytes> needs { std.tasks.Tasks } fails { artery.core.Error } {
     let segments = t.store.segments()
     let rows = new_rows(schema.clone())
@@ -187,7 +152,6 @@ priv fn build_segment(t: Table, merge: [u64], with_logged: bool, schema: artery.
         }
     }
     for i in merge {
-        // The new segment gets checksums of its own, which would hide damage to the old one for good.
         segments[i].verify_rows()?
         let docs = live_docs(t.live[i], segments[i].head.docs)
         let columns = segments[i].columns()?
@@ -211,8 +175,6 @@ priv fn build_segment(t: Table, merge: [u64], with_logged: bool, schema: artery.
     .Some(encode_rows(move rows, stored_schema(t, schema), move vectors, t.text_data())?)
 }
 
-/// Appends stored vectors. Those already in the right encoding are copied as they are, so merging
-/// never loses precision.
 priv fn push_stored(mut to: VectorColumn, from: artery.vector.Vectors, docs: [u32]) needs { std.tasks.Tasks } fails { artery.core.Error } {
     if from.header.encoding == to.encoding && !is_hollow(from) {
         for doc in docs { to.data.push_row(from, doc)? }
@@ -237,7 +199,6 @@ priv fn push_stored(mut to: VectorColumn, from: artery.vector.Vectors, docs: [u3
     }
 }
 
-/// Rows that one task rounds.
 priv const ROUNDING_TASK: u64 = 2048
 
 priv fn push_plain(mut to: artery.vector.Encoded, from: artery.vector.Vectors, docs: [u32]) fails { artery.core.Error } {
@@ -249,7 +210,6 @@ priv fn push_plain(mut to: artery.vector.Encoded, from: artery.vector.Vectors, d
     }
 }
 
-/// `docs` of `from` in a column like `like`.
 priv fn round_rows(like: artery.vector.Encoded, from: artery.vector.Vectors, docs: [u32], by: artery.vector.Rounding) -> artery.vector.Encoded fails { artery.core.Error } {
     let out = like.empty_like()?
     let values: Vec<f32> = []
@@ -261,16 +221,12 @@ priv fn round_rows(like: artery.vector.Encoded, from: artery.vector.Vectors, doc
     out
 }
 
-/// The segment records `stored`, the schema the table was created with, whatever the vectors are now
-/// encoded as: their own headers say that. `text_data` is what [[Table.text_data]] has.
 priv fn encode_rows(move rows: Rows, stored: artery.core.Schema, move vectors: Vec<VectorColumn>, text_data: [u8]) -> std.bytes.Bytes needs { std.tasks.Tasks } fails { artery.core.Error } {
     let batch = into_batch(move rows)
     batch.schema = stored.clone()
     encode_batch(move batch, move vectors, text_data)?
 }
 
-/// The same for a batch whose vector columns have only their nulls. One of `vectors` may be empty, if all of
-/// the column is null.
 priv fn encode_batch(move batch: artery.core.Batch, move vectors: Vec<VectorColumn>, text_data: [u8]) -> std.bytes.Bytes needs { std.tasks.Tasks } fails { artery.core.Error } {
     let docs = batch.rows
     let parts = artery.storage.encode_columns(batch)?
@@ -297,7 +253,6 @@ priv fn encode_batch(move batch: artery.core.Batch, move vectors: Vec<VectorColu
                 }
                 parts.push(artery.format.Part { kind: .Graph, field, bytes: graph })
                 if artery.vector.codes_help(encoded.header.encoding, encoded.header.dim) {
-                    // The browser package neither makes nor uses them.
                     if !(std.os.target() is .Wasm) && artery.vector.regions_help(docs, encoded.header.encoding, encoded.header.dim) {
                         parts.push(artery.format.Part { kind: .Regions, field, bytes: encode_regions(codes) })
                     }
@@ -315,9 +270,6 @@ priv fn encode_batch(move batch: artery.core.Batch, move vectors: Vec<VectorColu
     artery.format.encode_segment(docs, parts)
 }
 
-/// A number for each row that is the same where `c` holds the same value, and `NO_GROUP` where it is
-/// null. Two values may share a number, though it is rare: searches still filter, so that only costs
-/// them a little time.
 priv fn value_groups(c: artery.core.Column, docs: u32) -> Vec<u32> {
     let out: Vec<u32> = Vec.with_capacity(docs.to_u64())
     for doc in 0..docs {
@@ -329,7 +281,6 @@ priv fn value_groups(c: artery.core.Column, docs: u32) -> Vec<u32> {
         let sum = match c.data {
             .Bool(v) => if v[i] { 1 } else { 0 }
             .I64(v) => std.rand.splitmix_word(1, v[i].cast_unsigned())
-            // Adding zero turns -0.0 into 0.0, which compare equal.
             .F64(v) => std.rand.splitmix_word(1, (v[i] + 0.0).to_bits())
             .Str { ends, bytes } => std.hash.xxh64(bytes[(if i == 0 { 0 } else { ends[i - 1].to_u64() })..ends[i].to_u64()], 0)
             .Vector { .. } => 0
@@ -339,15 +290,16 @@ priv fn value_groups(c: artery.core.Column, docs: u32) -> Vec<u32> {
     out
 }
 
-/// The index sections of column `field`. Vector columns have theirs made in [[encode_rows]].
 priv fn index_column(batch: artery.core.Batch, field: u32, text_data: [u8]) -> Vec<artery.format.Part> fails { artery.core.Error } {
-    let kind = batch.schema.fields[field.to_u64()].kind
+    let field_def = batch.schema.fields[field.to_u64()]
+    let kind = field_def.kind
     if kind is .Vector { .. } { return [] }
     if kind is .Bytes {
         let list = batch.schema.fields[field.to_u64()]
         let index = if SINGLE { artery.filter.build_list_index(AnyColumns.Given { batch }, field, list)? } else { artery.filter.build_list_index(batch, field, list)? }
         return if move index is .Some(bytes) { [artery.format.Part { kind: .ListIndex, field, bytes }] } else { [] }
     }
+    if is_uint64(field_def) { return [] }
     let parts = [artery.format.Part { kind: .ColumnIndex, field, bytes: if SINGLE { artery.filter.build_index(AnyColumns.Given { batch }, field, kind)? } else { artery.filter.build_index(batch, field, kind)? } }]
     if kind is .Str {
         let rules = batch.schema.fields[field.to_u64()].text
@@ -363,9 +315,7 @@ priv fn push_text(mut parts: Vec<artery.format.Part>, field: u32, move index: ar
     parts.push(artery.format.Part { kind: .TextNorms, field, bytes: norms })
 }
 
-/// The file of segment `m` with its string column `field` split by the rules in `schema`.
 priv fn split_segment(m: artery.storage.Mapped, schema: artery.core.Schema, field: u32, text_data: [u8]) -> std.bytes.Bytes fails { artery.core.Error } {
-    // Before reading the text, whose damage would get into the index.
     m.verify_rows()?
     let columns = m.columns()?
     let rules = schema.fields[field.to_u64()].text

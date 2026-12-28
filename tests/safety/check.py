@@ -10,7 +10,6 @@ import arterydb
 from arterydb.exceptions import NotFoundError
 from session import rows, vector
 
-# The ids in the table, or None for no table.
 State = frozenset | None
 
 
@@ -94,10 +93,10 @@ def check_versions(table) -> list[str]:
     for version in versions:
         old.checkout(version)
         old.verify()
-        ids = frozenset(map(int, old.to_arrow()["id"].to_pylist()))  # Node stores them as floats
+        ids = frozenset(map(int, old.to_arrow()["id"].to_pylist()))
         if len(ids) != old.count_rows():
             bad.append(f"version {version} counts {old.count_rows()} rows and has {len(ids)}")
-        if (version - table.version) % 3 == 1:  # Some, as this takes most of the time.
+        if (version - table.version) % 3 == 1:
             bad += [f"version {version}: {b}" for b in answers(old, ids)]
     old.checkout_latest()
     return bad
@@ -131,6 +130,18 @@ def check(root: Path, states: set[State], use: bool = True) -> list[str]:
             now = next((s for s in states if s is not None and len(s) == count), None)
             if now is None:
                 return [f"{count} rows, allowed {[s if s is None else len(s) for s in states]}"]
+        try:
+            branch_names = list(table.branches.list())
+        except Exception as e:
+            return [f"listing branches: {type(e).__name__}: {e}"]
+        for name in branch_names:
+            try:
+                branch = table.branches.checkout(name)
+                branch.verify()
+                branch.to_arrow()
+                branch.close()
+            except Exception as e:
+                return [f"branch {name}: {type(e).__name__}: {e}"]
         bad = answers(table, now)
         if use and not bad:
             now |= frozenset(range(5000, 5010))
@@ -142,10 +153,14 @@ def check(root: Path, states: set[State], use: bool = True) -> list[str]:
             bad += check_versions(table)
             table.optimize(cleanup_older_than=timedelta(0))
             bad += [f"after cleaning up: {b}" for b in answers(table, now)]
+            for name in list(table.branches.list()):
+                table.branches.delete(name)
             files = sorted(p.name.rstrip("0123456789") for p in (root / "t.artery").iterdir() if p.suffix not in (".art", ".end"))
-            if [f.split("-")[0] for f in files] != ["CURRENT", "LOCK", "MANIFEST", "wal"]:
+            kinds = [f.split("-")[0] for f in files]
+            allowed = [["CURRENT", "LOCK", "MANIFEST", "wal"], ["COUNTERS", "CURRENT", "LOCK", "MANIFEST", "wal"]]
+            if kinds not in allowed:
                 bad.append(f"files left over: {files}")
         table.close()
         return bad
-    except Exception as e:  # noqa: BLE001 - whatever it is, it is the finding
+    except Exception as e:
         return [f"{type(e).__name__}: {e}"]

@@ -1,17 +1,3 @@
-/*
- * Preloaded into a process, this stands between it and the files under $DISK_ROOT. It can write down
- * every change in order, so that disk.py can work out what a power loss would leave; kill the process
- * in the middle of any change; or make changes fail.
- *
- *   DISK_TRACE    where to write the changes down
- *   DISK_KILL_AT  the change to die in, counted from 1; half of a write is done first
- *   DISK_FAIL_AT  the first change to fail, half done if it is a write
- *   DISK_FAIL_FOR how many changes fail from there on, 1 if not set
- *   DISK_ERRNO    what they fail with, EIO if not set. With ENOSPC only what needs space counts.
- *
- * A program writes notes for the trace to $DISK_ROOT/notes. They are not changes and never fail, and
- * the note "heal\n" ends all failures.
- */
 #define _GNU_SOURCE
 #include <dlfcn.h>
 #include <errno.h>
@@ -32,7 +18,7 @@
 #define REAL(name) ((__typeof__(&name))dlsym(RTLD_NEXT, #name))
 
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
-static char *paths[FILES]; /* of the open files under the root */
+static char *paths[FILES];
 static char root[PATH_MAX];
 static int trace = -1;
 static long count, kill_at, fail_at, fail_for = 1;
@@ -55,7 +41,6 @@ __attribute__((constructor)) static void start(void) {
   if (to) trace = REAL(open)(to, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
 }
 
-/* The path under the root that `path` names, or NULL. */
 static char *inside(int dir, const char *path) {
   char full[2 * PATH_MAX];
   if (!root[0] || !path) return NULL;
@@ -73,7 +58,6 @@ static char *inside(int dir, const char *path) {
 
 static int is_notes(const char *path) { return !strcmp(path, "notes"); }
 
-/* op, path length, second length, offset, data length, then the three. */
 static void record(char op, const char *path, const char *second, uint64_t at, const void *data, uint32_t len) {
   if (trace < 0) return;
   uint32_t a = (uint32_t)strlen(path), b = second ? (uint32_t)strlen(second) : 0;
@@ -90,7 +74,6 @@ static void record(char op, const char *path, const char *second, uint64_t at, c
 
 enum fate { DO, DIE, FAIL };
 
-/* Counts one change. */
 static enum fate next(int needs_space) {
   if (fail_with == ENOSPC && fail_at && !needs_space) return DO;
   count++;
@@ -104,7 +87,6 @@ static void die(void) {
   for (;;) pause();
 }
 
-/* Runs `call` as one change that is not a write: it happens or it does not. */
 #define CHANGE(needs_space, call, write_down)       \
   ({                                                \
     pthread_mutex_lock(&lock);                      \
@@ -167,7 +149,6 @@ int close(int fd) {
   return REAL(close)(fd);
 }
 
-/* `at` is -1 to write where the file stands. */
 static ssize_t write_as(int fd, const void *data, size_t len, off_t at) {
   __typeof__(&write) plain = REAL(write);
   __typeof__(&pwrite) placed = REAL(pwrite);

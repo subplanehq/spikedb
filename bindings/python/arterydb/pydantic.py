@@ -83,7 +83,6 @@ def _arrow_type(name: str, kind: Any) -> pa.DataType:
         items = {item for item in typing.get_args(kind) if item is not Ellipsis}
         if len(items) == 1:
             item, _ = _optional(name, items.pop())
-            # LanceDB says that items may be null either way.
             return pa.list_(pa.field("item", _arrow_type(name, item), True))
     if isinstance(kind, type) and issubclass(kind, enum.Enum):
         return _one_type(name, [member.value for member in kind])
@@ -99,7 +98,15 @@ def _one_type(name: str, values: Any) -> pa.DataType:
     return _arrow_type(name, kinds.pop())
 
 
+def _get_extra(info: "pydantic.fields.FieldInfo", key: str) -> Any:
+    extra = info.json_schema_extra
+    return extra.get(key) if isinstance(extra, dict) else None
+
+
 def _field(name: str, info: "pydantic.fields.FieldInfo") -> pa.Field:
+    vec_func = _get_extra(info, "vector_column_for")
+    if vec_func is not None:
+        return pa.field(name, pa.list_(pa.float32(), vec_func.ndims()), True)
     kind, nullable = _optional(name, info.annotation)
     vector = _vector_type(info.annotation, info.metadata)
     return pa.field(name, _arrow_type(name, kind) if vector is None else vector, nullable)
@@ -110,7 +117,43 @@ class LanceModel(pydantic.BaseModel):
 
     @classmethod
     def to_arrow_schema(cls) -> pa.Schema:
-        return pa.schema([_field(name, info) for name, info in cls.model_fields.items()])
+        schema = pa.schema([_field(name, info) for name, info in cls.model_fields.items()])
+        functions = cls.parse_embedding_functions()
+        if functions:
+            from .embeddings import EmbeddingFunctionRegistry
+
+            metadata = EmbeddingFunctionRegistry.get_instance().get_table_metadata(functions)
+            if metadata:
+                schema = schema.with_metadata(metadata)
+        return schema
+
+    @classmethod
+    def parse_embedding_functions(cls) -> list[Any]:
+        vec_and_func = []
+        for name, field_info in cls.model_fields.items():
+            if field_info.exclude is True:
+                continue
+            func = _get_extra(field_info, "vector_column_for")
+            if func is not None:
+                vec_and_func.append((name, func))
+        if not vec_and_func:
+            return []
+        from .embeddings import EmbeddingFunctionConfig
+
+        configs = []
+        for vec_col, func in vec_and_func:
+            for src_col, field_info in cls.model_fields.items():
+                if field_info.exclude is True:
+                    continue
+                if _get_extra(field_info, "source_column_for") is func:
+                    configs.append(
+                        EmbeddingFunctionConfig(
+                            source_column=src_col,
+                            vector_column=vec_col,
+                            function=func,
+                        )
+                    )
+        return configs
 
     @classmethod
     def field_names(cls) -> list[str]:

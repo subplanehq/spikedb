@@ -60,7 +60,6 @@ def test_nothing_already_seen(engine, table, items, people, timed):
         found.append([row["item"] for row in rows])
         assert not set(found[-1]) & set(seen)
         exact.append(nearest(items, person, 10, "dot", ~np.isin(np.arange(ITEMS), seen)))
-    # What was seen is what is nearest, the hardest case for a filter. LanceDB finds little over half.
     assert recall(found, exact) >= (0.8 if engine == "arterydb" else 0.5)
 
 

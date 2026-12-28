@@ -3,7 +3,6 @@ import { ArteryError } from "./errors.js";
 /** One state of a table. Each write that changes something makes the next, and the first is 1. */
 export interface Version {
   version: number;
-  /** When it was made, as `Date.now()` has it. */
   timestamp: number;
   metadata: Record<string, string>;
 }
@@ -14,7 +13,6 @@ export interface WriteResult {
 }
 
 export interface OptimizeOptions {
-  /** Old versions made before this go, instead of those that are 7 days old. */
   cleanupOlderThan: Date;
 }
 
@@ -23,15 +21,11 @@ const MICROS = 1000;
 /** The part of the C ABI in `docs/abi.md` that is about old versions. */
 export interface HistoryDriver {
   version(table: bigint): Promise<number>;
-  /** The versions oldest first, with the time each was made in microseconds. */
   versions(table: bigint): Promise<{ versions: [version: number, time: number][]; tags: Record<string, number> }>;
   openVersion(table: bigint, version: number): Promise<bigint>;
   restore(table: bigint, version: number): Promise<void>;
-  /** `options` is JSON. */
   tag(table: bigint, options: string): Promise<void>;
-  /** Removes the versions older than `age` microseconds. */
   clean(table: bigint, age: number): Promise<void>;
-  /** `optimize`, but it leaves old versions alone. */
   optimizeOnly(table: bigint): Promise<void>;
 }
 
@@ -44,7 +38,6 @@ export class History {
     return versions.map(([version, time]) => ({ version, timestamp: Math.floor(time / MICROS), metadata: {} }));
   }
 
-  /** Opens a version, which can only be read. */
   async open(table: bigint, version: number | string): Promise<bigint> {
     return this.driver.openVersion(table, await versionNamed(this.driver, table, version));
   }
@@ -59,7 +52,6 @@ export class History {
     const before = cleanupOlderThan.getTime();
     if (Number.isNaN(before)) throw new ArteryError("Invalid", "cleanupOlderThan is not a valid date");
     const clean = () => this.driver.clean(table, Math.max(Date.now() - before, 0) * MICROS);
-    // First, so that it frees space before the rest needs any.
     await clean();
     await this.driver.optimizeOnly(table);
     await clean();
@@ -72,14 +64,11 @@ export class History {
 
 /** Names for versions, from `Table.tags`. A version with a name is never cleaned up. */
 export class Tags {
-  /** @internal */
   constructor(
     private readonly driver: HistoryDriver,
-    /** The handles of the newest version and of the one the table shows. */
     private readonly handles: () => { latest: bigint; shown: bigint },
   ) {}
 
-  /** Every tag and its version. */
   async list(): Promise<Record<string, { version: number }>> {
     const { tags } = await this.driver.versions(this.handles().latest);
     return Object.fromEntries(Object.entries(tags).map(([name, version]) => [name, { version }]));
@@ -89,13 +78,11 @@ export class Tags {
     return versionNamed(this.driver, this.handles().latest, tag);
   }
 
-  /** Names `version`, or the one that the table shows. Fails if the name is taken. */
   async create(tag: string, version?: number | null): Promise<void> {
     const { latest, shown } = this.handles();
     await this.driver.tag(latest, JSON.stringify({ tag, version: version ?? (await this.driver.version(shown)) }));
   }
 
-  /** Moves a tag to another version. */
   async update(tag: string, version: number): Promise<void> {
     await this.driver.tag(this.handles().latest, JSON.stringify({ tag, version, move: true }));
   }
@@ -105,7 +92,6 @@ export class Tags {
   }
 }
 
-/** The version a number or a tag stands for. */
 async function versionNamed(driver: HistoryDriver, table: bigint, version: number | string): Promise<number> {
   if (typeof version === "number") {
     if (!Number.isSafeInteger(version) || version < 0) throw new ArteryError("Invalid", `${version} is not a version`);

@@ -1,6 +1,5 @@
 namespace artery.graph
 
-/// Upper layers up to this many bytes are read whole.
 priv const WHOLE_LAYER: u64 = 262_144
 
 /// A walk of the graph that says what it will read before it reads it, for a section that is still on
@@ -17,15 +16,14 @@ priv const WHOLE_LAYER: u64 = 262_144
 pub struct Explorer {
     priv layer: u32
     priv ef: u64
-    /// A bit per slot of this layer met so far.
     priv visited: Vec<u64>
     priv frontier: std.BinaryHeap<u64>
     priv best: std.BinaryHeap<u64>
-    /// The slot to follow. `.None` when the walk is over.
     priv next: Option<u32>
-    /// The slots it led to, and their documents.
     priv fresh: Vec<u32>
     priv docs: Vec<u32>
+    priv dists: Vec<f32>
+    priv row: Vec<u32>
 }
 
 pub fn Explorer.new(g: Graph, ef: u32) -> Explorer {
@@ -38,6 +36,8 @@ pub fn Explorer.new(g: Graph, ef: u32) -> Explorer {
         next: .None
         fresh: if g.docs == 0 { [] } else { [g.entry] }
         docs: []
+        dists: []
+        row: []
     }
 }
 
@@ -67,12 +67,11 @@ pub fn Explorer.documents(mut e: Explorer, g: Graph) -> [u32] from { e } fails {
 /// Scores the documents last named, and decides what to follow.
 pub fn Explorer.score<S: artery.core.Scorer>(mut e: Explorer, g: Graph, scorer: S) fails { artery.core.Error } {
     same_documents(g, scorer.len())?
-    let dists: Vec<f32> = Vec.filled(e.docs.len(), 0.0)
-    scorer.dist_many(e.docs, mut dists)
-    // Above the bottom layer all that is wanted is somewhere near to go down from.
+    if e.dists.len() < e.docs.len() { e.dists = Vec.filled(e.docs.len(), 0.0) }
+    scorer.dist_many(e.docs, mut e.dists)
     let keep = if e.layer == 0 { e.ef } else { 1 }
     for i in 0..e.docs.len() {
-        let key = pack(dists[i], e.fresh[i])
+        let key = pack(e.dists[i], e.fresh[i])
         if e.best.len() < keep { e.best.push(key) } else if key < worst_of(e.best) { let _ = e.best.replace_top(key) } else { continue }
         e.frontier.push(~key)
     }
@@ -81,8 +80,6 @@ pub fn Explorer.score<S: artery.core.Scorer>(mut e: Explorer, g: Graph, scorer: 
         if e.best.len() < keep || ~flipped <= worst_of(e.best) { e.next = .Some(key_slot(~flipped)) }
     }
     if e.next is .Some(_) || e.layer == 0 || e.best.is_empty() { return }
-    // Scoring the slot again on the layer below reads nothing new. The bottom layer is walked from
-    // the entry's document as well, like `beam`.
     let slot = slot_below(stored_layer(g, e.layer), key_slot(worst_of(e.best)))?
     e.layer -= 1
     e.visited.clear()
@@ -117,10 +114,11 @@ pub fn Explorer.follow(mut e: Explorer, g: Graph) fails { artery.core.Error } {
     }
     e.fresh.clear()
     let .Some(slot) = e.next else { return }
-    let row: Vec<u32> = Vec.filled(l.width, 0)
-    for i in 0..l.read(slot, mut row) {
-        let to = row[i]
-        if to >= l.count { fail beyond(to, l.count) }
+    if e.row.len() < l.width { e.row = Vec.filled(l.width, 0) }
+    let (n, top) = l.read(slot, mut e.row)
+    if n > 0 && top >= l.count { fail beyond(top, l.count) }
+    for i in 0..n {
+        let to = e.row[i]
         let (word, bit) = ((to / 64).to_u64(), 1u64 << (to % 64))
         if e.visited[word] & bit == 0 {
             e.visited[word] |= bit

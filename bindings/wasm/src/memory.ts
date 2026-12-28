@@ -24,7 +24,6 @@ class MemoryBlob implements Blob {
   }
   truncate(size: number): void {
     if (size > this.bytes.length) this.grow(size);
-    // Clear what is cut off, since a later write past the end must leave zeros behind it.
     this.bytes.fill(0, size, this.length);
     this.length = size;
   }
@@ -41,38 +40,29 @@ class MemoryBlob implements Blob {
  * one built on a server and sent to the browser.
  */
 export class MemoryStorage implements Store {
-  /** @internal */
   readonly files = new Map<string, MemoryBlob>();
 
-  /** Puts a file at `path`, such as `my_db/docs.artery/manifest`. Do it before connecting. */
   write(path: string, bytes: Uint8Array): void {
     this.files.set(normal(path), new MemoryBlob(bytes.slice()));
   }
 
-  /** A copy of every file, by path. */
   entries(): Map<string, Uint8Array> {
     return new Map([...this.files].map(([path, blob]) => [path, blob.view().slice()]));
   }
 
-  /** @internal */
   create(path: string): Blob {
     const blob = new MemoryBlob();
     this.files.set(path, blob);
     return blob;
   }
-  /** @internal */
   rename(from: string, to: string): void {
     this.files.set(to, this.files.get(from)!);
     this.files.delete(from);
   }
-  /** @internal */
   remove(path: string): void {
     this.files.delete(path);
   }
-  /** @internal */
   recycle(): void {}
-  /** @internal */
   async prepare(): Promise<void> {}
-  /** @internal */
   close(): void {}
 }

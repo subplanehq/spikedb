@@ -104,7 +104,7 @@ def test_vectors_added_to_every_row_afterwards(table):
     "transforms",
     [{"id": "1"}, {"made": "nope + 1"}, {"made": "id +"}, {"made": ""}, {"": "1"}, {"made": "1", "more": "made + 1"}, {"a.b": "1"},
      pa.field("made", pa.int64(), nullable=False), pa.field("id", pa.int64()), {"_rowid": "1"}, {"made": "1 / (id - 1)"}],
-)  # fmt: skip
+)
 def test_columns_that_cannot_be_added(table, transforms):
     with pytest.raises((ValueError, RuntimeError)):
         table.add_columns(transforms)

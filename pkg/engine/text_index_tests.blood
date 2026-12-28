@@ -1,7 +1,6 @@
 /// Picking the columns that text queries search, and the rules their text is split by.
 namespace artery.engine
 
-/// The rows of `sample` whose tags and texts have the forms of words that the rules are about.
 priv fn sayings(from: u32, to: u32) -> artery.core.Batch {
     let out = sample(from, to)
     let (tags, texts): (Vec<str>, Vec<str>) = ([], [])
@@ -20,10 +19,8 @@ priv fn found(mut t: Table, text: str, column: Option<str> = .None) -> Vec<i64> 
     out
 }
 
-/// Those of `rows` that leave `rest` when divided by `by`.
 priv fn every(rows: [i64], by: i64, rest: i64) -> Vec<i64> { [i for i in rows if i % by == rest] }
 
-/// Every question has the same answer whether rows are logged or in segments.
 priv fn check_default(mut t: Table, rows: [i64]) needs { std.sys.Fs, std.tasks.Tasks } fails { artery.core.Error } {
     for column in [Option<str>.None, .Some("text")] {
         assert found(mut t, "REFUNDING", column)? == every(rows, 3, 0)
@@ -34,7 +31,7 @@ priv fn check_default(mut t: Table, rows: [i64]) needs { std.sys.Fs, std.tasks.T
     assert ids(t.search(artery.core.Query { vector: .Some(circle(50.2)), limit: 3 })?) == [50, 51, 49]
 }
 
-test "text queries search the picked columns, by each one's rules" {
+test "text queries search the picked columns, by each one's rules" { provide { artery.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("artery")?
         defer std.r#test.TempDir.close_quiet(move dir)
@@ -45,7 +42,6 @@ test "text queries search the picked columns, by each one's rules" {
             defer t.close()?
             t.optimize()?
             t.add(sayings(1100, 1200))?
-            // Until a column is picked, all of them are searched.
             assert found(mut t, "refund")? == [i for i in rows if i % 2 == 0 || i % 3 == 0]
             t.create_text_index("text", artery.core.TextRules {})?
             assert t.logged.rows.len == 0
@@ -59,7 +55,6 @@ test "text queries search the picked columns, by each one's rules" {
         let t = db.open_table("docs")?
         defer t.close()?
         check_default(mut t, rows)?
-        // Rows keep their numbers and the graph stays: only the index of the text is made again.
         let ids_before = [m.head.find(.Graph, 3) is .Some(_) for m in t.store.segments()]
         t.create_text_index("text", artery.core.TextRules { stem: false, fold_accents: false })?
         assert [m.head.find(.Graph, 3) is .Some(_) for m in t.store.segments()] == ids_before && ids_before[0]
@@ -68,16 +63,15 @@ test "text queries search the picked columns, by each one's rules" {
         assert found(mut t, "refunds café")? == [i for i in rows if i % 3 != 2]
         assert ids(t.search(artery.core.Query { vector: .Some(circle(50.2)), limit: 3 })?) == [50, 51, 49]
         assert t.count_rows(.None)? == rows.len()
-        // The other column has kept its own rules.
         assert found(mut t, "refunds", .Some("tag"))? == every(rows, 2, 0)
         t.create_text_index("tag", artery.core.TextRules { drop_stop_words: false })?
         assert found(mut t, "the")? == every(rows, 2, 1)
         assert (try t.create_text_index("id", artery.core.TextRules {})) is .Err(.Invalid { .. })
         assert (try t.create_text_index("no", artery.core.TextRules {})) is .Err(.Invalid { .. })
     }
-}
+ } }}
 
-test "a table without rows remembers the picked column and its rules" {
+test "a table without rows remembers the picked column and its rules" { provide { artery.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("artery")?
         defer std.r#test.TempDir.close_quiet(move dir)
@@ -95,9 +89,9 @@ test "a table without rows remembers the picked column and its rules" {
         t.optimize()?
         assert found(mut t, "refund")? == every(span(0, 10), 2, 0) && found(mut t, "THE OFFICE")? == every(span(0, 10), 2, 1)
     }
-}
+ } }}
 
-test "a word asked for in two forms counts twice" {
+test "a word asked for in two forms counts twice" { provide { artery.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("artery")?
         defer std.r#test.TempDir.close_quiet(move dir)
@@ -108,9 +102,9 @@ test "a word asked for in two forms counts twice" {
         let .Some(i) = one.schema.index_of("_score") else { return }
         assert artery.core.Columns.float_at(two, i, 0) == artery.core.Columns.float_at(one, i, 0) * 2.0
     }
-}
+ } }}
 
-test "text saved by every earlier version keeps its rules until they are changed" {
+test "text saved by every earlier version keeps its rules until they are changed" { provide { artery.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         for writer in ["1-63d12da", "1-83c30a0", "1-f0140dc", "2"] {
             let dir = std.r#test.TempDir.with_prefix("artery")?
@@ -128,18 +122,16 @@ test "text saved by every earlier version keeps its rules until they are changed
             defer t.close()?
             let accented = [i.to_i64() for i in sample_ids() if i % 6 == 1]
             assert found(mut t, "ecole")? == accented && found(mut t, "écoles")? == accented
-            // Forms of the same word, which plain rules keep apart.
             assert found(mut t, "ete")? == [i.to_i64() for i in sample_ids() if i % 6 == 4]
             assert t.schema.fields[4].text == artery.core.TextRules.plain()
             check_sample(mut t)?
             for m in t.store.segments() { assert m.head.version == artery.format.SEGMENT_SOUND }
         }
     }
-}
+ } }}
 
 
-/// Two segments and a log, with deleted rows in each, and rules other than those of a new table.
-priv fn write_texts(db: Database) needs { std.sys.Fs, std.tasks.Tasks } fails { artery.core.Error } {
+priv fn write_texts(db: Database) needs { std.sys.Fs, std.tasks.Tasks, artery.storage.StoreOps } fails { artery.core.Error } {
     let t = db.create_table("texts", sayings(0, 60))?
     defer t.close()?
     t.create_text_index("tag", artery.core.TextRules { words: .Spaces, stem: false, max_len: 7 })?
@@ -159,8 +151,7 @@ priv fn check_texts_table(mut t: Table) needs { std.sys.Fs, std.tasks.Tasks } fa
     assert found(mut t, "office")? == every(rows, 2, 1) && found(mut t, "the")?.is_empty()
 }
 
-/// Set `ARTERY_TEXTS_SAMPLE` to a new directory to have this leave a sample there.
-test "a table with text rules passes the check that saved ones have to" {
+test "a table with text rules passes the check that saved ones have to" { provide { artery.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("artery")?
         defer std.r#test.TempDir.close_quiet(move dir)
@@ -170,9 +161,9 @@ test "a table with text rules passes the check that saved ones have to" {
         defer t.close()?
         check_texts_table(mut t)?
     }
-}
+ } }}
 
-test "saved tables with text rules still pass" {
+test "saved tables with text rules still pass" { provide { artery.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let seen: u32 = 0
         for writer in std.sys.Fs.list(SAMPLES)? {
@@ -189,4 +180,4 @@ test "saved tables with text rules still pass" {
         }
         assert seen >= 1
     }
-}
+ } }}

@@ -6,13 +6,12 @@ import pytest
 
 import arterydb
 
-ROWS, DIM, TOPICS = 70_000, 256, 50  # From 65,536 rows on, a table has regions.
+ROWS, DIM, TOPICS = 70_000, 256, 50
 
 
 @pytest.fixture(scope="module")
 def searched(tmp_path_factory):
     rng = np.random.default_rng(7)
-    # Topics lie along a few directions, and what a row says about its topic along others.
     broad, narrow = rng.normal(size=(24, DIM)), rng.normal(size=(60, DIM))
     centers = rng.normal(size=(TOPICS, 24))
     topic = rng.integers(TOPICS, size=ROWS)
@@ -31,7 +30,7 @@ def searched(tmp_path_factory):
     return table, rows, {"topic": topic, "luck": luck}, topic[asked], queries
 
 
-@pytest.mark.parametrize("width", [2, 5, 10])  # Of 50 topics or 100 random labels, how many pass.
+@pytest.mark.parametrize("width", [2, 5, 10])
 @pytest.mark.parametrize("kind", ["random", "own topic", "other topic"])
 def test_filters_of_every_kind_keep_recall(searched, kind, width):
     table, rows, labels, own, queries = searched

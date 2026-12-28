@@ -1,6 +1,4 @@
 #!/bin/sh
-# Installs the Blood compiler pinned in workspace.blood into ~/.blood, checked against the SHA-256
-# below. To upgrade, change the version in workspace.blood and the version and sums here together.
 set -eu
 version=0.0.22
 case "$(uname -sm)" in

@@ -1,6 +1,5 @@
 namespace artery.text.tests
 
-/// A one-column batch. Empty rows are null when `nulls`.
 priv fn column(rows: [str], nulls: bool) -> artery.core.Batch {
     let ends: Vec<u32> = []
     let bytes: Vec<u8> = []
@@ -17,7 +16,6 @@ priv fn column(rows: [str], nulls: bool) -> artery.core.Batch {
     }
 }
 
-/// `n` rows drawn from a vocabulary of `vocab` words where low numbers are much more common.
 priv fn sample(mut rng: std.Tape, n: u64, vocab: u64, longest: u64) -> Vec<str> {
     let rows: Vec<str> = []
     for _ in 0..n {
@@ -37,7 +35,6 @@ priv fn stats_of(index: artery.text.Index, terms: [str]) -> artery.text.Stats fa
     stats
 }
 
-/// BM25 for every row, straight from the text, rounded as `artery.text.Scale` says.
 priv fn flat<D: artery.core.DocSet>(rows: Vec<str>, terms: [str], stats: artery.text.Stats, bm25: artery.text.Bm25, docs: D, k: u32) -> Vec<artery.core.Match> fails { artery.core.Error } {
     let top = artery.core.TopK.new<artery.core.Match>(k.to_u64())
     let average = std.num.max(stats.tokens.to_f64() / stats.docs.to_f64(), 1.0)
@@ -103,7 +100,6 @@ test "ASCII splits into the same words 64 bytes at a time" (seed: u64) {
     for _ in 0..200u64 {
         let text: Vec<u8> = []
         let usual: [u8] = "azAZ09mQ"
-        // The more often a byte is any at all, the shorter the words.
         let odd = rng.pick(300) + 1
         for _ in 0..rng.pick(700) { text.push(if rng.pick(odd) == 0 { rng.pick(128).to_u8() } else { usual[rng.pick(8)] }) }
         let fast = artery.text.Row.new()
@@ -201,12 +197,10 @@ test "words in most rows and words repeated hundreds of times still search exact
     let n = 9000u64
     for i in 0..n {
         let row = ""
-        // Counts on both sides of 15, where four bits end, and of 255, where bounds stop counting.
         for _ in 0..if i % 97 == 0 { (i * 7) % 600 } else { (i * 37) % 19 } { row.push("again ") }
         for _ in 0..(i * 11) % 17 { row.push("other ") }
         if i % 5 < 4 { row.push("most ") }
         if i % 41 == 0 { row.push("rare ") }
-        // Whole windows without one of the words.
         if i > 4500 { row.push("late ") }
         rows.push(row)
     }
@@ -241,7 +235,6 @@ test "postings of the first layout are still read" (seed: u64) {
             lists.insert(entry.0.clone(), move list)
         }
     }
-    // With norms for many more documents, no term is in enough of them for a dense list.
     let norms = e.norms.clone()
     norms.resize(e.norms.len() * 10, 0)
     let words = lists.keys()

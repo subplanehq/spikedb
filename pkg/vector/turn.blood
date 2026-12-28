@@ -32,7 +32,6 @@ pub fn unturn(mut xs: [f32]) {
     flip(mut xs[0..most], 0)
 }
 
-/// Word `at` of the SplitMix64 stream from seed `round`. Written out because files depend on it.
 @inline(always)
 priv fn sign_word(round: u64, at: u64) -> u64 {
     let z = round.wrapping_add((at + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15))
@@ -41,31 +40,37 @@ priv fn sign_word(round: u64, at: u64) -> u64 {
     z ^ (z >> 31)
 }
 
-/// Changes the sign of the elements whose bit is set: bit `i % 64` of [[sign_word]] `i / 64` for element
-/// `i`.
 priv fn flip(mut xs: [f32], round: u64) {
     let i: u64 = 0
-    let signs: u64 = 0
     let each = std.simd.i32x8.from_array([1, 2, 4, 8, 16, 32, 64, 128])
-    while i + 8 <= xs.len() {
-        if i % 64 == 0 { signs = sign_word(round, i / 64) }
-        let set = (std.simd.i32x8.splat((signs & 0xff).to_i32()) & each) != std.simd.i32x8.splat(0)
-        let x = std.simd.f32x8.load_slice(xs, i)
-        std.simd.f32x8.select(set, std.simd.f32x8.neg(x), x).store_slice(mut xs, i)
-        signs >>= 8
-        i += 8
+    let zero = std.simd.i32x8.splat(0)
+    while i + 64 <= xs.len() {
+        let signs = sign_word(round, i / 64)
+        for _ in 0..8u64 {
+            let set = (std.simd.i32x8.splat((signs & 0xff).to_i32()) & each) != zero
+            let x = std.simd.f32x8.load_slice(xs, i)
+            std.simd.f32x8.select(set, std.simd.f32x8.neg(x), x).store_slice(mut xs, i)
+            signs >>= 8
+            i += 8
+        }
     }
-    // Fewer than eight elements: `mix` takes a power of two.
-    if i == 0 { signs = sign_word(round, 0) }
-    while i < xs.len() {
-        if signs & 1 == 1 { xs[i] = -xs[i] }
-        signs >>= 1
-        i += 1
+    if i < xs.len() {
+        let signs = sign_word(round, i / 64)
+        while i + 8 <= xs.len() {
+            let set = (std.simd.i32x8.splat((signs & 0xff).to_i32()) & each) != zero
+            let x = std.simd.f32x8.load_slice(xs, i)
+            std.simd.f32x8.select(set, std.simd.f32x8.neg(x), x).store_slice(mut xs, i)
+            signs >>= 8
+            i += 8
+        }
+        while i < xs.len() {
+            if signs & 1 == 1 { xs[i] = -xs[i] }
+            signs >>= 1
+            i += 1
+        }
     }
 }
 
-/// The Walsh-Hadamard transform, scaled to keep lengths, which makes it undo itself. `xs.len()` is a power
-/// of two.
 priv fn mix(mut xs: [f32]) {
     let n = xs.len()
     let scale = 1.0 / n.to_f32().sqrt()
@@ -83,7 +88,6 @@ priv fn mix(mut xs: [f32]) {
         for i in 0..n { xs[i] = xs[i] * scale }
         return
     }
-    // Two of the steps that halve the distance at a time, which loads and stores half as often.
     let far = n
     while far >= 32 {
         let quarter = far / 4
@@ -109,7 +113,6 @@ priv fn mix(mut xs: [f32]) {
     }
 }
 
-/// Mixes elements `quarter`, `2 * quarter` and `3 * quarter` apart.
 @inline(always)
 priv fn four(mut xs: [f32], quarter: u64) {
     let i: u64 = 0
@@ -127,7 +130,6 @@ priv fn four(mut xs: [f32], quarter: u64) {
     }
 }
 
-/// Mixes the lanes of `v` and scales them.
 @inline(always)
 priv fn within(v: simd<f32, 8>, scale: simd<f32, 8>) -> simd<f32, 8> {
     let x = v.to_array()

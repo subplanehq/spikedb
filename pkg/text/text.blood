@@ -13,7 +13,6 @@ pub struct Index {
     priv postings: [u8]
     priv norms: [u8]
     priv docs: u32
-    /// Which layout the postings have: `LAYOUT`, `WITH_PLACES`, or 0 for the first.
     priv layout: u32
 }
 
@@ -44,5 +43,22 @@ pub fn Index.add_stats(index: Index, terms: [str], mut stats: Stats) fails { art
     stats.tokens = stats.tokens.saturating_add(std.bytes.load_u64_le(index.norms, 0))
     for i in 0..terms.len() {
         if index.find(terms[i])? is .Some(found) { stats.found[i] += found.docs.to_u64() }
+    }
+}
+
+/// Number of documents indexed in this segment (including nulls).
+pub fn Index.doc_count(index: Index) -> u32 { index.docs }
+
+/// Exact total token count across all documents in this segment.
+pub fn Index.total_tokens(index: Index) -> u64 { std.bytes.load_u64_le(index.norms, 0) }
+
+/// Approximate token length of `doc` from the stored norm byte (exact below 32).
+pub fn Index.doc_len(index: Index, doc: u32) -> f32 { norm_len(index.norms[NORMS_HEADER + doc.to_u64()]) }
+
+/// Number of documents in this segment containing `term`.
+pub fn Index.term_df(index: Index, term: str) -> u32 fails { artery.core.Error } {
+    match index.find(term)? {
+        .Some(found) => found.docs
+        .None => 0
     }
 }

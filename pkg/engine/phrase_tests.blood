@@ -1,8 +1,6 @@
 /// Phrases, words that nearly match, own stop words, and all of those put together.
 namespace artery.engine
 
-/// Which rows have what: `red` 0, 2, 4.., `fox` 0, 3, 6.., "quick brown" in every fifth and "brown quick" in
-/// the others.
 priv fn stories(from: u32, to: u32) -> artery.core.Batch {
     let (notes, titles): (Vec<str>, Vec<str>) = ([], [])
     for i in from..to {
@@ -21,8 +19,7 @@ priv fn stories(from: u32, to: u32) -> artery.core.Batch {
     }
 }
 
-/// Three segments and a log, with deleted rows in each kind.
-priv fn write_stories(db: Database) needs { std.sys.Fs, std.tasks.Tasks } fails { artery.core.Error } {
+priv fn write_stories(db: Database) needs { std.sys.Fs, std.tasks.Tasks, artery.storage.StoreOps } fails { artery.core.Error } {
     let t = db.create_table("phrases", stories(0, 60))?
     defer t.close()?
     t.create_text_index("note", artery.core.TextRules { positions: true })?
@@ -40,7 +37,6 @@ priv fn word(text: str, all: bool, edits: u32) -> artery.core.Words {
     .Match { text: text.clone(), column: .Some("note"), boost: 1.0, all, fuzzy: artery.core.Fuzzy { edits } }
 }
 
-/// The rows found, in order of their number.
 priv fn told(mut t: Table, move text: artery.core.Words, move filter: Option<str>) -> Vec<i64> needs { std.sys.Fs, std.tasks.Tasks } fails { artery.core.Error } {
     let rows = t.search(artery.core.Query { text: .Some(text), filter, select: .Some(["id"]), limit: 1000 })?
     let ids = [artery.core.Columns.int_at(rows, 0, i) for i in 0..rows.rows]
@@ -58,7 +54,6 @@ priv fn check_stories(mut t: Table) needs { std.sys.Fs, std.tasks.Tasks } fails 
     assert told(mut t, phrase("Quick, BROWN", 0), .Some("id >= 40"))? == [i for i in every(rows, 5, 0) if i >= 40]
     assert told(mut t, phrase("red quick", 0), .None)? == [i for i in rows if i % 10 == 0]
     assert told(mut t, phrase("red quick", 1), .None)? == every(rows, 2, 0)
-    // A stop word is left out, but its place is kept.
     assert told(mut t, phrase("brown and the fox", 0), .None)? == [i for i in rows if i % 15 == 0]
     assert told(mut t, phrase("brown fox", 0), .None)?.is_empty()
     assert told(mut t, word("red fox", true, 0), .None)? == every(rows, 6, 0)
@@ -68,20 +63,17 @@ priv fn check_stories(mut t: Table) needs { std.sys.Fs, std.tasks.Tasks } fails 
     assert told(mut t, .Boolean { must: [word("red", false, 0)], should: [word("fox", false, 0)], never: [phrase("quick brown", 0)] }, .None)? == [i for i in rows if i % 2 == 0 && i % 5 != 0]
     assert told(mut t, .Boolean { must: [], should: [word("red", false, 0), word("fox", false, 0)], never: [] }, .None)? == [i for i in rows if i % 2 == 0 || i % 3 == 0]
     assert told(mut t, .Best([word("red", false, 0), title("slept")]), .None)? == rows.clone().filter({ i => i % 2 == 0 || i % 4 != 0 })
-    // What takes points off finds nothing itself, and puts those rows last.
     let less = t.search(artery.core.Query { text: .Some(.Less { yes: word("red", false, 0), less: word("fox", false, 0), by: 0.5 }), select: .Some(["id"]), limit: 1000 })?
     let plain = every(rows, 2, 0)
     assert less.rows.to_u64() == plain.len()
     let foxes = every(plain, 3, 0).len()
     for i in 0..less.rows { assert (artery.core.Columns.int_at(less, 0, i) % 3 == 0) == (i.to_u64() >= plain.len() - foxes) }
-    // Own stop words are in place of the language's, and compared with stems.
     assert told(mut t, title("jumping over"), .None)?.is_empty() && told(mut t, title("story1"), .None)?.is_empty()
     assert told(mut t, title("fox"), .None)? == rows && told(mut t, title("story2"), .None)? == [2]
     assert told(mut t, .Phrase { text: "fox over jumps story20", column: .Some("title"), slop: 0 }, .None)? == [20]
 }
 
-/// Set `ARTERY_PHRASES_SAMPLE` to a new directory to have this leave a sample there.
-test "a table with phrases passes the check that saved ones have to" {
+test "a table with phrases passes the check that saved ones have to" { provide { artery.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("artery")?
         defer std.r#test.TempDir.close_quiet(move dir)
@@ -91,10 +83,9 @@ test "a table with phrases passes the check that saved ones have to" {
         defer t.close()?
         check_stories(mut t)?
     }
-}
+ } }}
 
-/// With its indexes built again, and with changed columns and own stop words in one manifest.
-priv fn check_rebuilt(move t: Table) needs { std.sys.Fs, std.tasks.Tasks } fails { artery.core.Error } {
+priv fn check_rebuilt(move t: Table) needs { std.sys.Fs, std.tasks.Tasks, artery.storage.StoreOps } fails { artery.core.Error } {
     defer t.close()?
     check_stories(mut t)?
     t.create_index(.None, .None, .None, .None)?
@@ -102,7 +93,7 @@ priv fn check_rebuilt(move t: Table) needs { std.sys.Fs, std.tasks.Tasks } fails
     t.add_columns([artery.core.Expression { name: "twice", sql: "id * 2" }])?
 }
 
-test "saved tables with phrases still pass" {
+test "saved tables with phrases still pass" { provide { artery.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let seen: u32 = 0
         for writer in std.sys.Fs.list(SAMPLES)? {
@@ -122,9 +113,9 @@ test "saved tables with phrases still pass" {
         }
         assert seen >= 1
     }
-}
+ } }}
 
-test "text searches that make no sense" {
+test "text searches that make no sense" { provide { artery.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("artery")?
         defer std.r#test.TempDir.close_quiet(move dir)
@@ -142,4 +133,4 @@ test "text searches that make no sense" {
         assert told(mut t, phrase("quick brown", 0), .None)? == [0, 5]
         for none in ["", "the and", "  "] { assert told(mut t, phrase(none, 0), .None)?.is_empty() }
     }
-}
+ } }}

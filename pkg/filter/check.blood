@@ -1,15 +1,11 @@
 namespace artery.filter
 
-/// How a number column is read. Every value maps to an `i64` key that sorts as the value does, so
-/// one integer range covers any comparison on any number type.
 @derive(Copy, Eq)
 priv enum NumberKind { Bool, I64, F64 }
 
 @derive(Copy, Eq)
 priv struct Range { kind: NumberKind, lo: i64, hi: i64 }
 
-/// Texts from `lo` to `hi`, or to the last one. `above` leaves out `lo` itself, `below` leaves out `hi`.
-/// `only` says that the range is just `lo`, which is faster to test.
 priv struct TextRange { lo: Vec<u8>, above: bool, hi: Option<Vec<u8>>, below: bool, only: bool = false }
 
 priv fn over(r: TextRange, text: [u8]) -> bool {
@@ -21,7 +17,6 @@ priv fn under(r: TextRange, text: [u8]) -> bool {
     match std.bytes.cmp(text, hi) { .Less => true, .Equal => !r.below, .Greater => false }
 }
 
-/// The texts in both ranges.
 priv fn meet(a: TextRange, b: TextRange) -> TextRange {
     let (lo, above) = match std.bytes.cmp(a.lo, b.lo) {
         .Less => (b.lo.clone(), b.above)
@@ -38,31 +33,22 @@ priv fn meet(a: TextRange, b: TextRange) -> TextRange {
     TextRange { lo, above, hi: .Some(hi), below }
 }
 
-/// One step of a `LIKE` pattern.
 @derive(Copy, Eq)
 priv enum Step { Any, One, Byte(u8) }
 
-/// A `LIKE` pattern. Without a `One` in it, `parts` has what stands before, between and after its
-/// `Any`s, and matching is a matter of finding each in turn. Otherwise `parts` is empty.
 priv struct Pattern { steps: Vec<Step>, parts: Vec<Vec<u8>> }
 
-/// What a non-null value must satisfy.
 priv enum Check {
     Never
-    /// The key lies in `lo..=hi`; none does when `lo > hi`.
     Range(Range)
-    /// The key is one of these, sorted.
     Keys { kind: NumberKind, keys: Vec<i64> }
     Text(TextRange)
-    /// The text is one of these, sorted.
     Texts(Vec<Vec<u8>>)
     Like(Pattern)
 }
 
-/// A predicate on one column: rows that are not null and whose check comes out as `want`.
 priv struct Leaf { field: u32, check: Check, want: bool }
 
-/// The on-disk tag. Never renumber.
 priv fn number_tag(k: NumberKind) -> u32 { match k { .Bool => 0, .I64 => 1, .F64 => 2 } }
 
 priv fn float_key(x: f64) -> i64 {
@@ -80,7 +66,6 @@ priv fn float_key(x: f64) -> i64 {
     }
 }
 
-/// `.None` for text.
 priv fn literal_key(value: Literal) -> Option<(NumberKind, i64)> {
     match value {
         .Bool(b) => .Some((.Bool, if b { 1 } else { 0 }))
@@ -142,7 +127,6 @@ priv fn like_pattern(src: [u8]) -> Pattern {
     let i: u64 = 0
     while i < src.len() {
         if src[i] == '%' {
-            // A run of `%` means what one does.
             if steps.is_empty() || steps[steps.len() - 1] != .Any {
                 steps.push(.Any)
                 parts.push([])
@@ -168,7 +152,6 @@ priv fn like(text: [u8], p: Pattern) -> bool {
     let (first, last) = (p.parts[0].view_of(), p.parts[n - 1].view_of())
     if n == 1 { return text == first }
     if text.len() < first.len() + last.len() || !std.bytes.starts_with(text, first) || !std.bytes.ends_with(text, last) { return false }
-    // The leftmost place for each part leaves the most room for the next.
     let (at, end) = (first.len(), text.len() - last.len())
     for i in 1..n - 1 {
         let part = p.parts[i].view_of()
@@ -179,18 +162,15 @@ priv fn like(text: [u8], p: Pattern) -> bool {
     true
 }
 
-/// The start of the character after the one at `i`.
 priv fn next_char(text: [u8], i: u64) -> u64 {
     let j = i + 1
     while j < text.len() && text[j] & 0xc0 == 0x80 { j += 1 }
     j
 }
 
-/// Takes no more than `text.len() * steps.len()` time: only the latest `%` is ever retried.
 priv fn like_steps(text: [u8], steps: [Step]) -> bool {
     let i: u64 = 0
     let s: u64 = 0
-    // Where to resume when a match fails: the step after the last `%`, and the text it starts from.
     let retry: Option<(u64, u64)> = .None
     while i < text.len() || s < steps.len() {
         if s < steps.len() {
@@ -218,7 +198,6 @@ priv fn like_steps(text: [u8], steps: [Step]) -> bool {
     true
 }
 
-/// The first position in sorted `keys` not below `key`.
 priv fn lower_key(keys: [i64], key: i64) -> u64 {
     let (lo, hi) = (0u64, keys.len())
     while lo < hi {

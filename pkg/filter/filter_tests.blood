@@ -27,7 +27,6 @@ priv fn schema() -> artery.core.Schema {
     }
 }
 
-/// Eight rows; row 7 is null everywhere but `id`.
 priv fn sample() -> artery.core.Batch {
     let nan = 0.0 / 0.0
     let known = artery.core.DocBits.all(8)
@@ -49,21 +48,18 @@ priv fn sample() -> artery.core.Batch {
 
 priv fn docs(bits: artery.core.DocBits) -> Vec<u32> { [d for d in 0..bits.len() if bits.contains(d)] }
 
-/// The rows of `batch` that `text` keeps, having checked that indexes on every column agree.
 priv fn rows(batch: artery.core.Batch, text: str) -> Vec<u32> fails { artery.core.Error } {
     let e = artery.filter.parse(text, batch.schema)?
     let scanned = docs(artery.filter.eval(e, batch)?)
     let sections = build_all(batch)?
     let indexes = open_all(sections, batch)?
     assert docs(artery.filter.eval_indexed(e, batch, indexes, .None)?) == scanned
-    // With one index, scans and lookups mix.
     for i in 0..indexes.len() {
         assert docs(artery.filter.eval_indexed(e, batch, indexes.view_of()[i..i + 1], .None)?) == scanned
     }
     scanned
 }
 
-/// Sections for every column but vectors and bytes.
 priv fn build_all(batch: artery.core.Batch) -> Vec<(u32, std.bytes.Bytes)> fails { artery.core.Error } {
     let out: Vec<(u32, std.bytes.Bytes)> = []
     for i in 0..batch.schema.fields.len() {
@@ -181,7 +177,6 @@ test "expressions keep the rows SQL says they keep" {
         Case { text: "live = (id > 2)", want: [1, 2, 4] }
         Case { text: "id > 1 + 2", want: [3, 4, 5] }
         Case { text: "id = cast('2' as bigint) -- two", want: [1] }
-        // The division is only worked out for rows that the first part keeps.
         Case { text: "id != 0 and 10 / id = 10", want: [0] }
     ]
     for c in cases {
@@ -190,7 +185,6 @@ test "expressions keep the rows SQL says they keep" {
     }
 }
 
-/// What `text` gives for the first row, as text.
 priv fn shown(b: artery.core.Batch, text: str) -> str fails { artery.core.Error } {
     let v = artery.filter.parse_value(text, b.schema)?
     let c = v.cast(field("shown", .Str))?.eval(b, [0])?
@@ -247,14 +241,12 @@ test "a value knows its type, and gives columns for any rows" {
     let c = v.eval(b, [3u32, 0, 0])?
     assert c.data is .I64(xs) && xs == [8i64, 2, 2].to_vec()
     assert v.eval(b, [])?.data is .I64(none) && none.is_empty()
-    // One constant stands for every row asked for.
     assert artery.filter.parse_value("'a'", b.schema)?.eval(b, [1u32, 2])?.data is .Str { ends, .. } && ends == [1u32, 2].to_vec()
     assert artery.filter.parse_value("5", b.schema)?.cast(field("x", .F64))?.eval(b, [1u32])?.data is .F64(ys) && ys == [5.0f64].to_vec()
     let nested = artery.core.Schema { fields: [field("target.price", .I64), field("price", .F64)] }
     assert artery.filter.parse_value("target.price", nested)?.column() == .Some(0)
 }
 
-/// [[sample]] with a time, a day and two lists. Each is null in row 7.
 priv fn with_times_and_lists() -> artery.core.Batch fails { artery.core.Error } {
     let b = sample()
     let known = artery.core.DocBits.all(8)
@@ -322,8 +314,6 @@ test "a list that is damaged is an error" {
     }
 }
 
-/// `n` rows with a list `l` of numbers, dates or texts, drawn from `kinds` different ones, 0 being by far the most
-/// common. Some lists are null, some empty, and some have nulls and repeated items.
 priv fn labelled(mut rng: std.Tape, n: u32, kinds: u64, item: artery.core.Field) -> artery.core.Batch fails { artery.core.Error } {
     let (ends, bytes): (Vec<u32>, Vec<u8>) = ([], [])
     let valid = artery.core.DocBits.all(n)
@@ -376,7 +366,6 @@ priv fn list_items() -> Vec<artery.core.Field> {
     out
 }
 
-/// An item of [[labelled]], or one that no row has, as SQL.
 priv fn label_text(x: u64, item: artery.core.Field) -> str {
     if item.kind is .Str { return if x == 0 { "''" } else { "'label $x'" } }
     if item.meaning is .Some(.Date { .. }) { "date '1970-01-01' + $x" } else { "$x" }
@@ -385,7 +374,6 @@ priv fn label_text(x: u64, item: artery.core.Field) -> str {
 test "looking for items gives the same rows with an index as without" (seed: u64) {
     let rng = std.tape.fresh(seed)
     for item in list_items() {
-        // Few items have a bitmap each. Of many, most share one.
         for (n, kinds) in [(200u32, 20u64), (9_000, 6_000), (70_000, 5)] {
             let small = artery.core.cell_width(item) == .Some(1)
             let kinds = if small { std.num.min(kinds, 100) } else { kinds }
@@ -439,7 +427,6 @@ test "a damaged list index is an error or changes nothing it should not" (seed: 
     let e = artery.filter.parse("array_has(l, 'label 7') or array_has_any(l, ['', 'label 9']) or not array_has_all(l, ['label 3', null])", b.schema)?
     for _ in 0..400u64 {
         let bad = section.view_of().to_vec()
-        // Half of them in the header and the first entries, which matter most.
         let at = rng.pick(if rng.pick(2) == 0 { 400 } else { bad.len() })
         bad[at] ^= (1u64 << rng.pick(8)).to_u8()
         let found = try {
@@ -453,12 +440,10 @@ test "a damaged list index is an error or changes nothing it should not" (seed: 
         let found = try { artery.filter.eval_indexed(e, b, [artery.filter.Index.open_list(cut, 0, b.rows)?], .None)? }
         assert found is .Err(.Corrupt { .. })
     }
-    // The index of another column.
     let numbers = artery.filter.build_index(b, 1, .I64)?
     assert (try artery.filter.Index.open_list(numbers, 0, b.rows)) is .Err(_) && (try artery.filter.Index.open(section, 0, b.rows)) is .Err(.Corrupt { .. })
 }
 
-/// The digits of a number without its exponent and the zeros at either end.
 priv fn digits(s: str) -> str {
     let out = ""
     let zeros: u64 = 0
@@ -513,7 +498,7 @@ test "a bad expression says where it goes wrong" {
         ("id between 1 or 2", 13), ("id not 5", 7), ("tag like 5", 9)
         ("id like 'x'", 0), ("id is true", 0), ("vector = 1", 9), ("and = 1", 0), ("5", 0), ("id = -", 6), ("id = tag", 5)
         ("id = 1 and", 10), ("live = 1", 7), ("id ! 1", 3), ("id = 1;", 6), ("tag = \"systems\"", 6), ("id + tag = 1", 5), ("nope(id) = 1", 0), ("lower(id) = '1'", 6)
-        ("1 / 0 = 1", 2), ("case when live then true end", 0), ("cast(id as blob) = 1", 11), ("tag ~ '('", 6)
+        ("case when live then true end", 0), ("cast(id as blob) = 1", 11), ("tag ~ '('", 6)
     ]
     for c in cases {
         match (try artery.filter.parse(c.0, s)) {
@@ -568,7 +553,6 @@ test "no text makes the parser trap" (seed: u64) {
     }
 }
 
-/// `LIKE` by its definition.
 priv fn like(text: [u8], pattern: [u8]) -> bool {
     if pattern.len() == 0 { return text.len() == 0 }
     if pattern[0] == '%' {
@@ -595,7 +579,6 @@ priv fn order(b: artery.core.Batch, field: u32, doc: u32, value: artery.filter.L
         .Bool(v) => (if b.bool_at(field, doc) { 1u32 } else { 0 }).cmp(if v { 1u32 } else { 0 })
         .I64(v) => b.int_at(field, doc).cmp(v)
         .F64(v) => {
-            // The random rows below hold no NaN.
             let x = b.float_at(field, doc)
             if x < v { .Less } else if x > v { .Greater } else { .Equal }
         }
@@ -603,7 +586,6 @@ priv fn order(b: artery.core.Batch, field: u32, doc: u32, value: artery.filter.L
     }
 }
 
-/// SQL's three-valued logic one row at a time: the meaning `eval` must match.
 priv fn truth(e: artery.filter.Expr, b: artery.core.Batch, doc: u32) -> Option<bool> {
     match e {
         .Compare { op, field, value } => if b.is_null(field, doc) { .None } else { .Some(passes(op, order(b, field, doc, value))) }
@@ -649,7 +631,6 @@ priv fn random_text(mut rng: std.Tape, most: u64) -> str {
     s
 }
 
-/// `spread` sets how many distinct values the columns have.
 priv fn random_batch(mut rng: std.Tape, rows: u32, spread: u64) -> artery.core.Batch {
     let n = rows.to_u64()
     let half = (spread / 2).to_i64()
@@ -661,7 +642,6 @@ priv fn random_batch(mut rng: std.Tape, rows: u32, spread: u64) -> artery.core.B
     ]
     for c in mut columns {
         let known = artery.core.DocBits.all(rows)
-        // Every column has its own share of nulls, sometimes none.
         let every = rng.pick(4)
         if every > 0 { for d in 0..rows { if rng.pick(every * 3) == 0 { known.remove(d) } } }
         c.valid = .Some(move known)
@@ -731,7 +711,6 @@ test "an index on more values than it has bins agrees too" (seed: u64) {
 }
 
 test "bitmaps of every container shape read back" {
-    // Past 65,536 rows there are several containers; the values make runs, bitsets and arrays.
     let n: u32 = 200_000
     let ids: Vec<i64> = [(if d < 90_000 { 0i64 } else if d % 2 == 0 { 1 } else if d % 1000 == 1 { 2 } else { 3 }) for d in 0..n]
     let b = artery.core.Batch {
@@ -756,7 +735,6 @@ test "ranges over many containers and cuts agree with scans" (seed: u64) {
     let b = random_batch(mut rng, 150_000 + rng.pick(100).to_u32(), 1_000_000)
     let sections = build_all(b)?
     let indexes = open_all(sections, b)?
-    // Version 1 had other bitmaps where the cuts are, so it is read without them.
     let old = build_all(b)?
     for s in mut old { s.1.put_u32_le(0, 1) }
     let without = open_all(old, b)?
@@ -775,7 +753,6 @@ test "texts that share long beginnings or end in zero bytes are told apart" {
     let ends = ["", "\0", "\0\0", "a", "a\0", "a\0b", "ab", "abcdefgh", "abcdefgh\0", "abcdefghi", "b", "é"]
     let texts: Vec<str> = []
     for i in 0..600u64 {
-        // Every beginning is one text, 8 bytes, and past a multiple of 8.
         let start = ["", "a common beginning ", "12345678", "a common beginning of 32 bytes.."][i / ends.len() % 4]
         texts.push("$start${ends[i * 7 % ends.len()]}")
     }
@@ -802,7 +779,6 @@ priv fn agree_one(e: artery.filter.Expr, b: artery.core.Batch, indexes: [artery.
 test "special floats sort the same in a scan of whole blocks" {
     let inf: f64 = 1.0 / 0.0
     let nan = std.f64.from_bits(0x7ff8_0000_0000_0000)
-    // From lowest to highest; the last two are both NaN.
     let kinds: Vec<f64> = [-inf, -1e300, -1.5, 0.0, 1.5, 1e300, inf, nan, std.f64.from_bits(0xfff8_0000_0000_0000)]
     let b = artery.core.Batch {
         schema: artery.core.Schema { fields: [field("f", .F64)] }
@@ -831,7 +807,6 @@ test "a damaged index is refused or misread, never a trap" (seed: u64) {
         for _ in 0..400u64 {
             let bad = s.1.view_of().to_vec()
             if rng.pick(4) == 0 { bad.truncate(rng.pick(bad.len())) } else {
-                // Half the time aim at the header and table, where offsets are.
                 let reach = if rng.pick(2) == 0 { std.num.min(bad.len(), 200) } else { bad.len() }
                 bad[rng.pick(reach)] = rng.pick(256).to_u8()
             }
@@ -854,4 +829,228 @@ test "a newer index version says so" {
 test "an empty table has no rows to keep" {
     let b = random_batch(mut std.tape.fresh(1), 0, 3)
     assert rows(b, "i = 1 or s is null or not b")?.is_empty()
+}
+
+priv fn make_dec128(lo: u64, hi: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled(16, 0)
+    std.bytes.store_u64_le_slice(mut out, 0, lo)
+    std.bytes.store_u64_le_slice(mut out, 8, hi)
+    out
+}
+
+priv fn make_map_str_i64(entries: [(str, Option<i64>)]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let n = entries.len().to_u32()
+    for shift in [0u32, 8, 16, 24] { out.push(((n >> shift) & 0xff).to_u8()) }
+    out.push(0)
+    for (k, v) in entries {
+        out.push(1)
+        let kl = k.len().to_u32()
+        for shift in [0u32, 8, 16, 24] { out.push(((kl >> shift) & 0xff).to_u8()) }
+        out.push_bytes(std.bytes.of_str(k))
+        match v {
+            .Some(num) => {
+                out.push(1)
+                let raw = num.cast_unsigned()
+                for shift in [0u64, 8, 16, 24, 32, 40, 48, 56] { out.push(((raw >> shift) & 0xff).to_u8()) }
+            }
+            .None => out.push(0)
+        }
+    }
+    out
+}
+
+priv fn bytes_column(cells: [Vec<u8>], valid: Option<artery.core.DocBits>) -> artery.core.Column {
+    let (ends, bytes): (Vec<u32>, Vec<u8>) = ([], [])
+    for cell in cells {
+        bytes.push_bytes(cell)
+        ends.push(bytes.len().to_u32())
+    }
+    artery.core.Column { data: .Str { ends, bytes }, valid: valid.clone() }
+}
+
+priv fn extra_batch() -> artery.core.Batch {
+    let map_items: Vec<artery.core.Field> = [
+        artery.core.Field { name: "entries", kind: .Bool, nullable: false, meaning: .Some(.Struct { fields: 2 }) }
+        artery.core.Field { name: "entries.key", kind: .Str, nullable: false }
+        artery.core.Field { name: "entries.value", kind: .I64, nullable: true }
+    ]
+    let valid_last = artery.core.DocBits.all(5)
+    valid_last.remove(4)
+    let u_vals: Vec<u64> = [0, 42, 9223372036854788153, 18446744073709551615, 0]
+    let d_vals: Vec<Vec<u8>> = [
+        make_dec128((-275i64).cast_unsigned(), ~0u64)
+        make_dec128(0, 0)
+        make_dec128(150, 0)
+        make_dec128(1000, 0)
+        make_dec128(0, 0)
+    ]
+    let d4_vals: Vec<Vec<u8>> = [
+        make_dec128((-27500i64).cast_unsigned(), ~0u64)
+        make_dec128(100, 0)
+        make_dec128(15000, 0)
+        make_dec128(9999, 0)
+        make_dec128(0, 0)
+    ]
+    let b_vals: Vec<Vec<u8>> = [[], [0x00, 0x01], [0x01, 0x02], [0xff], []]
+    let f_vals: Vec<Vec<u8>> = [[0x00, 0x10], [0x01, 0x02], [0x0a, 0x0b], [0xff, 0x00], [0x00, 0x00]]
+    let m_vals: Vec<Vec<u8>> = [
+        make_map_str_i64([("a", .Some(1)), ("b", .Some(2))])
+        make_map_str_i64([("a", .Some(5)), ("a", .Some(9))])
+        make_map_str_i64([("a", .None)])
+        make_map_str_i64([("c", .Some(3))])
+        []
+    ]
+    artery.core.Batch {
+        schema: artery.core.Schema {
+            fields: [
+                artery.core.Field { name: "u", kind: .I64, nullable: true, meaning: .Some(.Int { bits: 64, signed: false }) }
+                artery.core.Field { name: "s", kind: .I64, nullable: true }
+                artery.core.Field { name: "d", kind: .Bytes, nullable: true, meaning: .Some(.Decimal { bits: 128, precision: 10, scale: 2 }) }
+                artery.core.Field { name: "d4", kind: .Bytes, nullable: true, meaning: .Some(.Decimal { bits: 128, precision: 12, scale: 4 }) }
+                artery.core.Field { name: "b", kind: .Bytes, nullable: true }
+                artery.core.Field { name: "f", kind: .Bytes, nullable: true, meaning: .Some(.Fixed { size: 2 }) }
+                artery.core.Field { name: "m", kind: .Bytes, nullable: true, meaning: .Some(.Map { sorted: false, items: map_items }) }
+            ]
+        }
+        rows: 5
+        columns: [
+            artery.core.Column { data: .I64([x.cast_signed() for x in u_vals]), valid: .Some(valid_last.clone()) }
+            artery.core.Column { data: .I64([-1, 42, -5, 100, 0]), valid: .Some(valid_last.clone()) }
+            bytes_column(d_vals, .Some(valid_last.clone()))
+            bytes_column(d4_vals, .Some(valid_last.clone()))
+            bytes_column(b_vals, .Some(valid_last.clone()))
+            bytes_column(f_vals, .Some(valid_last.clone()))
+            bytes_column(m_vals, .Some(valid_last))
+        ]
+    }
+}
+
+test "UInt64 comparisons, IN, BETWEEN, DISTINCT, and negative signed literals" {
+    let b = extra_batch()
+    assert rows(b, "u = 18446744073709551615")? == [3u32]
+    assert rows(b, "u >= 9223372036854788153")? == [2u32, 3]
+    assert rows(b, "u > -1")? == [0u32, 1, 2, 3]
+    assert rows(b, "u < -1")? == []
+    assert rows(b, "u != -1")? == [0u32, 1, 2, 3]
+    assert rows(b, "u > s")? == [0u32, 2, 3]
+    assert rows(b, "u = s")? == [1u32]
+    assert rows(b, "u IN (0, 18446744073709551615)")? == [0u32, 3]
+    assert rows(b, "u BETWEEN 42 AND 9223372036854788153")? == [1u32, 2]
+    assert rows(b, "u IS NOT DISTINCT FROM 18446744073709551615")? == [3u32]
+    assert rows(b, "u IS DISTINCT FROM 0")? == [1u32, 2, 3, 4]
+}
+
+test "Decimal exact comparisons, cross-scale comparison, and CAST AS DECIMAL" {
+    let b = extra_batch()
+    assert rows(b, "d = 1.50")? == [2u32]
+    assert rows(b, "d = -2.75")? == [0u32]
+    assert rows(b, "d = 10")? == [3u32]
+    assert rows(b, "d < 0")? == [0u32]
+    assert rows(b, "d >= 1.50")? == [2u32, 3]
+    assert rows(b, "d = CAST('1.50' AS DECIMAL(10, 2))")? == [2u32]
+    assert rows(b, "d = d4")? == [0u32, 2]
+    assert rows(b, "d > d4")? == [3u32]
+    assert rows(b, "d IN (-2.75, 10)")? == [0u32, 3]
+    assert rows(b, "d BETWEEN 0 AND 1.50")? == [1u32, 2]
+    assert rows(b, "d IS NOT DISTINCT FROM 1.50")? == [2u32]
+    assert rows(b, "d IS DISTINCT FROM 1.50")? == [0u32, 1, 3, 4]
+    assert rows(b, "d = 1.50000000000000001")? == []
+    assert rows(b, "d < 1.50000000000000001")? == [0u32, 1, 2]
+    let c = artery.filter.parse_value("TRY_CAST('bad' AS DECIMAL(10, 2))", b.schema)?.eval(b, [0u32])?
+    assert c.valid is .Some(v) && !v.contains(0)
+}
+
+test "Binary and FixedSizeBinary comparisons with hex literals and CAST" {
+    let b = extra_batch()
+    assert rows(b, "b = X''")? == [0u32]
+    assert rows(b, "b = x'0102'")? == [2u32]
+    assert rows(b, "b > X'0001'")? == [2u32, 3]
+    assert rows(b, "b < X'ff'")? == [0u32, 1, 2]
+    assert rows(b, "b IN (X'', X'ff')")? == [0u32, 3]
+    assert rows(b, "b BETWEEN X'0001' AND X'0102'")? == [1u32, 2]
+    assert rows(b, "b IS NOT DISTINCT FROM X'0102'")? == [2u32]
+    assert rows(b, "b IS DISTINCT FROM X'0102'")? == [0u32, 1, 3, 4]
+    assert rows(b, "f = X'0102'")? == [1u32]
+    assert rows(b, "f >= X'0a0b'")? == [2u32, 3]
+    assert rows(b, "b = CAST('hi' AS BINARY)")? == []
+    assert rows(b, "CAST('hi' AS BINARY) = X'6869'")? == [0u32, 1, 2, 3, 4]
+    assert rows(b, "b = CAST('' AS VARBINARY)")? == [0u32]
+    assert rows(b, "CAST('18446744073709551615' AS BIGINT UNSIGNED) = u")? == [3u32]
+    assert (try artery.filter.parse("b = X'abc'", b.schema)) is .Err(.Parse { .. })
+    assert (try artery.filter.parse("b = X'zz'", b.schema)) is .Err(.Parse { .. })
+    assert (try artery.filter.parse("b = 'text'", b.schema)) is .Err(.Parse { .. })
+}
+
+test "Map element_at and array_element" {
+    let b = extra_batch()
+    assert rows(b, "element_at(m, 'a')[1] = 1")? == [0u32]
+    assert rows(b, "array_element(element_at(m, 'a'), 1) = 5")? == [1u32]
+    assert rows(b, "element_at(m, 'a')[-1] = 9")? == [1u32]
+    assert rows(b, "array_length(element_at(m, 'a')) = 2")? == [1u32]
+    assert rows(b, "array_length(element_at(m, 'missing')) = 0")? == [0u32, 1, 2, 3]
+    assert rows(b, "element_at(m, 'a')[1] IS NULL")? == [2u32, 3, 4]
+    assert rows(b, "m IS NULL")? == [4u32]
+    assert (try artery.filter.parse("m = 'a'", b.schema)) is .Err(.Parse { .. })
+    assert (try artery.filter.parse("element_at(m, 1)[1] = 1", b.schema)) is .Err(.Parse { .. })
+}
+
+test "division and modulo by zero are deferred until eval runs on rows" {
+    let b = sample()
+    let e = artery.filter.parse("1 / 0 = 1", b.schema)?
+    assert (try artery.filter.eval(e, b)) is .Err(.Invalid { .. })
+    let none = artery.core.DocBits.none(b.rows)
+    assert docs(artery.filter.eval_indexed(e, b, [], .Some(none))?) == []
+    let v = artery.filter.parse_value("1 / 0", b.schema)?
+    assert v.eval(b, [])?.valid is .None
+    assert (try v.eval(b, [0u32])) is .Err(.Invalid { .. })
+    let m = artery.filter.parse_value("1 % 0", b.schema)?
+    assert m.eval(b, [])?.valid is .None
+    assert (try m.eval(b, [0u32])) is .Err(.Invalid { .. })
+}
+
+priv fn make_list_u64(items: [u64]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let n = items.len().to_u32()
+    for shift in [0u32, 8, 16, 24] { out.push(((n >> shift) & 0xff).to_u8()) }
+    out.push(0)
+    for x in items {
+        for shift in [0u64, 8, 16, 24, 32, 40, 48, 56] { out.push(((x >> shift) & 0xff).to_u8()) }
+    }
+    out
+}
+
+test "List<UInt64> array_has, array_has_any, array_has_all with i64 and u64 literals" {
+    let item = artery.core.Field { name: "item", kind: .I64, nullable: true, meaning: .Some(.Int { bits: 64, signed: false }) }
+    let list_cells: Vec<Vec<u8>> = [
+        make_list_u64([0, 42])
+        make_list_u64([42, 18446744073709551615])
+        make_list_u64([9223372036854788153])
+    ]
+    let b = artery.core.Batch {
+        schema: artery.core.Schema {
+            fields: [artery.core.Field { name: "l", kind: .Bytes, nullable: true, meaning: .Some(.List { size: 0, items: [item] }) }]
+        }
+        rows: 3
+        columns: [bytes_column(list_cells, .None)]
+    }
+    assert rows(b, "array_has(l, 42)")? == [0u32, 1]
+    assert rows(b, "array_has(l, 18446744073709551615)")? == [1u32]
+    assert rows(b, "array_has_any(l, [0, 9223372036854788153])")? == [0u32, 2]
+    assert rows(b, "array_has_all(l, [42, 18446744073709551615])")? == [1u32]
+    assert rows(b, "array_has_any(l, [0, 42])")? == [0u32, 1]
+}
+
+test "float NOT IN with mixed i64, f64, and u64 literals does not trap" {
+    let valid = artery.core.DocBits.all(3)
+    valid.remove(2)
+    let b = artery.core.Batch {
+        schema: artery.core.Schema {
+            fields: [artery.core.Field { name: "f", kind: .F64, nullable: true }]
+        }
+        rows: 3
+        columns: [artery.core.Column { data: .F64([1.5, 1e3, 0.0]), valid: .Some(valid) }]
+    }
+    assert rows(b, "f NOT IN (9007199254740993, 1e3, 1.5, 9223372036854775808)")? == []
+    assert rows(b, "f NOT IN (9007199254740993, 1e3, 9223372036854775808)")? == [0u32]
 }

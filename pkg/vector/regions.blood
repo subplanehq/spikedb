@@ -5,16 +5,12 @@
 /// most. The regions are found by k-means over some of the rows.
 namespace artery.vector
 
-/// How many regions a column has. More tell rows apart better, but no longer by much.
 priv const REGIONS: u32 = 1024
-/// Rows for each region that the centers are worked out from, and in how many rounds.
 priv const REGION_SAMPLE: u32 = 24
 priv const REGION_ROUNDS: u32 = 6
 
 priv const REGIONS_VERSION: u32 = 1
-/// Bytes of a center: one `f32` for each head.
 priv const CENTER_BYTES: u64 = 128
-/// Where the rows' regions start, after a 64-byte header and the centers.
 priv const REGIONS_START: u64 = 64 + 1024 * 128
 
 /// Whether to store the regions of a column of `docs` rows. In a smaller one a scan of the rows that pass
@@ -29,7 +25,6 @@ pub struct RegionMaker {
     priv centers: std.bytes.Bytes
 }
 
-/// Appends what row `doc` has along each axis, in little-endian `f32`s.
 priv fn Codes.head_point(c: Codes, doc: u32, mut out: std.bytes.Bytes) {
     let at = plane_bytes(c.dim) * c.bits.to_u64() + CODE_SIDE_BYTES
     let nibbles = c.row(doc)[at..at + HEAD_BYTES]
@@ -40,7 +35,6 @@ priv fn Codes.head_point(c: Codes, doc: u32, mut out: std.bytes.Bytes) {
     }
 }
 
-/// The center nearest to `point`.
 priv fn nearest_center(centers: [u8], point: [u8]) -> u32 {
     let (best, least): (u32, f32) = (0, std.f32.INFINITY)
     for i in 0..REGIONS {
@@ -75,7 +69,6 @@ pub fn RegionMaker.new(codes: Codes) -> RegionMaker {
             for j in 0..HEADS.to_u64() { sums[own * HEADS.to_u64() + j] += std.f32.from_bits(std.bytes.load_u32_le(point, j * 4)) }
         }
         for i in 0..REGIONS.to_u64() {
-            // One that lost all its rows stays where it is.
             if counts[i] == 0 { continue }
             for j in 0..HEADS.to_u64() { centers.put_u32_le(i * CENTER_BYTES + j * 4, (sums[i * HEADS.to_u64() + j] / counts[i].to_f32()).to_bits()) }
         }
@@ -109,7 +102,6 @@ pub fn RegionMaker.finish(move m: RegionMaker, move parts: Vec<std.bytes.Bytes>)
 @derive(Copy)
 pub struct Regions {
     priv centers: [u8]
-    /// The region of each row, as little-endian `u16`s.
     priv rows: [u8]
 }
 
@@ -124,20 +116,13 @@ pub fn Regions.open(bytes: [u8], docs: u32) -> Regions fails { artery.core.Error
     Regions { centers: bytes[64..REGIONS_START], rows: bytes[REGIONS_START..] }
 }
 
-/// The region of `doc`. One that a damaged file names and there is not becomes another.
 @inline(always)
 priv fn Regions.of(r: Regions, doc: u32) -> u64 { (std.bytes.load_u16_le(r.rows, doc.to_u64() * 2) & (REGIONS - 1).to_u16()).to_u64() }
 
-/// Sorts `docs` as [[artery.core.Scorer.likely]] says, taking the regions in the order of their distance to
-/// a query. `point` is what the query has along each axis, and with `by_dot` near means a large dot product.
-/// False if they lie together in a few regions, as those of one subject do. Their regions say little then:
-/// what makes one of them nearer than another is mostly in the other directions.
 fn Regions.pick(r: Regions, point: [u8], by_dot: bool, docs: [u32], share: u64, mut out: Vec<u32>, mut sizes: [u64; 4]) -> bool {
-    // How many of them are in each region, going by some: a filter may keep more of one than of another.
     let counts: [u32; 1024] = [0; 1024]
     let seen: u64 = 0
     while (seen + 1) * REGION_ASK <= docs.len() {
-        // At no fixed distance, for rows may come in turns.
         counts[r.of(docs[seen * REGION_ASK + std.rand.splitmix_word(0, seen) % REGION_ASK])] += 1
         seen += 1
     }
@@ -148,7 +133,6 @@ fn Regions.pick(r: Regions, point: [u8], by_dot: bool, docs: [u32], share: u64, 
     for i in 0..REGIONS.to_u64() {
         let center = r.centers[i * CENTER_BYTES..(i + 1) * CENTER_BYTES]
         let far = if by_dot { -artery.kernel.dot_f32_rows(point, center) } else { artery.kernel.l2_f32_rows(point, center) }
-        // Sorts as the distance does.
         let bits = far.to_bits()
         order.push(((if bits >> 31 == 1 { ~bits } else { bits | 0x8000_0000 }).to_u64() << 32) | i)
     }
@@ -156,7 +140,6 @@ fn Regions.pick(r: Regions, point: [u8], by_dot: bool, docs: [u32], share: u64, 
     let parts: [u8; 1024] = [0; 1024]
     let (have, part): (u64, u8) = (0, 0)
     for key in order {
-        // Ends at half the share, the share, and twice the share.
         while part < 3 && have * 512 >= (seen * share) << part.to_u32() { part += 1 }
         let i = key & 0xffff_ffff
         parts[i] = part
@@ -167,13 +150,10 @@ fn Regions.pick(r: Regions, point: [u8], by_dot: bool, docs: [u32], share: u64, 
     true
 }
 
-/// One in this many documents is asked for its region before the regions are chosen.
 priv const REGION_ASK: u64 = 8
 
-/// Rows lie together when two of them share a region this many times as often as if all regions were alike.
 priv const TOGETHER: u64 = 6
 
-/// Writes each of `docs` to its part of `out`, going by the part of its region.
 @overflow(wrap)
 priv fn deal(rows: [u8], parts: [u8], docs: [u32], mut out: [u32], mut sizes: [u64; 4]) {
     let all = docs.len()

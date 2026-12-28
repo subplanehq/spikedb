@@ -9,32 +9,22 @@ namespace artery.storage.tests
 @derive(Copy, Eq, Hash, Show)
 priv enum Phase {
     Idle
-    /// `append` wrote a frame.
     Written
-    /// That failed, and the frame was cut off again.
     CutOff
-    /// `publish` wrote its files, then flushed them, then flushed their names, then renamed `CURRENT`.
     Staged
     FilesFlushed
     NamesFlushed
     Renamed
-    /// No process has the table open.
     Closed
-    /// Recovery has flushed `CURRENT`'s name.
     Recovering
 }
 
-/// The end of the log past the flushed operations.
 @derive(Copy, Eq, Hash, Show)
 priv enum Tail {
     Clean
-    /// Readable, and no one was told how it went.
     Pending
-    /// Cut off, but the cut is not flushed; no one was told how it went.
     CutPending
-    /// The caller was told it is safe. Not flushed: only a bug gets here.
     Claimed
-    /// Cut off, not flushed, and the caller was told it is gone. Only a bug gets here.
     Refused
 }
 
@@ -44,49 +34,33 @@ priv enum Broken { No, VersionLost, TableLost, NoteWrong, OperationLost, Operati
 @derive(Copy, Eq, Hash, Show)
 priv struct Disk {
     phase: Phase
-    /// Operations a caller was told are safe, or that a reopened table showed.
     known: u8
     tail: Tail
-    /// Whether `CURRENT`, and the files it leads to, and their names, are flushed.
     current: bool
     files: bool
     names: bool
-    /// The state `CURRENT` led to before: whether its files are there, and the operations in them.
     old: bool
     old_known: u8
-    /// How many operations a note calls durable. It is never flushed, so it may survive or not.
     noted: u8
-    /// Whether `CURRENT` leads to a manifest that lists an old version, whether the manifest before it
-    /// did, and whether that version's files are there.
     lists: bool
     old_lists: bool
     past: bool
-    /// Whether what is there tells recovery of a publish that may have stopped halfway.
     mark: bool
     broken: Broken
 }
 
 @derive(Copy, Eq, Hash, Show)
 priv enum Act {
-    /// Goes one step on in whatever is under way.
     Next
     Append
-    /// Lists the state it replaces as an old version.
     Publish
-    /// Publishes a manifest that lists none.
     Forget
-    /// A write or flush fails.
     Fail
-    /// The process dies; the kernel still has its writes.
     Kill
-    /// Another process that had the shared table open all along takes the lock of one that died. It
-    /// flushes names, as recovery does, but not the log: its next write flushes that.
     TakeOver
-    /// The power goes. Each flag says whether something unflushed survived.
     PowerLoss { tail: bool, current: bool, files: bool, names: bool }
 }
 
-/// The protocol, or the protocol with one mistake.
 @derive(Copy, Eq, Show)
 priv enum Mistake {
     None
@@ -99,9 +73,7 @@ priv enum Mistake {
     RecoverWithoutNameFlush
     RecoverWithoutLogFlush
     TakeOverWithoutNameFlush
-    /// Old versions go before the manifest without them is flushed.
     ForgetBeforeFlush
-    /// Recovery takes the files of old versions for litter.
     SweepOldVersions
     PublishWithoutMark
 }
@@ -150,7 +122,6 @@ impl verify.Model<Disk, Act> for Protocol {
             .Append => if s.phase is .Idle {
                 .Some(Disk { phase: .Written, tail: .Pending, noted: if m.mistake == .NoteBeforeFlush { s.known + 1 } else { s.noted }, ..s })
             } else { .None }
-            // Which of the two it is does not matter before the rename, so it is told from there on.
             .Publish => if s.phase is .Idle { .Some(Disk { phase: .Staged, old_lists: false, ..s }) } else { .None }
             .Forget => if s.phase is .Idle { .Some(Disk { phase: .Staged, old_lists: true, ..s }) } else { .None }
             .Fail => match s.phase {
@@ -177,33 +148,26 @@ impl verify.Model<Disk, Act> for Protocol {
 priv fn Protocol.advance(m: Protocol, s: Disk) -> Option<Disk> {
     let bug = m.mistake
     match s.phase {
-        // The flush returns, so the caller hears that the operation is safe.
         .Written => .Some(Disk {
             phase: .Idle, known: s.known + 1, noted: s.known + 1
             tail: if bug == .AppendWithoutFlush { .Claimed } else { .Clean }, ..s
         })
-        // The cut is flushed, so the caller hears that the operation failed.
         .CutOff => .Some(Disk { phase: .Idle, tail: if bug == .RollBackWithoutFlush { .Refused } else { .Clean }, ..s })
         .Staged => .Some(Disk { phase: .FilesFlushed, ..s })
-        // One flush of the directory lands every name in it, `CURRENT` too.
         .FilesFlushed => .Some(if bug == .PublishUnflushedNames { Disk { phase: .NamesFlushed, ..s } } else {
             Disk { phase: .NamesFlushed, current: true, files: s.files, names: true, ..s }
         })
         .NamesFlushed => .Some(Disk {
-            // Until here `old_lists` says whether this publish forgets.
             lists: !s.old_lists, old_lists: s.lists, mark: bug != .PublishWithoutMark
             past: if s.old_lists { s.past && bug != .ForgetBeforeFlush } else { true }
             phase: .Renamed, tail: .Clean, current: false
             files: bug != .PublishUnflushedFiles, names: bug != .PublishUnflushedNames
             old: bug != .RemoveOldBeforeFlush, old_known: s.known, ..s
         })
-        // The rename is flushed, and then the old files go.
         .Renamed => .Some(m.tidied(Disk { phase: .Idle, current: true, names: true, old: false, ..s }))
-        // Without a sign of a publish there is nothing to flush.
         .Closed => .Some(if bug == .RecoverWithoutNameFlush || !s.mark { Disk { phase: .Recovering, ..s } } else {
             m.tidied(Disk { phase: .Recovering, current: true, names: true, old: false, ..s })
         })
-        // Whatever the log shows now is what the table holds from here on.
         .Recovering => {
             let kept = bug == .RecoverWithoutLogFlush
             .Some(match s.tail {
@@ -216,26 +180,22 @@ priv fn Protocol.advance(m: Protocol, s: Disk) -> Option<Disk> {
     }
 }
 
-/// Without the files that nothing needs once `CURRENT` is flushed.
 priv fn Protocol.tidied(m: Protocol, s: Disk) -> Disk {
     let after = Disk { past: s.past && s.lists && !(m.mistake == .SweepOldVersions && s.phase is .Recovering), mark: false, old_lists: false, ..s }
     if after.lists && !after.past { Disk { broken: .VersionLost, ..after } } else { after }
 }
 
-/// What the disk holds when the power comes back.
 priv fn power_loss(s: Disk, tail: bool, current: bool, files: bool, names: bool) -> Disk {
     let after = Disk {
         phase: .Closed, tail: .Clean, current: true, files: true, names: true, old: false, old_known: 0, ..s
     }
     if !s.current && !current {
-        // `CURRENT` is back to what it was.
         if !s.old { return Disk { broken: .TableLost, ..after } }
         if s.old_known < s.known { return Disk { broken: .OperationLost, ..after } }
         if s.old_lists && !s.past { return Disk { broken: .VersionLost, ..after } }
         return Disk { lists: s.old_lists, old_lists: false, ..after }
     }
     if !(s.files || files) || !(s.names || names) { return Disk { broken: .TableLost, ..after } }
-    // A note for more than the log holds makes the table refuse to open.
     if s.noted > s.known && !(s.tail is .Pending && tail) { return Disk { broken: .NoteWrong, ..after } }
     match s.tail {
         .Clean => after
@@ -245,13 +205,13 @@ priv fn power_loss(s: Disk, tail: bool, current: bool, files: bool, names: bool)
     }
 }
 
-test "verify: no order of steps, failures and power losses breaks the commit protocol" {
+test "verify: no order of steps, failures and power losses breaks the commit protocol" { provide { std.sys.Clock.Live, std.sys.Env.Empty, http.Client.Stub(http.ClientStubConfig.empty()), artery.storage.StoreOps.Off } {
     let model = verify.spec<Protocol, Disk, Act>(Protocol { mistake: .None, max: 4 })
     let space = model.explore(.{ name: "commit_protocol", deadlock: true })
     assert space.states_len() > 50
-}
+ }}
 
-test "verify: the model catches each flush left out" {
+test "verify: the model catches each flush left out" { provide { std.sys.Clock.Live, std.sys.Env.Empty, http.Client.Stub(http.ClientStubConfig.empty()), artery.storage.StoreOps.Off } {
     for (mistake, kind) in [
         (Mistake.AppendWithoutFlush, Broken.OperationLost)
         (Mistake.NoteBeforeFlush, Broken.NoteWrong)
@@ -270,4 +230,192 @@ test "verify: the model catches each flush left out" {
             .try_explore(.{ name: "commit_protocol", deadlock: false })
         verify.breaks("$mistake", found.verdict, op: .Some("crash"), kind: .Some(.Custom("$kind"))).assert_caught()
     }
+ }}
+
+@derive(Copy, Eq, Hash, Show)
+priv enum BranchPhase {
+    Idle
+    Wrote
+    Flushed
+    Renamed
+    Removed
 }
+
+@derive(Copy, Eq, Hash, Show)
+priv enum BranchAct {
+    Next
+    Create
+    Write
+    Optimize
+    Delete
+    Forget
+    PowerLoss { files: bool, names: bool }
+}
+
+@derive(Copy, Eq, Show)
+priv enum BranchMistake {
+    None
+    RenameUnflushed
+    CollectLive
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv enum BranchBroken { No, MissingFiles, LostLive }
+
+@derive(Copy, Eq, Hash, Show)
+priv struct BranchState {
+    phase: BranchPhase
+    present: bool
+    files: bool
+    old: bool
+    creating: bool
+    flushed: bool
+    back_present: bool
+    back_files: bool
+    back_old: bool
+    broken: BranchBroken
+}
+
+@derive(Copy)
+priv struct BranchProtocol { mistake: BranchMistake }
+
+impl verify.Named<BranchAct> for BranchProtocol {
+    fn action_name(_m: Self, a: BranchAct) -> str { "$a" }
+}
+
+impl verify.Model<BranchState, BranchAct> for BranchProtocol {
+    fn init(_m: Self, mut out: Vec<BranchState>) {
+        out.push(BranchState {
+            phase: .Idle, present: false, files: false, old: false, creating: false, flushed: false
+            back_present: false, back_files: false, back_old: false, broken: .No
+        })
+    }
+
+    fn actions(m: Self, s: BranchState, mut out: Vec<BranchAct>) {
+        if s.broken != .No { return }
+        match s.phase {
+            .Idle => {
+                if !s.present { out.push(.Create) }
+                if s.present && s.files {
+                    out.push(.Write)
+                    out.push(.Optimize)
+                    out.push(.Delete)
+                }
+                if s.old || (m.mistake == .CollectLive && s.present && s.files) { out.push(.Forget) }
+            }
+            _ => out.push(.Next)
+        }
+        for files in [false, true] {
+            for names in [false, true] { out.push(.PowerLoss { files, names }) }
+        }
+    }
+
+    fn step(m: Self, s: BranchState, a: BranchAct) -> Option<BranchState> {
+        match a {
+            .Create => if s.phase is .Idle && !s.present {
+                .Some(BranchState {
+                    phase: .Wrote, creating: true, flushed: false
+                    back_present: s.present, back_files: s.files, back_old: s.old, ..s
+                })
+            } else { .None }
+            .Write | .Optimize => if s.phase is .Idle && s.present && s.files {
+                .Some(BranchState {
+                    phase: .Wrote, creating: false, flushed: false
+                    back_present: s.present, back_files: s.files, back_old: s.old, ..s
+                })
+            } else { .None }
+            .Delete => if s.phase is .Idle && s.present {
+                .Some(BranchState {
+                    phase: .Removed, creating: false, flushed: false
+                    back_present: s.present, back_files: s.files, back_old: s.old, ..s
+                })
+            } else { .None }
+            .Forget => if s.phase is .Idle && (s.old || (m.mistake == .CollectLive && s.present && s.files)) {
+                if m.mistake == .CollectLive && s.present && s.files {
+                    .Some(BranchState { files: false, old: false, broken: .LostLive, ..s })
+                } else {
+                    .Some(BranchState { old: false, ..s })
+                }
+            } else { .None }
+            .Next => match s.phase {
+                .Wrote => if m.mistake == .RenameUnflushed {
+                    .Some(BranchState { phase: .Renamed, present: true, files: false, old: !s.creating, flushed: false, ..s })
+                } else {
+                    .Some(BranchState { phase: .Flushed, flushed: true, ..s })
+                }
+                .Flushed => .Some(BranchState { phase: .Renamed, present: true, files: true, old: !s.creating, flushed: true, ..s })
+                .Renamed => .Some(BranchState { phase: .Idle, creating: false, ..s })
+                .Removed => .Some(BranchState { phase: .Idle, present: false, files: false, old: false, creating: false, ..s })
+                .Idle => .None
+            }
+            .PowerLoss { files, names } => .Some(power_loss_branch(s, files, names))
+        }
+    }
+
+    fn check(_m: Self, s: BranchState, mut broken: Vec<verify.FailureId>) {
+        let bad = s.broken
+        if bad is .No && s.phase is .Idle && s.present && !s.files { bad = .MissingFiles }
+        if !(bad is .No) { broken.push(verify.FailureId.invariant("crash", .Custom("$bad"))) }
+    }
+}
+
+priv fn power_loss_branch(s: BranchState, files: bool, names: bool) -> BranchState {
+    let next = s
+    match next.phase {
+        .Idle => ()
+        .Wrote | .Flushed => {
+            next.phase = .Idle
+            next.creating = false
+            next.flushed = false
+            next.present = next.back_present
+            next.files = next.back_files
+            next.old = next.back_old
+        }
+        .Renamed => {
+            next.phase = .Idle
+            let was_creating = next.creating
+            next.creating = false
+            if names {
+                let new_files = next.flushed || files
+                next.present = true
+                next.files = new_files
+                next.old = !was_creating && next.old
+                if !new_files { next.broken = .MissingFiles }
+            } else {
+                next.present = next.back_present
+                next.files = next.back_files
+                next.old = next.back_old
+            }
+        }
+        .Removed => {
+            next.phase = .Idle
+            if names {
+                next.present = false
+                next.files = false
+                next.old = false
+            } else {
+                next.present = next.back_present
+                next.files = next.back_files
+                next.old = next.back_old
+            }
+        }
+    }
+    next
+}
+
+test "verify: branch create, writes, delete and collection keep live files" { provide { std.sys.Clock.Live, std.sys.Env.Empty, http.Client.Stub(http.ClientStubConfig.empty()), artery.storage.StoreOps.Off } {
+    let model = verify.spec<BranchProtocol, BranchState, BranchAct>(BranchProtocol { mistake: .None })
+    let space = model.explore(.{ name: "branch_protocol", deadlock: true })
+    assert space.states_len() > 20
+ }}
+
+test "verify: the branch model catches unflushed heads and collecting live files" { provide { std.sys.Clock.Live, std.sys.Env.Empty, http.Client.Stub(http.ClientStubConfig.empty()), artery.storage.StoreOps.Off } {
+    for (mistake, kind) in [
+        (BranchMistake.RenameUnflushed, BranchBroken.MissingFiles)
+        (BranchMistake.CollectLive, BranchBroken.LostLive)
+    ] {
+        let found = verify.spec<BranchProtocol, BranchState, BranchAct>(BranchProtocol { mistake })
+            .try_explore(.{ name: "branch_protocol", deadlock: false })
+        verify.breaks("$mistake", found.verdict, op: .Some("crash"), kind: .Some(.Custom("$kind"))).assert_caught()
+    }
+ }}

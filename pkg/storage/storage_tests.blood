@@ -1,8 +1,6 @@
 namespace artery.storage.tests
 
-/// A crash-safety test: `setup` makes the old state, `run` is cut at every write, sync and rename,
-/// and `verify` judges what survives. Give every durable operation one of these.
-priv layer Replace(): std.sim.CutSweepTarget needs { std.sys.Fs } {
+priv layer Replace(): std.sim.CutSweepTarget needs { std.sys.Fs, std.tasks.Tasks } {
     fn setup() fails { std.sys.IoError } {
         std.sys.Fs.make_dir_all("/db")?
         put(b"old")?
@@ -20,14 +18,13 @@ priv fn put(bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
     }
 }
 
-test "replacing a file survives a power loss at every step" {
-    let sweep = provide { std.sim.SimDisk, std.sys.SimFs, Replace } { std.sim.sim_fs_cut_sweep()? }
+test "replacing a file survives a power loss at every step" { provide { std.sys.Clock.Live, std.sys.Env.Empty, http.Client.Stub(http.ClientStubConfig.empty()), artery.storage.StoreOps.Off } {
+    let sweep = provide { std.sim.SimDisk, std.sys.SimFs, Replace, std.tasks.PoolTasks } { std.sim.sim_fs_cut_sweep()? }
     assert sweep.baseline() && sweep.edges() > 0
     assert sweep.passed()
-}
+ }}
 
-/// The same sweep must catch a writer that is not crash-safe, or it proves nothing.
-priv layer Careless(): std.sim.CutSweepTarget needs { std.sys.Fs } {
+priv layer Careless(): std.sim.CutSweepTarget needs { std.sys.Fs, std.tasks.Tasks } {
     fn setup() fails { std.sys.IoError } {
         std.sys.Fs.make_dir_all("/db")?
         put(b"old")?
@@ -43,13 +40,13 @@ priv layer Careless(): std.sim.CutSweepTarget needs { std.sys.Fs } {
     }
 }
 
-test "the power-loss sweep catches an overwrite in place" {
-    let sweep = provide { std.sim.SimDisk, std.sys.SimFs, Careless } { std.sim.sim_fs_cut_sweep()? }
+test "the power-loss sweep catches an overwrite in place" { provide { std.sys.Clock.Live, std.sys.Env.Empty, http.Client.Stub(http.ClientStubConfig.empty()), artery.storage.StoreOps.Off } {
+    let sweep = provide { std.sim.SimDisk, std.sys.SimFs, Careless, std.tasks.PoolTasks } { std.sim.sim_fs_cut_sweep()? }
     assert sweep.baseline() && !sweep.passed()
-}
+ }}
 
-test "a mapped segment on the real file system opens without copying" {
-    provide { std.sys.Host } {
+test "a mapped segment on the real file system opens without copying" { provide { http.Client.Stub(http.ClientStubConfig.empty()), artery.storage.StoreOps.Off } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("artery")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let file = artery.format.encode_segment(1, [artery.format.Part { kind: .Schema, field: 0, bytes: std.bytes.Bytes.from_vec(b"s") }])
@@ -59,4 +56,4 @@ test "a mapped segment on the real file system opens without copying" {
         let head = artery.format.Segment.open(map.view_of())?
         assert head.bytes(map.view_of(), .Schema, 0)? == b"s"[..]
     }
-}
+ }}

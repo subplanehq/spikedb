@@ -41,11 +41,9 @@ pub fn drop_table(database: str, name: str, wait: bool) needs { std.sys.Fs } fai
     let current = current_path(dir)
     try { std.sys.Fs.remove(current)? } catch { e => fail io_error(e, current) }
     sync_dir(dir)?
-    // From here on the table does not exist, whatever happens to the rest.
     let _ = try remove_table(dir)
 }
 
-/// Whether trying again is of no use: a file is damaged, missing, or of a later version.
 priv fn is_broken(e: artery.core.Error) -> bool {
     match e {
         .Corrupt { .. } | .Version { .. } => true
@@ -54,14 +52,13 @@ priv fn is_broken(e: artery.core.Error) -> bool {
     }
 }
 
-/// How often to start over because others create and drop the table meanwhile.
 priv const REPLACE_TRIES: u32 = 100
 
 /// [[Table.create_with]], but whatever table is there is replaced. A crash leaves the old table or the
 /// new one, and so does failing. One that cannot be opened because it is damaged, or because a later
 /// version wrote it, is dropped first, so then a crash or a failure may leave none.
 @inline(never)
-pub fn replace_table(database: str, name: str, schema: artery.core.Schema, ops: [Op], options: Options) -> Table needs { std.sys.Fs } fails { artery.core.Error } {
+pub fn replace_table(database: str, name: str, schema: artery.core.Schema, ops: [Op], options: Options) -> Table needs { std.sys.Fs, std.tasks.Tasks, StoreOps } fails { artery.core.Error } {
     let dir = table_dir(database, name)?
     for _ in 0..REPLACE_TRIES {
         let created = try Table.create_with(dir, schema, ops, options)
@@ -91,4 +88,204 @@ pub fn replace_table(database: str, name: str, schema: artery.core.Schema, ops: 
         }
     }
     fail .Io { path: dir, what: "created and dropped faster than it can be replaced" }
+}
+
+
+/// Table names of an S3 database, sorted.
+pub fn list_tables_remote(database_uri: str, options_json: str) -> Vec<str>
+    needs { StoreOps } fails { artery.core.Error } {
+    if std.os.target() is .Wasm { fail .Unsupported { what: "S3 storage is not supported on WebAssembly" } }
+    let r = StoreOps.open_remote_at(database_uri, options_json, "")?
+    StoreOps.list_tables(r)?
+}
+
+priv fn remote_copy(t: Table) -> Option<Remote> {
+    if t.remote == 0 { return .None }
+    .Some(std.hot.with_box<Remote, Remote>(t.remote, { r => r.clone() }))
+}
+
+priv fn attach_remote(mut t: Table, r: Remote, etag: str, sweep: bool) needs { std.sys.Fs } {
+    t.remote = std.hot.box_new_shared<Remote>(r.clone())
+    t.head_etag = etag.clone()
+    t.lock_token = ""
+    close_some(std.mem.replace(mut t.lock, .None))
+    close_some(std.mem.replace(mut t.current, .None))
+    t.held = false
+    t.durable = t.next_seq - 1
+    t.settled = true
+    t.sweep_needed = sweep
+}
+
+/// Creates a table in the S3 database, failing `Exists` if another writer already published
+/// `CURRENT` (via `If-None-Match: *`). Its manifests and logs are numbered from the time it is made, so
+/// that no name, and no ETag of `CURRENT`, ever stands for a table of that name dropped before.
+pub fn create_table_remote(
+    database_uri: str,
+    options_json: str,
+    name: str,
+    schema: artery.core.Schema,
+    ops: [Op],
+    options: Options,
+) -> Table needs { std.sys.Fs, StoreOps, std.tasks.Tasks } fails { artery.core.Error } {
+    if std.os.target() is .Wasm { fail .Unsupported { what: "S3 storage is not supported on WebAssembly" } }
+    if options.read_only { fail .Invalid { what: "a new table cannot be read-only" } }
+    schema.validate()?
+    for op in ops { check_op(schema, op)? }
+    let r = StoreOps.open_remote(database_uri, options_json, name)?
+    if StoreOps.remote_head_exists(r, .None)? { fail .Exists { what: "table $name" } }
+    if (try std.sys.Fs.remove_tree(r.cache_dir)) is .Err(e) { let _ = e }
+    try { std.sys.Fs.make_dir_all(r.cache_dir)? } catch { e => fail io_error(e, r.cache_dir) }
+
+    let first = StoreOps.first_number()
+    let staged = stage_new(r.cache_dir, schema, ops, options, .None, first)?
+    let uploaded = try {
+        StoreOps.upload_cached(r, "wal-$first.log")?
+        StoreOps.upload_cached(r, "MANIFEST-$first")?
+        let counters = encode_counters(Counters { next_manifest: first + 1, next_log: first + 1, next_segment: 0 })
+        match StoreOps.put_if_none_match(r, "COUNTERS", counters.view_of())? {
+            .Ok { .. } => ()
+            .PreconditionFailed => ()
+        }
+        cache_write(r, "COUNTERS", counters.view_of())?
+        let head_bytes = std.bytes.of_str("MANIFEST-$first")
+        match StoreOps.put_if_none_match(r, "CURRENT", head_bytes)? {
+            .Ok { etag } => {
+                cache_write(r, "CURRENT", head_bytes)?
+                etag
+            }
+            .PreconditionFailed => fail .Exists { what: "table $name" },
+        }
+    }
+    match uploaded {
+        .Err(e) => {
+            let _ = release_all(move staged)
+            let racing = match e {
+                .Io { what, .. } => what.contains("concurrent update"),
+                _ => false,
+            }
+            if racing || StoreOps.remote_head_exists(r, .None)? { fail .Exists { what: "table $name" } }
+            fail e.clone()
+        }
+        .Ok(etag) => {
+            attach_remote(mut staged, r, etag, false)
+            staged
+        }
+    }
+}
+
+priv fn newest_head(r: Remote, branch: Option<str>) -> RemoteHead needs { StoreOps } fails { artery.core.Error } {
+    try { StoreOps.fetch_head(r, branch, "")? } catch {
+        artery.core.Error.NotFound { .. } => match branch {
+            .Some(name) => fail .NotFound { what: "branch '$name'" }
+            .None => fail .NotFound { what: "table ${r.table_key[..r.table_key.len() - TABLE_SUFFIX.len()]}" }
+        }
+        e => fail e
+    }
+}
+
+priv fn open_remote_head(r: Remote, branch: Option<str>, options: Options, version: Option<u64>, move known: Option<RemoteHead>, sweep: bool) -> Table
+    needs { std.sys.Fs, StoreOps, std.tasks.Tasks } fails { artery.core.Error } {
+    for _ in 0..READER_TRIES {
+        let head = std.mem.replace(mut known, .None) ?? newest_head(r, branch)?
+        let number = head_manifest_number(head, branch)?
+        let opened = try {
+            StoreOps.sync_manifest_tree(r, number, .None)?
+            match branch {
+                .Some(name) => open_branch_files(r.cache_dir, options, .None, version, name)?
+                .None => open_files(r.cache_dir, options, .None, version)?
+            }
+        }
+        match move opened {
+            .Ok(t) => {
+                if version is .Some(_) || t.manifest == number {
+                    attach_remote(mut t, r, head.etag, sweep)
+                    return t
+                }
+                t.abandon()
+            }
+            .Err(e) => if !StoreOps.fetch_head(r, branch, head.etag)?.changed { fail e }
+        }
+    }
+    fail .Io { path: r.table_key.clone(), what: "republished faster than it can be opened" }
+}
+
+/// Opens the live state of a table in the S3 database as a shared writer handle.
+pub fn open_table_remote(database_uri: str, options_json: str, name: str, options: Options) -> Table
+    needs { std.sys.Fs, StoreOps, std.tasks.Tasks } fails { artery.core.Error } {
+    if std.os.target() is .Wasm { fail .Unsupported { what: "S3 storage is not supported on WebAssembly" } }
+    let r = StoreOps.open_remote(database_uri, options_json, name)?
+    open_remote_head(r, .None, options, .None, .None, true)?
+}
+
+/// Opens version `v` of a table in the S3 database, read-only.
+pub fn open_version_remote(database_uri: str, options_json: str, name: str, v: u64) -> Table
+    needs { std.sys.Fs, StoreOps, std.tasks.Tasks } fails { artery.core.Error } {
+    if std.os.target() is .Wasm { fail .Unsupported { what: "S3 storage is not supported on WebAssembly" } }
+    let r = StoreOps.open_remote(database_uri, options_json, name)?
+    open_remote_head(r, .None, .{ read_only: true }, .Some(v), .None, false)?
+}
+
+/// Removes a table from the S3 database: `CURRENT` goes first, then every object of the table.
+pub fn drop_table_remote(database_uri: str, options_json: str, name: str, wait: bool) -> ()
+    needs { std.sys.Fs, StoreOps } fails { artery.core.Error } {
+    let _ = wait
+    if std.os.target() is .Wasm { fail .Unsupported { what: "S3 storage is not supported on WebAssembly" } }
+    let r = StoreOps.open_remote(database_uri, options_json, name)?
+    if !StoreOps.remote_head_exists(r, .None)? { fail .NotFound { what: "table '$name'" } }
+    let token = StoreOps.lock(r)?
+    if !StoreOps.remote_head_exists(r, .None)? {
+        StoreOps.unlock(r, token)
+        fail .NotFound { what: "table '$name'" }
+    }
+    StoreOps.delete_object(r, "CURRENT")?
+    let listed = StoreOps.list_entries(r, "${r.table_key}/")?
+    for e in listed {
+        let rel = relative_table_key(r, e.key)
+        if rel == "LOCK" { continue }
+        if (try StoreOps.delete_object(r, rel)) is .Err(e) { let _ = e }
+    }
+    StoreOps.unlock(r, token)
+    if (try std.sys.Fs.remove_tree(r.cache_dir)) is .Err(e) { let _ = e }
+}
+
+/// [[replace_table]] for the S3 database: creates or replaces the table whole, retrying races.
+pub fn replace_table_remote(
+    database_uri: str,
+    options_json: str,
+    name: str,
+    schema: artery.core.Schema,
+    ops: [Op],
+    options: Options,
+) -> Table needs { std.sys.Fs, StoreOps, std.tasks.Tasks } fails { artery.core.Error } {
+    let r = StoreOps.open_remote(database_uri, options_json, name)?
+    let cache_dir = r.cache_dir.clone()
+    for _ in 0..REPLACE_TRIES {
+        let created = try create_table_remote(database_uri, options_json, name, schema, ops, options)
+        match move created {
+            .Ok(t) => return t
+            .Err(.Exists { .. }) => ()
+            .Err(e) => fail e
+        }
+        let opened = try open_table_remote(database_uri, options_json, name, options)
+        match move opened {
+            .Ok(t) => {
+                let done = try {
+                    let _ = t.begin()?
+                    t.replace_all(schema, ops, true)?
+                }
+                t.end()
+                t.sweep_needed = false
+                if done is .Ok(_) { return t }
+                let _ = release_all(move t)
+                if done is .Err(e) && !(e is .NotFound { .. }) { fail e.clone() }
+            }
+            .Err(.NotFound { .. }) => ()
+            .Err(e) => {
+                if !is_broken(e) { fail e }
+                let dropped = try drop_table_remote(database_uri, options_json, name, CAN_SHARE)
+                if dropped is .Err(e) && !(e is .NotFound { .. }) { fail e.clone() }
+            }
+        }
+    }
+    fail .Io { path: cache_dir, what: "created and dropped faster than it can be replaced" }
 }

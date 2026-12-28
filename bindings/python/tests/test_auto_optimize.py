@@ -83,7 +83,6 @@ def test_writes_go_on_meanwhile(tmp_path):
         want |= set(range(first + 100, first + 1000))
         if i % 20 == 0:
             assert len(table) == len(want)
-    # The last ones came while a segment was built, and are not forgotten either.
     wait_for(lambda: sum(f.stat().st_size for f in (tmp_path / "t.artery").glob("wal-*.log")) >= 0 and segments(tmp_path))
     assert ids(table) == sorted(want)
     table.close()
@@ -186,7 +185,7 @@ def test_cleaning_up_does_not_wait_for_a_build(tmp_path):
     assert ids(table) == list(range(40_000))
 
 
-SAMPLE = Path(__file__).parents[3] / "pkg" / "engine" / "samples" / "versions-2"  # its versions have long expired
+SAMPLE = Path(__file__).parents[3] / "pkg" / "engine" / "samples" / "versions-2"
 
 
 @pytest.mark.parametrize("large", [False, True])

@@ -2,13 +2,11 @@
 /// while an expression runs, a list is a run of items in a block of its own, not the bytes that a column holds.
 namespace artery.filter
 
-/// What the items of a list are, `.Other` if nothing but their number can be used, as of lists, and which kind of time.
 priv fn item_of(v: Value) -> (Kind, Option<artery.core.Meaning>) {
     let .Some(.List { items, .. }) = v.meaning else { return (.Null, .None) }
     if items[0].meaning is .Some(.Null) { return (.Null, .None) }
     let kind = kind_of(items[0])
-    // Only a column's own 16-bit floats come widened.
-    if kind is .List || items[0].meaning is .Some(.Float { bits: 16 }) { (.Other, .None) } else { (kind, if kind is .Time { items[0].meaning.clone() } else { .None }) }
+    if kind is .List | .Map || items[0].meaning is .Some(.Float { bits: 16 }) { (.Other, .None) } else { (kind, if kind is .Time | .U64 | .Decimal | .Bytes { items[0].meaning.clone() } else { .None }) }
 }
 
 priv fn list_type(kind: Kind, meaning: Option<artery.core.Meaning>) -> artery.core.Meaning {
@@ -18,12 +16,10 @@ priv fn list_type(kind: Kind, meaning: Option<artery.core.Meaning>) -> artery.co
     .List { size: 0, items: [v.field("item")] }
 }
 
-/// The number of values, `b` being a block of `kind`.
 fn Block.values(b: Block, kind: Kind) -> u64 {
-    match kind { .F32 | .F64 => b.floats.len(), .Str | .List => b.ends.len(), _ => b.ints.len() }
+    match kind { .F32 | .F64 => b.floats.len(), .Str | .Bytes | .Decimal | .List => b.ends.len(), _ => b.ints.len() }
 }
 
-/// Adds a null.
 fn Block.push_null(mut b: Block, kind: Kind) {
     let n = b.values(kind)
     if b.valid.is_empty() { b.valid = Vec.filled(n, true) }
@@ -31,10 +27,8 @@ fn Block.push_null(mut b: Block, kind: Kind) {
     b.push_nothing(kind)
 }
 
-/// Says that the value just added is there.
 fn Block.keep(mut b: Block) { if !b.valid.is_empty() { b.valid.push(true) } }
 
-/// Where the items of list `i` are.
 fn Block.span(b: Block, i: u64) -> (u64, u64) {
     let at = b.at(i)
     (if at == 0 { 0 } else { b.ends[at - 1].to_u64() }, b.ends[at].to_u64())
@@ -67,8 +61,9 @@ priv fn load_list<C: artery.core.Columns>(columns: C, v: Value, field: u32, docs
                 if kind is .Other {
                     r.skip(items, 0)?
                     inside.ints.push(0)
-                } else if kind is .Str {
-                    append(mut inside.bytes, r.text()?)
+                } else if kind is .Str | .Bytes | .Decimal {
+                    let raw = if artery.core.cell_width(items[0]) is .Some(w) { r.take(w)? } else { r.text()? }
+                    append(mut inside.bytes, raw)
                     inside.end_text()?
                 } else {
                     let raw = r.take(artery.core.cell_width(items[0]) ?? 0)?
@@ -91,22 +86,18 @@ priv fn load_list<C: artery.core.Columns>(columns: C, v: Value, field: u32, docs
     out
 }
 
-/// An item that is a whole number, a date, a time or a `Bool`.
 priv fn whole_number(raw: [u8], item: artery.core.Field) -> i64 {
     let bits: u64 = 0
     for b in 0..raw.len() { bits |= raw[b].to_u64() << (8 * b) }
     let unsigned = item.meaning is .Some(.Int { signed: false, .. })
     let empty = if unsigned || raw.is_empty() { 0 } else { 64 - 8 * raw.len() }
-    (bits << empty).to_i64() >> empty.to_i64()
+    (bits << empty).cast_signed() >> empty.to_i64()
 }
 
-/// A float of 4 or 8 bytes.
 priv fn fraction(raw: [u8]) -> f64 {
     if raw.len() == 4 { std.f32.from_bits(std.bytes.load_u32_le(raw, 0)).to_f64() } else { std.f64.from_bits(std.bytes.load_u64_le(raw, 0)) }
 }
 
-/// `array_has` of a column and a constant, on the bytes as they are, which is several times faster. `.None` if the
-/// constant cannot be found that way.
 priv fn scan_has<C: artery.core.Columns>(columns: C, list: Value, field: u32, value: Literal, docs: [u32]) -> Option<Block> fails { artery.core.Error } {
     let .Some(.List { size, items }) = list.meaning else { return .None }
     let wanted: Vec<u8> = []
@@ -122,7 +113,6 @@ priv fn scan_has<C: artery.core.Columns>(columns: C, list: Value, field: u32, va
         }
         (.I64 | .Time, .I64(n)) => {
             width = artery.core.cell_width(items[0]) ?? 0
-            // Of a narrower type, only a number that both signed and unsigned ones hold.
             if width == 0 || width < 8 && (n < 0 || n >> (8 * width - 1).to_i64() != 0) { return .None }
             put(mut wanted, n.to_u64(), width)
         }
@@ -148,7 +138,6 @@ priv fn scan_has<C: artery.core.Columns>(columns: C, list: Value, field: u32, va
     .Some(out)
 }
 
-/// The lists of `b` as a column holds them. See pkg/core/cells.blood.
 priv fn cells(b: Block, meaning: artery.core.Meaning) -> (Vec<u32>, Vec<u8>) fails { artery.core.Error } {
     let (ends, bytes): (Vec<u32>, Vec<u8>) = ([], [])
     let .List { items, .. } = meaning else { return (ends, bytes) }
@@ -165,8 +154,8 @@ priv fn cells(b: Block, meaning: artery.core.Meaning) -> (Vec<u32>, Vec<u8>) fai
                 if optional { bytes.push(if inside.has(j) { 1 } else { 0 }) }
                 if !inside.has(j) { continue }
                 match b.item {
-                    .Str => {
-                        put(mut bytes, inside.text(j).len(), 4)
+                    .Str | .Bytes | .Decimal => {
+                        if width == 0 { put(mut bytes, inside.text(j).len(), 4) }
                         append(mut bytes, inside.text(j))
                     }
                     .F32 => put(mut bytes, inside.float(j).to_f32().to_bits().to_u64(), 4)
@@ -183,7 +172,6 @@ priv fn cells(b: Block, meaning: artery.core.Meaning) -> (Vec<u32>, Vec<u8>) fai
 
 priv fn put(mut out: Vec<u8>, n: u64, width: u64) { for b in 0..width { out.push(((n >> (8 * b)) & 0xff).to_u8()) } }
 
-/// `[a, b]` or `make_array(a, b)`.
 priv fn make_list(move args: Vec<Value>, at: u64) -> Value fails { artery.core.Error } {
     for arg in args { plain(arg)? }
     let (args, kind, meaning) = alike(move args)?
@@ -192,8 +180,10 @@ priv fn make_list(move args: Vec<Value>, at: u64) -> Value fails { artery.core.E
     v
 }
 
-/// The values made to be of one type.
 priv fn alike(move args: Vec<Value>) -> (Vec<Value>, Kind, Option<artery.core.Meaning>) fails { artery.core.Error } {
+    for arg in args {
+        if arg.holds is .U64 { return alike_uint(move args)? }
+    }
     let same: Kind = .Null
     let shared: Option<artery.core.Meaning> = .None
     for arg in args {
@@ -214,12 +204,12 @@ priv fn need_list(v: Value) fails { artery.core.Error } {
     if !(v.holds is .List) { fail bad("expected a list, and this is ${describe(v)}", v.at) }
 }
 
-/// A list and a value, or two lists, made to have items of one type.
 priv fn like_items(move list: Value, move other: Value) -> (Value, Value) fails { artery.core.Error } {
     let (kind, meaning) = item_of(list)
     if kind is .Other { fail only_counted(list.at) }
     let (theirs, their_meaning) = if other.holds is .List { item_of(other) } else { (other.holds, other.meaning.clone()) }
     if theirs is .Other { fail only_counted(other.at) }
+    if kind is .U64 || theirs is .U64 { return like_uint_items(move list, move other)? }
     let shared = common(kind, theirs)
     if shared is .Some(.F64) && kind is .F32 && is_const(other) { shared = .Some(.F32) }
     if shared is .Some(.Time) && both_times(meaning ?? their_meaning.clone() ?? .Null, their_meaning ?? meaning.clone() ?? .Null) is .None { shared = .None }
@@ -232,8 +222,6 @@ priv fn like_items(move list: Value, move other: Value) -> (Value, Value) fails 
     (as_fractions(move list, kind, k)?, value)
 }
 
-/// A list of constant times as times of another kind, which has to have them all: a list with others would need
-/// each item of the column turned into something finer.
 priv fn times_as(move list: Value, meaning: artery.core.Meaning) -> Value fails { artery.core.Error } {
     let at = list.at
     let out: Vec<Value> = []
@@ -254,7 +242,6 @@ priv fn times_as(move list: Value, meaning: artery.core.Meaning) -> Value fails 
 
 priv fn only_counted(at: u64) -> artery.core.Error { bad("the items of this list can only be counted", at) }
 
-/// The list with whole numbers turned into fractions, if it is to hold those.
 priv fn as_fractions(move list: Value, from: Kind, to: Kind) -> Value fails { artery.core.Error } {
     if from == to || !is_float(to) { return list }
     let at = list.at
@@ -274,7 +261,6 @@ priv const LIST_NAMES: [(str, Func); 26] = [
     ("array_to_string", .ArrayJoin), ("list_to_string", .ArrayJoin), ("array_join", .ArrayJoin), ("list_join", .ArrayJoin)
 ]
 
-/// The functions on lists, each of which goes by several names. `.None` if `name` is not one.
 priv fn list_call(name: str, mut args: Vec<Value>, at: u64) -> Option<Value> fails { artery.core.Error } {
     if same_word(name, "make_array") { return .Some(make_list(std.mem.replace(mut args, []), at)?) }
     let found: Option<Func> = .None
@@ -300,18 +286,16 @@ priv fn list_call(name: str, mut args: Vec<Value>, at: u64) -> Option<Value> fai
     .Some(call(f, [move list, move other], if f is .ArrayFind { .I64 } else { .Bool }, at)?)
 }
 
-/// `list[i]`, from 1, or from the end if negative.
 priv fn item_at(move list: Value, move i: Value, at: u64) -> Value fails { artery.core.Error } {
     need_list(list)?
     plain(i)?
     let (kind, meaning) = item_of(list)
     if kind is .Other { fail only_counted(list.at) }
     let v = call(.ArrayAt, [move list, widen(move i, .I64)?], kind, at)?
-    v.meaning = if kind is .Time { meaning } else { .None }
+    v.meaning = if kind is .Time | .U64 | .Decimal | .Bytes { meaning } else { .None }
     v
 }
 
-/// Runs `f` if it is a function on lists: `.None` if it is not, and false if it gives null.
 priv fn list_row(f: Func, args: [Block], i: u64, mut out: Block) -> Option<bool> fails { artery.core.Error } {
     if f is .MakeList {
         for arg in args {
@@ -372,7 +356,6 @@ priv fn list_row(f: Func, args: [Block], i: u64, mut out: Block) -> Option<bool>
                     continue
                 }
                 push_shown(kind, inside, j, mut out.bytes)
-                // `2`, not `2.0`, which is only so in a list.
                 let n = out.bytes.len()
                 if is_float(kind) && n > 2 && out.bytes[n - 1] == '0' && out.bytes[n - 2] == '.' { out.bytes.truncate(n - 2) }
             }
@@ -381,12 +364,10 @@ priv fn list_row(f: Func, args: [Block], i: u64, mut out: Block) -> Option<bool>
     .Some(true)
 }
 
-/// Whether the items are equal, two nulls being so.
 priv fn same_item(kind: Kind, a: Block, i: u64, b: Block, j: u64) -> bool {
     let (x, y) = (a.has(i), b.has(j))
     if !x || !y { return x == y }
     order(kind, a, i, b, j) is .Equal
 }
 
-/// Takes the last argument. There must be one.
 priv fn last(mut args: Vec<Value>) -> Value { args.try_pop() ?? constant(.None, 0) }

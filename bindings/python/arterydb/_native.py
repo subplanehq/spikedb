@@ -25,11 +25,12 @@ _TEXT = (ctypes.c_char_p, _SIZE)
 _ROWS = (ctypes.c_void_p, _SIZE)
 _FLOATS = (ctypes.c_void_p, _SIZE)
 
-# Every function returning a status, with its argument types; see docs/abi.md.
 _STATUS_FUNCTIONS = {
     "artery_connect": (*_TEXT, _OUT),
+    "artery_connect_with": (*_TEXT, *_TEXT, _OUT),
     "artery_disconnect": (_U64,),
     "artery_set_auto_optimize": (_U64, ctypes.c_uint32),
+    "artery_set_verify_on_open": (_U64, ctypes.c_uint32),
     "artery_table_names": (_U64, _OUT),
     "artery_create_table": (_U64, *_TEXT, *_ROWS, _OUT),
     "artery_replace_table": (_U64, *_TEXT, *_ROWS, _OUT),
@@ -51,8 +52,16 @@ _STATUS_FUNCTIONS = {
     "artery_table_open_version": (_U64, _U64, _OUT),
     "artery_table_restore": (_U64, _U64),
     "artery_table_tag": (_U64, *_TEXT),
+    "artery_table_current_branch": (_U64, _OUT),
+    "artery_table_branches": (_U64, _OUT),
+    "artery_table_create_branch": (_U64, *_TEXT, _OUT),
+    "artery_table_checkout_branch": (_U64, *_TEXT, _OUT),
+    "artery_table_delete_branch": (_U64, *_TEXT),
+    "artery_table_branch_diff": (_U64, *_TEXT, _OUT),
+    "artery_table_branch_cherry_pick": (_U64, *_TEXT, _OUT),
     "artery_table_verify": (_U64,),
     "artery_table_create_index": (_U64, *_TEXT),
+    "artery_table_index_stats": (_U64, *_TEXT, _OUT),
     "artery_table_search": (_U64, *_TEXT, _OUT),
     "artery_table_search_vector": (_U64, *_TEXT, *_FLOATS, _OUT),
     "artery_table_search_many": (_U64, *_TEXT, *_FLOATS, _U64, _OUT),
@@ -109,6 +118,12 @@ def library() -> ctypes.CDLL:
 def _quick() -> ctypes.CDLL:
     """The library for calls so short that letting other Python threads run meanwhile takes longer."""
     return load(ctypes.PyDLL)
+
+
+def preload() -> None:
+    """Loads both handles at import, so loading the shared library is not part of opening a table."""
+    library()
+    _quick()
 
 
 def _last_error(lib: ctypes.CDLL) -> str:
@@ -187,7 +202,6 @@ class _Layout:
     """How results with one schema become tables: which of their columns, in which order."""
 
     def __init__(self, schema: pa.Schema, row_id: bool):
-        # LanceDB's order: the table's columns, the score, and the row id if it was asked for.
         places = [i for i, name in enumerate(schema.names) if name != ROW_ID]
         if row_id:
             places += schema.get_all_field_indices(ROW_ID)
@@ -222,7 +236,6 @@ def _read(lib: ctypes.CDLL, result: int, row_id: bool) -> pa.Table:
         start = lib.artery_result_data(result, ctypes.byref(_SIZE()))
         if not start:
             _check(lib, "artery_result_data", BAD_HANDLE)
-        # A stream begins with its schema: four bytes that say so, its length, and the schema.
         raw = ctypes.string_at(start, 8 + int.from_bytes(ctypes.string_at(start + 4, 4), "little"))
         layout = _layouts.get((raw, row_id))
         if layout is None:

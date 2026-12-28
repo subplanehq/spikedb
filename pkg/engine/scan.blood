@@ -4,30 +4,21 @@
 /// reading its floats. What is left is scored exactly: the answer is that of `flat_search`.
 namespace artery.engine
 
-/// Fewer rows than this are scored directly.
 priv const CODED_MIN_ROWS: u32 = 1024
-/// Bytes of codes worth handing to another thread. Waking one takes some microseconds.
 priv const TASK_BYTES: u64 = 524_288
 
-/// How a vector relates to its code, whose elements times `scale` approximate it.
 @derive(Copy)
 priv struct Mark {
     scale: f32
-    /// The length of the difference between the two, rounded up. Infinite if there is no usable code,
-    /// or the vector is so short that squares lose their precision.
     off: f32
-    /// The squared length of what the code stands for.
     size2: f32
-    /// The length of the vector.
     length: f32
 }
 
-/// One column's vectors as `F32`, and codes for a prefix of them. Bytes stay bytes, and get no codes.
 struct VectorLog { rows: artery.vector.Encoded, codes: std.bytes.Bytes, marks: Vec<Mark> }
 
 priv fn new_vector_log(dim: u32, encoding: artery.core.Encoding = .F32) -> VectorLog fails { artery.core.Error } {
     if encoding is .U8 { return VectorLog { rows: artery.vector.Encoded.new(dim, .U8, .Hamming)?, codes: std.bytes.Bytes.new(), marks: [] } }
-    // Queries say which metric they want, so the one named here is never used.
     VectorLog { rows: artery.vector.Encoded.new(dim, .F32, .L2)?, codes: std.bytes.Bytes.new(), marks: [] }
 }
 
@@ -35,10 +26,8 @@ fn VectorLog.open(v: VectorLog) -> artery.vector.Vectors from { v } fails { arte
     artery.vector.Vectors.open(v.rows.rows, v.rows.side, v.rows.len().to_u32())?
 }
 
-/// Codes are padded with zeros to whole SIMD registers, which changes no product.
 priv fn code_stride(dim: u32) -> u64 { artery.format.align_up(dim.to_u64(), 32) }
 
-/// Makes codes for the rows added since the last call.
 fn VectorLog.encode(mut v: VectorLog) fails { artery.core.Error } {
     let vectors = artery.vector.Vectors.open(v.rows.rows, v.rows.side, v.rows.len().to_u32())?
     if vectors.header.encoding is .U8 { return }
@@ -46,10 +35,8 @@ fn VectorLog.encode(mut v: VectorLog) fails { artery.core.Error } {
     for doc in from..v.rows.len() { v.marks.push(push_code(mut v.codes, vectors.row(doc.to_u32()), vectors.header.dim)) }
 }
 
-/// Room for rounding in a sum over `dim` products, relative to the lengths multiplied.
 priv fn rounding(dim: u32) -> f32 { (dim + 64).to_f32() / 8_388_608.0 }
 
-/// Appends the code of a vector given as little-endian floats.
 priv fn push_code(mut out: std.bytes.Bytes, row: [u8], dim: u32) -> Mark {
     let n = dim.to_u64()
     let start = out.len()
@@ -66,7 +53,6 @@ priv fn push_code(mut out: std.bytes.Bytes, row: [u8], dim: u32) -> Mark {
         top = std.num.max(top, float_at(row, i).abs())
         i += 1
     }
-    // Anything that cannot be scaled keeps a code of zeros, which is off by the vector's length.
     let scale = top / 127.0
     let inverse = 1.0 / scale
     if !(inverse <= std.f32.MAX) {
@@ -80,7 +66,6 @@ priv fn push_code(mut out: std.bytes.Bytes, row: [u8], dim: u32) -> Mark {
     i = 0
     while i < whole {
         let x = std.simd.f32x8.load(row, i * 4)
-        // Conversion cuts off the fraction, so positive numbers round to nearest this way.
         let c = (x * std.simd.f32x8.splat(inverse) + std.simd.f32x8.splat(128.5)).to_i32().wrapping_sub(std.simd.i32x8.splat(128)).clamp(-127, 127)
         let gap = x - c.to_f32() * std.simd.f32x8.splat(scale)
         miss = miss + gap * gap
@@ -114,37 +99,33 @@ priv fn push_code(mut out: std.bytes.Bytes, row: [u8], dim: u32) -> Mark {
 
 priv fn float_at(row: [u8], i: u64) -> f32 { std.f32.from_bits(std.bytes.load_u32_le(row, i * 4)) }
 
-/// A query over coded rows.
 priv struct Scan {
     log: view VectorLog
     exact: artery.vector.QueryScorer
     metric: artery.core.Metric
-    /// The query's code, widened for `dot_i8_wide`.
-    code: Vec<i16>
+    code: std.bytes.Bytes
+    wide: Vec<i16>
     mark: Mark
     slack: f32
 }
 
 priv fn Scan.new(log: VectorLog, query: [f32], metric: artery.core.Metric) -> Scan from { log } fails { artery.core.Error } {
-    let row = std.bytes.Bytes.with_capacity(query.len() * 4)
-    for x in query { row.push_u32_le(x.to_bits()) }
     let code = std.bytes.Bytes.new()
     let dim = query.len().to_u32()
+    let row: Vec<u8> = Vec.filled(query.len() * 4, 0)
+    artery.kernel.store_f32(query, mut row)
     let mark = push_code(mut code, row, dim)
-    let wide = [b.to_i8().to_i16() for b in code.view_of()]
+    let wide: Vec<i16> = if !artery.kernel.HAS_BYTE_DOT { [b.to_i8().to_i16() for b in code.view_of()] } else { [] }
     let lent: view VectorLog = log
-    Scan { log: lent, exact: log.open()?.query(query, metric)?, metric, code: wide, mark, slack: rounding(dim) }
+    Scan { log: lent, exact: log.open()?.query(query, metric)?, metric, code, wide, mark, slack: rounding(dim) }
 }
 
-/// The best `k` among documents `from..to` that are in `docs`.
 priv fn Scan.run<D: artery.core.DocSet>(s: Scan, docs: D, from: u32, to: u32, k: u64) -> Vec<artery.core.Near> {
     let best = artery.core.TopK.new<artery.core.Near>(k)
     let stride = s.code.len()
-    let (q, code, codes) = (s.mark, s.code.view_of(), s.log.codes.view_of())
-    // What a distance has to stay below, and for L2 its root.
+    let (q, code, wide, codes) = (s.mark, s.code.view_of(), s.wide.view_of(), s.log.codes.view_of())
     let limit = std.f32.INFINITY
     let radius = std.f32.INFINITY
-    // The documents to score out of the next 64.
     let (batch, n): ([u32; 64], u64) = ([0; 64], 0)
     let next: u64 = 0
     let word = from / 64
@@ -154,7 +135,6 @@ priv fn Scan.run<D: artery.core.DocSet>(s: Scan, docs: D, from: u32, to: u32, k:
             n = pick(docs.word(word), word * 64, from, to, mut batch)
             next = 0
             word += 1
-            // Codes read in order arrive by themselves; scattered ones are fetched side by side.
             if n <= 32 {
                 for i in 0..n {
                     let at = batch[i].to_u64() * stride
@@ -166,8 +146,8 @@ priv fn Scan.run<D: artery.core.DocSet>(s: Scan, docs: D, from: u32, to: u32, k:
         next += 1
         let at = doc.to_u64() * stride
         let m = s.log.marks[doc.to_u64()]
-        let dot = artery.kernel.dot_i8_wide(code, codes[at..at + stride]).to_f32() * q.scale * m.scale
-        // Every comparison is false for NaN, which leaves the row to be scored.
+        let raw_dot = if artery.kernel.HAS_BYTE_DOT { artery.kernel.dot_i8(code, codes[at..at + stride]) } else { artery.kernel.dot_i8_wide(wide, codes[at..at + stride]) }
+        let dot = raw_dot.to_f32() * q.scale * m.scale
         let beyond = match s.metric {
             .L2 => {
                 let both = q.size2 + m.size2
@@ -188,7 +168,6 @@ priv fn Scan.run<D: artery.core.DocSet>(s: Scan, docs: D, from: u32, to: u32, k:
     }
 }
 
-/// Lists the documents of `word`, whose first is `base`, that are in `from..to`.
 priv fn pick(word: u64, base: u32, from: u32, to: u32, mut out: [u32; 64]) -> u64 {
     let n: u64 = 0
     let left = word
@@ -203,14 +182,12 @@ priv fn pick(word: u64, base: u32, from: u32, to: u32, mut out: [u32; 64]) -> u6
     n
 }
 
-/// How far the product of two codes can be from that of their vectors.
 @inline
 priv fn Scan.error(s: Scan, m: Mark) -> f32 {
     let q = s.mark
     (q.length * m.off + (m.length + m.off) * q.off) + (q.length + q.off) * (m.length + m.off) * s.slack
 }
 
-/// The best `k` logged rows in `docs`, exactly.
 fn VectorLog.nearest(v: VectorLog, query: [f32], metric: artery.core.Metric, docs: artery.core.AnyDocs, k: u32) -> Vec<artery.core.Near> needs { std.tasks.Tasks } fails { artery.core.Error } {
     if SINGLE { return v.nearest_of(query, metric, docs, k)? }
     match docs {
@@ -230,7 +207,6 @@ priv fn VectorLog.nearest_of<D: artery.core.DocSet + std.Shareable>(
     if n == 0 { return artery.core.flat_search(v.open()?.query(query, metric)?, docs, k.to_u64()) }
     let scan = Scan.new(v, query, metric)?
     let share = std.num.min(docs.count(), n).to_u64() * scan.code.len() / TASK_BYTES
-    // WebAssembly has one thread, and is spared the code for more.
     if share < 2 || std.os.target() is .Wasm { return scan.run(docs, 0, n, k.to_u64()) }
     let tasks = std.num.min(share, std.tasks.Tasks.width() * 2)
     let starts: Vec<u64> = [i for i in 0..tasks]

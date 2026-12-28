@@ -1,5 +1,6 @@
 """LanceDB's full-text queries, for `table.search(MatchQuery("puppy", "text", fuzziness=1))`."""
 
+import math
 from dataclasses import KW_ONLY, dataclass
 from enum import Enum
 from typing import Any
@@ -130,6 +131,45 @@ class MultiMatchQuery(FullTextQuery):
 
 
 @dataclass
+class CombinedFieldsQuery(FullTextQuery):
+    """Combined-fields (BM25F) query that blends term statistics across `columns`.
+
+    Every listed column must share the same tokenizer configuration, and every boost must be at least 1.
+    """
+
+    query: str
+    columns: list[str]
+    _: KW_ONLY
+    boosts: list[float] | None = None
+    operator: FullTextOperator = FullTextOperator.OR
+
+    def __post_init__(self) -> None:
+        self.operator = FullTextOperator(self.operator)
+        if not self.columns:
+            raise ValueError("Cannot create CombinedFieldsQuery with no columns")
+        if self.boosts is not None:
+            if len(self.boosts) != len(self.columns):
+                raise ValueError(
+                    f"The number of boosts ({len(self.boosts)}) must match the number of columns ({len(self.columns)})"
+                )
+            for col, boost in zip(self.columns, self.boosts):
+                if isinstance(boost, bool) or not math.isfinite(boost) or boost < 1.0:
+                    raise ValueError(
+                        f"combined_fields boost for column {col!r} must be a finite value >= 1, got {boost}"
+                    )
+
+    def _to_engine(self, columns: list[str]) -> dict[str, Any]:
+        out: dict[str, Any] = {
+            "combined": self.query,
+            "columns": list(self.columns),
+            "operator": self.operator.value.lower(),
+        }
+        if self.boosts is not None:
+            out["boosts"] = [float(b) for b in self.boosts]
+        return out
+
+
+@dataclass
 class BooleanQuery(FullTextQuery):
     """Rows that every `MUST` finds, or without one any `SHOULD`, and no `MUST_NOT`.
 
@@ -155,7 +195,7 @@ def engine_text(query: "str | FullTextQuery", columns: list[str], operator: Full
     if phrase and not quoted:
         query = f'"{query}"'
     if len(columns) < 2 and operator is None:
-        return query  # The engine takes one in quotes for a phrase.
+        return query
     if (phrase or quoted) and len(query) > 1:
         return PhraseQuery(query[1:-1])._to_engine(columns)
     return MatchQuery(query, operator=operator or FullTextOperator.OR)._to_engine(columns)

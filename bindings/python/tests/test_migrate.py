@@ -123,16 +123,51 @@ def test_vectors_of_bytes_stay_bytes(tmp_path, encoding):
 MAP = pa.map_(pa.string(), pa.int64())
 
 
-def test_unsupported_columns_stop_the_table_unless_skipped(tmp_path, capsys):
+def test_uint64_and_map_migrate_natively(tmp_path):
     path = tmp_path / "db"
-    lancedb.connect(path).create_table("t", data=pa.table({"id": [1], "m": pa.array([[("k", 1)]], MAP), "vector": pa.array([[1.0, 2.0]], pa.list_(pa.float32(), 2))}))
+    rows = pa.table(
+        {
+            "id": [1, 2, 3],
+            "u": pa.array([0, 2**63, 2**64 - 1], pa.uint64()),
+            "m": pa.array([[("k", 1), ("v", 2)], [("k", 3)], None], MAP),
+            "vector": pa.array([[1.0, 2.0], [3.0, 4.0], [5.0, 6.0]], pa.list_(pa.float32(), 2)),
+        }
+    )
+    lancedb.connect(path).create_table("t", data=rows)
+    assert migrate.main([str(path)]) == 0
+    copied = arterydb.connect(path).open_table("t")
+    assert copied.schema.field("u").type == pa.uint64()
+    assert copied.schema.field("m").type == MAP
+    assert copied.to_arrow().to_pylist() == rows.to_pylist()
+
+
+def test_unsupported_columns_stop_the_table_unless_skipped(tmp_path, monkeypatch, capsys):
+    path = tmp_path / "db"
+    rows = pa.table({"id": [1], "vector": pa.array([[1.0, 2.0]], pa.list_(pa.float32(), 2))})
+    lancedb.connect(path).create_table("t", data=rows)
+
+    union_type = pa.union([pa.field("a", pa.int32()), pa.field("b", pa.string())], mode="sparse")
+    real_open = migrate._open_lance
+
+    class WithUnion:
+        def __init__(self, inner):
+            self._inner = inner
+            self.schema = pa.schema(
+                [inner.schema.field("id"), pa.field("u", union_type), inner.schema.field("vector")]
+            )
+
+        def __getattr__(self, name):
+            return getattr(self._inner, name)
+
+    monkeypatch.setattr(migrate, "_open_lance", lambda p: WithUnion(real_open(p)))
+
     assert migrate.main([str(path)]) == 1
     error = capsys.readouterr().err
-    assert "'m' has type map" in error and "--skip-unsupported" in error
+    assert "'u' has type" in error and "union" in error and "--skip-unsupported" in error
     assert [p.name for p in path.iterdir()] == ["t.lance"]
 
     assert migrate.main([str(path), "--skip-unsupported"]) == 0
-    assert "without m" in capsys.readouterr().out
+    assert "without u" in capsys.readouterr().out
     assert arterydb.connect(path).open_table("t").schema.names == ["id", "vector"]
 
 

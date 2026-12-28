@@ -1,10 +1,9 @@
-/** What the package promises, whichever engine build is underneath. `bindings/wasm` runs it too. */
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
-  type DataType, DateDay, DateMillisecond, Decimal, DurationMillisecond, Field, FixedSizeBinary, FixedSizeList, Float16, Float32,
-  Int32, Int64, Int8, makeData, Null, RecordBatch, Schema, Struct, Table, tableFromArrays, TimeMicrosecond, TimeSecond,
-  TimestampMicrosecond, TimestampNanosecond, TimestampSecond, Uint32, Uint8, Utf8,
+  Binary, type DataType, DateDay, DateMillisecond, Decimal, DurationMillisecond, Field, FixedSizeBinary, FixedSizeList, Float16, Float32,
+  Int16, Int32, Int64, Int8, List as ArrowList, makeData, Map_ as ArrowMap, Null, RecordBatch, Schema, Struct, Table, tableFromArrays, TimeMicrosecond, TimeSecond,
+  TimestampMicrosecond, TimestampNanosecond, TimestampSecond, Uint32, Uint64, Uint8, Utf8,
 } from "apache-arrow";
 import type * as arterydb from "arterydb";
 
@@ -20,7 +19,7 @@ const close = (a: number, b: number): boolean => Math.abs(a - b) < 1e-5;
 
 /** `connect` opens the database `name`, the same one each time within a run. */
 export function suite({
-  BooleanQuery, BoostQuery, Index, MatchQuery, MultiMatchQuery, Occur, Operator, PhraseQuery, rerankers, Vector,
+  BooleanQuery, BoostQuery, CombinedFieldsQuery, FullTextQueryType, Index, MatchQuery, MultiMatchQuery, Occur, Operator, PhraseQuery, rerankers, Vector,
 }: Package, connect: (name: string) => Promise<arterydb.Connection>): void {
   let count = 0;
   const fresh = () => connect(`db${count++}`);
@@ -58,7 +57,6 @@ export function suite({
       ["score > 60.5", (r) => r.score === null ? null : r.score > 60.5],
       ["ok = true", (r) => r.ok],
     ];
-    // As SQL has it, a comparison with NULL is neither true nor false.
     const not = (a: boolean | null) => (a === null ? null : !a);
     const and = (a: boolean | null, b: boolean | null) => (a === false || b === false ? false : a === null || b === null ? null : true);
     const or = (a: boolean | null, b: boolean | null) => not(and(not(a), not(b)));
@@ -220,7 +218,6 @@ export function suite({
     });
     const rows = await table.query().toArray();
     assert.equal(rows.length, 4);
-    // Columns the new rows lack stay as they were.
     assert.notEqual(rows.find((r) => r.id === 2).text, null);
     assert.equal(rows.find((r) => r.id === 7).text, null);
     const sync = table.mergeInsert(["id"]).whenNotMatchedBySourceDelete({ where: "id < 7" });
@@ -329,7 +326,6 @@ export function suite({
     const find = async (query: arterydb.FullTextQuery | string, columns?: string[]) =>
       (await table.query().fullTextSearch(query, { columns }).toArray()).map((row) => [row.id, Math.round(row._score * 1000) / 1000]);
     const match = (words: string, options?: arterydb.MatchOptions) => new MatchQuery(words, "text", options);
-    // Numbers from running this on @lancedb/lancedb 0.42.1.
     assert.deepEqual(await find(match("quick fox")), [[0, 0.894], [2, 0.524], [1, 0.447]]);
     assert.deepEqual(await find(match("quick fox", { operator: Operator.And })), [[0, 0.894]]);
     assert.deepEqual(await find(match("quack", { fuzziness: 1 })), [[0, 0.447], [1, 0.447]]);
@@ -462,7 +458,6 @@ export function suite({
     const want = [Object.fromEntries(cases.map(([name, , , back]) => [name, back])), nulls];
     assert.deepEqual(await table.query().toArray(), want);
     assert.equal(String(await table.schema()), String(schema));
-    // Through Arrow and back. Its own rounding of microseconds is left out.
     const copy = await db.createTable("copy", await table.query().select(cases.map(([name]) => name).filter((name) => name !== "exact")).toArrow());
     const { exact: _, ...rest } = want[0]!;
     assert.deepEqual((await copy.query().toArray())[0], rest);
@@ -483,7 +478,6 @@ export function suite({
     assert.equal(await kept.countRows(), 3);
     const replaced = await db.createTable({ name: "docs", data: DOCS.slice(1), mode: "overwrite" });
     assert.equal(await replaced.countRows(), 2);
-    // Where a table can be open only once, replacing it closes the old one.
     if (table.isOpen()) assert.equal(await table.countRows(), 2);
     else await assert.rejects(table.countRows(), { kind: "Closed", message: "Table docs is closed" });
     await db.createTable("new", DOCS, { mode: "overwrite" });
@@ -511,7 +505,6 @@ export function suite({
     await Promise.all(again.map((table) => table.close()));
     const later = await db.openTable("docs");
     assert.equal(await later.countRows(), 4);
-    // Closing and opening at the same time never finds the table locked.
     for (let i = 0; i < 20; i++) {
       const [next] = await Promise.all([db.openTable("docs"), db.openTable("docs").then((t) => t.close())]);
       await next.close();
@@ -585,7 +578,6 @@ export function suite({
   test("refuses calls that TypeScript would, instead of guessing", async () => {
     const { table } = await withDocs();
     for (const rows of [[5], [null], [[1]], undefined, {}, "abc"]) await assert.rejects(table.add(rows as never), { kind: "Invalid" });
-    // A filter that went missing must not return every row.
     for (const where of [undefined, null, 5]) {
       assert.throws(() => table.query().where(where as never), { kind: "Invalid" });
       await assert.rejects(table.delete(where as never), { kind: "Invalid" });
@@ -611,5 +603,421 @@ export function suite({
     await assert.rejects(table.search([]).toArray(), { kind: "Invalid" });
     await assert.rejects(table.search(["a"] as never).toArray(), { kind: "Invalid" });
     assert.equal(await table.countRows(), 3, "a failed call leaves the table usable");
+  });
+
+  test("postfilter, fastSearch, and bypassVectorIndex on vector, fts, and hybrid", async () => {
+    const { table } = await withDocs();
+    assert.deepEqual(await table.search([1, 0]).limit(1).where("tag = 'storage'").postfilter().toArray(), []);
+    assert.deepEqual((await table.search([1, 0]).limit(2).where("tag = 'storage'").postfilter().toArray()).map((r) => r.id), []);
+    assert.deepEqual((await table.search([1, 0]).limit(3).where("tag = 'storage'").postfilter().toArray()).map((r) => r.id), [2]);
+    assert.deepEqual((await table.search([1, 0]).limit(1).fastSearch().bypassVectorIndex().toArray()).map((r) => r.id), [1]);
+    assert.deepEqual(await table.search("memory").limit(2).where("id = 3").postfilter().toArray(), []);
+    assert.deepEqual((await table.search("memory").limit(2).where("tag = 'storage'").postfilter().toArray()).map((r) => r.id), [2]);
+    assert.deepEqual(await table.query().nearestTo([1, 0]).fullTextSearch("memory").limit(1).where("tag = 'storage'").postfilter().toArray(), []);
+    assert.deepEqual((await table.query().nearestTo([1, 0]).fullTextSearch("memory").limit(3).where("tag = 'storage'").postfilter().toArray()).map((r) => r.id), [2]);
+  });
+
+  test("distanceRange filters inclusively below and exclusively above and expands limit", async () => {
+    const table = await (await fresh()).createTable("range", Array.from({ length: 30 }, (_, id) => ({ id, vector: [id, 0] })));
+    const got = await table.search([0, 0]).distanceRange(25, 100).limit(3).toArray();
+    assert.deepEqual(got.map((r) => [r.id, r._distance]), [[5, 25], [6, 36], [7, 49]]);
+    assert.deepEqual((await table.search([0, 0]).distanceRange(4, 25).limit(5).toArray()).map((r) => r.id), [2, 3, 4]);
+    assert.deepEqual((await table.search([0, 0]).distanceRange(4, 25).offset(1).limit(2).toArray()).map((r) => r.id), [3, 4]);
+    assert.deepEqual((await table.search([0, 0]).distanceRange(undefined, 9).limit(10).toArray()).map((r) => r.id), [0, 1, 2]);
+    assert.deepEqual(await table.search([0, 0]).distanceRange(10000).limit(3).toArray(), []);
+    assert.deepEqual(await table.search([0, 0]).distanceRange(4, 4).limit(3).toArray(), []);
+    assert.deepEqual((await table.search([0, 0]).distanceRange(25, 100).limit(3).toArrow()).getChild("id")!.toArray(), Float64Array.of(5, 6, 7));
+    assert.throws(() => table.query().fullTextSearch("x").nearestTo([0, 0]).distanceRange(0, 10), { kind: "Invalid" });
+  });
+
+  test("add with mode overwrite atomically replaces rows", async () => {
+    const { db, table } = await withDocs();
+    const res = await table.add(DOCS.slice(2), { mode: "overwrite" });
+    assert.equal(res.numRows, 1);
+    assert.equal(typeof res.version, "number");
+    assert.deepEqual((await table.query().select(["id"]).toArray()).map((r) => r.id), [3]);
+    assert.equal(await (await db.openTable("docs")).countRows(), 1);
+    await assert.rejects(table.add(DOCS, { mode: "bad" as never }), { kind: "Invalid" });
+    const empty = await table.add([], { mode: "overwrite" });
+    assert.equal(empty.numRows, 0);
+    assert.equal(await table.countRows(), 0);
+  });
+
+  test("listIndices, waitForIndex, and Index.labelList", async () => {
+    const schema = new Schema([
+      new Field("id", new Int32(), true),
+      new Field("text", new Utf8(), true),
+      new Field("vec", new FixedSizeList(2, new Field("item", new Float32(), true)), true),
+      new Field("tags", new ArrowList(new Field("item", new Utf8(), true)), true),
+      new Field("raw", new Binary(), true),
+      new Field("fix", new FixedSizeBinary(4), true),
+      new Field("dec", new Decimal(10, 2, 128), true),
+      new Field("nil", new Null(), true),
+      new Field("meta", new Struct([new Field("a", new Int32(), true)]), true),
+      new Field("floats", new ArrowList(new Field("item", new Float32(), true)), true),
+      new Field("nested", new ArrowList(new Field("item", new ArrowList(new Field("item", new Int32(), true)), true)), true),
+      new Field("vecs", new ArrowList(new Field("item", new FixedSizeList(2, new Field("item", new Float32(), true)), true)), true),
+      new Field("blobs", new ArrowList(new Field("item", new Binary(), true)), true),
+      new Field("structs", new ArrowList(new Field("item", new Struct([new Field("a", new Int32(), true)]), true)), true),
+    ]);
+    const table = await (await fresh()).createEmptyTable("idx", schema);
+    await table.createIndex("tags", { config: Index.labelList() });
+    await table.waitForIndex();
+    assert.deepEqual(await table.listIndices(), [
+      { name: "id_idx", indexType: "BTree", columns: ["id"] },
+      { name: "text_idx", indexType: "FTS", columns: ["text"] },
+      { name: "vec_idx", indexType: "Graph", columns: ["vec"] },
+      { name: "tags_idx", indexType: "LabelList", columns: ["tags"] },
+    ]);
+  });
+
+  test("returnScore all returns _rowid, nullable _distance and _score, and _relevance_score", async () => {
+    const { table } = await withDocs();
+    for (const r of [await rerankers.RRFReranker.create(60, "all"), await rerankers.LinearCombinationReranker.create(0.7, "all")]) {
+      const rows = await table.query().nearestTo([1, 0]).fullTextSearch("memory").select(["id"]).rerank(r).toArray();
+      const byId = new Map(rows.map((row) => [row.id, row]));
+      const both = byId.get(1)!;
+      assert.equal(typeof both._rowid, "bigint");
+      assert.equal(both._distance, 0);
+      assert.ok(typeof both._score === "number" && both._score > 0);
+      assert.equal(typeof both._relevance_score, "number");
+      const vecOnly = byId.get(3)!;
+      assert.equal(typeof vecOnly._rowid, "bigint");
+      assert.equal(vecOnly._distance, 1);
+      assert.equal(vecOnly._score, null);
+      assert.equal(typeof vecOnly._relevance_score, "number");
+    }
+    const ftsOnlyTable = await (await fresh()).createTable("ftsonly", [
+      { id: 1, text: "alpha target", vector: [100, 100] },
+      { id: 2, text: "beta", vector: [1, 0] },
+      { id: 3, text: "gamma", vector: [1, 0.1] },
+    ]);
+    const rows = await ftsOnlyTable.query().nearestTo([1, 0]).fullTextSearch("target").limit(1).ef(1).rerank(await rerankers.RRFReranker.create(60, "all")).toArray();
+    const ftsOnly = rows.find((r) => r.id === 1);
+    if (ftsOnly) {
+      assert.equal(ftsOnly._distance, null);
+      assert.ok(typeof ftsOnly._score === "number" && ftsOnly._score > 0);
+    }
+    await assert.rejects(rerankers.RRFReranker.create(60, "bad" as never), { kind: "Invalid" });
+    await assert.rejects(rerankers.LinearCombinationReranker.create(0.7, "bad" as never), { kind: "Invalid" });
+  });
+
+  test("custom JS rerankers on hybrid, vector, and fts", async () => {
+    const { table } = await withDocs();
+    const calls: unknown[] = [];
+    const custom = {
+      async rerankHybrid(query: string, vec: any[], fts: any[]) {
+        calls.push(["hybrid", query, vec, fts]);
+        return [...fts].sort((a, b) => b.id - a.id).map((r) => ({ ...r, _relevance_score: r._score * 2 }));
+      },
+      rerankVector(query: string, vec: any[]) {
+        calls.push(["vector", query, vec]);
+        return [...vec].reverse();
+      },
+      rerankFts(query: string, fts: any[]) {
+        calls.push(["fts", query, fts]);
+        return [...fts].sort((a, b) => a.id - b.id);
+      },
+    };
+    const hybrid = await table.query().nearestTo([1, 0]).fullTextSearch("memory").select(["id"]).limit(1).offset(1).rerank(custom).toArray();
+    assert.deepEqual(hybrid.map((r) => r.id), [1]);
+    assert.equal(calls[0] && (calls[0] as any)[0], "hybrid");
+    assert.equal((calls[0] as any)[1], "memory");
+    assert.ok((calls[0] as any)[2].every((r: any) => typeof r._rowid === "bigint" && typeof r._distance === "number"));
+    assert.ok((calls[0] as any)[3].every((r: any) => typeof r._rowid === "bigint" && typeof r._score === "number"));
+
+    const vec = await table.search([1, 0]).limit(2).offset(0).rerank(custom, "q").toArray();
+    assert.deepEqual(vec.map((r) => r.id), [3, 1]);
+    assert.equal((calls[1] as any)[1], "q");
+    assert.ok((calls[1] as any)[2].every((r: any) => typeof r._rowid === "bigint"));
+    await assert.rejects(table.search([1, 0]).rerank(custom).toArray(), { kind: "Invalid" });
+
+    const fts = await table.search("memory").limit(1).offset(1).rerank(custom).toArray();
+    assert.deepEqual(fts.map((r) => r.id), [2]);
+    assert.equal((calls[2] as any)[1], "memory");
+    assert.ok((calls[2] as any)[2].every((r: any) => typeof r._rowid === "bigint" && typeof r._score === "number"));
+
+    await assert.rejects(table.search([1, 0]).rerank({ rerankFts: custom.rerankFts }, "q").toArray(), { kind: "Unsupported" });
+    await assert.rejects(table.search([1, 0]).rerank(custom, "q").toArrow(), { kind: "Unsupported" });
+  });
+
+  test("indexStats reports vector, FTS, BTree, LabelList, and unknown indices before and after optimize", async () => {
+    const schema = new Schema([
+      new Field("id", new Int32(), true),
+      new Field("text", new Utf8(), true),
+      new Field("vec", new FixedSizeList(2, new Field("item", new Float32(), true)), true),
+      new Field("tags", new ArrowList(new Field("item", new Utf8(), true)), true),
+      new Field("raw", new Binary(), true),
+      new Field("meta", new Struct([new Field("a", new Int32(), true)]), true),
+    ]);
+    const table = await (await fresh()).createTable("stats", [
+      { id: 1, text: "alpha", vec: [1, 0], tags: ["a"], raw: Uint8Array.of(1), meta: { a: 1 } },
+      { id: 2, text: "beta", vec: [0, 1], tags: ["b"], raw: Uint8Array.of(2), meta: { a: 2 } },
+      { id: 3, text: "gamma", vec: [1, 1], tags: ["a", "b"], raw: Uint8Array.of(3), meta: { a: 3 } },
+    ], { schema });
+    await table.createIndex("tags", { config: Index.labelList() });
+
+    assert.deepEqual(await table.indexStats("vec"), {
+      numIndexedRows: 0, numUnindexedRows: 3, indexType: "Graph", distanceType: "l2", numIndices: 0,
+    });
+    assert.deepEqual(await table.indexStats("vec_idx"), {
+      numIndexedRows: 0, numUnindexedRows: 3, indexType: "Graph", distanceType: "l2", numIndices: 0,
+    });
+    assert.deepEqual(await table.indexStats("text"), {
+      numIndexedRows: 0, numUnindexedRows: 3, indexType: "FTS", distanceType: null, numIndices: 0,
+    });
+    assert.deepEqual(await table.indexStats("id_idx"), {
+      numIndexedRows: 0, numUnindexedRows: 3, indexType: "BTree", distanceType: null, numIndices: 0,
+    });
+    assert.deepEqual(await table.indexStats("tags_idx"), {
+      numIndexedRows: 0, numUnindexedRows: 3, indexType: "LabelList", distanceType: null, numIndices: 0,
+    });
+    assert.equal(await table.indexStats("missing"), null);
+    assert.equal(await table.indexStats("missing_idx"), null);
+    assert.equal(await table.indexStats("raw"), null);
+    assert.equal(await table.indexStats("meta"), null);
+
+    await table.optimize();
+    assert.deepEqual(await table.indexStats("vec_idx"), {
+      numIndexedRows: 3, numUnindexedRows: 0, indexType: "Graph", distanceType: "l2", numIndices: 1,
+    });
+
+    await table.add([{ id: 4, text: "delta", vec: [0, 0], tags: [], raw: Uint8Array.of(4), meta: { a: 4 } }]);
+    assert.deepEqual(await table.indexStats("vec_idx"), {
+      numIndexedRows: 3, numUnindexedRows: 1, indexType: "Graph", distanceType: "l2", numIndices: 1,
+    });
+    assert.deepEqual(await table.indexStats("text_idx"), {
+      numIndexedRows: 3, numUnindexedRows: 1, indexType: "FTS", distanceType: null, numIndices: 1,
+    });
+
+    await table.createIndex("vec", { config: Index.graph({ distanceType: "cosine" }) });
+    assert.deepEqual(await table.indexStats("vec"), {
+      numIndexedRows: 4, numUnindexedRows: 0, indexType: "Graph", distanceType: "cosine", numIndices: 1,
+    });
+  });
+
+  test("orderBy sorts single/multi-column, asc/desc, nullsFirst, and unranked scans with limit", async () => {
+    const table = await (await fresh()).createTable("ord", [
+      { id: 3, g: 1, x: null },
+      { id: 1, g: 2, x: 10 },
+      { id: 4, g: 1, x: 5 },
+      { id: 2, g: 2, x: 20 },
+    ]);
+    assert.deepEqual((await table.query().orderBy("id").limit(2).select(["id"]).toArray()).map((r) => r.id), [1, 2]);
+    assert.deepEqual((await table.query().orderBy(["g", "id"]).select(["id"]).toArray()).map((r) => r.id), [3, 4, 1, 2]);
+    assert.deepEqual(
+      (await table.query().orderBy([{ column: "g", ascending: true }, { column: "id", ascending: false }]).select(["id"]).toArray()).map((r) => r.id),
+      [4, 3, 2, 1],
+    );
+    assert.deepEqual(
+      (await table.query().orderBy([{ column: "x", ascending: false, nullsFirst: true }]).select(["x"]).toArray()).map((r) => r.x),
+      [null, 20, 10, 5],
+    );
+    assert.deepEqual(
+      (await table.query().orderBy([{ column: "x", ascending: false, nullsFirst: false }]).select(["x"]).toArray()).map((r) => r.x),
+      [20, 10, 5, null],
+    );
+    assert.deepEqual(
+      (await table.query().orderBy([{ column: "x", ascending: true, nullsFirst: true }]).limit(2).select(["x"]).toArray()).map((r) => r.x),
+      [null, 5],
+    );
+  });
+
+  test("CombinedFieldsQuery searches across columns with default/custom boosts, AND, and validation", async () => {
+    const table = await (await fresh()).createTable("cf", [
+      { id: 0, title: "quick brown", body: "fox jumps" },
+      { id: 1, title: "quick", body: "red" },
+      { id: 2, title: "red", body: "fox fox" },
+      { id: 3, title: "unrelated", body: "text" },
+    ]);
+    await table.createIndex("title", { config: Index.fts() });
+    await table.createIndex("body", { config: Index.fts() });
+
+    const qDefault = new CombinedFieldsQuery("quick fox", ["title", "body"]);
+    assert.equal(qDefault.queryType(), FullTextQueryType.CombinedFields);
+    const defaultRows = await table.search(qDefault).toArray();
+    assert.deepEqual(defaultRows.map((r) => r.id).sort(), [0, 1, 2]);
+    assert.equal(defaultRows[0].id, 0);
+
+    const qAnd = new CombinedFieldsQuery("quick fox", ["title", "body"], { operator: Operator.And });
+    assert.deepEqual((await table.query().fullTextSearch(qAnd).toArray()).map((r) => r.id), [0]);
+
+    const titleHeavy = await table.search(new CombinedFieldsQuery("quick fox", ["title", "body"], { boosts: [5, 1] })).toArray();
+    const bodyHeavy = await table.search(new CombinedFieldsQuery("quick fox", ["title", "body"], { boosts: [1, 5] })).toArray();
+    const scoreOf = (rows: any[], id: number) => rows.find((r) => r.id === id)._score;
+    assert.ok(scoreOf(titleHeavy, 1) > scoreOf(titleHeavy, 2));
+    assert.ok(scoreOf(bodyHeavy, 2) > scoreOf(bodyHeavy, 1));
+
+    assert.throws(() => new CombinedFieldsQuery("a", []), { kind: "Invalid" });
+    assert.throws(() => new CombinedFieldsQuery("a", ["title", "body"], { boosts: [2] }), { kind: "Invalid" });
+    for (const bad of [0.5, 0, -1, NaN, Infinity]) {
+      assert.throws(() => new CombinedFieldsQuery("a", ["title"], { boosts: [bad] }), { kind: "Invalid" });
+    }
+  });
+
+  test("UInt64 preserves unsigned values, orders unsigned, filters, and skips indices", async () => {
+    const big = 9223372036854788153n;
+    const max = 18446744073709551615n;
+    const schema = new Schema([
+      new Field("id", new Int32(), false),
+      new Field("u", new Uint64(), true),
+      new Field("s", new Int64(), true),
+    ]);
+    const table = await (await fresh()).createTable("u64", [
+      { id: 0, u: 0n, s: -1n },
+      { id: 1, u: 42n, s: 42n },
+      { id: 2, u: big, s: -5n },
+      { id: 3, u: max, s: 100n },
+      { id: 4, u: null, s: null },
+    ], { schema });
+
+    assert.equal(String((await table.schema()).fields[1]!.type), "Uint64");
+    assert.deepEqual((await table.query().toArray()).map((r) => r.u), [0n, 42n, big, max, null]);
+    assert.deepEqual((await table.listIndices()).map((x) => x.columns[0]), ["id", "s"]);
+    assert.equal(await table.indexStats("u"), null);
+
+    await table.optimize();
+    assert.equal(await table.indexStats("u_idx"), null);
+    assert.deepEqual((await table.query().orderBy("u").select(["id"]).toArray()).map((r) => r.id), [0, 1, 2, 3, 4]);
+    assert.deepEqual((await table.query().orderBy([{ column: "u", ascending: false, nullsFirst: false }]).select(["id"]).toArray()).map((r) => r.id), [3, 2, 1, 0, 4]);
+
+    assert.equal(await table.countRows(`u = ${max}`), 1);
+    assert.equal(await table.countRows(`u >= ${big}`), 2);
+    assert.equal(await table.countRows("u > -1"), 4);
+    assert.equal(await table.countRows("u < -1"), 0);
+    assert.equal(await table.countRows("u > s"), 3);
+    assert.equal(await table.countRows("u = s"), 1);
+    assert.equal(await table.countRows(`u IN (0, ${max})`), 2);
+    assert.equal(await table.countRows(`u BETWEEN 42 AND ${big}`), 2);
+    assert.equal(await table.countRows(`CAST('${max}' AS BIGINT UNSIGNED) = u`), 1);
+
+    const arrow = await table.toArrow();
+    assert.equal(String(arrow.schema.fields[1]!.type), "Uint64");
+    const copy = await (await fresh()).createTable("u64_copy", arrow);
+    assert.deepEqual((await copy.query().toArray()).map((r) => r.u), [0n, 42n, big, max, null]);
+
+    for (const bad of [-1n, max + 1n, -1, 0.5]) {
+      await assert.rejects(table.add([{ id: 9, u: bad }]), { kind: "Invalid" });
+    }
+  });
+
+  test("Map roundtrips Arrow IPC with keysSorted, supports element_at, and skips indices", async () => {
+    const entries = (nullable: boolean) => new Field("entries", new Struct([
+      new Field("key", new Utf8(), false),
+      new Field("value", new Int64(), nullable),
+    ]), false);
+    const schema = new Schema([
+      new Field("id", new Int32(), false),
+      new Field("m", new ArrowMap(entries(true), false), true),
+      new Field("ms", new ArrowMap(entries(true), true), true),
+    ]);
+    const table = await (await fresh()).createTable("maps", [
+      { id: 0, m: new Map([["a", 1n], ["b", 2n]]), ms: new Map([["a", 10n], ["b", null]]) },
+      { id: 1, m: [["a", 5n], ["a", 9n]], ms: [{ key: "k", value: -7n }] },
+      { id: 2, m: new Map([["a", null]]), ms: new Map() },
+      { id: 3, m: null, ms: null },
+    ], { schema });
+
+    assert.deepEqual((await table.listIndices()).map((x) => x.columns[0]), ["id"]);
+    assert.equal(await table.indexStats("m"), null);
+    assert.equal(await table.indexStats("ms"), null);
+    await assert.rejects(table.query().orderBy("m").toArray(), { kind: "Invalid" });
+
+    assert.deepEqual((await table.query().where("element_at(m, 'a')[1] = 1").select(["id"]).toArray()).map((r) => r.id), [0]);
+    assert.deepEqual((await table.query().where("array_element(element_at(m, 'a'), 1) = 5").select(["id"]).toArray()).map((r) => r.id), [1]);
+    assert.deepEqual((await table.query().where("element_at(m, 'a')[-1] = 9").select(["id"]).toArray()).map((r) => r.id), [1]);
+    assert.deepEqual((await table.query().where("array_length(element_at(m, 'a')) = 2").select(["id"]).toArray()).map((r) => r.id), [1]);
+    assert.deepEqual((await table.query().where("array_length(element_at(m, 'missing')) = 0").select(["id"]).toArray()).map((r) => r.id), [0, 1, 2]);
+    assert.deepEqual((await table.query().where("element_at(m, 'a')[1] IS NULL").select(["id"]).toArray()).map((r) => r.id), [2, 3]);
+    assert.deepEqual((await table.query().where("m IS NULL").select(["id"]).toArray()).map((r) => r.id), [3]);
+
+    const arrow = await table.toArrow();
+    const mType = arrow.schema.fields[1]!.type as ArrowMap;
+    const msType = arrow.schema.fields[2]!.type as ArrowMap;
+    assert.equal(mType.typeId, 17);
+    assert.equal(mType.keysSorted, false);
+    assert.equal(msType.typeId, 17);
+    assert.equal(msType.keysSorted, true);
+
+    const copy = await (await fresh()).createTable("maps_copy", arrow);
+    assert.deepEqual(await copy.query().toArray(), await table.query().toArray());
+    assert.equal((await copy.schema()).fields[2]!.type.keysSorted, true);
+  });
+
+  test("Decimal and Binary SQL filters with exact comparisons, hex literals, and CAST", async () => {
+    const schema = new Schema([
+      new Field("id", new Int32(), false),
+      new Field("d", new Decimal(2, 10, 128), true),
+      new Field("d4", new Decimal(4, 12, 128), true),
+      new Field("b", new Binary(), true),
+      new Field("f", new FixedSizeBinary(2), true),
+    ]);
+    const table = await (await fresh()).createTable("extra_filters", [
+      { id: 0, d: "-2.75", d4: "-2.7500", b: Uint8Array.of(), f: Uint8Array.of(0x00, 0x10) },
+      { id: 1, d: "0.00", d4: "0.0100", b: Uint8Array.of(0x00, 0x01), f: Uint8Array.of(0x01, 0x02) },
+      { id: 2, d: "1.50", d4: "1.5000", b: Uint8Array.of(0x01, 0x02), f: Uint8Array.of(0x0a, 0x0b) },
+      { id: 3, d: "10.00", d4: "0.9999", b: Uint8Array.of(0xff), f: Uint8Array.of(0xff, 0x00) },
+      { id: 4, d: null, d4: null, b: null, f: null },
+    ], { schema });
+
+    assert.deepEqual((await table.query().where("d = 1.50").select(["id"]).toArray()).map((r) => r.id), [2]);
+    assert.deepEqual((await table.query().where("d = -2.75").select(["id"]).toArray()).map((r) => r.id), [0]);
+    assert.deepEqual((await table.query().where("d = d4").select(["id"]).toArray()).map((r) => r.id), [0, 2]);
+    assert.deepEqual((await table.query().where("d = CAST('1.50' AS DECIMAL(10, 2))").select(["id"]).toArray()).map((r) => r.id), [2]);
+    assert.deepEqual((await table.query().where("d IS NOT DISTINCT FROM 1.50").select(["id"]).toArray()).map((r) => r.id), [2]);
+    assert.deepEqual((await table.query().where("d IS DISTINCT FROM 1.50").select(["id"]).toArray()).map((r) => r.id), [0, 1, 3, 4]);
+    assert.equal(await table.countRows("d = 1.50000000000000001"), 0);
+    assert.equal(await table.countRows("d < 1.50000000000000001"), 3);
+    assert.deepEqual(await table.query().select({ bad: "TRY_CAST('bad' AS DECIMAL(10, 2))" }).limit(1).toArray(), [{ bad: null }]);
+
+    assert.deepEqual((await table.query().where("b = X''").select(["id"]).toArray()).map((r) => r.id), [0]);
+    assert.deepEqual((await table.query().where("b = x'0102'").select(["id"]).toArray()).map((r) => r.id), [2]);
+    assert.deepEqual((await table.query().where("b > X'0001'").select(["id"]).toArray()).map((r) => r.id), [2, 3]);
+    assert.deepEqual((await table.query().where("b IN (X'', X'ff')").select(["id"]).toArray()).map((r) => r.id), [0, 3]);
+    assert.deepEqual((await table.query().where("f = X'0102'").select(["id"]).toArray()).map((r) => r.id), [1]);
+    assert.deepEqual((await table.query().where("b IS NOT DISTINCT FROM X'0102'").select(["id"]).toArray()).map((r) => r.id), [2]);
+    assert.equal(await table.countRows("CAST('hi' AS BINARY) = X'6869'"), 5);
+    await assert.rejects(table.countRows("b = X'abc'"), { kind: "Parse" });
+  });
+
+  test("alterColumns rescales decimals, widens lists, and checks UInt64 bounds atomically", async () => {
+    const schema = new Schema([
+      new Field("id", new Int32(), false),
+      new Field("price", new Decimal(2, 10, 128), true),
+      new Field("nums", new ArrowList(new Field("item", new Int16(), true)), true),
+      new Field("u", new Uint64(), true),
+    ]);
+    const table = await (await fresh()).createTable("alt_w3a", [
+      { id: 1, price: "1.50", nums: [-5, null, 300], u: 10n },
+      { id: 2, price: "-2.00", nums: [7], u: 9223372036854788153n },
+    ], { schema });
+    await table.optimize();
+    await table.add([{ id: 3, price: "1.25", nums: [9], u: 25n }]);
+
+    await table.alterColumns([{ path: "price", dataType: new Decimal(4, 14, 128) }]);
+    assert.equal(await table.countRows("price = 1.50 AND price = 1.5000"), 1);
+    const vBefore = await table.version();
+    await assert.rejects(table.alterColumns([{ path: "price", dataType: new Decimal(1, 10, 128) }]), { kind: "Invalid" });
+    assert.equal(await table.version(), vBefore);
+
+    await table.alterColumns([{ path: "price", dataType: new Decimal(2, 40, 256) }]);
+    assert.equal(await table.countRows("price = 1.25"), 1);
+
+    await table.alterColumns([{ path: "nums", dataType: new ArrowList(new Field("item", new Int64(), true)) }]);
+    assert.equal(await table.countRows("array_has(nums, 300) AND array_has(nums, -5)"), 1);
+    assert.equal(await table.countRows("array_has(nums, 9)"), 1);
+    await assert.rejects(table.alterColumns([{ path: "nums", dataType: new ArrowList(new Field("item", new Int8(), true)) }]), { kind: "Invalid" });
+
+    await assert.rejects(table.alterColumns([{ path: "u", dataType: new Int64() }]), { kind: "Invalid" });
+    assert.equal(await table.countRows("u = 9223372036854788153"), 1);
+  });
+
+  test("update evaluates division-by-zero lazily only for matching rows", async () => {
+    const { table } = await withDocs();
+    const vBefore = await table.version();
+    assert.equal((await table.update({ valuesSql: { id: "1 / 0" }, where: "id = 999" })).rowsUpdated, 0);
+    assert.equal(await table.version(), vBefore);
+    await assert.rejects(table.update({ valuesSql: { id: "1 / 0" }, where: "id = 1" }), { kind: "Invalid" });
+    assert.equal(await table.version(), vBefore);
   });
 }

@@ -2,15 +2,12 @@
 /// its own beside each, and storage notes which of the table's columns is where.
 namespace artery.engine
 
-/// Where a column of the changed table comes from.
 priv enum Source {
-    /// Column `.0` of the table as it was, stored as it is.
     Column(u32)
-    /// The same, rounded or checked to fit the new type.
     Fitted(u32)
-    /// Column `field`, whose times count `from` nanoseconds, in steps of `to`.
     Rescaled { field: u32, from: i64, to: i64 }
-    /// A vector column to store in another encoding.
+    DecimalRescaled { field: u32, from_bits: u32, from_scale: i32 }
+    ListWidened { field: u32, from_item: artery.core.Field }
     Encoded(u32)
     Value(artery.filter.Value)
     Nulls
@@ -26,14 +23,14 @@ pub struct ColumnChange {
 }
 
 /// Adds columns worked out from the ones there are, in order. The expressions cannot use each other.
-pub fn Table.add_columns(mut t: Table, new: [artery.core.Expression]) needs { std.sys.Fs, std.tasks.Tasks } fails { artery.core.Error } {
+pub fn Table.add_columns(mut t: Table, new: [artery.core.Expression]) needs { std.sys.Fs, std.tasks.Tasks, artery.storage.StoreOps } fails { artery.core.Error } {
     let _ = begin_write(mut t)?
     let done = try { add_values(mut t, new)? }
     t.store.end()
     done?
 }
 
-priv fn add_values(mut t: Table, new: [artery.core.Expression]) needs { std.sys.Fs, std.tasks.Tasks } fails { artery.core.Error } {
+priv fn add_values(mut t: Table, new: [artery.core.Expression]) needs { std.sys.Fs, std.tasks.Tasks, artery.storage.StoreOps } fails { artery.core.Error } {
     let (schema, from) = kept_columns(t)
     let old = t.store.schema().to_owned()
     for set in new {
@@ -58,7 +55,7 @@ priv fn add_values(mut t: Table, new: [artery.core.Expression]) needs { std.sys.
 }
 
 /// Adds columns that are null in every row there is.
-pub fn Table.add_null_columns(mut t: Table, new: [artery.core.Field]) needs { std.sys.Fs, std.tasks.Tasks } fails { artery.core.Error } {
+pub fn Table.add_null_columns(mut t: Table, new: [artery.core.Field]) needs { std.sys.Fs, std.tasks.Tasks, artery.storage.StoreOps } fails { artery.core.Error } {
     let _ = begin_write(mut t)?
     let done = try {
         let (schema, from) = kept_columns(t)
@@ -81,7 +78,7 @@ pub fn Table.add_null_columns(mut t: Table, new: [artery.core.Field]) needs { st
 /// Drops columns. A name like `struct.field` drops that part of a struct, and the last part takes the
 /// struct with it. Their space is free again once `optimize` writes the segment anew, which it
 /// does when it is a fifth of the segment.
-pub fn Table.drop_columns(mut t: Table, names: [str]) needs { std.sys.Fs, std.tasks.Tasks } fails { artery.core.Error } {
+pub fn Table.drop_columns(mut t: Table, names: [str]) needs { std.sys.Fs, std.tasks.Tasks, artery.storage.StoreOps } fails { artery.core.Error } {
     let _ = begin_write(mut t)?
     let done = try {
         let old = t.store.schema().to_owned()
@@ -90,7 +87,6 @@ pub fn Table.drop_columns(mut t: Table, names: [str]) needs { std.sys.Fs, std.ta
             let f = field_named(old, name)?
             for i in f..f + artery.core.field_span(old.fields, f) { gone[i] = true }
         }
-        // Inner structs come after the ones they are in.
         for back in 0..old.fields.len() {
             let i = old.fields.len() - 1 - back
             if gone[i] || !(old.fields[i].meaning is .Some(.Struct { .. })) { continue }
@@ -108,7 +104,7 @@ pub fn Table.drop_columns(mut t: Table, names: [str]) needs { std.sys.Fs, std.ta
 }
 
 /// Renames columns, changes their types to others of the same kind, and whether they may hold nulls.
-pub fn Table.alter_columns(mut t: Table, changes: [ColumnChange]) needs { std.sys.Fs, std.tasks.Tasks } fails { artery.core.Error } {
+pub fn Table.alter_columns(mut t: Table, changes: [ColumnChange]) needs { std.sys.Fs, std.tasks.Tasks, artery.storage.StoreOps } fails { artery.core.Error } {
     let _ = begin_write(mut t)?
     let done = try {
         let (schema, from) = kept_columns(t)
@@ -121,7 +117,6 @@ pub fn Table.alter_columns(mut t: Table, changes: [ColumnChange]) needs { std.sy
             }
             if change.rename is .Some(name) {
                 check_column_name(name)?
-                // The names of a struct's fields start with its own.
                 let inside = enclosing(schema.fields, f)
                 let place = match inside { .Some(s) => "${schema.fields[s].name}.", .None => "" }
                 let was = schema.fields[f].name.len()
@@ -137,28 +132,24 @@ pub fn Table.alter_columns(mut t: Table, changes: [ColumnChange]) needs { std.sy
     done?
 }
 
-/// The table's columns as they are, and where each comes from if nothing is done to it.
 priv fn kept_columns(t: Table) -> (artery.core.Schema, Vec<Source>) {
     let schema = t.store.schema().to_owned()
     let from: Vec<Source> = [.Column(f.to_u32()) for f in 0..schema.fields.len()]
     (move schema, move from)
 }
 
-/// The innermost struct that field `f` is in.
 priv fn enclosing(fields: [artery.core.Field], f: u64) -> Option<u64> {
     let found: Option<u64> = .None
     for i in 0..f { if fields[i].meaning is .Some(.Struct { .. }) && i + artery.core.field_span(fields, i) > f { found = .Some(i) } }
     found
 }
 
-/// Names that are taken are found when the schema is checked.
 priv fn check_column_name(name: str) fails { artery.core.Error } {
     if name.is_empty() { fail .Invalid { what: "a column needs a name" } }
     if is_reserved(name) { fail .Invalid { what: "'$name' is a name search results use" } }
     for i in 0..name.len() { if name.byte(i) == '.' { fail .Invalid { what: "'$name' has a '.' in it, which leads to a field of a struct" } } }
 }
 
-/// Whether a row that is left has no value in column `f`.
 priv fn has_nulls(t: Table, f: u64) -> bool fails { artery.core.Error } {
     let live = docs_of(t.logged.live())
     for doc in live { if is_missing(t.logged.rows.columns[f], doc) { return true } }
@@ -173,13 +164,11 @@ priv fn has_nulls(t: Table, f: u64) -> bool fails { artery.core.Error } {
     false
 }
 
-/// Changes `field`, column `f` of the table, to the type of `to`.
 priv fn retype(t: Table, f: u64, mut field: artery.core.Field, to: artery.core.Field) -> Source fails { artery.core.Error } {
     let (from, source) = (field.clone(), Source.Column(f.to_u32()))
     if from.kind == to.kind && from.meaning == to.meaning { return source }
     if from.kind is .Vector { dim, encoding, metric } && to.kind is .Vector { dim: new_dim, encoding: new, .. } {
         if dim == new_dim && (encoding is .U8) == (new is .U8) {
-            // What it is stored as now is in the segments, and so in the engine's schema.
             let .Vector { encoding: now, metric: by, .. } = t.schema.fields[f].kind else { return source }
             let _ = metric
             field.kind = .Vector { dim, encoding: new, metric: by }
@@ -190,13 +179,26 @@ priv fn retype(t: Table, f: u64, mut field: artery.core.Field, to: artery.core.F
         field.meaning = to.meaning.clone()
         return if old == new { source } else { .Rescaled { field: f.to_u32(), from: old, to: new } }
     }
+    if from.meaning is .Some(.Decimal { bits: b1, scale: s1, .. }) && to.meaning is .Some(.Decimal { bits: b2, precision: p2, scale: s2 }) {
+        let max_p: u32 = if b2 == 128 { 38 } else { 76 }
+        if p2 == 0 || p2 > max_p { fail .Invalid { what: "'${from.name}' cannot become ${describe(to)}: invalid precision" } }
+        field.meaning = to.meaning.clone()
+        return .DecimalRescaled { field: f.to_u32(), from_bits: b1, from_scale: s1 }
+    }
+    if from.meaning is .Some(.List { size: s1, items: a }) && to.meaning is .Some(.List { size: s2, items: b }) {
+        if s1 == s2 && a.len() == 1 && b.len() == 1 && is_number(a[0]) && is_number(b[0]) && a[0].kind == b[0].kind {
+            if a[0].meaning == b[0].meaning { return source }
+            let target_item = artery.core.Field { name: a[0].name.clone(), kind: b[0].kind, nullable: a[0].nullable, meaning: b[0].meaning.clone() }
+            field.meaning = .Some(.List { size: s1, items: [target_item] })
+            return .ListWidened { field: f.to_u32(), from_item: a[0].clone() }
+        }
+    }
     let same = is_number(from) && is_number(to) && ((from.kind is .I64 && to.kind is .I64) || (from.kind is .F64 && to.kind is .F64))
     if !same { fail .Invalid { what: "'${from.name}' is ${describe(from)}, which cannot become ${describe(to)}" } }
     field.meaning = to.meaning.clone()
-    if to.meaning is .None { source } else { .Fitted(f.to_u32()) }
+    if to.meaning is .None && !is_uint64(from) { source } else { .Fitted(f.to_u32()) }
 }
 
-/// The nanoseconds that one step of a time stands for. None for anything else.
 priv fn tick(f: artery.core.Field) -> Option<i64> {
     match f.meaning {
         .Some(.Date { bits }) => .Some(if bits == 32 { 86_400_000_000_000 } else { 1_000_000 })
@@ -205,8 +207,6 @@ priv fn tick(f: artery.core.Field) -> Option<i64> {
     }
 }
 
-/// Whether a number of one is a number of the other but for its unit. What time it is on the clock of
-/// another zone takes that zone's rules, which are not here.
 priv fn same_clock(from: artery.core.Field, to: artery.core.Field) -> bool {
     match from.meaning {
         .Some(.Time { .. }) => to.meaning is .Some(.Time { .. })
@@ -221,7 +221,6 @@ priv fn same_clock(from: artery.core.Field, to: artery.core.Field) -> bool {
 
 priv fn zone_of(f: artery.core.Field) -> str { if f.meaning is .Some(.Timestamp { zone, .. }) { zone.clone() } else { "" } }
 
-/// Fails rather than lose a part of a time.
 priv fn rescale(move c: artery.core.Column, name: str, from: i64, to: i64) -> artery.core.Column fails { artery.core.Error } {
     let .I64(old) = c.data else { return c }
     let v = old.clone()
@@ -238,13 +237,10 @@ priv fn rescale(move c: artery.core.Column, name: str, from: i64, to: i64) -> ar
     c
 }
 
-/// Gives the table the columns of `schema`, each made from the one of `from` at its place. The rows and
-/// their order stay as they are. Nobody else may write meanwhile, so what others add is never without them.
-priv fn reshape(mut t: Table, move schema: artery.core.Schema, from: [Source]) needs { std.sys.Fs, std.tasks.Tasks } fails { artery.core.Error } {
+priv fn reshape(mut t: Table, move schema: artery.core.Schema, from: [Source]) needs { std.sys.Fs, std.tasks.Tasks, artery.storage.StoreOps } fails { artery.core.Error } {
     schema.validate()?
     let dead = dead_segments(t)
     if dead.len() == t.live.len() {
-        // The segments know how vectors are indexed. When none is left the table's schema has to.
         for i in 0..from.len() { if from[i] is .Column(f) && schema.fields[i].kind is .Vector { .. } { schema.fields[i].kind = t.schema.fields[f.to_u64()].kind } }
     }
     let ops = logged_rows(t, schema, from)?
@@ -253,7 +249,6 @@ priv fn reshape(mut t: Table, move schema: artery.core.Schema, from: [Source]) n
     let add: Vec<std.bytes.Bytes> = []
     for i in 0..t.live.len() {
         if dead.contains(i) { continue }
-        // Whole numbers are stored alike whatever their type, so they only have to be in its range.
         for c in 0..from.len() {
             if from[c] is .Fitted(f) && !fresh.contains(c) { let _ = made_column(t, i, schema.fields[c], from[c], live_docs(t.live[i], t.store.segments()[i].head.docs))? }
         }
@@ -264,13 +259,9 @@ priv fn reshape(mut t: Table, move schema: artery.core.Schema, from: [Source]) n
     let deleted = deleted_rows(t, dead)
     t.stale = true
     t.store.change_columns(artery.storage.NewColumns { schema, from: kept, add }, ops, drop, deleted)?
-    // The change is stored by now, so failing here would mislead. If this does, the next call tries it
-    // again and says so.
     let _ = try reload(mut t, ops)
 }
 
-/// The logged rows that are left, as inserts into a table of `schema`, whose columns come from those of
-/// `from`.
 priv fn logged_rows(t: Table, schema: artery.core.Schema, from: [Source]) -> Vec<artery.storage.Op> fails { artery.core.Error } {
     let docs = docs_of(t.logged.live())
     let ops: Vec<artery.storage.Op> = []
@@ -294,19 +285,18 @@ priv fn logged_rows(t: Table, schema: artery.core.Schema, from: [Source]) -> Vec
     ops
 }
 
-/// Column `field` for the logged rows `docs`, where it is not a column that is there. Only a change of the
-/// columns asks for that.
 @inline(never) priv fn logged_as(t: Table, from: Source, field: artery.core.Field, docs: [u32]) -> artery.core.Column fails { artery.core.Error } {
     match from {
         .Value(v) => if SINGLE { v.eval(in_memory(t.logged.rows), docs)? } else { v.eval(t.logged.rows, docs)? }
         .Nulls => null_column(field.kind, docs.len().to_u32())
         .Column(f) | .Encoded(f) => logged_column(t, f, docs)?
-        .Fitted(f) => fit_type(logged_column(t, f, docs)?, field)?
+        .Fitted(f) => fit_type(logged_column(t, f, docs)?, t.store.schema().fields[f.to_u64()], field)?
         .Rescaled { field: f, from: old, to } => rescale(logged_column(t, f, docs)?, field.name, old, to)?
+        .DecimalRescaled { field: f, from_bits, from_scale } => rescale_decimal_col(logged_column(t, f, docs)?, field.name, from_bits, from_scale, field.meaning)?
+        .ListWidened { field: f, from_item } => widen_list_col(logged_column(t, f, docs)?, field.name, from_item, field.meaning)?
     }
 }
 
-/// Column `f` of the logged rows `docs`, with its vectors.
 priv fn logged_column(t: Table, f: u32, docs: [u32]) -> artery.core.Column fails { artery.core.Error } {
     let rows = new_rows(artery.core.Schema { fields: [t.schema.fields[f.to_u64()].clone()] })
     push_column(mut rows, 0, in_memory(t.logged.rows), f, docs)?
@@ -316,10 +306,9 @@ priv fn logged_column(t: Table, f: u32, docs: [u32]) -> artery.core.Column fails
     taken(mut batch.columns[0])
 }
 
-/// [[fit]] for a column that changes its type, where a number may not become infinite.
-priv fn fit_type(move c: artery.core.Column, field: artery.core.Field) -> artery.core.Column fails { artery.core.Error } {
+priv fn fit_type(move c: artery.core.Column, from: artery.core.Field, field: artery.core.Field) -> artery.core.Column fails { artery.core.Error } {
     let before: Vec<f64> = match c.data { .F64(v) => v.clone(), _ => [] }
-    let out = fit(move c, field)?
+    let out = fit_from(move c, from, field)?
     if out.data is .F64(after) {
         for i in 0..after.len() {
             if after[i].abs() > std.f64.MAX && before[i].abs() <= std.f64.MAX { fail .Invalid { what: "'${field.name}' has a value too large for ${describe(field)}" } }
@@ -328,32 +317,131 @@ priv fn fit_type(move c: artery.core.Column, field: artery.core.Field) -> artery
     out
 }
 
-/// Column `field` for the documents `docs` of segment `i`. Not for one of vectors.
+priv fn rescale_decimal_col(move c: artery.core.Column, name: str, from_bits: u32, from_scale: i32, to_meaning: Option<artery.core.Meaning>) -> artery.core.Column fails { artery.core.Error } {
+    let .Some(.Decimal { bits: to_bits, precision: to_precision, scale: to_scale }) = to_meaning else { return c }
+    let .Str { ends, bytes } = c.data else { return c }
+    let (out_ends, out_bytes): (Vec<u32>, Vec<u8>) = ([], [])
+    let start: u64 = 0
+    for row in 0..ends.len() {
+        let end = ends[row].to_u64()
+        let there = match c.valid { .Some(bits) => bits.contains(row.to_u32()), .None => true }
+        if there {
+            let turned = match (try artery.filter.rescale_decimal(bytes[start..end], from_bits, from_scale, to_bits, to_precision, to_scale)) {
+                .Ok(v) => v
+                .Err(.Invalid { what }) => fail .Invalid { what: "'$name': $what" }
+                .Err(e) => fail e
+            }
+            out_bytes.push_bytes(turned)
+        }
+        out_ends.push(out_bytes.len().to_u32())
+        start = end
+    }
+    artery.core.Column { data: .Str { ends: out_ends, bytes: out_bytes }, valid: c.valid.clone() }
+}
+
+priv fn put_le(mut out: Vec<u8>, n: u64, width: u64) {
+    for b in 0..width { out.push(((n >> (8 * b)) & 0xff).to_u8()) }
+}
+
+priv fn read_le_int(raw: [u8], signed: bool) -> i64 {
+    let bits: u64 = 0
+    for b in 0..raw.len() { bits |= raw[b].to_u64() << (8 * b) }
+    let empty = if !signed || raw.is_empty() { 0 } else { 64 - 8 * raw.len() }
+    (bits << empty).cast_signed() >> empty.to_i64()
+}
+
+priv fn widen_list_col(move c: artery.core.Column, name: str, from_item: artery.core.Field, to_meaning: Option<artery.core.Meaning>) -> artery.core.Column fails { artery.core.Error } {
+    let .Some(.List { size, items }) = to_meaning else { return c }
+    let to_item = items[0]
+    let from_w = artery.core.cell_width(from_item) ?? 0
+    let to_w = artery.core.cell_width(to_item) ?? 0
+    let from_signed = match from_item.meaning { .Some(.Int { signed, .. }) => signed, _ => true }
+    let .Str { ends, bytes } = c.data else { return c }
+    let (out_ends, out_bytes): (Vec<u32>, Vec<u8>) = ([], [])
+    let start: u64 = 0
+    for row in 0..ends.len() {
+        let end = ends[row].to_u64()
+        let there = match c.valid { .Some(bits) => bits.contains(row.to_u32()), .None => true }
+        if there {
+            let r = artery.core.CellReader.new(bytes[start..end])
+            let (n, optional) = r.list(size)?
+            if size == 0 { put_le(mut out_bytes, n, 4) }
+            out_bytes.push(if optional { 1 } else { 0 })
+            for _ in 0..n {
+                if optional && !r.flag()? {
+                    out_bytes.push(0)
+                    continue
+                }
+                if optional { out_bytes.push(1) }
+                let raw = r.take(from_w)?
+                if from_item.kind is .I64 {
+                    let val = read_le_int(raw, from_signed)
+                    check_int_fit(val, from_item, to_item, name)?
+                    put_le(mut out_bytes, val.cast_unsigned(), to_w)
+                } else {
+                    let x: f64 = match from_w {
+                        2 => artery.kernel.f16_at(raw, 0).to_f64()
+                        4 => std.f32.from_bits(std.bytes.load_u32_le(raw, 0)).to_f64()
+                        _ => std.f64.from_bits(std.bytes.load_u64_le(raw, 0))
+                    }
+                    match to_w {
+                        2 => {
+                            let h = artery.kernel.narrow_f16(x.to_f32())
+                            let back = artery.kernel.widen_f16(h).to_f64()
+                            if back.abs() > std.f64.MAX && x.abs() <= std.f64.MAX {
+                                fail .Invalid { what: "'$name' has a value too large for ${describe(to_item)}" }
+                            }
+                            put_le(mut out_bytes, h.to_u64(), 2)
+                        }
+                        4 => {
+                            let y = x.to_f32()
+                            if y.to_f64().abs() > std.f64.MAX && x.abs() <= std.f64.MAX {
+                                fail .Invalid { what: "'$name' has a value too large for ${describe(to_item)}" }
+                            }
+                            put_le(mut out_bytes, y.to_bits().to_u64(), 4)
+                        }
+                        _ => put_le(mut out_bytes, x.to_bits(), 8)
+                    }
+                }
+            }
+        }
+        if out_bytes.len() > std.u32.MAX.to_u64() {
+            fail .Invalid { what: "'$name' has over 4 GB of list data, the most one segment can hold" }
+        }
+        out_ends.push(out_bytes.len().to_u32())
+        start = end
+    }
+    artery.core.Column { data: .Str { ends: out_ends, bytes: out_bytes }, valid: c.valid.clone() }
+}
+
 priv fn made_column(t: Table, i: u64, field: artery.core.Field, from: Source, docs: [u32]) -> artery.core.Column fails { artery.core.Error } {
     let m = t.store.segments()[i]
     let columns = m.columns()?
     match from {
         .Value(v) => {
-            // What is made of damaged rows would have checksums that hide the damage.
             let used: Vec<u32> = []
             v.add_columns(mut used)
             for f in used { m.verify_column(f)? }
             if SINGLE { v.eval(AnyColumns.Stored { columns }, docs)? } else { v.eval(columns, docs)? }
         }
-        .Column(f) | .Encoded(f) | .Fitted(f) | .Rescaled { field: f, .. } => {
+        .Column(f) | .Encoded(f) | .Fitted(f) | .Rescaled { field: f, .. } | .DecimalRescaled { field: f, .. } | .ListWidened { field: f, .. } => {
             m.verify_column(f)?
             let rows = new_rows(artery.core.Schema { fields: [t.schema.fields[f.to_u64()].clone()] })
             push_column(mut rows, 0, .Stored { columns }, f, docs)?
             rows.len = docs.len().to_u32()
             let batch = into_batch(move rows)
             let c = taken(mut batch.columns[0])
-            if from is .Rescaled { from: old, to: new, .. } { rescale(move c, field.name, old, new)? } else { fit_type(move c, field)? }
+            match from {
+                .Rescaled { from: old, to: new, .. } => rescale(move c, field.name, old, new)?
+                .DecimalRescaled { from_bits, from_scale, .. } => rescale_decimal_col(move c, field.name, from_bits, from_scale, field.meaning)?
+                .ListWidened { from_item, .. } => widen_list_col(move c, field.name, from_item, field.meaning)?
+                _ => fit_type(move c, t.store.schema().fields[f.to_u64()], field)?
+            }
         }
         .Nulls => null_column(field.kind, docs.len().to_u32())
     }
 }
 
-/// A file for the columns `fresh` of `schema`, with the documents of segment `i`.
 priv fn build_piece(t: Table, i: u64, schema: artery.core.Schema, from: [Source], fresh: [u64]) -> std.bytes.Bytes needs { std.tasks.Tasks } fails { artery.core.Error } {
     let n = t.store.segments()[i].head.docs
     let live = live_docs(t.live[i], n)
@@ -373,7 +461,6 @@ priv fn build_piece(t: Table, i: u64, schema: artery.core.Schema, from: [Source]
                     valid = t.present[i][f.to_u64()].clone()
                     let zeros: Vec<f32> = Vec.filled(dim.to_u64(), 0.0)
                     let values: Vec<f32> = []
-                    // Deleted rows may hold what the new encoding cannot.
                     for doc in 0..n {
                         values.clear()
                         let there = match t.live[i] { .Some(bits) => bits.contains(doc), .None => true }
@@ -392,8 +479,6 @@ priv fn build_piece(t: Table, i: u64, schema: artery.core.Schema, from: [Source]
     encode_batch(move batch, move vectors, t.text_data())?
 }
 
-/// The column of `n` documents that has the values of `c` at `docs`, of which there is at least one. The
-/// others are deleted, so what they get only has to be valid.
 priv fn spread(move c: artery.core.Column, field: artery.core.Field, docs: [u32], n: u32) -> artery.core.Column fails { artery.core.Error } {
     if docs.len() == n.to_u64() { return c }
     let given = artery.core.Batch { schema: artery.core.Schema { fields: [field.clone()] }, rows: docs.len().to_u32(), columns: [move c] }
@@ -411,7 +496,6 @@ priv fn spread(move c: artery.core.Column, field: artery.core.Field, docs: [u32]
             .Bool => rows.columns[0].bools.push(false)
             .I64 => rows.columns[0].ints.push(0)
             .F64 => rows.columns[0].floats.push(0.0)
-            // No bytes at all are not a list.
             .Bytes => if field.nullable { rows.columns[0].ends.push(rows.columns[0].bytes.len().to_u32()) } else { push_column(mut rows, 0, .Given { batch: given }, 0, [0])? }
             _ => rows.columns[0].ends.push(rows.columns[0].bytes.len().to_u32())
         }

@@ -1,4 +1,3 @@
-// Checks wasm-small.c against JavaScript's own functions and published XXH64 results.
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
@@ -28,7 +27,6 @@ const pushed = (at, length) => { last = memory.toString("latin1", at, at + Numbe
 
 const [A, B] = [200_000, 300_000];
 const put = (at, bytes) => { memory.set(bytes, at); return at; };
-/** A Blood `str` at `at`, with its bytes in it if they fit and `inside`. */
 const text = (at, bytes, inside) => {
   if (inside && bytes.length <= 23) {
     memory.fill(0, at, at + 24);

@@ -24,8 +24,8 @@ def table(db):
 
 
 def test_refuses_remote_databases():
-    with pytest.raises(ValueError, match="local directories"):
-        arterydb.connect("s3://bucket/db")
+    with pytest.raises(ValueError, match="local path, file:// or s3://"):
+        arterydb.connect("gs://bucket/db")
 
 
 def test_errors_carry_the_librarys_message_and_type(db, table):
@@ -99,8 +99,6 @@ def test_hybrid_needs_both_halves(table):
 
 
 def test_refuses_what_it_would_get_wrong(table):
-    with pytest.raises(NotImplementedError):
-        table.search([1.0, 1.0]).where("id = 1", prefilter=False)
     with pytest.raises(NotImplementedError, match="one vector"):
         table.search([[1.0, 1.0], [2.0, 1.0]], query_type="hybrid")
     with pytest.raises(ValueError, match="one dimension"):
@@ -111,12 +109,15 @@ def test_refuses_what_it_would_get_wrong(table):
         table.search([1.0, 1.0]).select({"_distance": "id"})
     with pytest.raises(ValueError, match="neither a column nor a metric"):
         table.create_index("nope")
-    with pytest.raises(NotImplementedError, match="relevance score"):
-        RRFReranker(return_score="all")
+    with pytest.raises(ValueError, match="relevance"):
+        RRFReranker(return_score="bogus")
     with pytest.warns(UserWarning, match="no 'jieba/default' tokenizer"):
         table.create_fts_index("text", base_tokenizer="jieba/default")
-    with pytest.raises(InvalidInputError, match="'m' has type"):
-        table._db.create_table("u", data=pa.table({"m": pa.array([[("k", 1)]], pa.map_(pa.string(), pa.int64()))}))
+    with pytest.raises(InvalidInputError, match="'u' has type"):
+        union_col = pa.UnionArray.from_sparse(
+            pa.array([0], pa.int8()), [pa.array([1], pa.int32()), pa.array([None], pa.string())]
+        )
+        table._db.create_table("u", data=pa.table({"u": union_col}))
 
 
 def test_keeps_types_but_for_layouts_and_vectors(db):
@@ -197,7 +198,7 @@ def test_an_overwrite_shows_in_open_tables_and_a_failed_one_changes_nothing(db):
     table.add([{"other": "c"}])
     assert db.open_table("t").count_rows("other = 'c'") == 1
     f16 = pa.field("v", pa.list_(pa.float32(), 2), metadata={"artery.encoding": "f16"})
-    with pytest.raises(InvalidInputError):  # the library refuses it, not Python
+    with pytest.raises(InvalidInputError):
         db.create_table("t", data=[{"v": [1e30, 1.0]}], schema=pa.schema([f16]), mode="overwrite")
     assert table.count_rows() == 3
 

@@ -45,7 +45,6 @@ test "rows survive a trip through Arrow" {
 test "bad Arrow bytes are refused, never trapped on" {
     let good = batch_stream(every_type())?
     for cut in 0..good.len() {
-        // A stream may end after a whole message, so some prefixes are good.
         let _ = try read_arrow(good.view_of()[0..cut])
     }
     for at in 0..good.len() {
@@ -59,7 +58,6 @@ priv fn field_of(name: str, kind: artery.core.ColumnType, move meaning: Option<a
     artery.core.Field { name: name.clone(), kind, nullable: true, meaning }
 }
 
-/// `points: list<struct<at: timestamp[ms], tags: list<string>, on: bool>>` and `moved: struct<by: int16, raw: binary>`.
 priv fn nested() -> artery.core.Batch {
     let items: Vec<artery.core.Field> = [
         field_of("item", .Bool, .Some(.Struct { fields: 3 }))
@@ -209,3 +207,182 @@ test "JSON is read as strictly as it is written" {
     let names = ["a \"b\" \\", "é\u{1}\n"]
     assert json_of(names).view_of() == std.bytes.of_str(r#"["a \"b\" \\","é\u0001\u000a"]"#)
 }
+
+test "postfilter and return_score options are parsed and validated" {
+    let q = read_query(std.bytes.of_str(r#"{"postfilter": true, "return_score": "all"}"#), .None)?
+    assert q.postfilter && q.all_scores
+    let q2 = read_query(std.bytes.of_str(r#"{"postfilter": false, "return_score": "relevance"}"#), .None)?
+    assert !q2.postfilter && !q2.all_scores
+    for bad in [r#"{"postfilter": 1}"#, r#"{"return_score": "both"}"#, r#"{"return_score": 1}"#] {
+        assert (try read_query(std.bytes.of_str(bad), .None)) is .Err(.Invalid { .. })
+    }
+}
+
+test "nullable Float32 score columns preserve validity bitmap through Arrow IPC" {
+    let d_valid = artery.core.DocBits.all(3)
+    d_valid.remove(1)
+    let s_valid = artery.core.DocBits.all(3)
+    s_valid.remove(0)
+    let batch = artery.core.Batch {
+        schema: artery.core.Schema {
+            fields: [
+                artery.core.Field { name: "id", kind: .I64 }
+                artery.core.Field { name: "_distance", kind: .F64, nullable: true }
+                artery.core.Field { name: "_score", kind: .F64, nullable: true }
+                artery.core.Field { name: "_relevance_score", kind: .F64 }
+            ]
+        }
+        rows: 3
+        columns: [
+            artery.core.Column { data: .I64([1, 2, 3]) }
+            artery.core.Column { data: .F64([0.25, 0.0, 1.5]), valid: .Some(move d_valid) }
+            artery.core.Column { data: .F64([0.0, 2.5, 3.0]), valid: .Some(move s_valid) }
+            artery.core.Column { data: .F64([0.5, 0.75, 1.0]) }
+        ]
+    }
+    let bytes = batch_stream(batch)?
+    let got = read_arrow(bytes)?
+    got.validate()?
+    assert got.schema.fields[1].meaning == .Some(.Float { bits: 32 }) && got.schema.fields[1].nullable
+    assert got.schema.fields[2].meaning == .Some(.Float { bits: 32 }) && got.schema.fields[2].nullable
+    assert got.schema.fields[3].meaning == .Some(.Float { bits: 32 }) && !got.schema.fields[3].nullable
+    assert !artery.core.Columns.is_null(got, 1, 0) && artery.core.Columns.is_null(got, 1, 1) && !artery.core.Columns.is_null(got, 1, 2)
+    assert artery.core.Columns.is_null(got, 2, 0) && !artery.core.Columns.is_null(got, 2, 1) && !artery.core.Columns.is_null(got, 2, 2)
+    assert artery.core.Columns.float_at(got, 1, 0) == 0.25 && artery.core.Columns.float_at(got, 1, 2) == 1.5
+    assert artery.core.Columns.float_at(got, 2, 1) == 2.5 && artery.core.Columns.float_at(got, 2, 2) == 3.0
+    assert artery.core.Columns.float_at(got, 3, 1) == 0.75
+}
+
+test "index stats JSON encodes found, nulls, and escapes strings" {
+    assert json_of_index_stats(.None).view_of() == std.bytes.of_str(r#"{"found":false}"#)
+    let g = json_of_index_stats(.Some(artery.engine.IndexStats {
+        name: "v_\"idx\""
+        column: "v"
+        index_type: "Graph"
+        distance_type: .Some("cosine")
+        encoding: .Some("i8")
+        num_indexed_rows: 10
+        num_unindexed_rows: 2
+        num_indices: 1
+    }))
+    assert g.view_of() == std.bytes.of_str(r#"{"found":true,"name":"v_\"idx\"","column":"v","index_type":"Graph","distance_type":"cosine","encoding":"i8","num_indexed_rows":10,"num_unindexed_rows":2,"num_indices":1}"#)
+    let b = json_of_index_stats(.Some(artery.engine.IndexStats {
+        name: "id_idx"
+        column: "id"
+        index_type: "BTree"
+        distance_type: .None
+        encoding: .None
+        num_indexed_rows: 0
+        num_unindexed_rows: 5
+        num_indices: 0
+    }))
+    assert b.view_of() == std.bytes.of_str(r#"{"found":true,"name":"id_idx","column":"id","index_type":"BTree","distance_type":null,"encoding":null,"num_indexed_rows":0,"num_unindexed_rows":5,"num_indices":0}"#)
+}
+
+test "order_by and combined text options are parsed and validated" {
+    let q = read_query(std.bytes.of_str(r#"{"order_by": ["a", {"column": "b", "ascending": false, "nulls_first": true}]}"#), .None)?
+    assert q.order_by == [
+        artery.core.OrderTerm { sql: "a", ascending: true, nulls_first: false }
+        artery.core.OrderTerm { sql: "b", ascending: false, nulls_first: true }
+    ]
+    for bad in [
+        r#"{"order_by": "a"}"#
+        r#"{"order_by": [123]}"#
+        r#"{"order_by": [{}]}"#
+        r#"{"order_by": [{"column": "a", "desc": true}]}"#
+        r#"{"order_by": [{"column": "a", "ascending": 1}]}"#
+    ] {
+        assert (try read_query(std.bytes.of_str(bad), .None)) is .Err(.Invalid { .. })
+    }
+    let c1 = read_query(std.bytes.of_str(r#"{"text": {"combined": "alpha beta", "columns": ["title", "body"]}}"#), .None)?
+    assert c1.text == .Some(.Combined { text: "alpha beta", columns: ["title", "body"], boosts: [1.0, 1.0], all: false })
+    let c2 = read_query(std.bytes.of_str(r#"{"text": {"combined": "alpha", "columns": ["t", "b"], "boosts": [2, 1.5], "operator": "and"}}"#), .None)?
+    assert c2.text == .Some(.Combined { text: "alpha", columns: ["t", "b"], boosts: [2.0, 1.5], all: true })
+    for bad in [
+        r#"{"text": {"combined": "a"}}"#
+        r#"{"text": {"combined": "a", "columns": []}}"#
+        r#"{"text": {"combined": "a", "columns": ["t", "b"], "boosts": [2]}}"#
+        r#"{"text": {"combined": "a", "columns": ["t"], "boosts": [0.5]}}"#
+        r#"{"text": {"combined": "a", "columns": ["t"], "match": "a"}}"#
+        r#"{"text": {"combined": "a", "columns": ["t"], "operator": "xor"}}"#
+    ] {
+        assert (try read_query(std.bytes.of_str(bad), .None)) is .Err(.Invalid { .. })
+    }
+}
+
+priv fn map_entries_fields(val_nullable: bool) -> Vec<artery.core.Field> {
+    [
+        artery.core.Field { name: "entries", kind: .Bool, nullable: false, meaning: .Some(.Struct { fields: 2 }) }
+        artery.core.Field { name: "entries.key", kind: .Str, nullable: false }
+        artery.core.Field { name: "entries.value", kind: .I64, nullable: val_nullable }
+    ]
+}
+
+priv fn encode_map_utf8_i64(entries: [(str, Option<i64>)]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    put_u32(mut out, entries.len().to_u32())
+    out.push(0)
+    for (k, v) in entries {
+        out.push(1)
+        put_u32(mut out, k.len().to_u32())
+        out.push_bytes(std.bytes.of_str(k))
+        match v {
+            .Some(n) => {
+                out.push(1)
+                let raw = n.cast_unsigned()
+                for shift in [0u64, 8, 16, 24, 32, 40, 48, 56] { out.push(((raw >> shift) & 0xff).to_u8()) }
+            }
+            .None => out.push(0)
+        }
+    }
+    out
+}
+
+test "UInt64 and Map<Utf8, Int64> survive Arrow IPC round-trip without trapping on damage" {
+    let u_vals: Vec<u64> = [0, 9223372036854788153, 18446744073709551615]
+    let m0 = encode_map_utf8_i64([("a", .Some(1)), ("b", .None)])
+    let m2 = encode_map_utf8_i64([("x", .Some(-7))])
+    let m_bytes = m0.clone()
+    m_bytes.push_bytes(m2)
+    let m_ends: Vec<u32> = [m0.len().to_u32(), m0.len().to_u32(), (m0.len() + m2.len()).to_u32()]
+    let valid = artery.core.DocBits.all(3)
+    valid.remove(1)
+    let sent = artery.core.Batch {
+        schema: artery.core.Schema {
+            fields: [
+                field_of("u", .I64, .Some(.Int { bits: 64, signed: false }))
+                field_of("m", .Bytes, .Some(.Map { sorted: false, items: map_entries_fields(true) }))
+                field_of("ms", .Bytes, .Some(.Map { sorted: true, items: map_entries_fields(true) }))
+            ]
+        }
+        rows: 3
+        columns: [
+            artery.core.Column { data: .I64([x.cast_signed() for x in u_vals]) }
+            artery.core.Column { data: .Str { ends: m_ends.clone(), bytes: m_bytes.clone() }, valid: .Some(valid.clone()) }
+            artery.core.Column { data: .Str { ends: m_ends, bytes: m_bytes }, valid: .Some(valid) }
+        ]
+    }
+    sent.validate()?
+    let good = batch_stream(sent)?
+    let got = read_arrow(good)?
+    got.validate()?
+    assert got.schema == sent.schema && got.rows == 3
+    for row in 0..3u32 {
+        assert artery.core.Columns.int_at(got, 0, row).cast_unsigned() == u_vals[row.to_u64()]
+        assert artery.core.Columns.is_null(got, 1, row) == (row == 1)
+        assert artery.core.Columns.is_null(got, 2, row) == (row == 1)
+        if row != 1 {
+            assert artery.core.Columns.bytes_at(got, 1, row) == artery.core.Columns.bytes_at(sent, 1, row)
+            assert artery.core.Columns.bytes_at(got, 2, row) == artery.core.Columns.bytes_at(sent, 2, row)
+        }
+    }
+    assert read_arrow(schema_stream(sent.schema))?.schema == sent.schema
+    for at in 0..good.len() {
+        let bad = good.view_of().to_vec()
+        bad[at] ^= 0x55
+        if (try read_arrow(bad)) is .Ok(b) {
+            if (try b.validate()) is .Ok(_) { let _ = try batch_stream(b) }
+        }
+    }
+}
+

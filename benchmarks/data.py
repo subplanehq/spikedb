@@ -25,7 +25,6 @@ TAGS = 10
 BATCH = 20_000
 
 _URL = "https://storage.googleapis.com/ann-filtered-benchmark/datasets/"
-# Name in the bucket and SHA-256 of the archive.
 WIKI = {
     "wiki-100k": ("cohere-wiki-100k-no-filters", "6fd59b125ff9326bab10d572c125a3ebbf79be16c74ed9163385fea4139446ae"),
     "wiki-1m": ("cohere-wiki-1m", "4e4e128ade8a125e44dfc9bd41a38130a596a38e9bdc629a9caeaaeacf1eb432"),
@@ -148,7 +147,6 @@ def _wiki(source: str, directory: Path, queries: int) -> tuple[np.ndarray, np.nd
 def _synthetic(rng, directory: Path, rows: int, dim: int, queries: int) -> tuple[np.ndarray, np.ndarray, list[str]]:
     centers = rng.normal(0, 1, (_CLUSTERS, _LATENT)).astype("f4")
     up = rng.normal(0, dim**-0.5, (_LATENT, dim)).astype("f4")
-    # Word n turns up in proportion to 1 / (n + 10), as in natural language.
     weight = np.cumsum(1 / (np.arange(_WORDS) + 10))
 
     def make_vectors(count: int) -> np.ndarray:

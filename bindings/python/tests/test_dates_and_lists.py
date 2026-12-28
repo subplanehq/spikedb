@@ -385,7 +385,6 @@ def test_conditions(tables, text):
 def test_values(tables, text):
     theirs, *ours = [table.search().select({"v": text, "id": "id"}).to_arrow()["v"] for table in tables]
     for found in ours:
-        # LanceDB gives nanoseconds where dates meet times.
         kinds = (pa.types.is_integer, pa.types.is_timestamp, pa.types.is_duration)
         assert found.type == theirs.type or any(kind(found.type) and kind(theirs.type) for kind in kinds)
         assert found.to_pylist() == theirs.to_pylist()

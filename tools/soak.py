@@ -34,7 +34,6 @@ import time
 import traceback
 from pathlib import Path
 
-# Before pyarrow is imported: its default pool keeps freed memory, which would hide or fake a leak.
 os.environ.setdefault("ARROW_DEFAULT_MEMORY_POOL", "system")
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "bindings" / "python"))
 
@@ -42,29 +41,28 @@ SAMPLE_SECONDS = 10
 WORDS = 3000
 TAGS = 20
 RECALL_QUERIES = 40
-# How long old versions stay. By default it is 7 days, and disk use would grow until then.
 KEEP = datetime.timedelta(seconds=30)
-VERSIONS_EVERY = 20  # steps
+VERSIONS_EVERY = 20
 
 
 @dataclasses.dataclass(frozen=True)
 class Workload:
     about: str
-    rows: int  # live rows to hold steady at, or to grow to before starting over
+    rows: int
     batch: int = 100
     dim: int = 64
     encoding: str = "f32"
     metric: str = "l2"
-    optimize_every: int | None = 100  # steps
+    optimize_every: int | None = 100
     reopen_every: int | None = 500
-    index_every: int | None = None  # rebuild the index, linked by tag
-    searches: int = 4  # per step
-    grow: bool = False  # only add, then drop the table and start over
-    threads: bool = False  # every call from a new thread, searches beside writes
-    processes: int = 0  # others that write, optimize and search the same table
-    mistakes: bool = False  # calls that must fail, all the time
-    side_tables: bool = False  # create, abandon and drop small tables
-    pool: int = 1  # threads the library may use; more, and the workloads mostly slow each other
+    index_every: int | None = None
+    searches: int = 4
+    grow: bool = False
+    threads: bool = False
+    processes: int = 0
+    mistakes: bool = False
+    side_tables: bool = False
+    pool: int = 1
 
 
 WORKLOADS = {
@@ -94,7 +92,6 @@ class Model:
 
         self.w, self.pool = w, w.rows * 2 + w.batch * 2
         rng = np.random.default_rng(7)
-        # Clusters that follow each other, so new rows are not like old ones.
         centers = rng.normal(size=(self.pool // 200 + 1, w.dim))
         noise = rng.normal(size=(self.pool, w.dim))
         self.vectors = (centers[np.arange(self.pool) // 200] + 0.7 * noise).astype("float32")
@@ -157,7 +154,6 @@ class Model:
                 "vector": pa.FixedSizeListArray.from_arrays(self.vectors[at].ravel(), self.w.dim),
                 "tag": tags,
                 "text": [self.texts[i] for i in at],
-                # Some are missing.
                 "score": pa.array(self.scores[at], mask=self.tags[at] == 0),
             },
             schema=self.schema(),
@@ -196,7 +192,7 @@ def help_out(root: str, inbox) -> None:
     import arterydb
     import pyarrow as pa
 
-    ctypes.CDLL(None).prctl(1, signal.SIGKILL)  # die with the parent, whatever happens to it
+    ctypes.CDLL(None).prctl(1, signal.SIGKILL)
     table = arterydb.connect(root).open_table("t")
     vector = table.schema.field("vector").type
     query = [0.1] * vector.list_size
@@ -239,7 +235,7 @@ class Helpers:
             theirs.close()
             self.processes.append(process)
             self.pipes.append(ours)
-        self.optimizing: float | None = None  # since when the first one has been
+        self.optimizing: float | None = None
 
     def ask(self, which: int, kind: str, value=None):
         self.pipes[which].send((kind, value))
@@ -276,14 +272,11 @@ class Soak:
         self.random = random.Random()
         self.times: dict[str, list[float]] = {}
         self.steps = 0
-        self.seconds = 0.0  # over all runs
+        self.seconds = 0.0
         self.lock = threading.Lock()
-        # Versions of the table with the ids they hold and when that was, newest last.
         self.versions = collections.deque(maxlen=4)
-        self.tagged: list[int] | None = None  # what the version named "kept" holds
-        self.held = None  # a table that shows an old version for long, and what it holds
-
-    # Starting, stopping and starting again
+        self.tagged: list[int] | None = None
+        self.held = None
 
     def start(self) -> None:
         import arterydb
@@ -356,15 +349,11 @@ class Soak:
             raise failed[0]
         return out[0]
 
-    # Work
-
     def step(self) -> None:
         w, m = self.w, self.model
         self.steps += 1
         beside = None
         if w.threads:
-            # Searches that overlap the writes. What they find changes under them, so only ask
-            # that they work.
             stop, trouble = threading.Event(), []
             beside = threading.Thread(target=self.search_until, args=(stop, trouble))
             beside.start()
@@ -421,7 +410,6 @@ class Soak:
             version, ids, _ = self.random.choice(recent)
             self.timed("checkout", lambda: self.table.checkout(version))
             self.check_version(self.table, version, ids)
-            # The model has no place for rows older than its pool goes back.
             fits = not ids or ids[0] >= m.next - m.pool + 2 * self.w.batch
             if turn % 10 == 0 and fits and not self.w.grow:
                 self.write(["set", ids], lambda: self.timed("restore", self.table.restore))
@@ -500,11 +488,9 @@ class Soak:
         ids = m.ids()
         extra = len(ids) - self.w.rows
         if extra > 0:
-            # Half of what is too much goes from anywhere, the rest from the old end.
             some = sorted(self.random.sample(ids.tolist(), extra // 2 + 1)[:200])
             self.delete_rows(["ids", some], len(some), f"id IN ({', '.join(map(str, some))})")
             ids = m.ids()
-        # Whatever its number, a row has to go before the model's pool comes round to its place.
         cut = int(max(ids[max(len(ids) - self.w.rows, 0)], m.next - m.pool + 2 * self.w.batch))
         if n := int((ids < cut).sum()):
             self.delete_rows(["below", cut], n, f"id < {cut}")
@@ -606,7 +592,6 @@ class Soak:
         t.search(self.model.vectors[0]).limit(3).to_arrow()
         if self.random.random() < 0.5:
             self.db.drop_table(name)
-        # Otherwise it is left open, for the garbage collector to close.
 
     def reopen(self) -> None:
         import arterydb
@@ -616,8 +601,6 @@ class Soak:
         self.table = self.timed("open", lambda: self.db.open_table("t"))
         if self.helpers:
             self.helpers.ask(self.random.randrange(1, self.w.processes), "reopen")
-
-    # Checks and measurements
 
     def check_rows(self, found) -> None:
         import numpy as np
@@ -659,8 +642,6 @@ class Soak:
         for kind in ("vector", "filtered"):
             hits = wanted = 0
             for _ in range(RECALL_QUERIES):
-                # Restoring an old version takes away the newest rows, and graphs find less of what is
-                # far from every row: that would pass for decay.
                 q, tag = self.query(stored=True), self.random.randrange(TAGS)
                 mask = m.tags == tag if kind == "filtered" else np.ones(m.pool, bool)
                 search = self.table.search(q).limit(10).select(["id"])

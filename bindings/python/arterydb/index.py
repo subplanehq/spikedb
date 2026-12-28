@@ -11,12 +11,29 @@ from typing import Any
 
 
 @dataclass(frozen=True)
+class IndexStatistics:
+    """Statistics about an index, as `Table.index_stats` reports it."""
+
+    num_indexed_rows: int
+    num_unindexed_rows: int
+    index_type: str
+    distance_type: str | None = None
+    num_indices: int = 1
+
+    def __getitem__(self, key: str) -> Any:
+        return getattr(self, key)
+
+
+@dataclass(frozen=True)
 class IndexConfig:
     """One index, as `Table.list_indices` reports it."""
 
     name: str
     index_type: str
     columns: list[str]
+    num_indexed_rows: int | None = None
+    num_unindexed_rows: int | None = None
+    num_segments: int | None = None
 
 
 @dataclass
@@ -99,7 +116,6 @@ class FTS:
     index_operators: bool | None = None
 
 
-# LanceDB's tokenizers, as the engine names them.
 _WORDS = {
     "simple": "letters", "whitespace": "spaces", "raw": "whole", "ngram": "grams", "code": "code",
     "icu": "icu", "icu/split": "icu_split",
@@ -147,7 +163,6 @@ def text_rules(
         "stop_words": custom_stop_words,
         "positions": with_position,
         "fold_accents": ascii_folding,
-        # The engine's 0 means any length. LanceDB keeps words shorter than the limit, so with 0 none.
         "max_len": 0 if max_token_length is None or max_token_length > 65535 else max(max_token_length, 1),
     }
     if words == "grams":

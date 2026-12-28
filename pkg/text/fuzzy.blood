@@ -7,31 +7,22 @@
 namespace artery.text
 
 priv struct Edits {
-    /// The characters looked for.
     want: Vec<u32>
     most: u64
-    /// How many of the first have to be the same.
     prefix: u64
-    /// A row of `want.len() + 1` numbers for each prefix of `term`, from the empty one on: how many edits
-    /// make it the first so many characters of `want`, or `most + 1` for any more.
     rows: Vec<u8>
-    /// Where in `term` each of those prefixes ends.
     ends: Vec<u64>
-    /// The term at hand.
     term: Vec<u8>
-    /// How many bytes at its start are enough to rule it out, if any are.
     dead: u64
 }
 
 priv const ALIVE: u64 = 0xffff_ffff_ffff_ffff
 
-/// Moves on to `term`.
 priv fn Edits.go_to(mut e: Edits, term: [u8]) {
     let shared = std.bytes.common_prefix_len(e.term, term)
     e.take(shared, term[shared..])
 }
 
-/// Moves on to the term made of the first `shared` bytes of the last one and `rest`.
 priv fn Edits.take(mut e: Edits, shared: u64, rest: [u8]) {
     e.term.truncate(shared)
     for b in rest { e.term.push(b) }
@@ -61,7 +52,6 @@ priv fn Edits.take(mut e: Edits, shared: u64, rest: [u8]) {
     }
 }
 
-/// Adds the row for one character more. Returns false if nothing that starts so can be near enough.
 @overflow(wrap)
 priv fn Edits.step(mut e: Edits, c: u32) -> bool {
     let n = e.want.len()
@@ -69,7 +59,6 @@ priv fn Edits.step(mut e: Edits, c: u32) -> bool {
     if i <= e.prefix && e.want[i - 1] != c { return false }
     let above = (i - 1) * (n + 1)
     let over = (e.most + 1).to_u8()
-    // Further from the diagonal than `most` there is nothing but more edits than that.
     let from = i.saturating_sub(e.most)
     let to = std.num.min(i + e.most, n)
     for _ in 0..n + 1 { e.rows.push(over) }
@@ -106,7 +95,6 @@ pub fn Index.near(index: Index, word: str, edits: u32, prefix: u32, limit: u64) 
         at += d.len
     }
     let n = want.len()
-    // No term is longer than this, so more edits find nothing more.
     let most = std.num.min(edits.to_u64(), MAX_EDITS)
     if limit == 0 || n > MAX_TERM + most { return out }
     let first: Vec<u8> = [std.num.min(j, most + 1).to_u8() for j in 0..n + 1]
@@ -115,14 +103,12 @@ pub fn Index.near(index: Index, word: str, edits: u32, prefix: u32, limit: u64) 
     for b in 0..blocks {
         let start = index.first_term(b)?
         e.go_to(start)
-        // From here to the first term of the next block all share what the two of them do.
         if e.dead != ALIVE && b + 1 < blocks && e.dead <= std.bytes.common_prefix_len(start, index.first_term(b + 1)?) { continue }
         let block = index.term_block(b)?
         let pos: u64 = 8
         while pos < block.len() {
             let entry = next_term(block, mut pos, b)?
             if entry.shared > e.term.len() { fail .Corrupt { what: "term block does not add up", at: b } }
-            // The first of a block is there in full.
             let rest = block[entry.from..entry.to]
             if entry.shared == 0 { e.go_to(rest) } else { e.take(entry.shared, rest) }
             if !e.is_near() { continue }
@@ -133,5 +119,4 @@ pub fn Index.near(index: Index, word: str, edits: u32, prefix: u32, limit: u64) 
     out
 }
 
-/// The most edits there is a difference between: rows hold one more than this in a byte.
 priv const MAX_EDITS: u64 = 250

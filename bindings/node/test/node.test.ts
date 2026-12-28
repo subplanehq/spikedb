@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFile, execFileSync } from "node:child_process";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
@@ -15,7 +15,6 @@ after(() => {
   try {
     rmSync(root, { recursive: true, force: true });
   } catch (error) {
-    // Windows keeps the files of tables that are still open, which some tests leave behind.
     if (process.platform !== "win32") throw error;
   }
 });
@@ -61,7 +60,6 @@ test("goes back to old versions, names them and cleans them up", async () => {
   await tags.create("shown");
   await tags.create("first", 1);
   assert.deepEqual(await tags.list(), { shown: { version: 2 }, first: { version: 1 } });
-  // Writes through another table go on meanwhile, and so do reads under way when the version changes.
   await other.add([{ id: 4, vector: [2, 2] }]);
   const reading = ids();
   await table.checkout("first");
@@ -166,7 +164,6 @@ test("calls made together with searches and optimize never see part of a write o
   let writing = true;
   const write = async (writer: number) => {
     for (let n = 0; n < 30; n++) {
-      // Not awaited: the count and the delete still come after it.
       const added = table.add(batch(writer, n));
       assert.equal(await table.countRows(`batch = ${writer * 100 + n}`), 5);
       if (n % 3 === 2) assert.equal((await table.delete(`batch = ${writer * 100 + n}`)).numDeletedRows, 5);
@@ -234,7 +231,6 @@ test("a process or worker may end in the middle of calls", async () => {
   const node = (code: string): string =>
     execFileSync(process.execPath, ["--input-type=module", "-e", code], { encoding: "utf8", timeout: 60_000 });
   assert.equal(node(`${start("exits")} console.log("calling"); process.exit(0);`), "calling\n");
-  // Calls under way keep a process running, and nothing else does.
   assert.equal(node(`${start("ends")} Promise.all(calls).then(() => console.log("answered"));`), "answered\n");
 
   const worker = new Worker(`(async () => { ${start("terminated")}
@@ -259,5 +255,202 @@ test("tables run optimize by themselves, unless told not to", { skip: process.pl
 });
 
 test("only opens directories on this machine", async () => {
-  await assert.rejects(arterydb.connect("s3://bucket/db"), { kind: "Unsupported" });
+  await assert.rejects(arterydb.connect("http://bucket/db"), { kind: "Unsupported" });
+});
+
+test("embedding registry persists metadata, auto-embeds on write, reopens, and searches", async () => {
+  const { Field, Int32, Schema, Utf8 } = await import("apache-arrow");
+  const registry = arterydb.getRegistry();
+  const seen: string[][] = [];
+
+  class KeywordEmbed extends arterydb.EmbeddingFunction<string, { dim: number }> {
+    ndims(): number {
+      return this.options.dim;
+    }
+    override async computeSourceEmbeddings(data: string[]): Promise<number[][]> {
+      seen.push(data);
+      return data.map((s) => this.encode(s));
+    }
+    override async computeQueryEmbeddings(data: string): Promise<number[]> {
+      seen.push([data]);
+      return this.encode(data);
+    }
+    private encode(s: string): number[] {
+      const t = s.toLowerCase();
+      return [t.includes("cat") ? 1 : 0, t.includes("dog") ? 1 : t.includes("playful") ? 0.5 : 0, ...Array(Math.max(0, this.options.dim - 2)).fill(0)];
+    }
+  }
+
+  arterydb.register("keyword-test")(KeywordEmbed);
+  const fn = registry.get<KeywordEmbed>("keyword-test")!.create({ dim: 2 });
+  const schema = arterydb.LanceSchema({
+    id: new Field("id", new Int32(), false),
+    text: fn.sourceField(new Utf8()),
+    vector: fn.vectorField(),
+  });
+
+  const db = await arterydb.connect(join(root, "embeddings"));
+  const table = await db.createTable("pets", [
+    { id: 1, text: "sleepy cat" },
+    { id: 2, text: "happy dog" },
+    { id: 3, text: "explicit", vector: [0, 1] },
+  ], { schema });
+
+  const tableSchema = await table.schema();
+  const vecMeta = tableSchema.fields.find((f) => f.name === "vector")?.metadata.get(arterydb.EMBEDDING_METADATA_KEY);
+  assert.ok(vecMeta);
+  assert.deepEqual(JSON.parse(vecMeta), { name: "keyword-test", sourceColumn: "text", vectorColumn: "vector", options: { dim: 2 } });
+
+  assert.deepEqual(seen.pop(), ["sleepy cat", "happy dog"]);
+  const row3 = (await table.query().where("id = 3").toArray())[0]!;
+  assert.deepEqual([...row3.vector], [0, 1]);
+
+  await table.add([{ id: 4, text: "playful cat" }]);
+  assert.deepEqual(seen.pop(), ["playful cat"]);
+  await table.close();
+
+  const reopened = await db.openTable("pets");
+  await reopened.add([{ id: 5, text: "loud dog" }]);
+  assert.deepEqual(seen.pop(), ["loud dog"]);
+
+  const vecHits = await reopened.search("cat", "vector").limit(2).toArray();
+  assert.deepEqual(vecHits.map((r) => r.id).sort(), [1, 4]);
+  assert.deepEqual(seen.pop(), ["cat"]);
+
+  const autoHits = await reopened.search("cat", "auto").limit(2).toArray();
+  assert.deepEqual(autoHits.map((r) => r.id).sort(), [1, 4]);
+  assert.deepEqual(seen.pop(), ["cat"]);
+
+  const hybridHits = await reopened.search("playful cat", "hybrid").limit(2).toArray();
+  assert.equal(hybridHits[0]!.id, 4);
+  assert.deepEqual(seen.pop(), ["playful cat"]);
+
+  const ftsHits = await reopened.search("sleepy", "fts").toArray();
+  assert.deepEqual(ftsHits.map((r) => r.id), [1]);
+
+  const empty = await db.createEmptyTable("empty_pets", schema);
+  await empty.add([{ id: 10, text: "tiny cat" }]);
+  assert.deepEqual((await empty.search("cat", "vector").limit(1).toArray()).map((r) => r.id), [10]);
+
+  class SimpleEmbed extends arterydb.EmbeddingFunction<string> {
+    ndims(): number { return 2; }
+    override async embed(batch: string[]): Promise<number[][]> {
+      return batch.map((s) => (s.includes("x") ? [1, 0] : [0, 1]));
+    }
+  }
+  registry.register("simple-test")(SimpleEmbed);
+  const simple = registry.get("simple-test")!.create();
+  const sSchema = arterydb.LanceSchema({ id: new Int32(), body: simple.sourceField(new Utf8()), vec: simple.vectorField() });
+  const st = await db.createTable("simple", [{ id: 1, body: "x" }, { id: 2, body: "y" }], { schema: sSchema });
+  assert.deepEqual((await st.search("x", "vector").limit(1).toArray()).map((r) => r.id), [1]);
+
+  const plain = await db.createTable("plain", [{ id: 1, text: "alpha" }], {
+    schema: new Schema([new Field("id", new Int32(), false), new Field("text", new Utf8(), true)]),
+  });
+  assert.deepEqual((await plain.search("alpha", "auto").toArray()).map((r) => r.id), [1]);
+  await assert.rejects(async () => plain.search("alpha", "vector").toArray(), { kind: "Unsupported" });
+  await assert.rejects(async () => plain.search("alpha", "hybrid").toArray(), { kind: "Unsupported" });
+
+  registry.reset();
+  await assert.rejects(reopened.add([{ id: 6, text: "cat" }]), { kind: "NotFound" });
+  await assert.rejects(reopened.search("cat", "vector").toArray(), { kind: "NotFound" });
+});
+
+test("branches fork copy-on-write, diff and cherry-pick", async () => {
+  const db = await arterydb.connect(join(root, "branches"));
+  const table = await db.createTable("t", [1, 2, 3].map((id) => ({ id, text: `row ${id}`, vector: [id, 1] })));
+  assert.equal(table.currentBranch(), null);
+  const branches = await table.branches();
+  assert.deepEqual(await branches.list(), {});
+
+  const dev = await branches.create("dev");
+  assert.equal(dev.currentBranch(), "dev");
+  await dev.add([{ id: 4, text: "row 4", vector: [4, 1] }]);
+  await dev.delete("id = 2");
+  await dev.optimize();
+  const ids = async (t: typeof table) => (await t.query().select(["id"]).toArray()).map((row) => row.id as number).sort((a, b) => a - b);
+  assert.deepEqual(await ids(dev), [1, 3, 4]);
+  assert.deepEqual(await ids(table), [1, 2, 3]);
+  assert.equal(dev.currentBranch(), "dev");
+
+  const listed = await branches.list();
+  assert.deepEqual(Object.keys(listed), ["dev"]);
+  assert.equal(listed.dev!.parentVersion, 1);
+  assert.equal(listed.dev!.parentBranch, undefined);
+  assert.ok(listed.dev!.manifestSize > 0);
+
+  const diff = await branches.diff("dev");
+  assert.deepEqual(
+    [diff.branch, diff.parentBranch, diff.baseVersion, diff.mainVersion, diff.schemaChanged, diff.rowsAdded, diff.rowsDeleted, diff.conflict],
+    ["dev", null, 1, 1, false, 1, 1, false],
+  );
+  const preview = await branches.cherryPick("dev", true);
+  assert.equal(preview.status, "dry_run");
+  assert.deepEqual(await ids(table), [1, 2, 3]);
+  const applied = await branches.cherryPick("dev");
+  assert.equal(applied.status, "applied");
+  assert.equal(applied.rowsAdded, 1);
+  assert.equal(applied.rowsDeleted, 1);
+  assert.deepEqual(await ids(table), [1, 3, 4]);
+
+  const pinned = await branches.checkout("dev", 1);
+  assert.equal(pinned.currentBranch(), "dev");
+  assert.equal(await pinned.version(), 1);
+  await assert.rejects(pinned.add([{ id: 9, text: "x", vector: [9, 1] }]), /cannot be modified when a specific version is checked out/);
+  assert.deepEqual(await ids(pinned), [1, 2, 3]);
+
+  const main = await branches.checkout("main");
+  assert.equal(main.currentBranch(), null);
+  assert.deepEqual(await ids(main), [1, 3, 4]);
+
+  const child = await branches.create("child", "dev");
+  assert.equal(child.currentBranch(), "child");
+  await assert.rejects(branches.delete("dev"), { kind: "Invalid" });
+  await branches.delete("child");
+  await branches.delete("dev");
+  assert.deepEqual(await branches.list(), {});
+  await assert.rejects(branches.checkout("dev"), { kind: "NotFound" });
+
+  const changed = await branches.create("schema");
+  await changed.addColumns([{ name: "twice", valueSql: "id * 2" }]);
+  const conflicted = await branches.diff("schema");
+  assert.equal(conflicted.schemaChanged, true);
+  assert.equal(conflicted.conflict, true);
+  const failed = await branches.cherryPick("schema");
+  assert.equal(failed.status, "failed");
+  assert.ok(failed.reason);
+
+  const table2 = await db.createTable("tags", [{ id: 1, vector: [1, 0] }]);
+  await table2.add([{ id: 2, vector: [0, 1] }]);
+  const tags = await table2.tags();
+  await tags.create("first", 1);
+  const b2 = await table2.branches();
+  const fromTag = await b2.create("fromTag", { fromTag: "first" });
+  assert.deepEqual(await ids(fromTag), [1]);
+  const fromVersion = await b2.create("fromVersion", "main", 1);
+  assert.deepEqual(await ids(fromVersion), [1]);
+  await assert.rejects(b2.create("bad", { fromTag: "first", fromRef: "main" } as never), { kind: "Invalid" });
+  await assert.rejects(b2.create("main"), { kind: "Invalid" });
+});
+
+test("verifyOnOpen catches a damaged segment while default open skips sections", async () => {
+  const dir = join(root, "verify-on-open");
+  const table = await (await arterydb.connect(dir)).createTable("t", [{ id: 1, text: "unmistakable", vector: [1, 0] }]);
+  await table.optimize();
+  await table.close();
+  const folder = join(dir, "t.artery");
+  const [name] = readdirSync(folder).filter((entry) => entry.startsWith("seg-") && entry.endsWith(".art"));
+  const path = join(folder, name!);
+  const data = readFileSync(path);
+  const at = data.indexOf(Buffer.from("unmistakable"));
+  assert.ok(at >= 0);
+  data[at] = data[at]! ^ 0x10;
+  writeFileSync(path, data);
+
+  const lazy = await (await arterydb.connect(dir)).openTable("t");
+  await assert.rejects(lazy.verify(), { kind: "Corrupt" });
+  await lazy.close();
+
+  const strict = await arterydb.connect(dir, { verifyOnOpen: true });
+  await assert.rejects(strict.openTable("t"), { kind: "Corrupt" });
 });

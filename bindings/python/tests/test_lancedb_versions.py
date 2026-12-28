@@ -190,7 +190,7 @@ def test_cleaning_up(module, db, tmp_path):
     if module.__name__ == "arterydb":
         done = table.cleanup_old_versions(NOW)
         assert done.old_versions == before - 2 and done.bytes_removed > 0
-    else:  # where this call fails if there is a tag
+    else:
         table.optimize(cleanup_older_than=NOW)
     assert [v["version"] for v in table.list_versions()] == [1, before]
     table.checkout("kept")
@@ -244,7 +244,6 @@ def test_random_histories_are_the_same_in_both(tmp_path):
                 elif act == "optimize":
                     table.optimize()
                 elif act == "restore":
-                    # Versions are not numbered alike, since optimize and deletes of nothing differ.
                     old = reversed([v["version"] for v in table.list_versions()])
                     table.restore(next(v for v in old if see(table, v) == back))
                 elif act == "column":

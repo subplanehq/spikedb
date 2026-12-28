@@ -12,7 +12,6 @@ priv fn schema() -> artery.core.Schema {
     ] }
 }
 
-/// `n` rows whose every value follows from `start`, with every third text and every fourth vector null.
 priv fn rows(start: i64, n: u32) -> artery.core.Batch {
     let (texts, vectors) = (artery.core.DocBits.all(n), artery.core.DocBits.all(n))
     let ends: Vec<u32> = []
@@ -38,7 +37,6 @@ priv fn segment(start: i64, n: u32) -> std.bytes.Bytes fails { artery.core.Error
     artery.format.encode_segment(n, artery.storage.encode_columns(rows(start, n))?)
 }
 
-/// Whether two sets of columns read the same.
 priv fn same<A: artery.core.Columns, B: artery.core.Columns>(a: A, b: B) -> bool {
     if a.len() != b.len() { return false }
     for doc in 0..a.len() {
@@ -54,11 +52,8 @@ priv fn floats(b: artery.core.Batch) -> Vec<f32> {
     values.clone()
 }
 
-/// What the deletes of a change count for in [[log_of]].
 priv const MANY: i64 = 1_000_000
 
-/// The first `id` of each logged insert, and minus the number of rows of each logged delete. A change is
-/// its first `id` and [[MANY]] for each row it deletes.
 priv fn log_of(mut t: artery.storage.Table) -> Vec<i64> needs { std.sys.Fs } fails { artery.core.Error } {
     let out: Vec<i64> = []
     for op in t.replay()? {
@@ -71,23 +66,30 @@ priv fn log_of(mut t: artery.storage.Table) -> Vec<i64> needs { std.sys.Fs } fai
     out
 }
 
-/// Why the table cannot be opened, or `.None` if it can.
-priv fn open_error(dir: str) -> Option<artery.core.Error> needs { std.sys.Fs } {
+priv fn open_error(dir: str) -> Option<artery.core.Error> needs { std.sys.Fs, std.tasks.Tasks, artery.storage.StoreOps } {
     try {
         artery.storage.Table.close(artery.storage.Table.open(dir, .{})?)?
         .None
     } catch { e => .Some(e) }
 }
 
-priv fn create_error(dir: str) -> Option<artery.core.Error> needs { std.sys.Fs } {
+priv fn create_error(dir: str) -> Option<artery.core.Error> needs { std.sys.Fs, artery.storage.StoreOps, std.tasks.Tasks } {
     try {
         artery.storage.Table.close(artery.storage.Table.create(dir, schema(), .{})?)?
         .None
     } catch { e => .Some(e) }
 }
 
-test "logged operations come back after reopening" {
-    provide { std.sys.MemFs } {
+priv fn damage_value(dir: str, name: str, kind: artery.format.SectionKind, field: u32) needs { std.sys.Fs } fails { artery.core.Error, std.sys.IoError } {
+    let path = "$dir/$name"
+    let file = std.sys.Fs.read(path)?
+    let .Some(s) = artery.format.Segment.open(file)?.find(kind, field) else { fail .NotFound { what: "section" } }
+    file[s.offset + s.len / 2] ^= 0x10
+    std.sys.Fs.write(path, file)?
+}
+
+test "logged operations come back after reopening" { provide { std.sys.Env.Empty, artery.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } { provide { std.sys.Clock.Live } {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
         {
             let t = artery.storage.Table.create(DIR, schema(), .{})?
             defer t.close()?
@@ -106,10 +108,10 @@ test "logged operations come back after reopening" {
         let .Delete(ids) = ops[1] else { fail std.NotFound {} }
         assert ids == [artery.core.RowId { segment: artery.storage.LOG_SEGMENT, doc: 3 }]
     }
-}
+ } } }}
 
-test "a log can be replaced by a shorter one" {
-    provide { std.sys.MemFs } {
+test "a log can be replaced by a shorter one" { provide { std.sys.Env.Empty, artery.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } { provide { std.sys.Clock.Live } {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
         {
             let t = artery.storage.Table.create(DIR, schema(), .{})?
             defer t.close()?
@@ -128,13 +130,12 @@ test "a log can be replaced by a shorter one" {
         assert log_of(mut t)? == [700, 800, 900] && t.last_seq() == 8
         let .Some(gone) = t.segments()[0].deleted else { fail std.NotFound {} }
         assert gone.count() == 1 && gone.contains(4)
-        // The log that was replaced is gone.
         assert [f.name.clone() for f in std.sys.Fs.list(DIR)? if f.name.ends_with(".log")] == ["wal-3.log"]
     }
-}
+ } } }}
 
-test "publishing swaps segments and trims the log" {
-    provide { std.sys.MemFs } {
+test "publishing swaps segments and trims the log" { provide { std.sys.Env.Empty, artery.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } { provide { std.sys.Clock.Live } {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
         {
             let t = artery.storage.Table.create(DIR, schema(), .{})?
             defer t.close()?
@@ -158,15 +159,14 @@ test "publishing swaps segments and trims the log" {
         let .Some(gone) = live[0].deleted else { fail std.NotFound {} }
         assert gone.count() == 1 && gone.contains(69)
         assert log_of(mut t)? == [300, 400]
-        // The directory holds the live files and nothing else.
         let names = [e.name.clone() for e in std.sys.Fs.list(DIR)?]
         names.sort()
         assert names == ["CURRENT", "LOCK", "MANIFEST-3", "seg-1.art", "seg-2.art", "wal-2.end", "wal-2.log"]
     }
-}
+ } } }}
 
-test "everything can be dropped, and ids are not used again" {
-    provide { std.sys.MemFs } {
+test "everything can be dropped, and ids are not used again" { provide { std.sys.Env.Empty, artery.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } { provide { std.sys.Clock.Live } {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
         let t = artery.storage.Table.create(DIR, schema(), .{})?
         defer t.close()?
         t.publish([segment(0, 5)?], [], [], 0)?
@@ -175,10 +175,10 @@ test "everything can be dropped, and ids are not used again" {
         t.publish([segment(0, 5)?], [], [], 0)?
         assert t.segments()[0].id == 1
     }
-}
+ } } }}
 
-test "bad arguments fail and change nothing" {
-    provide { std.sys.MemFs } {
+test "bad arguments fail and change nothing" { provide { std.sys.Env.Empty, artery.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } { provide { std.sys.Clock.Live } {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
         let t = artery.storage.Table.create(DIR, schema(), .{})?
         defer t.close()?
         t.publish([segment(0, 5)?], [], [], 0)?
@@ -195,13 +195,13 @@ test "bad arguments fail and change nothing" {
         assert t.segments().len() == 1 && t.append(.Insert(rows(0, 1)))? == 1
         assert create_error(DIR) is .Some(.Exists { .. })
     }
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
         assert open_error(DIR) is .Some(.NotFound { .. })
     }
-}
+ } } }}
 
-test "one writer at a time, and readers keep the state they opened" {
-    provide { std.sim.SimDisk, std.sys.SimFs } {
+test "one writer at a time, and readers keep the state they opened" { provide { std.sys.Env.Empty, artery.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } { provide { std.sys.Clock.Live } {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.tasks.PoolTasks } {
         let t = artery.storage.Table.create(DIR, schema(), .{})?
         defer t.close()?
         t.publish([segment(0, 5)?], [], [], 0)?
@@ -214,10 +214,10 @@ test "one writer at a time, and readers keep the state they opened" {
         assert (try r.append(.Delete([]))) is .Err(.Invalid { .. })
         assert (try r.publish([], [], [], 0)) is .Err(.Invalid { .. })
     }
-}
+ } } }}
 
-test "tables are listed, dropped and made again" {
-    provide { std.sim.SimDisk, std.sys.SimFs } {
+test "tables are listed, dropped and made again" { provide { std.sys.Env.Empty, artery.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } { provide { std.sys.Clock.Live } {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.tasks.PoolTasks } {
         for name in ["b", "a.1"] {
             let t = artery.storage.Table.create(artery.storage.table_dir("/x/db", name)?, schema(), .{})?
             defer t.close()?
@@ -237,10 +237,10 @@ test "tables are listed, dropped and made again" {
         assert t.last_seq() == 0
         for bad in ["", "..", "a/b", "é", ".x"] { assert (try artery.storage.table_dir("/x/db", bad)) is .Err(.Invalid { .. }) }
     }
-}
+ } } }}
 
-test "tables work on the real file system" {
-    provide { std.sys.Host } {
+test "tables work on the real file system" { provide { artery.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let tmp = std.r#test.TempDir.with_prefix("artery")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let dir = artery.storage.table_dir(tmp.join("new"), "docs")?
@@ -257,10 +257,9 @@ test "tables work on the real file system" {
         t.verify()?
         assert same(t.segments()[0].columns()?, rows(5, 100)) && log_of(mut t)? == [6]
     }
-}
+ } }}
 
-test "numbers come back whatever the length of the batch" {
-    // Around the 256 and 512 values that are copied together, with bit patterns that arithmetic would change.
+test "numbers come back whatever the length of the batch" { provide { std.sys.Env.Empty, artery.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } { provide { std.sys.Clock.Live } {
     let odd = std.f64.from_bits(0xfff0_dead_beef_0001)
     for n in [0u64, 1, 85, 170, 171, 255, 256, 257, 511, 512, 513, 1100] {
         let b = rows(-5, n.to_u32())
@@ -268,7 +267,7 @@ test "numbers come back whatever the length of the batch" {
             b.columns[0].data = .I64([(i * 0x9e37_79b9_7f4a % 0xffff_ffff_ffff).to_i64() - 77 for i in 0..n])
             b.columns[2].data = .F64([(if i % 9 == 0 { odd } else { i.to_f64() / 3.0 }) for i in 0..n])
         }
-        provide { std.sys.MemFs } {
+        provide { std.sys.MemFs, std.tasks.PoolTasks } {
             {
                 let t = artery.storage.Table.create(DIR, schema(), .{})?
                 defer t.close()?
@@ -284,9 +283,8 @@ test "numbers come back whatever the length of the batch" {
             assert bits_of(back) == bits_of(b) && floats(back) == floats(b)
         }
     }
-}
+ } } }}
 
-/// The two number columns, bit for bit, read one by one and as a block.
 priv fn bits_of<C: artery.core.Columns>(c: C) -> Vec<u64> {
     let n = c.len()
     let (ints, doubles) = (Vec.filled(n.to_u64(), 0i64), Vec.filled(n.to_u64(), 0.0f64))
@@ -302,7 +300,7 @@ priv fn bits_of<C: artery.core.Columns>(c: C) -> Vec<u64> {
     out
 }
 
-test "a segment's columns read back a block at a time" {
+test "a segment's columns read back a block at a time" { provide { std.sys.Clock.Live, std.sys.Env.Empty, http.Client.Stub(http.ClientStubConfig.empty()), artery.storage.StoreOps.Off } {
     for n in [0u32, 1, 63, 64, 65, 200] {
         let (b, file) = (rows(9, n), segment(9, n)?)
         let c = artery.storage.SegmentColumns.open(artery.format.Segment.open(file)?, file)?
@@ -312,22 +310,21 @@ test "a segment's columns read back a block at a time" {
         }
         assert bits_of(c) == bits_of(b)
     }
-}
+ }}
 
-test "vector columns may leave out their values when columns are encoded" {
+test "vector columns may leave out their values when columns are encoded" { provide { std.sys.Clock.Live, std.sys.Env.Empty, http.Client.Stub(http.ClientStubConfig.empty()), artery.storage.StoreOps.Off } {
     let (whole, without) = (rows(3, 20), rows(3, 20))
     without.columns[4].data = .Vector { dim: 3, values: [] }
     let (a, b) = (artery.storage.encode_columns(whole)?, artery.storage.encode_columns(without)?)
     assert artery.format.encode_segment(20, a).view_of() == artery.format.encode_segment(20, b).view_of()
     without.columns[4].valid = .Some(artery.core.DocBits.all(19))
     assert (try artery.storage.encode_columns(without)) is .Err(.Invalid { .. })
-    // Any other column must still have a value for every row.
     whole.columns[0].data = .I64([])
     assert (try artery.storage.encode_columns(whole)) is .Err(.Invalid { .. })
-}
+ }}
 
-test "the log is handed over one operation at a time, and again from the file" {
-    provide { std.sys.MemFs } {
+test "the log is handed over one operation at a time, and again from the file" { provide { std.sys.Env.Empty, artery.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } { provide { std.sys.Clock.Live } {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
         {
             let t = artery.storage.Table.create(DIR, schema(), .{})?
             defer t.close()?
@@ -343,19 +340,17 @@ test "the log is handed over one operation at a time, and again from the file" {
             }
             assert r.next()? is .None && r.next()? is .None
         }
-        // What opening read is out of date once something is written.
         let u = artery.storage.Table.open(DIR, .{ read_only: true })?
         u.close()?
         let _ = t.append(.Insert(rows(4, 4)))?
         assert log_of(mut t)? == [1, 2, 3, 4]
     }
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
         {
             let t = artery.storage.Table.create(DIR, schema(), .{})?
             defer t.close()?
             let _ = t.append(.Insert(rows(1, 4)))?
         }
-        // Written to before the first replay.
         let t = artery.storage.Table.open(DIR, .{})?
         defer t.close()?
         let _ = t.append(.Insert(rows(2, 4)))?
@@ -363,10 +358,10 @@ test "the log is handed over one operation at a time, and again from the file" {
         t.publish([], [], [], 1)?
         assert log_of(mut t)? == [2]
     }
-}
+ } } }}
 
-test "reading ahead is only a hint, whatever is asked for" {
-    provide { std.sys.Host } {
+test "reading ahead is only a hint, whatever is asked for" { provide { artery.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let root = std.r#test.TempDir.with_prefix("artery")?
         defer std.r#test.TempDir.close_quiet(move root)
         let t = artery.storage.Table.create(root.join("docs.artery"), schema(), .{})?
@@ -381,4 +376,34 @@ test "reading ahead is only a hint, whatever is asked for" {
             assert same(m.columns()?, rows(0, 200))
         }
     }
-}
+ } }}
+
+test "verify_on_open checks segment sections that opening skips" { provide { std.sys.Env.Empty, artery.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } { provide { std.sys.Clock.Live } {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        {
+            let t = artery.storage.Table.create(DIR, schema(), .{})?
+            defer t.close()?
+            t.publish([segment(0, 5)?, segment(50, 70)?], [], [], 0)?
+        }
+        {
+            let good = artery.storage.Table.open(DIR, .{ verify_on_open: true })?
+            defer good.close()?
+            assert good.segments().len() == 2
+            good.verify()?
+        }
+
+        damage_value(DIR, "seg-0.art", .ColumnData, 0)?
+        let lazy = artery.storage.Table.open(DIR, .{})?
+        assert lazy.segments().len() == 2
+        assert (try lazy.verify()) is .Err(.Corrupt { .. })
+        lazy.close()?
+
+        match move (try artery.storage.Table.open(DIR, .{ verify_on_open: true })) {
+            .Ok(bad) => {
+                bad.close()?
+                assert false
+            }
+            .Err(e) => assert e is .Corrupt { .. }
+        }
+    }
+ } } }}

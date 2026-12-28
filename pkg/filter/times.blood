@@ -4,11 +4,9 @@ namespace artery.filter
 
 priv const NANOS: i64 = 86_400_000_000_000
 
-/// Where clocks stand, as far as it is known here: there is no list of the world's time zones.
 @derive(Copy, Eq, Show)
 priv enum Zone { Unsaid, Seconds(i64), Named }
 
-/// What `date_part` takes out, and `date_trunc` rounds down to.
 @derive(Copy, Eq, Show)
 priv enum Part { Year, Quarter, Month, Week, Day, DayOfYear, DayOfWeek, IsoDay, IsoYear, Hour, Minute, Second, Milli, Micro, Nano, Epoch }
 
@@ -24,7 +22,6 @@ priv fn sort_of(m: artery.core.Meaning) -> Option<Sort> {
     }
 }
 
-/// How many of what it counts are in a day.
 priv fn per_day(m: artery.core.Meaning) -> i64 {
     let unit: artery.core.TimeUnit = match m {
         .Date { bits } => if bits == 64 { .Milli } else { return 1 }
@@ -41,7 +38,6 @@ priv fn zone_of(m: artery.core.Meaning) -> Zone {
     if offset(zone) is .Some(seconds) { .Seconds(seconds) } else { .Named }
 }
 
-/// `+01:00`, `+0100` or `+01`, in seconds.
 priv fn offset(text: [u8]) -> Option<i64> {
     if text.len() < 3 || text[0] != '+' && text[0] != '-' { return .None }
     let digits: Vec<u8> = []
@@ -62,9 +58,7 @@ priv fn no_zone(m: artery.core.Meaning, hint: str, at: u64) -> artery.core.Error
     bad("the rules of time zone '${if m is .Timestamp { zone, .. } { zone } else { "" }}' are not known here$hint", at)
 }
 
-/// The day, counted from 1970, on which a month or year starts, and back.
 priv fn days_from(year: i64, month: i64, day: i64) -> i64 {
-    // Years that start in March have their odd day at the end.
     let y = if month <= 2 { year - 1 } else { year }
     let of_year = (153 * (if month > 2 { month - 3 } else { month + 9 }) + 2) / 5 + day - 1
     365 * y + y.div_floor(4) - y.div_floor(100) + y.div_floor(400) + of_year - 719468
@@ -81,14 +75,11 @@ priv fn civil(days: i64) -> (i64, i64, i64) {
     (y + era * 400 + (if month <= 2 { 1 } else { 0 }), month, of_year - (153 * m + 2) / 5 + 1)
 }
 
-/// Monday is 0.
 priv fn weekday(days: i64) -> i64 { (days + 3) - (days + 3).div_floor(7) * 7 }
 
-/// What a text says: a day, how far into it, and the offset if it gives one.
 @derive(Copy)
 priv struct Moment { day: i64, nanos: i64, offset: Option<i64> }
 
-/// Reads a number of at most `most` digits, and leaves `i` past it.
 priv fn digits_at(text: [u8], mut i: u64, most: u64) -> Option<i64> {
     let from = i
     let n: i64 = 0
@@ -99,7 +90,6 @@ priv fn digits_at(text: [u8], mut i: u64, most: u64) -> Option<i64> {
     if i == from { .None } else { .Some(n) }
 }
 
-/// `2024-01-31`, which `T` or a space and `10:20:30.5` may follow, and then `Z` or an offset.
 priv fn read_moment(text: [u8]) -> Option<Moment> {
     let i: u64 = 0
     let minus = text.len() > 0 && text[0] == '-'
@@ -145,7 +135,6 @@ priv fn read_moment(text: [u8]) -> Option<Moment> {
     .Some(out)
 }
 
-/// A text as a count of which `day` make a day. A text without an offset stands for the time in `zone`.
 priv fn read_time(text: [u8], day: i64, zone: Zone) -> i64 fails { artery.core.Error } {
     let .Some(m) = read_moment(text) else { fail failed("${quote(text)} is not a ${if day == 1 { "date like '2024-01-31'" } else { "time like '2024-01-31 10:20:30'" }}") }
     if day == 1 { return m.day }
@@ -161,10 +150,8 @@ priv fn read_time(text: [u8], day: i64, zone: Zone) -> i64 fails { artery.core.E
     whole * second + m.nanos / (NANOS / day)
 }
 
-/// `date '...'` or, with `moment`, `timestamp '...'`.
 priv fn time_literal(text: str, moment: bool, at: u64) -> Value fails { artery.core.Error } {
     if !moment { return to_time(constant(.Some(.Str(text.clone())), at), .Date { bits: 32 }, false)? }
-    // With an offset it is a point in time, and without one what a clock shows.
     let zone = if read_moment(text) is .Some(m) && m.offset is .Some(_) { "UTC" } else { "" }
     to_time(constant(.Some(.Str(text.clone())), at), .Timestamp { unit: .Micro, zone: zone.clone() }, false)?
 }
@@ -175,14 +162,12 @@ priv fn as_time(move v: Value, m: artery.core.Meaning) -> Value {
     v
 }
 
-/// A time as the plain number that it is.
 priv fn as_number(move v: Value) -> Value {
     v.holds = .I64
     v.meaning = .None
     v
 }
 
-/// `v` in a call that changes nothing, if it is a column taken for another type, so that nobody copies the column.
 priv fn retyped(move v: Value, was: Value) -> Value fails { artery.core.Error } {
     if !(v.node is .Column(_)) || v.holds == was.holds && v.meaning == was.meaning { return v }
     let (holds, meaning, at) = (v.holds, v.meaning.clone(), v.at)
@@ -196,15 +181,12 @@ priv fn plus(move v: Value, n: i64) -> Value fails { artery.core.Error } {
     if n == 0 { v } else { call(.Add, [move v, constant(.Some(.I64(n)), at)], .I64, at)? }
 }
 
-/// A count of which `from` make a day, as one of which `to` do. With `down` it rounds down, and otherwise
-/// towards 1970, as LanceDB does.
 priv fn rescale(move v: Value, from: i64, to: i64, down: bool) -> Value fails { artery.core.Error } {
     let at = v.at
     if from == to { return v }
     call(if to > from { .Times(to / from) } else { .Parts { of: from / to, down } }, [move v], .I64, at)?
 }
 
-/// `v` as what `to` says. With `soft`, a text that is no time gives null.
 priv fn to_time(move v: Value, to: artery.core.Meaning, soft: bool) -> Value fails { artery.core.Error } {
     let at = v.at
     let wanted = sort_of(to)
@@ -222,7 +204,6 @@ priv fn to_time(move v: Value, to: artery.core.Meaning, soft: bool) -> Value fai
     let (a, b) = (per_day(from), per_day(to))
     let (here, there) = (zone_of(from), zone_of(to))
     let v = as_number(move v)
-    // A date turns into its start in UTC, whatever the zone.
     if from is .Timestamp { .. } && (here is .Unsaid || there is .Unsaid) && here != there {
         if here is .Named || there is .Named { fail no_zone(if here is .Named { from } else { to }, "; give an offset, as in '2024-01-01T00:00:00+01:00'", at) }
         let away = (if here is .Seconds(s) { s } else { 0 }) - (if there is .Seconds(s) { s } else { 0 })
@@ -231,7 +212,6 @@ priv fn to_time(move v: Value, to: artery.core.Meaning, soft: bool) -> Value fai
     as_time(rescale(move v, a, b, to is .Date { .. })?, to)
 }
 
-/// What can hold both, the finer of the two.
 priv fn both_times(a: artery.core.Meaning, b: artery.core.Meaning) -> Option<artery.core.Meaning> {
     if a == b { return .Some(a.clone()) }
     if sort_of(a) != sort_of(b) { return .None }
@@ -247,8 +227,6 @@ priv fn both_times(a: artery.core.Meaning, b: artery.core.Meaning) -> Option<art
     .Some(.Timestamp { unit, zone })
 }
 
-/// The two made to count the same, if either is a time. A constant becomes what the other is, so that an
-/// index can be used.
 priv fn in_step(move a: Value, move b: Value) -> (Value, Value) fails { artery.core.Error } {
     if !(a.holds is .Time) && !(b.holds is .Time) { return (a, b) }
     artery.core.need_extras()?
@@ -267,7 +245,6 @@ priv fn in_step(move a: Value, move b: Value) -> (Value, Value) fails { artery.c
     (to_time(move a, shared, false)?, to_time(move b, shared, false)?)
 }
 
-/// Whether the constant is a time within a day, and `to` only holds days. Finer differences are cut off, as in LanceDB.
 priv fn loses(v: Value, to: artery.core.Meaning) -> bool fails { artery.core.Error } {
     if !(to is .Date { .. }) || !(v.meaning is .Some(.Timestamp { .. })) || !(v.node is .Const(.Some(_))) { return false }
     let day = to_time(v.clone(), to, false)?
@@ -285,7 +262,6 @@ priv fn time_arithmetic(f: Func, move a: Value, move b: Value, at: u64) -> Value
         }
         let date: artery.core.Meaning = .Date { bits: 32 }
         let (first, second) = (a.meaning.clone() ?? .Null, b.meaning.clone() ?? .Null)
-        // A date and a number of days.
         if first is .Date { .. } && b.holds is .I64 { return as_time(call(f, [as_number(to_time(move a, date, false)?), move b], .I64, at)?, date) }
         if adds && second is .Date { .. } && a.holds is .I64 { return time_arithmetic(f, move b, move a, at)? }
         if !adds && first is .Date { .. } && second is .Date { .. } {
@@ -298,7 +274,6 @@ priv fn time_arithmetic(f: Func, move a: Value, move b: Value, at: u64) -> Value
             return as_time(call(f, move args, .I64, at)?, .Duration { unit })
         }
         if y == .Some(.Span) && (x == .Some(.Point) || x == .Some(.Span)) {
-            // Both in the finer unit of the two.
             let unit: artery.core.TimeUnit = match if per_day(first) > per_day(second) { first.clone() } else { second.clone() } {
                 .Timestamp { unit, .. } | .Duration { unit } => unit
                 _ => .Milli
@@ -316,7 +291,6 @@ priv fn time_arithmetic(f: Func, move a: Value, move b: Value, at: u64) -> Value
     fail bad("${describe(a)} and ${describe(b)} do not go together here", at)
 }
 
-/// A time as text.
 priv fn shown_time(move v: Value) -> Value fails { artery.core.Error } {
     let at = v.at
     let m = v.meaning.clone() ?? .Null
@@ -377,7 +351,6 @@ priv const OF_NUMBERS: [(str, artery.core.TimeUnit); 5] = [
     ("to_timestamp_nanos", .Nano)
 ]
 
-/// The functions on times. `.None` if `name` is not one.
 priv fn time_call(name: str, mut args: Vec<Value>, at: u64) -> Option<Value> fails { artery.core.Error } {
     if same_word(name, "to_date") && args.len() == 1 { return .Some(cast_to(last(mut args), .Date, false)?) }
     if args.len() == 1 {
@@ -440,7 +413,6 @@ priv fn date_part(n: i64, part: Part, day: i64) -> i64 {
     let days = n.div_floor(day)
     let nanos = (n - days * day) * (NANOS / day)
     let (year, month, of_month) = civil(days)
-    // The week belongs to the year that its Thursday is in.
     let thursday = days - weekday(days) + 3
     let in_minute = nanos % 60_000_000_000
     match part {
@@ -465,7 +437,6 @@ priv fn date_part(n: i64, part: Part, day: i64) -> i64 {
 priv fn date_trunc(n: i64, part: Part, day: i64) -> i64 fails { artery.core.Error } {
     let step: i64 = match part { .Hour => 3_600_000_000_000, .Minute => 60_000_000_000, .Second => 1_000_000_000, .Milli => 1_000_000, .Micro => 1000, _ => 0 }
     if step > 0 {
-        // A unit coarser than the step has nothing to cut off.
         let count = step / std.num.min(step, NANOS / day)
         return n - (n - n.div_floor(count) * count)
     }
@@ -491,7 +462,6 @@ priv fn describe_time(m: artery.core.Meaning) -> str {
     }
 }
 
-/// Runs `f` if it is a function on times: false if it is not. A null leaves `out` as it was.
 priv fn time_row(f: Func, args: [Block], i: u64, mut out: Block) -> Option<bool> fails { artery.core.Error } {
     match f {
         .Times(by) => out.ints.push(args[0].int(i).checked_mul(by) ?? { fail failed("a time out of range") })

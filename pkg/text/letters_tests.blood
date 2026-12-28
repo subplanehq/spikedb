@@ -1,15 +1,11 @@
 namespace artery.text
 
-/// What the standard library's Unicode tables say about `c`.
 priv fn standard(c: u32) -> Letter {
     let .Some(k) = std.text.Char.check(c) else { return .Break }
-    // Lowering first catches the letters folding leaves alone; folding makes both sigmas one.
     if std.text.is_alphanumeric(k) { return .Letter { folded: std.text.fold_char(std.text.lower_char(k)) } }
     if std.text.char_width(k) == 0 { .Mark } else { .Break }
 }
 
-/// The first and the last code point of each gap that the table passes over: up to 127 that Unicode 18 has
-/// not given out (general category Cn), between two runs of the same kind.
 priv const GAPS: [u32; 872] = [
     0x5ca, 0x5cf, 0x5eb, 0x5ee, 0x7b2, 0x7bf, 0x86b, 0x86f, 0x984, 0x984, 0x98d, 0x98e, 0x991, 0x992,
     0x9a9, 0x9a9, 0x9b1, 0x9b1, 0x9b3, 0x9b5, 0x9c5, 0x9c6, 0x9c9, 0x9ca, 0x9cf, 0x9d6, 0x9d8, 0x9db,
@@ -83,13 +79,18 @@ priv const GAPS: [u32; 872] = [
     0x1eeaa, 0x1eeaa, 0x2a6e0, 0x2a6ff, 0x2b81f, 0x2b81f, 0x2ceae, 0x2ceaf, 0x2ebe1, 0x2ebef, 0x3134b, 0x3134f,
 ]
 
-/// The end of the gap that starts at `c`, or `c` if none does.
 priv fn after_gap(c: u32) -> u32 {
-    for i in 0..GAPS.len() / 2 { if GAPS[i * 2] == c { return GAPS[i * 2 + 1] + 1 } }
+    let lo: u64 = 0
+    let hi: u64 = GAPS.len() / 2
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let start = GAPS[mid * 2]
+        if start == c { return GAPS[mid * 2 + 1] + 1 }
+        if start < c { lo = mid + 1 } else { hi = mid }
+    }
     c
 }
 
-/// The kind of run `c` belongs in, and how far away its folded letter is.
 priv fn kind_of(c: u32) -> (u32, i64) {
     match standard(c) {
         .Break => (NO_LETTER, 0)

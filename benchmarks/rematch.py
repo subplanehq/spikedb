@@ -34,11 +34,9 @@ sys.path.append(str(ROOT / "bindings" / "python"))
 
 K = 10
 DEEP = 100
-# Text columns with this many values, given to rows at random.
 RANDOM = {"half": 2, "tag": 10, "percent": 100, "permille": 1000}
 SUBJECTS = 10
 PRICES = 1000
-# What searches filter on: a name, and the columns with the value each query asks for.
 FILTERS = {
     "1 in 2": ("half",),
     "1 in 10": ("tag",),
@@ -54,7 +52,6 @@ EFS = (16, 24, 32, 40, 48, 56, 64, 72, 80, 96, 112, 128, 160, 192, 256, 384, 512
 GOALS = (0.95, 0.97, 0.98, 0.99)
 
 
-# ---- data
 
 
 class Labels:
@@ -94,7 +91,6 @@ def make_labels(directory: Path) -> None:
     rows["price"] = rng.integers(PRICES, size=data.rows)
     queries = {name: rng.integers(values, size=count) for name, values in RANDOM.items()}
 
-    # Subjects are k-means clusters of the vectors, so rows with one label lie together.
     def unit(x):
         return x / np.linalg.norm(x, axis=1, keepdims=True)
 
@@ -138,13 +134,11 @@ def make_labels(directory: Path) -> None:
         print(column, np.round(np.bincount(rows[column], minlength=SUBJECTS) / data.rows, 3).tolist())
 
 
-# ---- engines
 
 
 class ArteryDB:
     name = "arterydb"
     efforts = {"ef": EFS}
-    # A hybrid search looks max(ef, FUSED) deep on both sides.
     hybrid_efforts = (64, 96)
 
     def __init__(self, option: str | None = None):
@@ -162,7 +156,6 @@ class ArteryDB:
         fields = [("id", pa.int64()), pa.field("vector", pa.list_(pa.float32(), dim), metadata=encoding)]
         fields += [(name, pa.string()) for name in columns] + [("price", pa.int64()), ("text", pa.string())]
         self.table = arterydb.connect(path, auto_optimize=False).create_table("bench", schema=pa.schema(fields))
-        # The same words as Qdrant Edge gets: no stemming, no stop words.
         self.table.create_fts_index("text", stem=False, remove_stop_words=False)
 
     def add(self, start, vectors, columns, texts) -> None:
@@ -210,13 +203,10 @@ class ArteryDB:
 class QdrantEdge:
     name = "qdrant-edge"
     folder = "qdrant-edge"
-    # (ef, oversampling, acorn), where oversampling 0 leaves out scoring again with the original
-    # vectors. Oversampling 0 did not reach 95% with these codes, and 4 was never faster than 2.
     efforts = {
         "oversampling 2": tuple((ef, 2, False) for ef in EFS),
         "acorn": tuple((ef, 2, True) for ef in (16, 64)),
     }
-    # It fuses the best FUSED of each side, so scoring those again takes no oversampling.
     hybrid_efforts = ((64, 0, False), (64, 1, False), (64, 2, False), (64, 1, True))
 
 
@@ -324,7 +314,6 @@ def engine_named(name: str):
     return {"arterydb": ArteryDB, "qdrant": QdrantEdge}[kind](option or None)
 
 
-# ---- measuring
 
 
 def disk(path: Path) -> int:
@@ -396,7 +385,6 @@ def settings(engine, arguments, truth) -> tuple[list, list]:
             found, ms = one_pass(engine, effort, arguments)
             recall = overlap(found, truth)
             tried.append({"family": family, "effort": effort, "recall": recall, "p50": float(np.percentile(ms, 50))})
-            # Past the last goal, or no longer getting better.
             if recall >= GOALS[-1] or (effort != efforts[0] and recall <= previous and recall < GOALS[0]):
                 break
             previous = recall
@@ -431,7 +419,6 @@ def take_turns(jobs, passes: int) -> list[dict]:
     for (engine, effort, _), times, ids in zip(jobs, ms, found):
         middle, best = np.median(times, axis=0), times.min(axis=0)
         numbers = {f"{n}{q}": float(np.percentile(x, q)) for n, x in (("p", middle), ("best_p", best)) for q in (50, 99)}
-        # What one pass gave, to show how far the passes are apart.
         numbers["p50_of_passes"] = [round(float(x), 4) for x in np.percentile(times, 50, axis=1)]
         numbers["p99_of_passes"] = [round(float(x), 4) for x in np.percentile(times, 99, axis=1)]
         out.append({"engine": engine.name, "effort": effort, **numbers, "found": ids})
@@ -458,7 +445,6 @@ def turns(labels: Labels, tables: Path, names: list[str], passes: int, cases: li
         name = name or None
         arguments = [{"vector": labels.data.queries[i], "where": labels.where(name, i)} for i in range(count)]
         truth = labels.truth[name or ""]
-        # An index with filter links is only another table when the filter is on that column.
         column = "subject" if name and "subject" in name else FILTERS[name][0] if name and len(FILTERS[name]) == 1 else None
         taking = [e for e in engines if getattr(e, "filter_column", None) in (None, column)]
         jobs, tried = [], {}
@@ -477,7 +463,6 @@ def turns(labels: Labels, tables: Path, names: list[str], passes: int, cases: li
         own_text = {}
         for job, (engine, _, given) in zip(measured, jobs):
             if kind == "hybrid":
-                # What fusing the exact nearest rows with the engine's own text ranking gives.
                 if engine.name not in own_text:
                     own_text[engine.name] = [engine.search(DEEP, None, where=a["where"], text=a["text"]) for a in given]
                 deep = max(job["effort"], FUSED) if isinstance(engine, ArteryDB) else FUSED
@@ -593,7 +578,6 @@ def load(labels: Labels, tables: Path, jobs: list[tuple], shapes: list[tuple], r
                 engine = engine_named(name)
                 paths = [tables / engine.folder] * processes
                 if isinstance(engine, QdrantEdge) and processes > 1:
-                    # Its files are locked by the first process, so every other needs a copy.
                     paths = [tables / f"{engine.folder}-copy{i}" if i else tables / engine.folder for i in range(processes)]
                     for path in paths[1:]:
                         if not path.exists():
@@ -618,7 +602,7 @@ def load(labels: Labels, tables: Path, jobs: list[tuple], shapes: list[tuple], r
                     "engine": engine.name, "kind": kind, "effort": effort, "round": r, "processes": processes, "threads": threads,
                     "per_second": len(ms) * each / seconds, "p50": float(np.percentile(ms, 50)), "p99": float(np.percentile(ms, 99)),
                     "pss_bytes": sum(d[1]["pss"] for d in done),
-                }  # fmt: skip
+                }
                 result.append(row)
                 print({k: round(v, 3) if isinstance(v, float) else v for k, v in row.items()}, flush=True)
                 out.write_text(json.dumps(result, indent=1) + "\n")
@@ -647,7 +631,7 @@ def write(labels: Labels, tables: Path, names: list[str], rounds: int, out: Path
                 row = {
                     "engine": name, "rows_per_call": size, "round": r, "rows_per_second": size * calls / sum(seconds),
                     "p50": float(np.percentile(seconds, 50)) * 1000, "p99": float(np.percentile(seconds, 99)) * 1000,
-                }  # fmt: skip
+                }
                 effort = 64 if name.startswith("arterydb") else (64, 2, False)
                 queries = [{"vector": labels.data.queries[i], "where": None} for i in range(200)]
                 start = time.perf_counter()
@@ -683,7 +667,6 @@ def main() -> None:
         return make_labels(options.data)
     labels, names = Labels(options.data), options.engines.split(",")
     if options.step == "build":
-        # Each in its own process, so one's memory is not in the way of the next.
         done = json.loads(options.out.read_text()) if options.out and options.out.exists() else []
         for name in names:
             with ProcessPoolExecutor(1, multiprocessing.get_context("spawn")) as pool:

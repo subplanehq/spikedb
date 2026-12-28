@@ -23,8 +23,8 @@ import pytest
 HERE = Path(__file__).parent
 sys.path.insert(0, str(HERE))
 
-from check import allowed, answers, check, check_all_reads  # noqa: E402
-from disk import Disk, copy_live, read_trace  # noqa: E402
+from check import allowed, answers, check, check_all_reads
+from disk import Disk, copy_live, read_trace
 
 pytestmark = pytest.mark.skipif(sys.platform != "linux", reason="needs LD_PRELOAD")
 
@@ -32,8 +32,6 @@ PYTHON = [sys.executable, str(HERE / "session.py")]
 NODE = ["node", str(HERE / "session.mjs")]
 PACKAGES = pytest.mark.parametrize("package", [PYTHON, NODE], ids=["python", "node"])
 
-# No two states have the same number of rows, so that a count tells which one it is. The first segment
-# is large enough to get a graph.
 STEPS = [
     ["create", 0, 1100],
     ["add", 1100, 1103],
@@ -49,18 +47,24 @@ STEPS = [
     ["merge", 1290, 1310],
 ]
 
-# Making and removing tables. No graph, so this is quick.
 TABLES = [["create", 0, 30], ["add", 30, 35], ["merge", 25, 40], ["optimize"], ["reopen"], ["restore", 0, 35],
           ["merge", 38, 41], ["clean"], ["replace", 32, 38], ["drop"], ["create", 100, 150], ["add", 200, 203]]
-# Replacing them, with a segment and a log, just a log, or nothing there.
 OVERWRITES = [
     ["overwrite", 0, 30], ["add", 30, 35], ["optimize"], ["delete", 2, 4], ["overwrite", 100, 150], ["add", 200, 203],
     ["overwrite", 300, 340], ["reopen"], ["overwrite", 400, 420], ["drop"], ["overwrite", 500, 507],
 ]
+BRANCHES = [
+    ["create", 0, 30], ["branch_create", "dev"], ["branch_add", 100, 120], ["branch_optimize"],
+    ["add", 30, 35], ["branch_add", 120, 130], ["branch_delete", "dev"], ["reopen"],
+    ["branch_create", "again"], ["branch_add", 200, 210], ["delete", 0, 5],
+    ["branch_delete", "again"], ["optimize"], ["add", 35, 40],
+]
 SESSIONS = pytest.mark.parametrize(
     "package, steps",
-    [(PYTHON, STEPS), (PYTHON, TABLES), (PYTHON, OVERWRITES), (NODE, STEPS), (NODE, TABLES), (NODE, OVERWRITES)],
-    ids=["python-writes", "python-tables", "python-overwrites", "node-writes", "node-tables", "node-overwrites"],
+    [(PYTHON, STEPS), (PYTHON, TABLES), (PYTHON, OVERWRITES), (PYTHON, BRANCHES),
+     (NODE, STEPS), (NODE, TABLES), (NODE, OVERWRITES), (NODE, BRANCHES)],
+    ids=["python-writes", "python-tables", "python-overwrites", "python-branches",
+         "node-writes", "node-tables", "node-overwrites", "node-branches"],
 )
 
 
@@ -193,7 +197,6 @@ def test_a_disk_that_fills_up_is_reported_and_loses_nothing(package, preload, sc
     assert bad == [] and words["failed"] > 10
 
 
-# Section kinds of docs/format.md that hold rows. The others are indexes, which a rebuild makes anew.
 ROWS = {2: "vectors", 3: "vector side data", 8: "column data", 9: "column validity"}
 
 
@@ -218,11 +221,11 @@ def _damage(whole: Path, root: Path, name: str, content: bytes) -> str:
         try:
             check_all_reads(table)
         except ArteryError:
-            pass  # An index may turn out to be unreadable.
+            pass
         table.create_index(metric="cosine")
         told = "wrong rows" if answers(table, frozenset(range(1200)) - {3}) else "right"
         table.close()
-    except (CorruptError, StorageError, VersionError):  # Storage: CURRENT may name a manifest that is not there.
+    except (CorruptError, StorageError, VersionError):
         told = "refused to open" if told == "nothing" else "refused to rebuild"
     shutil.rmtree(root)
     return told
@@ -239,7 +242,6 @@ def _damage_all(whole: Path, scratch: Path, trials: list[tuple[str, bytes, set[s
 
 def test_damage_to_any_file_is_reported_before_it_spreads(preload, scratch):
     whole = scratch / "whole"
-    # Ends in one large write, the hardest to tell from an unfinished one.
     run(PYTHON, preload, whole, [["create", 0, 1100], ["optimize"], ["clean"], ["delete", 3, 4], ["add", 1100, 1200]])
     files = {p.name: p.read_bytes() for p in (whole / "t.artery").iterdir()}
     rng = random.Random(1)
@@ -258,7 +260,6 @@ def test_damage_to_any_file_is_reported_before_it_spreads(preload, scratch):
             trials.append((name, raw[:cut], {"refused to open"}, f"{name} cut to {cut} bytes"))
         if name.startswith("seg"):
             for kind, offset, size in sections(raw):
-                # What damage there does to searches before a rebuild is not promised.
                 fine = {"refused to open", "refused to rebuild"} | (set() if kind in ROWS else {"right"})
                 trials += [(name, flipped(raw, offset, size), fine, f"section {kind} of {name}") for _ in range(5)]
         else:
@@ -308,7 +309,6 @@ def test_damage_to_old_versions_is_reported_and_stays_there(preload, scratch):
     run(PYTHON, preload, scratch / "whole", steps)
     run(PYTHON, preload, scratch / "clean", [*steps, ["clean"]])
     names = [{p.name for p in (scratch / at / "t.artery").iterdir()} for at in ("whole", "clean")]
-    # What the newest version uses until the clean-up replaces it.
     newest = {(scratch / "whole/t.artery/CURRENT").read_text(), max(names[0] & {f"wal-{n}.log" for n in range(10)})}
     old = sorted(name for name in names[0] - names[1] - newest if not name.endswith(".end"))
     assert len(old) > 6

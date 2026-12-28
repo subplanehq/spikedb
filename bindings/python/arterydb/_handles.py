@@ -7,6 +7,7 @@ its last user. The library takes calls on it from several threads at once.
 
 import contextlib
 import functools
+import json
 import os
 import threading
 import weakref
@@ -20,15 +21,35 @@ class Database:
     """A connected database. A forked child connects again, because a thread it does not have may have
     been using the parent's handle, which then stays in use there."""
 
-    def __init__(self, path: str, auto_optimize: bool = True):
-        self.path, self._auto_optimize = path, auto_optimize
+    def __init__(
+        self,
+        path: str,
+        auto_optimize: bool = True,
+        storage_options: dict[str, str] | None = None,
+        verify_on_open: bool = False,
+    ):
+        self.path, self._auto_optimize, self._storage_options, self._verify_on_open = (
+            path,
+            auto_optimize,
+            storage_options,
+            verify_on_open,
+        )
+        self.key = path if "://" not in path else f"{path}\0{json.dumps(storage_options or {}, sort_keys=True)}"
         self._connect()
 
     def _connect(self) -> None:
         self._process = os.getpid()
-        self._raw = _native.call_out("artery_connect", *_native.text(self.path))
+        if self._storage_options is not None or self.path.startswith(("s3://", "file://")):
+            options = json.dumps(self._storage_options or {})
+            self._raw = _native.call_out(
+                "artery_connect_with", *_native.text(self.path), *_native.text(options)
+            )
+        else:
+            self._raw = _native.call_out("artery_connect", *_native.text(self.path))
         if not self._auto_optimize:
             _native.call("artery_set_auto_optimize", self._raw, 0)
+        if self._verify_on_open:
+            _native.call("artery_set_verify_on_open", self._raw, 1)
         self.close = weakref.finalize(self, _native.call, "artery_disconnect", self._raw)
 
     @property
@@ -42,8 +63,6 @@ class Database:
 
 
 def _close(key: "_Key", raw: int, released: threading.Event) -> None:
-    # Runs wherever the last user lets go, garbage collection included, so it must not wait for
-    # `_registry`: whoever holds that may be waiting for `released`.
     try:
         _native.call("artery_table_close", raw)
     finally:
@@ -83,25 +102,23 @@ class OpenTable:
             while self._calls:
                 self._changed.wait()
         self._finalizer()
-        self._released.wait()  # another thread may have got there first
+        self._released.wait()
 
     def close_after_fork(self) -> None:
         """Closes without waiting for threads, because the child has none of them."""
         self.closed = True
         self._calls = 0
         self._changed = threading.Condition()
-        with contextlib.suppress(ArteryError):  # a thread was using it, which leaves it busy here
+        with contextlib.suppress(ArteryError):
             self._finalizer()
 
 
 _tables: weakref.WeakSet[OpenTable] = weakref.WeakSet()
 
 
-_Key = tuple[str, str]
+_Key = tuple[object, ...]
 _open: weakref.WeakValueDictionary[_Key, OpenTable] = weakref.WeakValueDictionary()
-# For every handle not yet closed, set once it has let go of the library's lock on the table.
 _closing: dict[_Key, threading.Event] = {}
-# Reentrant because collecting a dropped table can run a finalizer while this is held.
 _registry = threading.RLock()
 
 
@@ -111,14 +128,14 @@ def _current(key: _Key) -> OpenTable | None:
     if table is not None and not table.closed:
         return table
     if released := _closing.get(key):
-        released.wait()  # another thread is closing the last handle right now
+        released.wait()
     return None
 
 
 def create(db: Database, name: str, arguments: tuple[int, int]) -> OpenTable:
     with _registry:
         raw = _native.call_out("artery_create_table", db.raw, *_native.text(name), *arguments)
-        table = _open[db.path, name] = OpenTable((db.path, name), raw)
+        table = _open[db.key, name] = OpenTable((db.key, name), raw)
         return table
 
 
@@ -127,7 +144,7 @@ def replace(db: Database, name: str, arguments: tuple[int, int]) -> OpenTable:
 
     The table is the old one or the new one at any moment, whatever crashes.
     """
-    key = (db.path, name)
+    key = (db.key, name)
     make = functools.partial(_native.call_out, "artery_replace_table", db.raw, *_native.text(name), *arguments)
     with _registry:
         table = _current(key)
@@ -136,17 +153,17 @@ def replace(db: Database, name: str, arguments: tuple[int, int]) -> OpenTable:
         except LockedError:
             if table is None:
                 raise
-            table.close()  # on Windows a table is open once, so ours has to go first
+            table.close()
             table, raw = None, make()
         if table is not None and not table.closed:
-            _native.call("artery_table_close", raw)  # the open one shows the new rows by itself
+            _native.call("artery_table_close", raw)
             return table
         table = _open[key] = OpenTable(key, raw)
         return table
 
 
 def open_table(db: Database, name: str) -> OpenTable:
-    key = (db.path, name)
+    key = (db.key, name)
     with _registry:
         table = _current(key)
         if table is None:
@@ -157,7 +174,7 @@ def open_table(db: Database, name: str) -> OpenTable:
 
 def drop(db: Database, name: str) -> None:
     with _registry:
-        table = _current((db.path, name))
+        table = _current((db.key, name))
         if table is not None:
             table.close()
         _native.call("artery_drop_table", db.raw, *_native.text(name))
@@ -180,26 +197,54 @@ if hasattr(os, "register_at_fork"):
     os.register_at_fork(after_in_child=_after_fork_in_child)
 
 
+def _json(options: dict) -> tuple[bytes, int]:
+    raw = json.dumps(options).encode()
+    return raw, len(raw)
+
+
+def open_branch(db: Database, name: str, branch: str, version: int | None = None) -> OpenTable:
+    """Opens a branch handle through the table's main handle, pinned if `version` is given."""
+    main = open_table(db, name)
+    options: dict = {"name": branch}
+    if version is not None:
+        options["version"] = version
+    raw, length = _json(options)
+    with SharedTable(db, name, main).use() as handle:
+        opened = _native.call_out("artery_table_checkout_branch", handle, raw, length)
+    key = (db.key, name, branch, version, opened)
+    return OpenTable(key, opened)
+
+
+def from_branch_handle(db: Database, name: str, branch: str, handle: int) -> OpenTable:
+    """Wraps the handle a branch creation or checkout already opened."""
+    return OpenTable((db.key, name, branch, None, handle), handle)
+
+
 class SharedTable:
     """A name that resolves to the open handle, reopening after another user dropped and recreated it.
 
-    With `version`, the handle is this object's own, of that version of the table.
+    With `version`, the handle is this object's own, of that version of the table. With `branch`, it
+    is scoped to that branch instead of main.
     """
 
-    def __init__(self, db: Database, name: str, table: OpenTable, version: int | None = None):
-        self.db, self.name, self._table, self.version = db, name, table, version
+    def __init__(
+        self, db: Database, name: str, table: OpenTable, version: int | None = None, branch: str | None = None
+    ):
+        self.db, self.name, self._table, self.version, self.branch = db, name, table, version, branch
 
     def at(self, version: int) -> "SharedTable":
         """The same table as it was at `version`."""
-        return SharedTable(self.db, self.name, self._open(version), version)
+        return SharedTable(self.db, self.name, self._open(version), version, self.branch)
 
     def _open(self, version: int | None) -> OpenTable:
+        if self.branch is not None:
+            return open_branch(self.db, self.name, self.branch, version)
         table = open_table(self.db, self.name)
         if version is None:
             return table
         with SharedTable(self.db, self.name, table).use() as raw:
             old = _native.call_out("artery_table_open_version", raw, version)
-        return OpenTable((self.db.path, f"{self.name}/{old}"), old)
+        return OpenTable((self.db.key, f"{self.name}/{old}"), old)
 
     @contextlib.contextmanager
     def use(self) -> Iterator[int]:

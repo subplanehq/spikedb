@@ -25,6 +25,7 @@ to its own. A higher one fails `Version` (status 7) before anything else in the 
 | | 5 | changed columns | after each segment, further files and where each column is; still 4 or less when every segment holds its columns itself |
 | | 6 | phrases, own stop words, "won" no longer an English stop word | bits 13 and 15 of that number, and the fifth one of a `Str` field; the lists of version 5 are always there; still 5 or less for a table without these |
 | | 7 | versions | the history after the segments; every manifest is written as this version from now on |
+| | 8 | native `UInt64` and `Map` | detail 1 with 64 bits unsigned, and detail 12 (`Map`); every manifest is written as this version from now on |
 | Log | 2 | `update` and `merge_insert` | operation 3, and a time in every operation |
 | Segment file | 1 | the start | see below |
 | | 2 | PR 56 | none in the layout: it marks files free of what version 1 may hold |
@@ -79,12 +80,14 @@ was written, then does so again after `optimize` and after rebuilding all indexe
 
 ```text
 <database>/<table>.artery/
-  CURRENT             name of the live manifest, replaced atomically
-  .CURRENT.mark       there while CURRENT is being replaced
+  CURRENT             name of the live manifest of main, replaced atomically
+  BRANCH-<name>       head of branch <name>, replaced atomically (see below)
+  COUNTERS            global next manifest, log and segment numbers, once branches exist
+  .CURRENT.mark       there while a head is being replaced
   MANIFEST-<n>        schema, live segments, deleted-row bitmaps, first live log sequence, history
   wal-<n>.log         log frames
   wal-<n>.end         how much of that log there was when it was closed, optional
-  seg-<id>.art        segments, immutable
+  seg-<id>.art        segments, immutable, shared by main and every branch
   .seg-<id>.new       a segment that is written before its publish takes the lock
   LOCK                locked with flock by whoever is writing
 ```
@@ -104,12 +107,80 @@ Dropping a table removes `CURRENT`, then every file but `LOCK`, and moves the di
 
 `CURRENT` holds `MANIFEST-<n>` and nothing else.
 
+### Branches and counters
+
+A branch is copy-on-write: its manifest names the same immutable `seg-<id>.art` files as main or its
+parent, and only its own manifest and log are new. A branch head is a file `BRANCH-<name>`:
+
+| Bytes | Field |
+|---|---|
+| 0..8 | `ARTERYB1` |
+| 8..12 | version, 1 |
+| 12..16 | 1 when forked from another branch, 0 from main |
+| 16..24 | parent version |
+| 24..32 | manifest number |
+| 32..40 | manifest file length |
+| 40..44 | branch name length |
+| 44..48 | parent branch name length, 0 for main |
+| 48.. | branch name, parent branch name, then XXH64 of all earlier bytes |
+
+A branch's manifest is the same format as main's. Its first version is the parent version it was
+forked from; its log begins with a copy of the parent's operations up to that version, so opening a
+branch version or traversing its history uses the same manifest, log and version rules. A publish on
+a branch uses the same manifest and log format and renames its own head file. Main stays on
+`CURRENT`, so tables without branches are unchanged.
+
+`COUNTERS` is 48 bytes: `ARTERYCT`, version `u32` (1), zero `u32`, next manifest, next log and next
+segment as `u64`, and XXH64 of the first 40 bytes. It appears when the first branch is made, seeded
+from the largest files and manifest `next_segment` there are. Every new manifest, log, segment and
+further column file then takes its number from it, so two branches never write the same name. Gaps
+left by a failed call are never reused.
+
+A build that knows no branches would remove their files while it cleans up. It refuses a manifest of
+version 8, so making a branch of a table whose live manifest is older first publishes main as version 8,
+with the same rows, version and history. Only then is the branch head written.
+
+`Table.forget` and the sweep after opening or publishing consider every file named by `CURRENT`, by
+every live branch head, by every kept old version of main and each branch, and by every tag. A file
+still used by any branch is never removed. Deleting a branch writes no manifest: it removes its
+`BRANCH-<name>`, flushes the directory, and sweeps the files that only it used. A branch still named
+as `parent_branch` by another branch cannot be deleted.
+
+### S3
+
+An `s3://bucket/prefix` database keeps the same directory layout as objects: each table under
+`<prefix>/<name>.artery/`, with `CURRENT`, `BRANCH-<name>`, `COUNTERS`, `MANIFEST-*`, `wal-*`,
+`seg-*` and, while a writer holds it, a `LOCK` object. Every new manifest, log, segment and column
+file has the same bytes as on a local disk. Immutable objects are uploaded once; a head replacement
+uses `If-Match` with the previous ETag (or `If-None-Match: *` when creating a table or branch, and
+when seeding `COUNTERS`), and `412 Precondition Failed` causes a head refresh and a bounded retry.
+`LOCK` holds `<timestamp>-<attempt>-<token>` and is broken when it is older than 300 seconds; unlock
+deletes it only if it still holds the same token. Remote manifests, logs, segments and heads are
+mirrored into a local cache directory and read through the same mapping path as local files. An open
+table remembers the ETag of the head it shows, so a refresh can send `If-None-Match` and accept
+`304 Not Modified`.
+
+Objects cannot be appended to, so every add uploads the log again under a new number, with a manifest
+that names it. Once the head points at them, the writer deletes the log and manifest they replace,
+unless a kept version still needs them. A reader that finds an object gone fetches the head again, and
+if that has changed starts over from it.
+
+A table can be dropped and another made under its name while some machine still has the old one's files
+or an open handle. So a new table's first manifest and log are not 1 but the microseconds since 1970
+when it is made, and `COUNTERS` goes on from there: no manifest, log or head of one table has the name
+and bytes of another's, and a write that expects the old head gets `412`. Segment ids do start at 0
+again, so a cached segment is used only if its length and checksum are those in the manifest.
+
+Sweeping considers `CURRENT`, every `BRANCH-<name>`, every kept old version and tag, and `COUNTERS`;
+`LOCK` and dot files are never swept.
+
+
 ## Manifest (*built*)
 
 | Bytes | Field |
 |---|---|
 | 0..8 | `ARTERYM\0` |
-| 8..12 | version, 1 to 7 |
+| 8..12 | version, 1 to 8 |
 | 12..16 | zero |
 | 16..24 | file length |
 | 24..32 | XXH64 of the file without this field |
@@ -147,7 +218,8 @@ then. In a manifest from before version 7, what was published counts as version 
 
 A schema is the number of fields as `u32`, then for each field six `u32`s and its name: type (0 `Bool`,
 1 `I64`, 2 `F64`, 3 `Str`, 4 vector, 5 `Bytes`), nullable, dimension, encoding tag, metric tag, name
-length. `Bytes` is laid out as `Str` is everywhere, without having to be UTF-8, and has no indexes.
+length. `Bytes` is laid out as `Str` is everywhere, without having to be UTF-8; lists of labels may have a
+list index below.
 
 A type with 256 added has details after its name, as `u32`s unless said otherwise. They say what the
 values mean to the caller:
@@ -155,7 +227,7 @@ values mean to the caller:
 | Kind | Type | What follows the kind |
 |---|---|---|
 | 0 none | any | |
-| 1 integer | `I64` | bits, signed |
+| 1 integer | `I64` | bits (8, 16, 32, or 64 when unsigned), signed |
 | 2 float | `F64` | bits: 16 or 32 |
 | 3 date | `I64` | bits: 32 for days since 1970, 64 for milliseconds |
 | 4 time of day | `I64` | unit: 0 seconds, 1 milli-, 2 micro-, 3 nanoseconds |
@@ -166,9 +238,11 @@ values mean to the caller:
 | 9 struct | `Bool` | how many of the next fields are in it, at any depth |
 | 10 list | `Bytes` | length of every list, 0 if they differ; the fields of an item, as a schema |
 | 11 null | `Bool` | |
+| 12 map | `Bytes` | sorted (0 or 1); the entry struct and its key and value fields, as a schema |
 
 Then the number of notes the caller left on the field, and for each the length and text of its key and
-of its value.
+of its value. Bindings keep an embedding function's JSON on its vector field under
+`artery.embedding_function`; ArteryDB stores it as any other note and returns it unchanged.
 
 A struct is stored as its fields, each a column named by its path, such as `address.city`. The struct
 itself is a column of `true`, null where the whole struct is, and so are its fields there. A list is one
@@ -193,7 +267,7 @@ and the manifest in one step. Tables from before have 0 there, which is how they
 | Bytes | Field |
 |---|---|
 | 0..8 | `ARTERY1\0` |
-| 8..12 | version, 2 |
+| 8..12 | version, 2 or 3 |
 | 12..16 | number of sections |
 | 16..20 | number of documents |
 | 20..24 | zero |
@@ -395,6 +469,8 @@ No score is stored, so `k1`, `b` and the table-wide statistics can change withou
 - `Bool`: one byte a row, 0 or 1.
 - `I64`, `F64`: eight bytes a row.
 - `Str`: a `u32` end offset a row, then the UTF-8 bytes.
+- `Bytes`: the same layout as `Str`, without UTF-8; lists and maps store their items in these bytes
+  as `pkg/core/cells.blood` defines.
 - Validity: a bit a row in `u64` words, low bit first, as in `DocBits`. No section means no nulls.
 
 ## Column value index (*built*)

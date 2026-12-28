@@ -1,13 +1,10 @@
 /// [[artery.core.Batch]] to Arrow IPC.
 namespace artery.capi
 
-/// Metadata version 5, which every Arrow since 1.0 reads.
 priv const VERSION: u16 = 4
 
-/// The result columns whose Arrow type differs from the one they are held in.
 priv fn is_score(name: str) -> bool { name == "_distance" || name == "_score" || name == "_relevance_score" }
 
-/// A stream with the schema and no batches.
 priv fn schema_stream(s: artery.core.Schema) -> std.bytes.Bytes {
     let out = std.bytes.Bytes.new()
     put_schema(mut out, s)
@@ -15,7 +12,6 @@ priv fn schema_stream(s: artery.core.Schema) -> std.bytes.Bytes {
     out
 }
 
-/// A stream with one record batch.
 priv fn batch_stream(b: artery.core.Batch) -> std.bytes.Bytes fails { artery.core.Error } {
     let out = std.bytes.Bytes.new()
     put_schema(mut out, b.schema)
@@ -29,11 +25,9 @@ priv fn put_end(mut out: std.bytes.Bytes) {
     out.push_u32_le(0)
 }
 
-/// A message being written: where its header starts, and the slots to fill in later.
 @derive(Copy)
 priv struct Message { start: u64, header: u64, body_length: u64 }
 
-/// Starts a message, up to its header table, which the caller appends next.
 priv fn put_message(mut out: std.bytes.Bytes, kind: u64) -> Message {
     out.push_u32_le(0xffff_ffff)
     out.push_u32_le(0)
@@ -45,7 +39,6 @@ priv fn put_message(mut out: std.bytes.Bytes, kind: u64) -> Message {
     Message { start, header: slots[2], body_length: slots[3] }
 }
 
-/// Ends the message's metadata. The body follows.
 priv fn end_metadata(mut out: std.bytes.Bytes, m: Message) {
     pad(mut out, 8)
     out.put_u32_le(m.start - 4, (out.len() - m.start).to_u32())
@@ -58,8 +51,6 @@ priv fn put_schema(mut out: std.bytes.Bytes, s: artery.core.Schema) {
     end_metadata(mut out, m)
 }
 
-/// Appends the fields from `i` to `end`, each with what is in it, for the offset at `slot`. The first
-/// `skip` bytes of their names are left out.
 priv fn put_fields(mut out: std.bytes.Bytes, slot: u64, fields: [artery.core.Field], i: u64, end: u64, skip: u64) {
     let starts: Vec<u64> = []
     let at = i
@@ -86,6 +77,7 @@ priv fn put_field(mut out: std.bytes.Bytes, from: u64, fields: [artery.core.Fiel
             .Fixed { .. } => (FIXED_SIZE_BINARY, [4])
             .Struct { .. } => (STRUCT, [])
             .List { size, .. } => if size == 0 { (LIST, []) } else { (FIXED_SIZE_LIST, [4]) }
+            .Map { .. } => (MAP, [1])
         }
         .None => match f.kind {
             .Bool => (BOOL, [])
@@ -125,6 +117,7 @@ priv fn put_field(mut out: std.bytes.Bytes, from: u64, fields: [artery.core.Fiel
         }
         .Some(.Fixed { size }) => out.put_u32_le(kind[0], size)
         .Some(.List { size, .. }) => if size != 0 { out.put_u32_le(kind[0], size) }
+        .Some(.Map { sorted, .. }) => out.set(kind[0], if sorted { 1 } else { 0 })
         .Some(.Null | .Struct { .. }) => ()
         .None => match f.kind {
             .I64 => {
@@ -138,7 +131,7 @@ priv fn put_field(mut out: std.bytes.Bytes, from: u64, fields: [artery.core.Fiel
     }
     match f.meaning {
         .Some(.Struct { .. }) => put_fields(mut out, slots[5], fields, i + 1, i + artery.core.field_span(fields, i), f.name.len() + 1)
-        .Some(.List { items, .. }) => put_fields(mut out, slots[5], items, 0, items.len(), 0)
+        .Some(.List { items, .. } | .Map { items, .. }) => put_fields(mut out, slots[5], items, 0, items.len(), 0)
         _ => {
             if f.kind is .Vector { .. } {
                 let item = if f.kind is .Vector { encoding: .U8, .. } { artery.core.Field { name: "item", kind: .I64, nullable: true, meaning: .Some(.Int { bits: 8, signed: false }) } } else {
@@ -169,11 +162,9 @@ priv fn put_entry(mut out: std.bytes.Bytes, from: u64, key: str, value: str) {
     put_string(mut out, slots[1], value)
 }
 
-/// Fills in the record batch's list of buffers as the body is appended.
 @derive(Copy)
 priv struct Body { start: u64, next: u64 }
 
-/// Call with the length of `out` before the buffer went in.
 priv fn end_buffer(mut out: std.bytes.Bytes, mut b: Body, from: u64) {
     out.put_u64_le(b.next, from - b.start)
     out.put_u64_le(b.next + 8, out.len() - from)
@@ -189,7 +180,7 @@ priv fn put_batch(mut out: std.bytes.Bytes, b: artery.core.Batch) fails { artery
     for i in 0..b.columns.len() {
         let c = b.columns[i]
         let field = b.schema.fields[i]
-        if field.meaning is .Some(.List { .. }) {
+        if field.meaning is .Some(.List { .. } | .Map { .. }) {
             let list = build_lists(field, c)?
             buffers += count_arrays(list, [field.clone()], 0, mut nodes)
             lists.push(move list)
@@ -214,7 +205,7 @@ priv fn put_batch(mut out: std.bytes.Bytes, b: artery.core.Batch) fails { artery
     let list: u64 = 0
     for i in 0..b.columns.len() {
         let field = b.schema.fields[i]
-        if field.meaning is .Some(.List { .. }) {
+        if field.meaning is .Some(.List { .. } | .Map { .. }) {
             put_arrays(mut out, mut body, lists[list], [field.clone()], 0)
             list += 1
         } else {
@@ -252,10 +243,22 @@ priv fn put_column(mut out: std.bytes.Bytes, mut b: Body, f: artery.core.Field, 
             } else if width == 4 || is_score(f.name) {
                 for x in v { out.push_u32_le(x.to_f32().to_bits()) }
             } else {
-                for x in v { out.push_u64_le(x.to_bits()) }
+                let start = out.len()
+                let n = v.len()
+                out.resize(start + n * 8, 0)
+                let dst = out.slice_mut(start, start + n * 8)
+                let i: u64 = 0
+                while i + 4 <= n {
+                    std.simd.f64x4.load_slice(v, i).store(mut dst, i * 8)
+                    i += 4
+                }
+                while i < n {
+                    let bits = v[i].to_bits()
+                    for k in 0..8u64 { dst[i * 8 + k] = (bits >> (k * 8).to_u32()).to_u8() }
+                    i += 1
+                }
             }
         }
-        // Values that all have one length go without offsets, and a null takes up as much.
         .Str { ends, bytes } if buffer_count(f) == 2 => {
             out.reserve(ends.len() * width)
             let start: u64 = 0
@@ -266,7 +269,6 @@ priv fn put_column(mut out: std.bytes.Bytes, mut b: Body, f: artery.core.Field, 
             }
         }
         .Str { ends, bytes } => {
-            // Arrow's 32-bit offsets are signed.
             if bytes.len() > std.i32.MAX.to_u64() { fail .Invalid { what: "more than 2 GB of text in '${f.name}'" } }
             put_ends(mut out, ends)
             end_buffer(mut out, mut b, from)
@@ -274,14 +276,14 @@ priv fn put_column(mut out: std.bytes.Bytes, mut b: Body, f: artery.core.Field, 
             out.push_bytes(bytes)
         }
         .Vector { values, .. } => {
-            // Elements are never null, so their bitmap is left empty.
             end_buffer(mut out, mut b, from)
             if f.kind is .Vector { encoding: .U8, .. } {
                 out.reserve(values.len())
                 for x in values { out.push_byte(x.to_u8()) }
             } else {
-                out.reserve(values.len() * 4)
-                for x in values { out.push_u32_le(x.to_bits()) }
+                let start = out.len()
+                out.resize(start + values.len() * 4, 0)
+                artery.kernel.store_f32(values, mut out.slice_mut(start, start + values.len() * 4))
             }
         }
     }

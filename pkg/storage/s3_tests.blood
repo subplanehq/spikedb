@@ -1,0 +1,427 @@
+/// Tests for the pure-Blood S3 client: URI/options parsing, AWS SigV4 vectors, XML responses,
+/// retry/error classification, and optional live tests against a local S3 server (`s0`).
+///
+/// Live tests run only when `ARTERY_S3_TEST_ENDPOINT` is set (for example
+/// `http://127.0.0.1:19000`); credentials default to s0's `admin` / `change-this` or come from
+/// `ARTERY_S3_TEST_ACCESS_KEY` / `ARTERY_S3_TEST_SECRET_KEY`, and the bucket from
+/// `ARTERY_S3_TEST_BUCKET` (default `artery-s3-client-test`).
+namespace artery.storage
+
+priv const EMPTY_SHA: str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+priv const AWS_AK: str = "AKIAIOSFODNN7EXAMPLE"
+priv const AWS_SK: str = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"
+
+test "S3 URI and file URI parsing" { provide { std.sys.Clock.Live, std.sys.Env.Empty, http.Client.Stub(http.ClientStubConfig.empty()), artery.storage.StoreOps.Off } {
+    let .Some(u1) = parse_s3_uri("s3://bucket") else { assert false; return }
+    assert u1.bucket == "bucket" && u1.prefix.is_empty()
+    let .Some(u2) = parse_s3_uri("s3://my-bucket/a/b/") else { assert false; return }
+    assert u2.bucket == "my-bucket" && u2.prefix == "a/b/"
+    assert parse_s3_uri("http://bucket/key") is .None
+    assert parse_s3_uri("s3:///key") is .None
+    assert parse_s3_uri("s3://") is .None
+
+    assert parse_file_uri("file:///tmp/db") == .Some("/tmp/db")
+    assert parse_file_uri("file://localhost/tmp/a%20b") == .Some("/tmp/a b")
+    assert parse_file_uri("file://192.0.2.1/tmp/db") is .None
+    assert parse_file_uri("http://tmp/db") is .None
+    assert parse_file_uri("file:///tmp/%zz") is .None
+
+    let ru = require_s3_uri("s3://b/p")?
+    assert ru.bucket == "b"
+    assert (try { require_s3_uri("ftp://b/p")? }) is .Err(.Invalid { .. })
+ }}
+
+test "S3 options parse, defaults, aliases, JSON and environment fallbacks" { provide { std.sys.Clock.Live, http.Client.Stub(http.ClientStubConfig.empty()), artery.storage.StoreOps.Off } {
+    provide { std.sys.Env.Empty } {
+        let c1 = S3Config.from_uri("s3://bucket/root")?
+        assert c1.bucket == "bucket" && c1.prefix == "root"
+        assert c1.aws_region == "us-east-1"
+        assert c1.endpoint == "https://s3.us-east-1.amazonaws.com"
+        assert c1.virtual_hosted && c1.skip_signature
+
+        let opts: Vec<(str, str)> = [
+            ("access_key_id", "AK"),
+            ("aws_secret_access_key", "SK"),
+            ("aws_region", "eu-west-1"),
+            ("endpoint_url", "http://127.0.0.1:9000/"),
+            ("allow_http", "1"),
+            ("max_retries", "7"),
+            ("timeout_ms", "1500"),
+            ("session_token", "TOK"),
+        ]
+        let c2 = S3Config.from_options("s3://bucket", opts)?
+        assert c2.access_key_id == "AK" && c2.secret_access_key == "SK" && c2.session_token == "TOK"
+        assert c2.aws_region == "eu-west-1"
+        assert c2.endpoint == "http://127.0.0.1:9000"
+        assert !c2.virtual_hosted && !c2.skip_signature
+        assert c2.max_retries == 7 && c2.timeout_ms == 1500
+
+        let c3 = S3Config.from_options("s3://bucket", [
+            ("aws_access_key_id", "AK"),
+            ("aws_secret_access_key", "SK"),
+            ("aws_endpoint", "https://example.test/prefix/"),
+            ("aws_allow_http", "false"),
+            ("virtual_hosted_style_request", "true"),
+        ])?
+        assert c3.virtual_hosted && c3.endpoint == "https://example.test/prefix"
+
+        let c4 = S3Config.from_options("s3://bucket", [
+            ("aws_access_key_id", "AK"),
+            ("aws_secret_access_key", "SK"),
+            ("aws_skip_signature", "true"),
+        ])?
+        assert c4.skip_signature
+
+        assert (try { S3Config.from_options("s3://bucket", [("endpoint", "http://x"), ("allow_http", "false")])? }) is .Err(.Invalid { .. })
+        assert (try { S3Config.from_options("s3://bucket", [("access_key_id", "AK")])? }) is .Err(.Invalid { .. })
+        assert (try { S3Config.from_options("not-s3", [])? }) is .Err(.Invalid { .. })
+
+        let json = r#"{"aws_access_key_id":"JAK","secret_access_key":"JSK","allow_http":true,"max_retries":3,"endpoint":"http://localhost:9000","ignored":{"nested":1}}"#
+        let pairs = parse_storage_options_json(json)?
+        assert pairs.len() == 5
+        let cj = S3Config.from_json("s3://jbucket/p", json)?
+        assert cj.bucket == "jbucket" && cj.access_key_id == "JAK" && cj.secret_access_key == "JSK"
+        assert cj.allow_http && cj.max_retries == 3 && cj.endpoint == "http://localhost:9000"
+        assert (try { parse_storage_options_json("[1,2]")? }) is .Err(.Invalid { .. })
+        assert (try { parse_storage_options_json("not json")? }) is .Err(.Invalid { .. })
+    }
+
+    let env_map = std.sys.EnvMap.from([
+        ("AWS_ACCESS_KEY_ID", "ENVAK"),
+        ("AWS_SECRET_ACCESS_KEY", "ENVSK"),
+        ("AWS_SESSION_TOKEN", "ENVTOK"),
+        ("AWS_REGION", "ap-south-1"),
+        ("AWS_ENDPOINT_URL", "http://127.0.0.1:9001"),
+    ])?
+    provide { std.sys.Env.Fixed(move env_map) } {
+        let ce = S3Config.from_options("s3://envbucket", [("allow_http", "true")])?
+        assert ce.access_key_id == "ENVAK" && ce.secret_access_key == "ENVSK" && ce.session_token == "ENVTOK"
+        assert ce.aws_region == "ap-south-1" && ce.endpoint == "http://127.0.0.1:9001"
+        assert !ce.virtual_hosted && !ce.skip_signature
+        let co = S3Config.from_options("s3://envbucket", [("allow_http", "true"), ("access_key_id", "OPT")])?
+        assert co.access_key_id == "OPT"
+    }
+ }}
+
+test "AWS Signature V4 matches official test vectors and signing key" { provide { std.sys.Clock.Live, std.sys.Env.Empty, http.Client.Stub(http.ClientStubConfig.empty()), artery.storage.StoreOps.Off } {
+    assert sigv4_payload_hash(b"") == EMPTY_SHA
+    let key: [u8; 32] = sigv4_signing_key(AWS_SK, "20130524", SigV4Scope { aws_region: "us-east-1", service: "s3" })
+    assert std.enc.hex_str(key) == "dbb893acc010964918f1fd433add87c70e8b0db6be30c1fbeafefa5ec6ba8378"
+
+    let headers: Vec<(str, str)> = [
+        ("host", "examplebucket.s3.amazonaws.com"),
+        ("range", "bytes=0-9"),
+        ("x-amz-content-sha256", EMPTY_SHA),
+        ("x-amz-date", "20130524T000000Z"),
+    ]
+    let aws_key = SigV4Key { access_key: AWS_AK, secret_key: AWS_SK, aws_region: "us-east-1" }
+    let signed = sigv4_sign("GET", "/test.txt", [], headers, EMPTY_SHA, aws_key, "20130524T000000Z")
+    let want_canonical = "GET\n/test.txt\n\nhost:examplebucket.s3.amazonaws.com\nrange:bytes=0-9\nx-amz-content-sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\nx-amz-date:20130524T000000Z\n\nhost;range;x-amz-content-sha256;x-amz-date\ne3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    assert signed.canonical_request == want_canonical
+    assert signed.signed_headers == "host;range;x-amz-content-sha256;x-amz-date"
+    assert signed.scope == "20130524/us-east-1/s3/aws4_request"
+    assert signed.signature == "f0e8bdb87c964420e857bd35b5d6ed310bd44f0170aba48dd91039c6036bdb41"
+    assert signed.authorization == "AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20130524/us-east-1/s3/aws4_request, SignedHeaders=host;range;x-amz-content-sha256;x-amz-date, Signature=f0e8bdb87c964420e857bd35b5d6ed310bd44f0170aba48dd91039c6036bdb41"
+    assert signed.string_to_sign == "AWS4-HMAC-SHA256\n20130524T000000Z\n20130524/us-east-1/s3/aws4_request\n7344ae5b7ee6c3e7e6b0fe0640412a37625d1fbfff95c48bbb2dc43964946972"
+
+    let put_hash = sigv4_payload_hash("Welcome to Amazon S3.")
+    let put_headers: Vec<(str, str)> = [
+        ("host", "examplebucket.s3.amazonaws.com"),
+        ("x-amz-content-sha256", put_hash.clone()),
+        ("x-amz-date", "20130524T000000Z"),
+    ]
+    let put_signed = sigv4_sign("PUT", r#"/test$file.text"#, [], put_headers, put_hash, aws_key, "20130524T000000Z")
+    assert put_signed.canonical_request.starts_with("PUT\n/test%24file.text\n\n")
+    assert put_signed.signature == "1e15d288c066d54cc20d8f664ade3fa96e6744b2861304671f6eb633045a2d4a"
+
+    assert canonical_query([("b", "2"), ("a", "x y"), ("uploads", ""), ("a", "!")]) == "a=%21&a=x%20y&b=2&uploads="
+    assert wire_query([("uploads", ""), ("partNumber", "1")]) == "partNumber=1&uploads"
+    assert encode_path("a b/c~") == "a%20b/c~"
+    assert encode_component("a b/c~") == "a%20b%2Fc~"
+    let (canon, sh) = sigv4_canonical_request("GET", "/a%20b", [], [
+        ("Host", "  Example.COM  "),
+        ("X-Amz-Date", "20130524T000000Z"),
+    ], EMPTY_SHA)
+    assert canon.contains("host:Example.COM\nx-amz-date:20130524T000000Z\n\n")
+    assert sh == "host;x-amz-date"
+    assert amz_date_from_ms(1_369_353_600_000) == "20130524T000000Z"
+ }}
+
+test "S3 XML response parsers" { provide { std.sys.Clock.Live, std.sys.Env.Empty, http.Client.Stub(http.ClientStubConfig.empty()), artery.storage.StoreOps.Off } {
+    let page_xml = "<ListBucketResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><Name>b</Name><Prefix>p/</Prefix><KeyCount>2</KeyCount><MaxKeys>1000</MaxKeys><IsTruncated>false</IsTruncated><Contents><Key>p/a b</Key><LastModified>2024-01-02T03:04:05.000Z</LastModified><ETag>&quot;etag-1&quot;</ETag><Size>5</Size><StorageClass>STANDARD</StorageClass></Contents><Contents><Key>p/b</Key><ETag>&quot;etag-2&quot;</ETag><Size>0</Size></Contents></ListBucketResult>"
+    let page = parse_list_page(page_xml)?
+    assert page.entries.len() == 2 && !page.is_truncated && page.next_token.is_empty()
+    assert page.entries[0].key == "p/a b" && page.entries[0].etag == "\"etag-1\"" && page.entries[0].size == 5
+    assert page.entries[0].last_modified == "2024-01-02T03:04:05.000Z"
+    assert page.entries[1].key == "p/b" && page.entries[1].etag == "\"etag-2\"" && page.entries[1].size == 0
+
+    let multi = "<ListBucketResult><IsTruncated>true</IsTruncated><NextContinuationToken>tok+/=</NextContinuationToken><Contents><Key>k</Key><ETag>\"e\"</ETag><Size>1</Size></Contents></ListBucketResult>"
+    let p2 = parse_list_page(multi)?
+    assert p2.is_truncated && p2.next_token == "tok+/=" && p2.entries.len() == 1 && p2.entries[0].key == "k"
+
+    assert (try { parse_list_page(b"<ListBucketResult><Contents><")? }) is .Err(.Invalid { .. })
+
+    let init = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><InitiateMultipartUploadResult xmlns=\"x\"><Bucket>b</Bucket><Key>k</Key><UploadId>u-1</UploadId></InitiateMultipartUploadResult>"
+    assert parse_upload_id(init)? == "u-1"
+    assert (try { parse_upload_id(b"<InitiateMultipartUploadResult></InitiateMultipartUploadResult>")? }) is .Err(.Invalid { .. })
+    let done = "<CompleteMultipartUploadResult><Bucket>b</Bucket><Key>k</Key><ETag>&quot;abc&quot;</ETag></CompleteMultipartUploadResult>"
+    assert parse_complete_etag(done) == .Some("\"abc\"")
+    let fault = "<Error><Code>NoSuchKey</Code><Message>The specified key does not exist.</Message><Resource>/b/k</Resource></Error>"
+    let errpair = parse_error_response(fault) ?? ("", "")
+    assert errpair.0 == "NoSuchKey" && errpair.1 == "The specified key does not exist."
+    assert xml_first_text(fault, "Resource") == .Some("/b/k")
+    assert xml_first_text(fault, "Missing") is .None
+ }}
+
+test "S3 retry policy, backoff and error mapping" { provide { std.sys.Clock.Live, std.sys.Env.Empty, http.Client.Stub(http.ClientStubConfig.empty()), artery.storage.StoreOps.Off } {
+    for s in [408u16, 425, 429, 500, 502, 503, 504] { assert is_retryable_status(s) }
+    for s in [200u16, 301, 400, 401, 403, 404, 409, 412, 416] { assert !is_retryable_status(s) }
+
+    let reset = http.ClientError.Request { method: http.Method.Put, url: "http://x/", kind: http.RequestError.Transport { detail: "connection reset" } }
+    let timeout = http.ClientError.Request { method: http.Method.Get, url: "http://x/", kind: http.RequestError.Timeout { phase: http.TimeoutPhase.Header } }
+    let badurl = http.ClientError.Request { method: http.Method.Get, url: "bad", kind: http.RequestError.InvalidUrl { detail: "bad" } }
+    let resp412 = http.ClientError.Response { method: http.Method.Put, url: "http://x/", status: 412u16, headers: http.ClientHeaders.new(), body: [], kind: http.ResponseError.Status }
+    let resp503 = http.ClientError.Response { method: http.Method.Get, url: "http://x/", status: 503u16, headers: http.ClientHeaders.new(), body: [], kind: http.ResponseError.Status }
+    assert is_retryable_client_error(reset) && is_retryable_client_error(timeout)
+    assert !is_retryable_client_error(badurl) && !is_retryable_client_error(resp412) && is_retryable_client_error(resp503)
+
+    assert backoff_ms(0, 0, 1000) == 0 && backoff_ms(0, 100, 0) == 0
+    let d0 = backoff_ms(0, 100, 10_000)
+    let d1 = backoff_ms(1, 100, 10_000)
+    let d10 = backoff_ms(10, 100, 10_000)
+    assert d0 >= 50 && d0 <= 100 && d1 >= 100 && d1 <= 200 && d10 >= 5_000 && d10 <= 10_000
+
+    let not_found = error_for_status(404, b"<Error><Code>NoSuchKey</Code><Message>missing</Message></Error>", "s3://b/k")
+    assert not_found is .NotFound { .. }
+    assert error_for_status(403, b"", "s3://b/k") is .Io { .. }
+    assert error_for_status(412, b"", "s3://b/k") is .Invalid { .. }
+    assert error_for_status(500, b"", "s3://b/k") is .Io { .. }
+    assert error_for_status(400, b"", "s3://b/k") is .Invalid { .. }
+ }}
+
+test "S3 live operations against a local S3 server when configured" { provide { artery.storage.StoreOps.Off } {
+    provide { std.sys.Host } {
+        let maybe_endpoint = std.sys.Env.var_non_empty("ARTERY_S3_TEST_ENDPOINT")
+        if maybe_endpoint is .None {
+            assert maybe_endpoint is .None
+            return
+        }
+        let .Some(endpoint) = maybe_endpoint else {
+            assert maybe_endpoint is .None
+            return
+        }
+        let bucket: str = std.sys.Env.var_non_empty("ARTERY_S3_TEST_BUCKET") ?? "artery-s3-client-test"
+        let ak: str = std.sys.Env.var_non_empty("ARTERY_S3_TEST_ACCESS_KEY") ?? "admin"
+        let sk: str = std.sys.Env.var_non_empty("ARTERY_S3_TEST_SECRET_KEY") ?? "change-this"
+        let aws_region: str = std.sys.Env.var_non_empty("ARTERY_S3_TEST_REGION") ?? "us-east-1"
+        let allow_http: bool = endpoint.starts_with("http://")
+        let opts: Vec<(str, str)> = [
+            ("access_key_id", ak),
+            ("secret_access_key", sk),
+            ("region", aws_region),
+            ("endpoint", endpoint.clone()),
+            ("allow_http", if allow_http { "true" } else { "false" }),
+            ("max_retries", "1"),
+        ]
+        let cfg0 = S3Config.from_options("s3://$bucket/live-test-root", opts)?
+        provide { http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http, allow_private_ips: true }) } {
+            live_s3_checks(cfg0)?
+        }
+    }
+ }}
+
+priv fn live_s3_checks(cfg0: S3Config) -> () needs { http.Client, std.sys.Clock } fails { artery.core.Error } {
+    let cfg: S3Config = cfg0.clone()
+    cfg.retry_base_ms = 0
+    cfg.max_retries = 1
+    cfg.list_page_size = 2
+    cfg.multipart_threshold = 5_242_880
+    cfg.part_size = 5_242_880
+    let c = S3Client.new(move cfg)
+    c.create_bucket()?
+
+    let old = c.list("")?
+    for e in old {
+        if e.key.starts_with("live-test-root/") { c.delete(rel_key(e.key))? }
+    }
+
+    let body: [u8] = b"hello world"
+    let etag = c.put("obj", body)?
+    assert !etag.is_empty()
+    let got = c.get("obj")?
+    assert got.body == body.to_vec() && got.etag == etag && got.content_length == 11 && !got.not_modified
+    let meta = c.head("obj")?
+    let .Some(m) = meta else { assert false; return }
+    assert m.etag == etag && m.size == 11
+    assert c.head("missing")? is .None
+    let part = c.get_range("obj", 1, 4)?
+    assert part == b"ello".to_vec()
+    let full_range = c.get_range("obj", 0, 100)?
+    assert full_range == body.to_vec()
+    assert c.get_if_none_match("obj", etag)? is .None
+    let changed = c.get_if_none_match("obj", "\"other\"")?
+    let .Some(changed_obj) = changed else { assert false; return }
+    assert changed_obj.body == body.to_vec()
+    assert (try { c.get("missing")? }) is .Err(.NotFound { .. })
+    let missing_head = c.head("missing")?
+    assert missing_head is .None
+
+    let created = c.put_if_none_match("created", b"one")?
+    assert created is .Ok { .. }
+    assert c.put_if_none_match("created", b"two")? is .PreconditionFailed
+    let cur_etag: str = match c.head("created")? {
+        .Some(m) => m.etag,
+        .None => "",
+    }
+    let updated = c.put_if_match("created", b"updated", cur_etag)?
+    assert updated is .Ok { .. }
+    assert c.put_if_match("created", b"stale", cur_etag)? is .PreconditionFailed
+    let updated_body = c.get("created")?
+    assert updated_body.body == b"updated".to_vec()
+
+    c.delete("created")?
+    assert c.head("created")? is .None
+    c.delete("created")?
+
+    let total: u64 = 5_242_880 + 100
+    let big: Vec<u8> = Vec.filled(total, 65u8)
+    big[0] = 1u8
+    big[total - 1] = 2u8
+    let mp_etag = c.put_multipart("multi", big.view_of(), 5_242_880)?
+    assert !mp_etag.is_empty()
+    let mp_got = c.get("multi")?
+    assert mp_got.body == big
+    let auto_etag = c.put("auto-multi", big.view_of())?
+    assert !auto_etag.is_empty()
+    let auto_got = c.get("auto-multi")?
+    assert auto_got.body == big
+
+    let keys = ["list/a", "list/b", "list/c", "list/d", "list/e"]
+    for k in keys { let _ = c.put(k, b"x")? }
+    let listed = c.list("list/")?
+    assert listed.len() == 5
+    let names: Vec<str> = []
+    for e in listed { names.push(e.key.clone()) }
+    for k in keys {
+        let full = "live-test-root/$k"
+        assert names.contains(full)
+    }
+
+    let all = c.list("")?
+    assert all.len() >= 5
+}
+
+priv fn rel_key(full: str) -> str {
+    let prefix = "live-test-root/"
+    if full.starts_with(prefix) { full[prefix.len..].clone() } else { full.clone() }
+}
+
+test "S3 mock fault-injection classification: retries skip permanent errors" { provide { std.sys.Clock.Live, std.sys.Env.Empty, http.Client.Stub(http.ClientStubConfig.empty()), artery.storage.StoreOps.Off } {
+    let statuses: [(u16, bool); 6] = [(400, false), (403, false), (404, false), (412, false), (429, true), (503, true)]
+    for pair in statuses {
+        assert is_retryable_status(pair.0) == pair.1
+    }
+    let perm = error_for_status(403, b"<Error><Code>AccessDenied</Code><Message>no</Message></Error>", "s3://b/k")
+    assert perm is .Io { .. }
+ }}
+
+priv layer FlipOnSleepClock: std.sys.Clock needs { http.ClientStubCtrl } {
+    let flipped: std.sync.Mutex<bool> = std.sync.Mutex.new<bool>(false)
+    fn now() -> u64 { 0u64 }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: 1_369_353_600_000_000_000 } }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0 }
+    fn sleep(_d: std.time.Duration) {
+        let already: bool = std.sync.Mutex.with<bool, bool>(flipped, |mut slot: bool| -> bool {
+            let was: bool = slot
+            slot = true
+            was
+        })
+        if already { return }
+        http.ClientStubCtrl.clear_routes()
+        let headers: http.ClientHeaders = http.ClientHeaders.new()
+        let _ = headers.set("etag", "\"stub-etag\"") ?? ()
+        let empty: Vec<u8> = []
+        http.ClientStubCtrl.add_route(http.StubRoute.ok(
+            http.Method.Put,
+            http.StubMatch.Exact { path: "/b/k" },
+            200u16,
+            move headers,
+            move empty,
+        ))
+    }
+}
+
+test "S3 mock fault injection retries transient 503 then succeeds" { provide { std.sys.Clock.Live, std.sys.Env.Empty, artery.storage.StoreOps.Off } {
+    let cfg: S3Config = S3Config {
+        bucket: "b",
+        endpoint: "https://stub.test",
+        access_key_id: "AK",
+        secret_access_key: "SK",
+        max_retries: 2,
+        retry_base_ms: 50,
+        retry_max_ms: 100,
+    }
+    let client = S3Client.new(move cfg)
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), FlipOnSleepClock } {
+        http.ClientStubCtrl.add_route(http.StubRoute.text(
+            http.Method.Put,
+            http.StubMatch.Exact { path: "/b/k" },
+            503u16,
+            "<Error><Code>SlowDown</Code><Message>retry me</Message></Error>",
+        ))
+        let etag = client.put("k", b"payload")?
+        assert etag == "\"stub-etag\""
+        assert http.ClientStubCtrl.request_count() == 2u64
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 2
+        assert reqs[0].headers.get("authorization") is .Some
+        assert reqs[0].headers.get("x-amz-date") is .Some
+    }
+ }}
+
+test "S3 mock fault injection retries connection reset" { provide { std.sys.Clock.Live, std.sys.Env.Empty, artery.storage.StoreOps.Off } {
+    let cfg: S3Config = S3Config {
+        bucket: "b",
+        endpoint: "https://stub.test",
+        access_key_id: "AK",
+        secret_access_key: "SK",
+        max_retries: 2,
+        retry_base_ms: 50,
+        retry_max_ms: 100,
+    }
+    let client = S3Client.new(move cfg)
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), FlipOnSleepClock } {
+        http.ClientStubCtrl.add_route(http.StubRoute.err(
+            http.Method.Put,
+            http.StubMatch.Exact { path: "/b/k" },
+            http.RequestError.Transport { detail: "connection reset by peer" },
+        ))
+        let etag = client.put("k", b"payload")?
+        assert etag == "\"stub-etag\""
+        assert http.ClientStubCtrl.request_count() == 2u64
+    }
+ }}
+
+test "S3 mock fault injection does not retry 403" { provide { std.sys.Env.Empty, artery.storage.StoreOps.Off } {
+    let cfg: S3Config = S3Config {
+        bucket: "b",
+        endpoint: "https://stub.test",
+        access_key_id: "AK",
+        secret_access_key: "SK",
+        max_retries: 3,
+        retry_base_ms: 50,
+        retry_max_ms: 100,
+    }
+    let client = S3Client.new(move cfg)
+    provide { std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.add_route(http.StubRoute.text(
+            http.Method.Put,
+            http.StubMatch.Exact { path: "/b/k" },
+            403u16,
+            "<Error><Code>AccessDenied</Code><Message>no</Message></Error>",
+        ))
+        let res = try { client.put("k", b"payload")? }
+        assert res is .Err(.Io { .. })
+        assert http.ClientStubCtrl.request_count() == 1u64
+    }
+ }}

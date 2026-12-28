@@ -1,7 +1,6 @@
 /// The functions on numbers, and numbers written as text.
 namespace artery.filter
 
-/// Runs `f` if it is a function on numbers: false if it is not.
 priv fn number_row(f: Func, of: Kind, args: [Block], i: u64, mut out: Block) -> bool fails { artery.core.Error } {
     if of is .I64 {
         let n = args[0].int(i)
@@ -38,7 +37,6 @@ priv fn number_row(f: Func, of: Kind, args: [Block], i: u64, mut out: Block) -> 
     true
 }
 
-/// `std.f64.pow` brings large tables into the WebAssembly module.
 priv fn power_of_ten(n: i64) -> f64 {
     if !SMALL { return std.f64.pow(10.0, n.to_f64()) }
     let out: f64 = 1.0
@@ -48,7 +46,6 @@ priv fn power_of_ten(n: i64) -> f64 {
 
 priv fn size(n: i64) -> u64 { if n < 0 { ~n.to_u64() + 1 } else { n.to_u64() } }
 
-/// Rounded to a multiple of a power of ten, halves away from zero. Only negative `places` change anything.
 priv fn round_whole(n: i64, places: i64) -> i64 fails { artery.core.Error } {
     if places >= 0 { return n }
     if places < -18 { return 0 }
@@ -59,8 +56,6 @@ priv fn round_whole(n: i64, places: i64) -> i64 fails { artery.core.Error } {
     if n < 0 { -rounded.to_i64() } else { rounded.to_i64() }
 }
 
-/// Writes the fewest digits that read back as `x`, as an `f32` if `single`, as LanceDB does: `2.5`, `100.0`, `1e16`, `1.5e-7`. The
-/// standard library's way would add 16 KB to the WebAssembly module.
 priv fn push_float(mut out: Vec<u8>, x: f64, single: bool) {
     if x.is_nan() {
         out.push_str("NaN")
@@ -76,7 +71,6 @@ priv fn push_float(mut out: Vec<u8>, x: f64, single: bool) {
         return
     }
     let digits: Vec<u8> = []
-    // The value is 0.DIGITS times 10 to the power `point`.
     let point = shortest(x.abs(), single, mut digits)
     let n = digits.len().to_i64()
     if point > 16 || point < -4 {
@@ -98,8 +92,6 @@ priv fn push_float(mut out: Vec<u8>, x: f64, single: bool) {
     if n <= point { append(mut out, std.bytes.of_str(".0")) }
 }
 
-/// Steele and White's algorithm, with whole numbers of any length: the digits are cut off as soon as what is
-/// left is less than half the way to the next number.
 priv fn shortest(x: f64, single: bool, mut digits: Vec<u8>) -> i64 {
     let (bits, width, bias) = if single { (x.to_f32().to_bits().to_u64(), 23u64, 150i64) } else { (x.to_bits(), 52u64, 1075i64) }
     let raw = bits >> width
@@ -107,9 +99,7 @@ priv fn shortest(x: f64, single: bool, mut digits: Vec<u8>) -> i64 {
     let whole = if raw == 0 { part } else { part | (1u64 << width) }
     let power = std.num.max(raw, 1).to_i64() - bias
     let even = whole % 2 == 0
-    // The number below a power of two is only half as far away as the one above.
     let uneven: u64 = if part == 0 && raw > 1 { 1 } else { 0 }
-    // x = left / scale, and the numbers half way to its neighbors are `down` / scale below and `up` above.
     let left = Big.of(whole)
     let scale = Big.of(1)
     let down = Big.of(1)
@@ -118,7 +108,6 @@ priv fn shortest(x: f64, single: bool, mut digits: Vec<u8>) -> i64 {
     down.shift(std.num.max(power, 0).to_u64())
     let up = Big { words: down.words.clone() }
     up.shift(uneven)
-    // At or one below the place of the first digit.
     let top = power + 63 - whole.leading_zeros().to_i64()
     let point = (top * 30103).div_floor(100000)
     if point >= 0 { scale.times_ten(point) } else {
@@ -153,7 +142,6 @@ priv fn shortest(x: f64, single: bool, mut digits: Vec<u8>) -> i64 {
     }
 }
 
-/// A whole number of any length, lowest word first, without zero words at the top.
 priv struct Big { words: Vec<u32> }
 
 fn Big.of(n: u64) -> Big {
@@ -192,7 +180,6 @@ fn Big.plus(a: Big, b: Big) -> Big {
     out
 }
 
-/// `b` must not be greater.
 fn Big.minus(mut a: Big, b: Big) {
     let borrow: u64 = 0
     for i in 0..a.words.len() {

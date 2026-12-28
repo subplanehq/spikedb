@@ -1,6 +1,3 @@
-// Sorts the constants of the linked module by the file that needs them, so that each file of the package can
-// bring its own. The linker's `--emit-relocs` says which function uses which constant, and where every
-// address is written, so that constants can still be moved.
 import { number, sections } from "./order.mjs";
 import { assign, FILES } from "./split.mjs";
 
@@ -34,7 +31,6 @@ class Reader {
   }
 }
 
-/** Writes `value` over the number of five bytes at `at`. */
 function overwrite(bytes, at, value) {
   for (let i = 0; i < 5; i++, value = Math.floor(value / 128)) {
     if (bytes[at + i] < 128 !== (i === 4)) throw new Error("an address is not written in five bytes");
@@ -42,7 +38,6 @@ function overwrite(bytes, at, value) {
   }
 }
 
-/** The functions, constants and uses that the linker noted in `module`. */
 function linked(module) {
   const all = [...sections(module)].map((section) => {
     const read = new Reader(module, section.start);
@@ -56,7 +51,7 @@ function linked(module) {
   const symbols = [];
   const linking = custom("linking");
   const read = new Reader(module, linking.start);
-  read.number(); // The version.
+  read.number();
   while (read.at < linking.end) {
     const kind = read.byte();
     const end = read.number() + read.at;
@@ -65,7 +60,6 @@ function linked(module) {
       const absent = (flags & 0x10) !== 0;
       if (what === 1) {
         const name = read.name();
-        // 0x200 is an address of the linker's own, such as the end of the constants.
         symbols.push(absent ? { what, name } : flags & 0x200 ? (read.number(), read.number(), read.number(), { what, name }) : { what, name, segment: read.number(), offset: read.number(), size: read.number() });
       } else if (what === 3) {
         read.number();
@@ -90,7 +84,6 @@ function linked(module) {
   return { all, symbols, inCode: uses("reloc.CODE"), inData: uses("reloc.DATA") };
 }
 
-/** The start of each function's body, and the number of the first. */
 function starts(module, all) {
   let functions = 0;
   const imports = new Reader(module, all.find(({ kind }) => kind === 2).start);
@@ -108,23 +101,18 @@ function starts(module, all) {
   return { first: functions, at };
 }
 
-/** Where the bytes of each data segment start in `module` and in memory. */
 function segments(module, all) {
   const read = new Reader(module, all.find(({ kind }) => kind === 11).start);
   return Array.from({ length: read.number() }, () => {
     if (read.byte() !== 0 || read.byte() !== 0x41) throw new Error("a data segment is not at a constant address");
     const address = read.signed();
-    read.byte(); // The end of the expression.
+    read.byte();
     const size = read.number();
     read.at += size;
     return { address, size, at: read.at - size };
   });
 }
 
-/**
- * How a constant at `address` may have to be aligned, which the linker does not say. The size of a type is
- * a multiple of its alignment.
- */
 const alignment = (address, size) => Math.min(16, address & -address, size & -size || 16);
 
 /**
@@ -137,10 +125,8 @@ export function sorted(module) {
   const functions = starts(module, all);
   const data = segments(module, all);
   const names = new Map(symbols.filter(({ what, name }) => what === 0 && name).map(({ index, name }) => [index, name]));
-  // The names of functions are unique but for local ones, whose number makes them so.
   const id = (index) => `${index}:${names.get(index)}`;
 
-  // What uses what: functions by their number, and constants by the symbol that names them.
   const graph = new Map();
   const add = (from, to) => (graph.has(from) ? graph.get(from) : graph.set(from, new Set()).get(from)).add(to);
   for (let i = 0; i < functions.at.length; i++) graph.set(id(functions.first + i), new Set());
@@ -154,7 +140,6 @@ export function sorted(module) {
     if (to) add(id(functions.first + current), to);
   }
 
-  // Constants whose bytes overlap, as texts that end alike do, stay together.
   const placed = symbols.flatMap((symbol, index) => (symbol.what === 1 && symbol.size !== undefined ? [{ ...symbol, index }] : []))
     .filter(({ segment }) => segment < data.length)
     .sort((a, b) => a.segment - b.segment || a.offset - b.offset || b.size - a.size);
@@ -185,7 +170,6 @@ export function sorted(module) {
   }
   const home = assign(graph, [...exported, ...table], (name) => name.slice(name.indexOf(":") + 1));
 
-  // Only constants move, which are all in the first segment, and variables stay.
   const from = data[0];
   const fileOf = (group) => home.get(constant(group.members[0].index)) ?? "core";
   const moving = groups.filter(({ segment }) => segment === 0);
@@ -195,9 +179,11 @@ export function sorted(module) {
   let at = 0;
   for (const file of FILES) {
     const start = at;
-    // The most aligned go first, which leaves next to no gaps.
     const own = moving.filter((one) => fileOf(one) === file).map((group) => [group, alignment(from.address + group.start, group.end - group.start)]);
-    for (const [group, align] of own.sort(([, a], [, b]) => b - a)) {
+    own.sort(([, a], [, b]) => b - a);
+    while (own.length > 0) {
+      const fits = own.findIndex(([, align]) => (from.address + at) % align === 0);
+      const [[group, align]] = own.splice(Math.max(fits, 0), 1);
       at += (align - ((from.address + at) % align)) % align;
       module.copy(bytes, at, from.at + group.start, from.at + group.end);
       for (const { index } of group.members) moved.set(index, at - group.start);
@@ -210,7 +196,6 @@ export function sorted(module) {
   for (const group of moving) module.fill(0, from.at + group.start, from.at + group.end);
   if (module.subarray(from.at, from.at + from.size).some((byte) => byte !== 0)) throw new Error("some constants have no name");
 
-  // First the addresses inside constants, which move with them.
   const value = ({ index, addend }) => data[symbols[index].segment].address + symbols[index].offset + (moved.get(index) ?? 0) + addend;
   for (const use of inData) {
     if (use.type !== ADDRESS_I32) continue;

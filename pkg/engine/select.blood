@@ -1,22 +1,16 @@
 /// The columns of a result: those read from the table and those worked out from them.
 namespace artery.engine
 
-/// What [[gather]] has to do for a query.
 priv struct Plan {
-    /// Positions in the table of the columns to read.
     read: Vec<u64>
-    /// How many of them, from the first, the result shows. The rest are only there for `computed`.
     shown: u64
-    /// `_distance`, `_score` or `_relevance_score`, if the query ranks.
     score: Option<str>
+    all_scores: bool = false
     computed: Vec<Computed>
 }
 
-/// `from` is `.None` for an expression, whose columns are positions in what is read, followed by the row ids and
-/// the score. A column under another name is read once more for it, from position `from` on.
 priv struct Computed { name: str, value: artery.filter.Value, from: Option<u64> }
 
-/// Fails if the query names a column that is not there or has an expression that cannot be worked out.
 priv fn plan(schema: artery.core.Schema, query: artery.core.Query) -> Plan fails { artery.core.Error } {
     let score: Option<str> = match (query.vector, query.text) {
         (.Some(_), .Some(_)) => .Some(RELEVANCE)
@@ -24,21 +18,25 @@ priv fn plan(schema: artery.core.Schema, query: artery.core.Query) -> Plan fails
         (.None, .Some(_)) => .Some(SCORE)
         (.None, .None) => .None
     }
+    let all_scores = query.all_scores && query.vector is .Some(_) && query.text is .Some(_)
     let read = pick_columns(schema, query.select)?
     let shown = read.len()
-    if query.compute.is_empty() { return Plan { read, shown, score, computed: [] } }
+    if query.compute.is_empty() { return Plan { read, shown, score, all_scores, computed: [] } }
     artery.core.need_extras()?
-    plan_computed(schema, query, move read, move score)?
+    plan_computed(schema, query, move read, move score, all_scores)?
 }
 
-@inline(never) priv fn plan_computed(schema: artery.core.Schema, query: artery.core.Query, move read: Vec<u64>, move score: Option<str>) -> Plan fails { artery.core.Error } {
+@inline(never) priv fn plan_computed(schema: artery.core.Schema, query: artery.core.Query, move read: Vec<u64>, move score: Option<str>, all_scores: bool) -> Plan fails { artery.core.Error } {
     let shown = read.len()
     let computed: Vec<Computed> = []
-    // Expressions may use what the search adds, as in `1 - _distance`.
     let stored = schema.fields.len()
     let all = artery.core.Schema { fields: [f.clone() for f in schema.fields] }
     all.fields.push(artery.core.Field { name: ROW_ID, kind: .I64 })
-    if score is .Some(name) { all.fields.push(artery.core.Field { name: name.clone(), kind: .F64 }) }
+    if all_scores {
+        all.fields.push(artery.core.Field { name: DISTANCE, kind: .F64, nullable: true })
+        all.fields.push(artery.core.Field { name: SCORE, kind: .F64, nullable: true })
+        all.fields.push(artery.core.Field { name: RELEVANCE, kind: .F64 })
+    } else if score is .Some(name) { all.fields.push(artery.core.Field { name: name.clone(), kind: .F64 }) }
     let used: Vec<u32> = []
     for c in query.compute {
         let name = c.name.clone()
@@ -53,7 +51,6 @@ priv fn plan(schema: artery.core.Schema, query: artery.core.Query) -> Plan fails
         }
         let from: Option<u64> = .None
         if value.column() is .Some(f) && f.to_u64() < stored {
-            // A struct brings all that is in it.
             from = .Some(read.len())
             for j in f.to_u64()..f.to_u64() + artery.core.field_span(schema.fields, f.to_u64()) { read.push(j) }
         } else { value.add_columns(mut used) }
@@ -69,7 +66,6 @@ priv fn plan(schema: artery.core.Schema, query: artery.core.Query) -> Plan fails
     Plan { read, shown, score, computed }
 }
 
-/// `text` as an expression, unless it is exactly the name of a column.
 priv fn expression(text: str, schema: artery.core.Schema) -> artery.filter.Value fails { artery.core.Error } {
     if schema.index_of(text) is .Some(i) { artery.filter.Value.of_column(schema, i) } else { artery.filter.parse_value(text, schema)? }
 }
@@ -78,7 +74,6 @@ priv fn compute(p: Plan, move b: artery.core.Batch) -> artery.core.Batch fails {
     if p.computed.is_empty() { b } else { work_out(p, move b)? }
 }
 
-/// `b`, which has the columns that `p` reads, with the computed columns in place of those only read for them.
 @inline(never) priv fn work_out(p: Plan, move b: artery.core.Batch) -> artery.core.Batch fails { artery.core.Error } {
     let docs: Vec<u32> = [doc for doc in 0..b.rows]
     let made: Vec<artery.core.Column> = []

@@ -3,20 +3,11 @@
 namespace artery.storage
 
 priv const MANIFEST_MAGIC: [u8; 8] = b"ARTERYM\0"
-/// The version that is written. `docs/format.md` says what each brought.
-priv const MANIFEST_VERSION: u32 = 7
-/// From here on a segment may be more than one file: see [[Entry]].
+priv const MANIFEST_VERSION: u32 = 8
 priv const PIECES_VERSION: u32 = 5
-/// From here on there is a [[Line]].
 priv const LINE_VERSION: u32 = 7
 priv const MANIFEST_HEADER: u64 = 72
 
-/// One live segment. `head` is the checksum in the segment's own header, so a manifest cannot be
-/// paired with another file of the same name.
-///
-/// Changing the table's columns leaves the file as it is. Columns made since are in `extras`, further
-/// segment files with the same documents, and `places` says where each of the table's columns is. It
-/// is empty while they are simply those of the file.
 priv struct Entry {
     id: u32
     docs: u32
@@ -27,14 +18,12 @@ priv struct Entry {
     extras: Vec<Extra> = []
 }
 
-/// Column `field` of file `file` of a segment: 0 is the segment's own, and from 1 on they are its extras.
 @derive(Copy, Eq)
 priv struct FieldPlace { file: u32, field: u32 }
 
 @derive(Copy, Eq)
 priv struct Extra { id: u32, file_len: u64, head: u64 }
 
-/// The place of the table's column `field`.
 priv fn place_in(places: [FieldPlace], field: u32) -> FieldPlace {
     if places.is_empty() { FieldPlace { file: 0, field } } else { places[field.to_u64()] }
 }
@@ -42,12 +31,12 @@ priv fn place_in(places: [FieldPlace], field: u32) -> FieldPlace {
 priv struct Manifest {
     number: u64
     log: u64
-    /// The last operation whose effect is in the segments: the log starts after it.
     published: u64
     next_segment: u32
     schema: artery.core.Schema
     segments: Vec<Entry>
     line: Line
+    first_new_segment: u32 = 0
 }
 
 priv fn encode_manifest(m: Manifest) -> std.bytes.Bytes {
@@ -141,7 +130,6 @@ priv fn decode_manifest(bytes: [u8]) -> Manifest fails { artery.core.Error } {
         }
         segments.push(Entry { id, docs, file_len, head, deleted, places, extras })
     }
-    // Of the versions before, nothing is known: the one that was published counts as the first.
     let line = if version >= LINE_VERSION { read_line(mut r)? } else { Line { head: published } }
     if !r.is_empty() { fail corrupt("manifest has bytes after its end") }
     if line.version == 0 || line.head < published { fail corrupt("manifest has an impossible version") }
@@ -152,15 +140,12 @@ priv fn current_path(dir: str) -> str { "$dir/CURRENT" }
 priv fn lock_path(dir: str) -> str { "$dir/LOCK" }
 priv fn manifest_path(dir: str, number: u64) -> str { "$dir/MANIFEST-$number" }
 priv fn log_path(dir: str, number: u64) -> str { "$dir/wal-$number.log" }
-/// How many operations the log beside it had when it was closed: see [[Table.seal]].
 priv fn seal_path(dir: str, number: u64) -> str { "$dir/wal-$number.end" }
-/// There from before `CURRENT` is renamed until that is flushed. See [[sweep]].
 priv fn mark_path(dir: str) -> str { "$dir/.CURRENT.mark" }
 priv fn segment_path(dir: str, id: u32) -> str { "$dir/seg-$id.art" }
-/// Segment `id` before its publish has the lock.
+priv fn branch_path(dir: str, name: str) -> str { "$dir/BRANCH-$name" }
 priv fn ahead_path(dir: str, id: u32) -> str { "$dir/.seg-$id.new" }
 
-/// The manifest `CURRENT` names.
 priv fn read_manifest(dir: str) -> Manifest needs { std.sys.Fs } fails { artery.core.Error } {
     named_manifest(dir, read_current(dir)?)?
 }
@@ -171,11 +156,9 @@ priv fn read_current(dir: str) -> std.bytes.Bytes needs { std.sys.Fs } fails { a
     out
 }
 
-/// The manifest that `current`, the contents of `CURRENT`, names.
 priv fn named_manifest(dir: str, current: std.bytes.Bytes) -> Manifest needs { std.sys.Fs } fails { artery.core.Error } {
     let text = current.to_str() ?? ""
     let number = if text.starts_with("MANIFEST-") { artery.core.parse_u64(text["MANIFEST-".len()..]) ?? 0 } else { 0 }
-    // Written back, the number must give the same bytes: no other spelling is accepted.
     if number == 0 || text != "MANIFEST-$number" { fail corrupt("CURRENT does not name a manifest") }
     manifest_numbered(dir, number)?
 }
@@ -186,7 +169,6 @@ priv fn manifest_numbered(dir: str, number: u64) -> Manifest needs { std.sys.Fs 
     m
 }
 
-/// The names of the files a manifest needs, itself and those of old versions included. Sorted.
 priv fn live_files(m: Manifest) -> Vec<str> {
     let names: Vec<str> = ["MANIFEST-${m.number}", "wal-${m.log}.log", "wal-${m.log}.end"]
     for s in m.segments {
@@ -203,13 +185,6 @@ priv fn live_files(m: Manifest) -> Vec<str> {
     names
 }
 
-/// Removes files of ours that are not in `live`, which is sorted: what a crash or a failed publish left behind.
-///
-/// Those files also mean the last publish may have stopped between renaming `CURRENT` and flushing
-/// that name. Writes made on top would vanish with the name in a power loss, so it is flushed first.
-/// Creating a table leaves no such trace, which is why `is_new` flushes regardless.
-///
-/// With `building`, someone may still need what [[Table.save_ahead]] wrote.
 priv fn sweep(dir: str, live: Vec<str>, is_new: bool, building: bool) needs { std.sys.Fs } fails { artery.core.Error } {
     let entries = try { std.sys.Fs.list(dir)? } catch { e => fail io_error(e, dir) }
     let stale = [e.name.clone() for e in entries if (is_table_file(e.name) && !has(live, e.name)) || (CAN_SHARE && !building && e.name.starts_with(".seg-"))]
@@ -217,7 +192,6 @@ priv fn sweep(dir: str, live: Vec<str>, is_new: bool, building: bool) needs { st
     for name in stale { discard_file("$dir/$name") }
 }
 
-/// Whether `name` is in `names`, which are sorted.
 priv fn has(names: [str], name: str) -> bool {
     let (from, to) = (0u64, names.len())
     while from < to {
@@ -232,7 +206,9 @@ priv fn has(names: [str], name: str) -> bool {
 }
 
 priv fn is_table_file(name: str) -> bool {
-    name.starts_with("MANIFEST-") || name.starts_with(".CURRENT.")
+    let known = name.starts_with("MANIFEST-") || name.starts_with(".CURRENT.")
         || (name.starts_with("wal-") && (name.ends_with(".log") || name.ends_with(".end")))
         || (name.starts_with("seg-") && name.ends_with(".art"))
+    if known { return true }
+    CAN_BRANCH && (name == "COUNTERS" || name.starts_with(".COUNTERS.") || name.starts_with("BRANCH-") || name.starts_with(".BRANCH-"))
 }

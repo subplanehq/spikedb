@@ -1,0 +1,662 @@
+/// Copy-on-write branches. A branch is a head file `BRANCH-<name>` that names a manifest, just as
+/// `CURRENT` names the manifest of `main`. All branches of a table share its segments, and their
+/// manifests, logs and segments use one set of numbers kept in `COUNTERS`, so no two ever collide.
+namespace artery.storage
+
+/// Whether branches can be made here. A browser module is single-version and leaves the code out.
+pub const CAN_BRANCH: bool = !(std.os.target() is .Wasm)
+
+/// What a branch is, and where its head is.
+@derive(Eq)
+pub struct BranchInfo {
+    pub name: str
+    /// `.None` for a branch forked from main.
+    pub parent_branch: Option<str>
+    pub parent_version: u64
+    pub manifest: u64
+    pub manifest_size: u64
+}
+
+@derive(Copy, Eq)
+priv struct Counters { next_manifest: u64, next_log: u64, next_segment: u64 }
+
+priv const BRANCH_MAGIC: [u8; 8] = b"ARTERYB1"
+priv const BRANCH_VERSION: u32 = 1
+priv const BRANCHES_SINCE: u32 = 8
+priv const COUNTERS_MAGIC: [u8; 8] = b"ARTERYCT"
+priv const COUNTERS_VERSION: u32 = 1
+priv const COUNTERS_SIZE: u64 = 48
+
+priv fn counters_path(dir: str) -> str { "$dir/COUNTERS" }
+
+priv fn encode_counters(c: Counters) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(COUNTERS_SIZE)
+    out.push_bytes(COUNTERS_MAGIC)
+    out.push_u32_le(COUNTERS_VERSION)
+    out.push_u32_le(0)
+    out.push_u64_le(c.next_manifest)
+    out.push_u64_le(c.next_log)
+    out.push_u64_le(c.next_segment)
+    let sum = std.hash.xxh64(out.view_of(), 0)
+    out.push_u64_le(sum)
+    out
+}
+
+priv fn read_counters(dir: str) -> Counters needs { std.sys.Fs } fails { artery.core.Error } {
+    let bytes = read_file(counters_path(dir))?
+    if bytes.len() != COUNTERS_SIZE || bytes.view_of()[0..8] != COUNTERS_MAGIC[..] { fail corrupt("not an ArteryDB counter file") }
+    let raw = bytes.view_of()
+    if std.bytes.load_u32_le(raw, 8) != COUNTERS_VERSION { fail corrupt("unknown counter file version") }
+    if std.hash.xxh64(raw[0..40], 0) != std.bytes.load_u64_le(raw, 40) { fail corrupt("counter file checksum") }
+    Counters {
+        next_manifest: std.bytes.load_u64_le(raw, 16)
+        next_log: std.bytes.load_u64_le(raw, 24)
+        next_segment: std.bytes.load_u64_le(raw, 32)
+    }
+}
+
+priv fn write_counters(dir: str, c: Counters) needs { std.sys.Fs } fails { artery.core.Error } {
+    replace_file(counters_path(dir), encode_counters(c))?
+}
+
+priv fn ensure_counters(dir: str) needs { std.sys.Fs } fails { artery.core.Error } {
+    if exists(counters_path(dir))? { return }
+    let c = Counters { next_manifest: 1, next_log: 1, next_segment: 1 }
+    let entries = try { std.sys.Fs.list(dir)? } catch { e => fail io_error(e, dir) }
+    for entry in entries {
+        let name = entry.name
+        if name.starts_with("MANIFEST-") {
+            let n = artery.core.parse_u64(name["MANIFEST-".len()..]) ?? 0
+            if n + 1 > c.next_manifest { c.next_manifest = n + 1 }
+        } else if name.starts_with("wal-") && name.ends_with(".log") {
+            let n = artery.core.parse_u64(name[4..name.len() - 4]) ?? 0
+            if n + 1 > c.next_log { c.next_log = n + 1 }
+        } else if name.starts_with("seg-") && name.ends_with(".art") {
+            let n = artery.core.parse_u64(name[4..name.len() - 4]) ?? 0
+            if n + 1 > c.next_segment { c.next_segment = n + 1 }
+        }
+    }
+    if exists(current_path(dir))? {
+        let m = read_manifest(dir)?
+        if m.number + 1 > c.next_manifest { c.next_manifest = m.number + 1 }
+        if m.log + 1 > c.next_log { c.next_log = m.log + 1 }
+        if m.next_segment.to_u64() > c.next_segment { c.next_segment = m.next_segment.to_u64() }
+    }
+    if CAN_BRANCH {
+        for name in list_branch_names(dir)? {
+            let head = read_branch_head(dir, name)?
+            if head.manifest + 1 > c.next_manifest { c.next_manifest = head.manifest + 1 }
+            if head.manifest_size == 0 { continue }
+            let m = manifest_numbered(dir, head.manifest)?
+            if m.next_segment.to_u64() > c.next_segment { c.next_segment = m.next_segment.to_u64() }
+        }
+    }
+    write_counters(dir, c)?
+}
+
+priv fn allocate_counted(dir: str, min_manifest: u64, min_log: u64, min_segment: u64, new_log: bool, reserve: u32) -> Numbers needs { std.sys.Fs } fails { artery.core.Error } {
+    let c = read_counters(dir)?
+    let manifest = std.num.max(c.next_manifest, min_manifest)
+    let log = if new_log { std.num.max(c.next_log, min_log) } else { c.next_log }
+    let start = std.num.max(c.next_segment, min_segment)
+    if start + reserve.to_u64() > LOG_SEGMENT.to_u64() { fail .Invalid { what: "out of segment ids" } }
+    let next = Counters {
+        next_manifest: manifest + 1
+        next_log: if new_log { log + 1 } else { c.next_log }
+        next_segment: start + reserve.to_u64()
+    }
+    write_counters(dir, next)?
+    Numbers { manifest, log, seg_start: start.to_u32(), next_segment: next.next_segment.to_u32() }
+}
+
+priv fn check_branch_name(name: str) fails { artery.core.Error } {
+    let ok = !name.is_empty() && name.len() <= 200 && !name.starts_with(".") && !name.ends_with(".lock") && !name.contains("..")
+    for b in std.bytes.of_str(name) {
+        let letter = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+        if !letter && b != '_' && b != '-' && b != '.' { ok = false }
+    }
+    if ok {
+        let low: Vec<u8> = [if b >= 'A' && b <= 'Z' { b | 32 } else { b } for b in std.bytes.of_str(name)]
+        let text = std.text.from_utf8(low) catch { _ => fail .Invalid { what: "a branch name is not UTF-8" } }
+        if text == "main" || is_device_name(text) { ok = false }
+    }
+    if !ok { fail .Invalid { what: "'$name' is not a branch name: use letters, digits, '_', '-' and '.' (not main or a device name)" } }
+}
+
+priv fn is_device_name(name: str) -> bool {
+    let end = 0u64
+    while end < name.len() && name.byte(end) != '.' { end += 1 }
+    if end == 3 {
+        for device in ["con", "prn", "aux", "nul"] {
+            if starts_like_device(name, device) { return true }
+        }
+    }
+    end == 4 && (starts_like_device(name, "com") || starts_like_device(name, "lpt")) && name.byte(3) >= '1' && name.byte(3) <= '9'
+}
+
+priv fn starts_like_device(name: str, letters: str) -> bool {
+    for i in 0..letters.len() {
+        let b = name.byte(i)
+        let low = if b >= 'A' && b <= 'Z' { b | 32 } else { b }
+        if low != letters.byte(i) { return false }
+    }
+    true
+}
+
+priv fn encode_branch_head(info: BranchInfo) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(BRANCH_MAGIC)
+    out.push_u32_le(BRANCH_VERSION)
+    out.push_u32_le(if info.parent_branch is .Some(_) { 1 } else { 0 })
+    out.push_u64_le(info.parent_version)
+    out.push_u64_le(info.manifest)
+    out.push_u64_le(info.manifest_size)
+    out.push_u32_le(info.name.len().to_u32())
+    let has_parent = info.parent_branch is .Some(_)
+    let parent = match info.parent_branch { .Some(p) => p, .None => "" }
+    out.push_u32_le(parent.len().to_u32())
+    out.push_str(info.name)
+    if has_parent { out.push_str(parent) }
+    let sum = std.hash.xxh64(out.view_of(), 0)
+    out.push_u64_le(sum)
+    out
+}
+
+priv fn decode_branch_head(raw: [u8], expect: str) -> BranchInfo fails { artery.core.Error } {
+    if raw.len() < 56 || raw[0..8] != BRANCH_MAGIC[..] { fail corrupt("not an ArteryDB branch head") }
+    let version = std.bytes.load_u32_le(raw, 8)
+    if version == 0 || version > BRANCH_VERSION { fail .Version { found: version, supported: BRANCH_VERSION } }
+    if std.hash.xxh64(raw[0..raw.len() - 8], 0) != std.bytes.load_u64_le(raw, raw.len() - 8) { fail corrupt("branch head checksum") }
+    let flags = std.bytes.load_u32_le(raw, 12)
+    if flags > 1 { fail corrupt("unknown branch flags") }
+    let parent_version = std.bytes.load_u64_le(raw, 16)
+    let manifest = std.bytes.load_u64_le(raw, 24)
+    let manifest_size = std.bytes.load_u64_le(raw, 32)
+    let name_len = std.bytes.load_u32_le(raw, 40).to_u64()
+    let parent_len = std.bytes.load_u32_le(raw, 44).to_u64()
+    let data_end = raw.len() - 8
+    if 48 + name_len + parent_len != data_end { fail corrupt("branch head has the wrong length") }
+    let name_raw = raw[48..48 + name_len]
+    let .Ok(name) = (try std.bytes.to_str(name_raw)) else { fail corrupt("branch name is not UTF-8") }
+    if name != expect { fail corrupt("branch head names '$name', not '$expect'") }
+    let parent_branch: Option<str> = if flags == 0 {
+        if parent_len != 0 { fail corrupt("branch head of main has a parent name") }
+        .None
+    } else {
+        let .Ok(parent) = (try std.bytes.to_str(raw[48 + name_len..data_end])) else { fail corrupt("parent branch name is not UTF-8") }
+        .Some(parent.clone())
+    }
+    BranchInfo { name: name.clone(), parent_branch, parent_version, manifest, manifest_size }
+}
+
+priv fn read_branch_head(dir: str, name: str) -> BranchInfo needs { std.sys.Fs } fails { artery.core.Error } {
+    let path = branch_path(dir, name)
+    let bytes = std.bytes.Bytes.new()
+    try { std.sys.Fs.read_into(path, mut bytes)? } catch {
+        e => if e.kind is .NotFound { fail .NotFound { what: "branch '$name'" } } else { fail io_error(e, path) }
+    }
+    decode_branch_head(bytes.view_of(), name)?
+}
+
+priv fn read_branch_manifest(dir: str, name: str) -> Manifest needs { std.sys.Fs } fails { artery.core.Error } {
+    let head = read_branch_head(dir, name)?
+    manifest_numbered(dir, head.manifest)?
+}
+
+/// Names of all branches, sorted. Files that are not complete branch heads are skipped.
+pub fn list_branch_names(dir: str) -> Vec<str> needs { std.sys.Fs } fails { artery.core.Error } {
+    let names: Vec<str> = []
+    if !exists(dir)? { return names }
+    let entries = try { std.sys.Fs.list(dir)? } catch { e => fail io_error(e, dir) }
+    for entry in entries {
+        if !entry.name.starts_with("BRANCH-") { continue }
+        if entry.name.len() <= "BRANCH-".len() { continue }
+        names.push(entry.name["BRANCH-".len()..].clone())
+    }
+    artery.core.sort(mut names)
+    names
+}
+
+/// Information about branch `name`.
+pub fn branch_info(dir: str, name: str) -> BranchInfo needs { std.sys.Fs } fails { artery.core.Error } {
+    if !CAN_BRANCH { fail .Unsupported { what: "branches" } }
+    check_branch_name(name)?
+    read_branch_head(dir, name)?
+}
+
+/// Information about every branch, sorted by name. Main is not in the list.
+pub fn list_branch_infos(dir: str) -> Vec<BranchInfo> needs { std.sys.Fs } fails { artery.core.Error } {
+    let out: Vec<BranchInfo> = []
+    if !CAN_BRANCH { return out }
+    for name in list_branch_names(dir)? { out.push(read_branch_head(dir, name)?) }
+    out
+}
+
+priv fn live_files_all(dir: str) -> Vec<str> needs { std.sys.Fs } fails { artery.core.Error } {
+    let names: Vec<str> = []
+    if exists(current_path(dir))? {
+        for name in live_files(read_manifest(dir)?) { names.push(name.clone()) }
+    }
+    if CAN_BRANCH {
+        if exists(counters_path(dir))? { names.push("COUNTERS") }
+        for branch in list_branch_names(dir)? {
+            names.push("BRANCH-$branch")
+            let head = read_branch_head(dir, branch)?
+            let m = manifest_numbered(dir, head.manifest)?
+            for name in live_files(m) { names.push(name.clone()) }
+        }
+    }
+    artery.core.sort(mut names)
+    names
+}
+
+/// The head file of `branch`, or `CURRENT` for main.
+pub fn head_path_of(dir: str, branch: Option<str>) -> str {
+    if CAN_BRANCH {
+        match branch { .Some(name) => return branch_path(dir, name), .None => () }
+    }
+    current_path(dir)
+}
+
+priv fn read_head_file(dir: str, branch: Option<str>) -> std.bytes.Bytes needs { std.sys.Fs } fails { artery.core.Error } {
+    let path = head_path_of(dir, branch)
+    let out = std.bytes.Bytes.new()
+    match branch {
+        .None => try { std.sys.Fs.read_into(path, mut out)? } catch { e => fail table_error(e, path, dir) }
+        .Some(name) => try { std.sys.Fs.read_into(path, mut out)? } catch {
+            e => if e.kind is .NotFound { fail .NotFound { what: "branch '$name'" } } else { fail io_error(e, path) }
+        }
+    }
+    out
+}
+
+priv fn read_head_manifest(dir: str, branch: Option<str>) -> Manifest needs { std.sys.Fs } fails { artery.core.Error } {
+    if !CAN_BRANCH || branch is .None { return read_manifest(dir)? }
+    let .Some(name) = branch else { return read_manifest(dir)? }
+    read_branch_manifest(dir, name)?
+}
+
+/// The live manifest of a table directory, for tests and branch operations.
+pub fn Table.directory(t: Table) -> str { t.dir.clone() }
+
+pub fn Table.branch(t: Table) -> Option<str> { t.branch.clone() }
+
+priv fn Table.raise_manifest(mut t: Table) needs { std.sys.Fs, StoreOps } fails { artery.core.Error } {
+    let bytes = read_file(manifest_path(t.dir, t.manifest))?
+    if std.bytes.load_u32_le(bytes, 8) >= BRANCHES_SINCE { return }
+    let m = plan(t, [], [], [], t.published, t.schema, false, 0)?
+    let _ = commit(mut t, m, [], [], [], Turn { counts: false })?
+}
+
+/// Creates branch `name`, forked from `from_ref` (main when `.None`) at `from_version` or `from_tag`.
+/// Copies no segments: the branch manifest names the parent's files. Fails `Exists` if the name is
+/// taken, `Invalid` for a bad name, and `NotFound` for a missing source branch, version or tag.
+/// The table of an earlier version is published anew first, so that builds which know no branches, and
+/// would remove their files, refuse it from then on.
+pub fn Table.create_branch(
+    mut t: Table,
+    name: str,
+    from_ref: Option<str>,
+    from_version: Option<u64>,
+    from_tag: Option<str>,
+) -> BranchInfo needs { std.sys.Fs, StoreOps } fails { artery.core.Error } {
+    if !CAN_BRANCH { fail .Unsupported { what: "branches" } }
+    check_writable(t)?
+    check_branch_name(name)?
+    if from_tag is .Some(_) && (from_ref is .Some(_) || from_version is .Some(_)) {
+        fail .Invalid { what: "from_tag cannot be combined with from_ref or from_version; pass only one source" }
+    }
+    let remote_r: Option<Remote> = if CAN_REMOTE { remote_copy(t) } else { .None }
+    let ref_path = branch_path(t.dir, name)
+    if CAN_REMOTE && remote_r is .Some(r) {
+        if StoreOps.remote_head_exists(r, .Some(name.clone()))? { fail .Exists { what: "branch '$name'" } }
+        discard_file(ref_path)
+    } else if exists(ref_path)? { fail .Exists { what: "branch '$name'" } }
+    t.flush()?
+    let source: Option<str> = match from_ref {
+        .Some(b) => if b == "main" { .None } else {
+            check_branch_name(b)?
+            if CAN_REMOTE && remote_r is .Some(r) {
+                if !StoreOps.remote_head_exists(r, .Some(b.clone()))? { fail .NotFound { what: "branch '$b'" } }
+            } else if !exists(branch_path(t.dir, b))? { fail .NotFound { what: "branch '$b'" } }
+            .Some(b.clone())
+        }
+        .None => .None
+    }
+    if CAN_REMOTE && remote_r is .Some(r) {
+        let head = StoreOps.fetch_head(r, source, "")?
+        StoreOps.sync_manifest_tree(r, head_manifest_number(head, source)?, .None)?
+    }
+    if remote_r is .None && t.branch is .None { t.raise_manifest()? }
+    let live_m = match source.clone() { .Some(b) => read_branch_manifest(t.dir, b)?, .None => read_manifest(t.dir)? }
+    let path = log_path(t.dir, live_m.log)
+    let live_log = open_file(path, .Read)?
+    defer std.sys.Fs.close_quiet(move live_log)
+    let live_bytes = std.bytes.Bytes.new()
+    let live_scan = recover_log(live_log, live_m, path, seal_path(t.dir, live_m.log), true, mut live_bytes)?
+    let latest = live_m.line.version + (live_scan.last - live_m.line.head)
+    let chosen: u64 = if from_tag is .Some(tag) {
+        let .Some(v) = live_m.line.tags.find_index({ x => x.0 == tag }) else { fail .NotFound { what: "version named '$tag'" } }
+        live_m.line.tags[v].1
+    } else if from_version is .Some(v) {
+        if v == 0 || v > latest { fail .NotFound { what: "version $v" } }
+        v
+    } else { latest }
+    let snap_m = manifest_with(t.dir, live_m.clone(), chosen)?
+    let snap_log_path = log_path(t.dir, snap_m.log)
+    let snap_log = open_file(snap_log_path, .Read)?
+    defer std.sys.Fs.close_quiet(move snap_log)
+    let snap_bytes = std.bytes.Bytes.new()
+    let snap_scan = recover_log(snap_log, snap_m, snap_log_path, seal_path(t.dir, snap_m.log), true, mut snap_bytes)?
+    let cut = cut_at(mut snap_bytes, snap_scan, snap_m.line, chosen)?
+    let new_log = std.bytes.Bytes.new()
+    if cut.version == LOG_VERSION {
+        let header = log_header(snap_m.published, cut.last)
+        new_log.push_bytes(header.view_of())
+        new_log.push_bytes(snap_bytes.view_of()[LOG_HEADER..cut.end])
+    } else {
+        let header = log_header(snap_m.published, cut.last)
+        new_log.push_bytes(header.view_of())
+        let frame = std.bytes.Bytes.new()
+        let reader = LogReader { log: move snap_bytes, at: LOG_HEADER, version: cut.version, schema: snap_m.schema.clone(), scanned: true }
+        let seq = snap_m.published
+        while reader.next()? is .Some(op) {
+            encode_op(mut frame, seq + 1, seq, t.options.now, op)?
+            new_log.push_bytes(frame)
+        }
+    }
+    let got = if CAN_REMOTE && remote_r is .Some(r) {
+        StoreOps.allocate(r, live_m.number + 1, live_m.log + 1, live_m.next_segment.to_u64(), true, 0)?
+    } else {
+        ensure_counters(t.dir)?
+        allocate_counted(t.dir, live_m.number + 1, live_m.log + 1, live_m.next_segment.to_u64(), true, 0)?
+    }
+    let m = Manifest {
+        number: got.manifest
+        log: got.log
+        published: snap_m.published
+        next_segment: std.num.max(snap_m.next_segment, got.seg_start)
+        schema: snap_m.schema.clone()
+        segments: snap_m.segments.clone()
+        line: Line { version: chosen, head: cut.last, time: t.options.now }
+    }
+    let mbytes = encode_manifest(m)
+    let info = BranchInfo {
+        name: name.clone()
+        parent_branch: source
+        parent_version: chosen
+        manifest: got.manifest
+        manifest_size: mbytes.len()
+    }
+    let head_bytes = encode_branch_head(info)
+    let wrote = try {
+        write_new(manifest_path(t.dir, got.manifest), mbytes)?
+        write_new(log_path(t.dir, got.log), new_log)?
+        sync_dir(t.dir)?
+        if CAN_REMOTE && remote_r is .Some(r) {
+            StoreOps.put_immutable(r, "MANIFEST-${got.manifest}", mbytes.view_of())?
+            StoreOps.put_immutable(r, "wal-${got.log}.log", new_log.view_of())?
+        }
+        true
+    }
+    if wrote is .Err(e) {
+        discard_file(manifest_path(t.dir, got.manifest))
+        discard_file(log_path(t.dir, got.log))
+        fail e.clone()
+    }
+    if CAN_REMOTE && remote_r is .Some(r) {
+        let made = try { StoreOps.create_head_only(r, "BRANCH-$name", head_bytes.view_of())? }
+        match move made {
+            .Err(e) => { fail e.clone() }
+            .Ok(.Ok { .. }) => return info,
+            .Ok(.PreconditionFailed) => {
+                discard_file(manifest_path(t.dir, got.manifest))
+                discard_file(log_path(t.dir, got.log))
+                fail .Exists { what: "branch '$name'" }
+            }
+        }
+    }
+    std.sys.Fs.close_quiet(open_file(mark_path(t.dir), .Truncate)?)
+    let committed = try { replace_file(ref_path, head_bytes)? }
+    match committed {
+        .Ok(_) => {
+            discard_file(mark_path(t.dir))
+            info
+        }
+        .Err(e) => {
+            if exists(ref_path)? {
+                let undone = try {
+                    try { std.sys.Fs.remove(ref_path)? } catch { x => fail io_error(x, ref_path) }
+                    sync_dir(t.dir)?
+                }
+                if undone is .Ok(_) {
+                    discard_file(manifest_path(t.dir, got.manifest))
+                    discard_file(log_path(t.dir, got.log))
+                    discard_file(mark_path(t.dir))
+                    fail e
+                }
+                fail .Poisoned
+            }
+            discard_file(manifest_path(t.dir, got.manifest))
+            discard_file(log_path(t.dir, got.log))
+            discard_file(mark_path(t.dir))
+            fail e
+        }
+    }
+}
+
+/// Removes branch `name` and the files only it used. Fails `Invalid` for main or a branch another
+/// branch was forked from, and `NotFound` if there is no such branch.
+pub fn Table.delete_branch(mut t: Table, name: str) needs { std.sys.Fs, StoreOps } fails { artery.core.Error } {
+    if !CAN_BRANCH { fail .Unsupported { what: "branches" } }
+    check_writable(t)?
+    check_branch_name(name)?
+    let remote_r: Option<Remote> = if CAN_REMOTE { remote_copy(t) } else { .None }
+    let path = branch_path(t.dir, name)
+    let names: Vec<str> = if CAN_REMOTE && remote_r is .Some(r) { StoreOps.branch_names(r)? } else { list_branch_names(t.dir)? }
+    if !names.contains(name) { fail .NotFound { what: "branch '$name'" } }
+    for other in names {
+        if other == name { continue }
+        let head = if CAN_REMOTE && remote_r is .Some(r) {
+            decode_branch_head(StoreOps.fetch_head(r, .Some(other.clone()), "")?.body.view_of(), other)?
+        } else { read_branch_head(t.dir, other)? }
+        if head.parent_branch is .Some(parent) && parent == name {
+            fail .Invalid { what: "branch '$name' is referenced by branch '$other'" }
+        }
+    }
+    if CAN_REMOTE && remote_r is .Some(r) {
+        StoreOps.delete_object(r, "BRANCH-$name")?
+        discard_file(path)
+        StoreOps.sweep(r, t.branch)?
+        return
+    }
+    try { std.sys.Fs.remove(path)? } catch { e => fail io_error(e, path) }
+    sync_dir(t.dir)?
+    let live = live_files_all(t.dir)?
+    sweep(t.dir, live, false, t.is_building())?
+}
+
+/// Lists the branches of `t`, sorted by name.
+pub fn Table.list_branches(t: Table) -> Vec<BranchInfo> needs { std.sys.Fs, StoreOps } fails { artery.core.Error } {
+    if !CAN_BRANCH { return [] }
+    if CAN_REMOTE && t.remote != 0 {
+        let r = match remote_copy(t) { .Some(r) => r, .None => return [] }
+        return StoreOps.branch_infos(r)?
+    }
+    list_branch_infos(t.dir)?
+}
+
+
+/// Location of a table in an S3 database, grouped so callers cannot transpose its strings.
+pub struct RemoteTableRef {
+    pub database_uri: str
+    pub options_json: str
+    pub table_name: str
+}
+
+/// Information about a branch of a table in an S3 database.
+pub fn branch_info_remote(where: RemoteTableRef, name: str) -> BranchInfo
+    needs { std.sys.Fs, StoreOps } fails { artery.core.Error } {
+    if !CAN_BRANCH { fail .Unsupported { what: "branches" } }
+    check_branch_name(name)?
+    let r = StoreOps.open_remote(where.database_uri, where.options_json, where.table_name)?
+    decode_branch_head(StoreOps.fetch_head(r, .Some(name.clone()), "")?.body.view_of(), name)?
+}
+
+/// Opens branch `branch` of a table in an S3 database, writable unless `options.read_only`.
+pub fn open_branch_remote(where: RemoteTableRef, branch: str, options: Options) -> Table
+    needs { std.sys.Fs, StoreOps, std.tasks.Tasks } fails { artery.core.Error } {
+    if !CAN_BRANCH { fail .Unsupported { what: "branches" } }
+    check_branch_name(branch)?
+    let r = StoreOps.open_remote(where.database_uri, where.options_json, where.table_name)?
+    open_remote_head(r, .Some(branch.clone()), options, .None, .None, true)?
+}
+
+/// Opens version `v` of branch `branch` in an S3 database, read-only.
+pub fn open_branch_version_remote(where: RemoteTableRef, branch: str, v: u64) -> Table
+    needs { std.sys.Fs, StoreOps, std.tasks.Tasks } fails { artery.core.Error } {
+    if !CAN_BRANCH { fail .Unsupported { what: "branches" } }
+    check_branch_name(branch)?
+    let r = StoreOps.open_remote(where.database_uri, where.options_json, where.table_name)?
+    open_remote_head(r, .Some(branch.clone()), .{ read_only: true }, .Some(v), .None, false)?
+}
+
+/// Branch metadata for a table handle (local or remote).
+pub fn Table.branch_info_named(t: Table, name: str) -> BranchInfo
+    needs { std.sys.Fs, StoreOps } fails { artery.core.Error } {
+    if CAN_REMOTE && t.remote != 0 {
+        let r = match remote_copy(t) { .Some(r) => r, .None => fail .NotFound { what: "branch '$name'" } }
+        check_branch_name(name)?
+        return decode_branch_head(StoreOps.fetch_head(r, .Some(name.clone()), "")?.body.view_of(), name)?
+    }
+    branch_info(t.dir, name)?
+}
+
+/// Opens an old version of `branch` (or main when `.None`) from the same database as `t`.
+pub fn Table.open_related_version(t: Table, branch: Option<str>, v: u64) -> Table
+    needs { std.sys.Fs, StoreOps, std.tasks.Tasks } fails { artery.core.Error } {
+    if CAN_REMOTE && t.remote != 0 {
+        let r = match remote_copy(t) { .Some(r) => r, .None => fail .NotFound { what: "version $v" } }
+        return open_remote_head(r, branch, .{ read_only: true }, .Some(v), .None, false)?
+    }
+    match branch {
+        .Some(name) => open_branch_version(t.dir, name, v)?
+        .None => Table.open_version(t.dir, v)?
+    }
+}
+
+/// Opens the live head of `branch` (or main when `.None`) read-only from the same database as `t`.
+pub fn Table.open_related_head(t: Table, branch: Option<str>) -> Table
+    needs { std.sys.Fs, StoreOps, std.tasks.Tasks } fails { artery.core.Error } {
+    if CAN_REMOTE && t.remote != 0 {
+        let r = match remote_copy(t) { .Some(r) => r, .None => fail .NotFound { what: "table" } }
+        return open_remote_head(r, branch, .{ read_only: true }, .None, .None, false)?
+    }
+    match branch {
+        .Some(name) => Table.open_branch(t.dir, name, .{ read_only: true })?
+        .None => Table.open(t.dir, .{ read_only: true })?
+    }
+}
+
+priv fn open_branch_files(dir: str, options: Options, move lock: Option<std.os.Fd>, version: Option<u64>, branch: str) -> Table needs { std.sys.Fs, std.tasks.Tasks } fails { artery.core.Error } {
+    errdefer unlock(move lock)
+    let repair = lock is .Some(_)
+    let head_path = head_path_of(dir, .Some(branch.clone()))
+    let current: Option<std.os.Fd> = if CAN_SHARE && options.shared { .Some(try { std.sys.Fs.open(head_path, .Read)? } catch { e => fail table_error(e, head_path, dir) }) } else { .None }
+    errdefer close_some(move current)
+    let named = if current is .Some(fd) { read_open(fd, head_path)? } else { read_head_file(dir, .Some(branch.clone()))? }
+    let live_m = manifest_numbered(dir, decode_branch_head(named.view_of(), branch)?.manifest)?
+    let m = if version is .Some(v) { manifest_with(dir, live_m, v)? } else { live_m }
+    let segments = map_segments(dir, m)?
+    errdefer { let _ = unmap_all(move segments) }
+    if !(std.os.target() is .Wasm) && options.verify_on_open { verify_segments(segments.view_linear())? }
+    let log = open_file(log_path(dir, m.log), if options.read_only { .Read } else { .ReadWrite })?
+    errdefer std.sys.Fs.close_quiet(move log)
+    let bytes = std.bytes.Bytes.new()
+    let scan = recover_log(log, m, log_path(dir, m.log), seal_path(dir, m.log), !repair, mut bytes)?
+    bytes.truncate(scan.end)
+    if version is .Some(v) { scan = cut_at(mut bytes, scan, m.line, v)? }
+    if m.line.unread { sync_dir(dir)? } else if repair {
+        let live = live_files_all(dir)?
+        sweep(dir, live, false, CAN_SHARE && options.shared && is_marked(log))?
+    }
+    let tail: Option<(u64, u64)> = if repair || scan.last == scan.base { .None } else { .Some((scan.tail, std.bytes.load_u64_le(bytes, scan.tail + 16))) }
+    Table {
+        dir: dir.clone()
+        remote: 0
+        head_etag: ""
+        lock_token: ""
+        sweep_needed: false
+        options
+        branch: .Some(branch.clone())
+        segments
+        manifest: m.number
+        log_number: m.log
+        published: m.published
+        line: m.line.clone()
+        time: if scan.last > m.line.head && scan.version > 1 { frame_time(bytes, scan.tail) } else { m.line.time }
+        next_segment: m.next_segment
+        log
+        log_end: scan.end
+        next_seq: scan.last + 1
+        durable: if repair || options.read_only { scan.last } else { m.published }
+        poisoned: false
+        ahead: []
+        opened: if scan.end == LOG_HEADER { .None } else { .Some(move bytes) }
+        log_version: scan.version
+        frame: std.bytes.Bytes.new()
+        lock
+        held: repair
+        current
+        settled: repair
+        tail
+        schema: m.schema.clone()
+    }
+}
+
+priv fn open_reader_branch(dir: str, options: Options, branch: str) -> Table needs { std.sys.Fs, std.tasks.Tasks } fails { artery.core.Error } {
+    let damaged: u32 = 0
+    for _ in 0..READER_TRIES {
+        let before = read_head_file(dir, .Some(branch.clone()))?
+        let opened = try open_branch_files(dir, options, .None, .None, branch)
+        match move opened {
+            .Ok(t) => return t
+            .Err(e) => {
+                let now = read_head_file(dir, .Some(branch.clone()))?
+                if e is .Corrupt { .. } { damaged += 1 }
+                if now.view_of() == before.view_of() && (!(e is .Corrupt { .. }) || damaged == 3) { fail e }
+            }
+        }
+    }
+    fail .Io { path: dir.clone(), what: "republished faster than it can be opened" }
+}
+
+/// Opens branch `branch` of the table at `dir`, writable unless `options.read_only`.
+pub fn Table.open_branch(dir: str, branch: str, options: Options) -> Table needs { std.sys.Fs, std.tasks.Tasks, StoreOps } fails { artery.core.Error } {
+    if !CAN_BRANCH { fail .Unsupported { what: "branches" } }
+    check_branch_name(branch)?
+    if !exists(branch_path(dir, branch))? { fail .NotFound { what: "branch '$branch'" } }
+    if options.read_only { return open_reader_branch(dir, options, branch)? }
+    if CAN_SHARE && options.shared { return open_shared(dir, options, .Some(branch.clone()))? }
+    open_branch_files(dir, options, .Some(take_lock(dir, false)?), .None, branch)?
+}
+
+/// Opens version `v` of branch `branch`, read-only. It stays readable while open.
+pub fn Table.open_branch_version(dir: str, branch: str, v: u64) -> Table needs { std.sys.Fs, std.tasks.Tasks } fails { artery.core.Error } {
+    Table.open_branch_version_with(dir, branch, v, .{ read_only: true })?
+}
+
+/// [[Table.open_branch_version]] with options: only `verify_on_open` is used, and it is always read-only.
+pub fn Table.open_branch_version_with(dir: str, branch: str, v: u64, options: Options) -> Table needs { std.sys.Fs, std.tasks.Tasks } fails { artery.core.Error } {
+    if !CAN_BRANCH { fail .Unsupported { what: "branches" } }
+    check_branch_name(branch)?
+    for _ in 0..READER_TRIES {
+        let before = read_head_file(dir, .Some(branch.clone()))?
+        let opened = try open_branch_files(dir, .{ read_only: true, verify_on_open: options.verify_on_open }, .None, .Some(v), branch)
+        match move opened {
+            .Ok(t) => return t
+            .Err(e) => if read_head_file(dir, .Some(branch.clone()))?.view_of() == before.view_of() { fail e }
+        }
+    }
+    fail .Io { path: dir.clone(), what: "republished faster than it can be opened" }
+}

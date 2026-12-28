@@ -6,7 +6,6 @@ import numpy as np
 import pytest
 from corpus import Embedder, nearest, recall, reference_chunks, words
 
-# A question, and the topic of the language reference that answers it.
 QUESTIONS = [
     ("context manager entered and exited by the with statement", "with"),
     ("how does the global statement rebind a name", "global"),

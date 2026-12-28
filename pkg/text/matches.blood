@@ -22,7 +22,6 @@ pub enum How {
     Phrase { slop: u32 }
 }
 
-/// The terms at one place that the index has: cursors `from..to`, which are in `docs` documents or fewer.
 @derive(Copy)
 priv struct Group { from: u64, to: u64, docs: u64, place: u32 }
 
@@ -52,11 +51,9 @@ pub fn Index.matches<D: artery.core.DocSet>(index: Index, wanted: Wanted, stats:
         groups[last].docs += found.docs.to_u64()
     }
     if cursors.is_empty() || (!any && groups[groups.len() - 1].docs == 0) { return out }
-    // The rarest first.
     let order = [i for i in 0..groups.len()]
     artery.core.sort_by(mut order) { a, b => groups[a].docs.cmp(groups[b].docs) }
 
-    // Unused if all are wanted.
     let best = artery.core.TopK.new<u64>((k ?? 1).to_u64())
     let floor = -1.0f32
     let page = Page { low: 0 }
@@ -134,13 +131,11 @@ pub fn Index.matches<D: artery.core.DocSet>(index: Index, wanted: Wanted, stats:
     out
 }
 
-/// Adds the term's scores to the window's sums, and marks the documents that have it.
 @overflow(wrap)
 priv fn Cursor.mark(mut c: Cursor, norms: [u8], scale: Scale, from: u32, to: u32, mut page: Page, mut marks: [u64; 64]) fails { artery.core.Error } {
     if c.spans == 0 { return }
     if c.dense {
         c.add_counts(norms, scale, from, to, mut page)?
-        // Codes past the last document are 0.
         for i in 0..((to - from).to_u64() + 64) / 64 {
             let codes = std.simd.u8x32.load(c.list, c.data + (from.to_u64() / 64 + i) * 32)
             let low = codes & std.simd.u8x32.splat(15)
@@ -164,7 +159,6 @@ priv fn Cursor.mark(mut c: Cursor, norms: [u8], scale: Scale, from: u32, to: u32
     }
 }
 
-/// The score this term gives `doc`, which must not go down within a window.
 priv fn Cursor.score_in(mut c: Cursor, doc: u32, norm: f32, scale: Scale) -> Option<f32> fails { artery.core.Error } {
     if c.spans == 0 { return .None }
     if c.dense {
@@ -175,7 +169,6 @@ priv fn Cursor.score_in(mut c: Cursor, doc: u32, norm: f32, scale: Scale) -> Opt
     c.find(doc, norm, scale)?
 }
 
-/// Whether the words of `groups` follow each other in `doc`. The last three are room to work in.
 priv fn is_phrase(mut cursors: Vec<Cursor>, groups: [Group], doc: u32, slop: u32, mut sofar: Vec<u32>, mut here: Vec<u32>, mut ends: Vec<u32>) -> bool fails { artery.core.Error } {
     for g in 0..groups.len() {
         here.clear()
@@ -188,7 +181,6 @@ priv fn is_phrase(mut cursors: Vec<Cursor>, groups: [Group], doc: u32, slop: u32
             std.mem.swap(mut sofar, mut here)
             continue
         }
-        // Where the phrase so far can end: where this word is, if the one before is where it should be.
         let step = (groups[g].place - groups[g - 1].place).to_u64()
         ends.clear()
         let i: u64 = 0
@@ -203,7 +195,6 @@ priv fn is_phrase(mut cursors: Vec<Cursor>, groups: [Group], doc: u32, slop: u32
     !sofar.is_empty()
 }
 
-/// Appends the places where the term is in `doc`, if it is there.
 priv fn Cursor.places_in(mut c: Cursor, doc: u32, mut out: Vec<u32>) fails { artery.core.Error } {
     let (chunk, before, n): (u64, u64, u64) = (0, 0, 0)
     if c.dense {
@@ -212,7 +203,6 @@ priv fn Cursor.places_in(mut c: Cursor, doc: u32, mut out: Vec<u32>) fails { art
         chunk = doc.to_u64() / CODED
         before = c.counts_before(doc)?
     } else {
-        // The block that `doc` is in, if it is in any: mostly the one at hand.
         let lo: u64 = 0
         let hi = c.blocks
         if c.block != NO_BLOCK && c.docs[0] <= doc && (c.last_in(c.block) >= doc) {
@@ -252,8 +242,6 @@ priv fn Cursor.places_in(mut c: Cursor, doc: u32, mut out: Vec<u32>) fails { art
     }
 }
 
-/// How often a dense list's term is in the documents whose codes are before that of `doc`, of those that
-/// share its line.
 priv fn Cursor.counts_before(c: Cursor, doc: u32) -> u64 fails { artery.core.Error } {
     let d = doc.to_u64()
     let line = c.data + d / CODED * CODES
@@ -271,8 +259,6 @@ priv fn Cursor.counts_before(c: Cursor, doc: u32) -> u64 fails { artery.core.Err
     sum
 }
 
-/// Fills `values` with the places of documents `docs`, given as postings with their places from `at` on: for each
-/// the first, then how far each is from the one before. Returns the width they take.
 priv fn gaps_between(docs: [u64], places: [u32], mut at: u64, mut values: Vec<u32>) -> u32 {
     let all: u32 = 0
     for x in docs {
@@ -287,8 +273,6 @@ priv fn gaps_between(docs: [u64], places: [u32], mut at: u64, mut values: Vec<u3
     bits_for(all)
 }
 
-/// Appends where the words of a term's postings are: `places` has those of the first document, ascending, then of
-/// the second, and so on. `head` is where the term's postings start in `out`, and `docs` all in the index.
 @inline(never) fn push_places(list: [u64], places: [u32], docs: u64, head: u64, mut out: std.bytes.Bytes) {
     let n = list.len()
     let values: Vec<u32> = []
@@ -304,14 +288,12 @@ priv fn gaps_between(docs: [u64], places: [u32], mut at: u64, mut values: Vec<u3
     let chunks = if dense { (docs + CODED - 1) / CODED } else { (n + BLOCK - 1) / BLOCK }
     out.resize(start + chunks * 8, 0)
     let i: u64 = 0
-    // For a dense list, the places in the order of the codes.
     let turned: Vec<u32> = []
     for chunk in 0..chunks {
         let from = i
         values.clear()
         let width: u32 = 0
         if dense {
-            // For each code, where in `values` its places start, and how many.
             let runs: [u32; 256] = [0; 256]
             let sizes: [u32; 256] = [0; 256]
             while i < n && doc_of(list[i]).to_u64() / CODED == chunk {
@@ -333,4 +315,25 @@ priv fn gaps_between(docs: [u64], places: [u32], mut at: u64, mut values: Vec<u3
         pack_stream(values, width, mut out)
     }
     out.push_u64_le(start - head)
+}
+
+/// Appends every `(doc, tf)` posting of `term` in ascending document order.
+@inline(never)
+pub fn Index.term_postings(index: Index, term: str, mut out: Vec<(u32, u32)>) fails { artery.core.Error } {
+    let .Some(found) = index.find(term)? else { return }
+    let scale = Scale { norm: [0.0; 256], unit: 1.0, round: 0.0, inverse: [0.0; 256] }
+    let c = Cursor.open(index, found, 1.0, scale)?
+    if c.dense {
+        for doc in 0..index.docs {
+            let tf = c.count_in(doc)?
+            if tf > 0 { out.push((doc, tf)) }
+        }
+        return
+    }
+    for block in 0..c.blocks {
+        c.unpack(block)?
+        c.count()?
+        let n = std.num.min(c.df - block * BLOCK, BLOCK)
+        for i in 0..n { out.push((c.docs[i], c.tfs[i].saturating_add(1))) }
+    }
 }

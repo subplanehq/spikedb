@@ -1,0 +1,660 @@
+/// Object-store (S3) protocol for ArteryDB tables: a deterministic local disk cache with atomic
+/// downloads and `mmap`, conditional head updates via ETag, immutable manifests/WAL/segments,
+/// bounded CAS retries, a remote write lease, and orphan sweeping.
+///
+/// All HTTP/TLS/XML work lives in `s3.blood` and is used only on native targets. The entire remote
+/// path is compiled out of WebAssembly by the target check in each entry point.
+namespace artery.storage
+
+/// One remote table: S3 client, key prefix within the database prefix, and local cache directory.
+pub struct Remote {
+    pub client: S3Client
+    /// Relative prefix of this table inside the configured database prefix, usually `<name>.artery`.
+    pub table_key: str
+    /// Local directory mirroring this table's immutable files.
+    pub cache_dir: str
+}
+
+/// Head of a remote table (main or a branch) fetched with an ETag condition.
+pub struct RemoteHead {
+    pub changed: bool
+    pub body: Vec<u8>
+    pub etag: str
+}
+
+pub const CAN_REMOTE: bool = !(std.os.target() is .Wasm)
+
+pub fn is_s3_uri(uri: str) -> bool { uri.starts_with("s3://") }
+
+/// `file:///abs/path` (and `file://localhost/abs/path`) to a local path, percent escapes decoded.
+/// Returns `.None` for any other URI. Pure text code, so it also compiles for WebAssembly.
+pub fn file_uri_to_path(uri: str) -> Option<str> {
+    if !uri.starts_with("file://") { return .None }
+    let rest: view str = uri[7..]
+    let path: view str = if rest.starts_with("/") {
+        rest
+    } else if rest.starts_with("localhost/") {
+        rest[9..]
+    } else {
+        return .None
+    }
+    if !path.starts_with("/") { return .None }
+    let decoded: Vec<u8> = try { std.enc.percent_decode_bytes(path)? } catch { std.Malformed { .. } => return .None }
+    let text = try { std.text.from_utf8(decoded)? } catch { std.Malformed { .. } => return .None }
+    .Some(text)
+}
+
+/// The local path an ArteryDB location names: `file://` URIs are stripped, anything else is taken
+/// as a local path unless it has another scheme.
+pub fn local_database_path(uri: str) -> str fails { artery.core.Error } {
+    if uri.starts_with("file://") {
+        let .Some(path) = file_uri_to_path(uri) else { fail .Invalid { what: "bad file:// URI: $uri" } }
+        return path
+    }
+    let sep = std.text.find_byte_in(uri, 0, uri.len(), ':')
+    if sep < uri.len() && sep + 2 < uri.len() && uri.byte(sep + 1) == '/' && uri.byte(sep + 2) == '/' {
+        fail .Invalid { what: "unsupported database URI: $uri" }
+    }
+    uri.clone()
+}
+
+priv const SEGMENT_START: u64 = 40
+
+priv fn now_ms() -> u64 needs { std.sys.Clock } {
+    let ns: i64 = std.time.wall_ns()
+    if ns <= 0 { return 0 }
+    (ns / 1_000_000).to_u64()
+}
+
+priv fn trims(s: str) -> str {
+    if s.ends_with("/") && s.len > 1 { return s[0..s.len - 1].clone() }
+    s.clone()
+}
+
+priv fn hash_pair(seed: u64, s: str) -> (u64, u64) {
+    let a = std.hash.xxh64(s, seed)
+    let b = std.hash.xxh64(s, a ^ 0x9e37_79b9_7f4a_7c15)
+    (a, b)
+}
+
+priv fn cache_hash(cfg: S3Config, table_key: str) -> str {
+    let text = "${cfg.endpoint}|${cfg.bucket}|${cfg.prefix}|$table_key"
+    let (a, b) = hash_pair(0x6172_7465_7279u64, text)
+    let out: str = ""
+    std.text.push_u64(mut out, a)
+    out.push("-")
+    std.text.push_u64(mut out, b)
+    out
+}
+
+/// Options that configure only the local cache, not the S3 client.
+pub fn remote_cache_root(options_json: str) -> str needs { std.sys.Env } fails { artery.core.Error } {
+    let pairs = parse_storage_options_json(options_json)?
+    for p in pairs {
+        if option_lower(p.0) == "cache_dir" && !option_trim(p.1).is_empty() { return trims(option_trim(p.1)) }
+    }
+    let tmp = std.sys.Env.var_non_empty("TMPDIR") ?? "/tmp"
+    "${trims(tmp)}/arterydb-s3-cache"
+}
+
+priv fn raw_remote_table(database_uri: str, options_json: str, name: str) -> Remote
+    needs { std.sys.Env, std.sys.Fs } fails { artery.core.Error } {
+    if std.os.target() is .Wasm { fail .Unsupported { what: "S3 storage is not supported on WebAssembly" } }
+    let opts_json: str = if options_json.is_empty() { "{}" } else { options_json.clone() }
+    let cfg = S3Config.from_json(database_uri, opts_json)?
+    let cache_root = remote_cache_root(opts_json)?
+    let table_key = "${name}.artery"
+    let hash = cache_hash(cfg, table_key)
+    let client = S3Client.new(move cfg)
+    let cache_dir = "$cache_root/$hash"
+    try { std.sys.Fs.make_dir_all(cache_dir)? } catch { e => fail io_error(e, cache_dir) }
+    Remote { client, table_key: table_key.clone(), cache_dir }
+}
+
+priv fn raw_remote_at(database_uri: str, options_json: str, table_key: str) -> Remote
+    needs { std.sys.Env, std.sys.Fs } fails { artery.core.Error } {
+    if std.os.target() is .Wasm { fail .Unsupported { what: "S3 storage is not supported on WebAssembly" } }
+    let opts_json: str = if options_json.is_empty() { "{}" } else { options_json.clone() }
+    let cfg = S3Config.from_json(database_uri, opts_json)?
+    let cache_root = remote_cache_root(opts_json)?
+    let hash = cache_hash(cfg, table_key)
+    let client = S3Client.new(move cfg)
+    let cache_dir = "$cache_root/$hash"
+    try { std.sys.Fs.make_dir_all(cache_dir)? } catch { e => fail io_error(e, cache_dir) }
+    Remote { client, table_key: table_key.clone(), cache_dir }
+}
+
+priv fn rkey(r: Remote, name: str) -> str { "${r.table_key}/$name" }
+
+pub fn cache_path(r: Remote, name: str) -> str { "${r.cache_dir}/$name" }
+
+priv fn has_cached(r: Remote, name: str) -> bool needs { std.sys.Fs } {
+    match (try std.sys.Fs.exists(cache_path(r, name))) {
+        .Ok(v) => v
+        .Err(_) => false
+    }
+}
+
+priv fn cache_write(r: Remote, name: str, bytes: [u8]) needs { std.sys.Fs } fails { artery.core.Error } {
+    let path = cache_path(r, name)
+    try { std.sys.Fs.write_atomic(path, bytes)? } catch { e => fail io_error(e, path) }
+}
+
+/// Name of the head object for `branch` (`.None` is main).
+pub fn head_name(branch: Option<str>) -> str {
+    match branch {
+        .Some(name) => "BRANCH-$name"
+        .None => "CURRENT"
+    }
+}
+
+/// Fetch the head object of `branch` and write it into the cache. With `known_etag`, that of the head
+/// the caller read before, an unchanged one is not sent again: then `changed` is false and `body` empty.
+pub fn raw_fetch_head(r: Remote, branch: Option<str>, known_etag: str) -> RemoteHead
+    needs { std.sys.Fs, http.Client, std.sys.Clock } fails { artery.core.Error } {
+    let name = head_name(branch)
+    match r.client.get_if_none_match(rkey(r, name), known_etag)? {
+        .None => RemoteHead { changed: false, body: [], etag: known_etag.clone() }
+        .Some(obj) => {
+            cache_write(r, name, obj.body.view_of())?
+            RemoteHead { changed: true, body: obj.body, etag: obj.etag }
+        }
+    }
+}
+
+/// Ensure the remote object `name` is in the local cache, downloading it atomically once.
+pub fn raw_ensure_cached(r: Remote, name: str) -> Vec<u8>
+    needs { std.sys.Fs, http.Client, std.sys.Clock } fails { artery.core.Error } {
+    let path = cache_path(r, name)
+    if has_cached(r, name) {
+        let bytes = read_file(path)?
+        return bytes.into_vec()
+    }
+    let obj = r.client.get(rkey(r, name))?
+    cache_write(r, name, obj.body.view_of())?
+    obj.body
+}
+
+/// Download (or reuse) one immutable object without interpreting it.
+pub fn fetch_object_bytes(r: Remote, name: str) -> Vec<u8>
+    needs { std.sys.Fs, http.Client, std.sys.Clock } fails { artery.core.Error } {
+    raw_ensure_cached(r, name)?
+}
+
+priv fn current_number(bytes: [u8]) -> u64 fails { artery.core.Error } {
+    let text = std.bytes.to_str(bytes) ?? ""
+    if !text.starts_with("MANIFEST-") { fail corrupt("CURRENT does not name a manifest") }
+    match artery.core.parse_u64(text["MANIFEST-".len()..]) {
+        .Some(n) => if n == 0 { fail corrupt("CURRENT does not name a manifest") } else { n }
+        .None => fail corrupt("CURRENT does not name a manifest")
+    }
+}
+
+/// The number of the manifest that `head`, fetched for `branch`, names.
+pub fn head_manifest_number(head: RemoteHead, branch: Option<str>) -> u64 fails { artery.core.Error } {
+    match branch {
+        .None => current_number(head.body.view_of())?
+        .Some(name) => decode_branch_head(head.body.view_of(), name)?.manifest
+    }
+}
+
+/// Ensure every immutable file referenced by the live manifest, its history and the kept files is
+/// cached locally. `first_manifest` is the manifest number the head names; `fresh` is its bytes if
+/// already downloaded.
+pub fn raw_sync_manifest_tree(r: Remote, first_manifest: u64, fresh: Option<Vec<u8>>)
+    needs { std.sys.Fs, http.Client, std.sys.Clock } fails { artery.core.Error } {
+    let pending: Vec<u64> = []
+    let seen: Vec<u64> = []
+    let first_bytes: Vec<u8> = match fresh {
+        .Some(b) => {
+            cache_write(r, "MANIFEST-$first_manifest", b.view_of())?
+            b
+        }
+        .None => raw_ensure_cached(r, "MANIFEST-$first_manifest")?
+    }
+    let first = decode_manifest(first_bytes.view_of())?
+    pending.push(first_manifest)
+    ensure_manifest_files(r, first)?
+    while !pending.is_empty() {
+        let n = pending.pop() ?? 0
+        if n == 0 || seen.contains(n) { continue }
+        seen.push(n)
+        let bytes = raw_ensure_cached(r, "MANIFEST-$n")?
+        let m = decode_manifest(bytes.view_of())?
+        ensure_manifest_files(r, m)?
+        for o in m.line.old {
+            if !seen.contains(o.manifest) && !pending.contains(o.manifest) { pending.push(o.manifest) }
+            raw_ensure_cached(r, "wal-${o.log}.log")?
+        }
+        for id in m.line.kept { raw_ensure_cached(r, "seg-$id.art")? }
+    }
+    let _ = raw_ensure_cached(r, "COUNTERS") ?? []
+}
+
+priv fn ensure_manifest_files(r: Remote, m: Manifest)
+    needs { std.sys.Fs, http.Client, std.sys.Clock } fails { artery.core.Error } {
+    raw_ensure_cached(r, "wal-${m.log}.log")?
+    for s in m.segments {
+        ensure_segment(r, s.id, s.file_len, s.head)?
+        for x in s.extras { ensure_segment(r, x.id, x.file_len, x.head)? }
+    }
+    for id in m.line.kept { raw_ensure_cached(r, "seg-$id.art")? }
+    for o in m.line.old { raw_ensure_cached(r, "wal-${o.log}.log")? }
+}
+
+priv fn ensure_segment(r: Remote, id: u32, len: u64, head: u64)
+    needs { std.sys.Fs, http.Client, std.sys.Clock } fails { artery.core.Error } {
+    let name = "seg-$id.art"
+    if is_segment_cached(r, name, len, head) { return }
+    let obj = r.client.get(rkey(r, name))?
+    cache_write(r, name, obj.body.view_of())?
+}
+
+priv fn is_segment_cached(r: Remote, name: str, len: u64, head: u64) -> bool needs { std.sys.Fs } {
+    let path = cache_path(r, name)
+    let same = try {
+        let fd = open_file(path, .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        file_size(fd, path)? == len && segment_checksum(read_prefix(fd, SEGMENT_START, path)?) == head
+    }
+    same is .Ok(true)
+}
+
+/// Whether the remote head object exists.
+pub fn raw_remote_head_exists(r: Remote, branch: Option<str>) -> bool
+    needs {http.Client, std.sys.Clock} fails { artery.core.Error } {
+    let key = rkey(r, head_name(branch))
+    match r.client.head(key)? {
+        .Some(_) => true
+        .None => false
+    }
+}
+
+/// Download one object's bytes without caching (for heads the caller writes itself).
+pub fn raw_remote_get_bytes(r: Remote, name: str) -> Vec<u8>
+    needs {http.Client, std.sys.Clock} fails { artery.core.Error } {
+    let obj = r.client.get(rkey(r, name))?
+    obj.body
+}
+
+/// Upload an immutable object. Unique names make overwrite impossible; small objects also use
+/// `If-None-Match: *` so a duplicate attempt is reported instead of silently clobbering.
+pub fn raw_remote_put_immutable(r: Remote, name: str, bytes: [u8])
+    needs {http.Client, std.sys.Clock} fails { artery.core.Error } {
+    if bytes.len > 4_000_000 {
+        let _ = r.client.put(rkey(r, name), bytes)?
+        return
+    }
+    match r.client.put_if_none_match(rkey(r, name), bytes)? {
+        .Ok { etag } => {
+            let _ = etag
+            return
+        }
+        .PreconditionFailed => fail remote_conflict("immutable object $name already exists"),
+    }
+}
+
+pub fn remote_conflict(detail: str) -> artery.core.Error {
+    .Io { path: "s3", what: "concurrent update ($detail)" }
+}
+
+/// Upload a local cached immutable file.
+pub fn raw_upload_cached(r: Remote, name: str)
+    needs { http.Client, std.sys.Clock, std.sys.Fs } fails { artery.core.Error } {
+    let bytes = read_file(cache_path(r, name))?
+    raw_remote_put_immutable(r, name, bytes.view_of())?
+}
+
+/// Conditional head update with `If-Match: <old_etag>`.
+pub fn raw_swap_head(r: Remote, branch: Option<str>, bytes: [u8], old_etag: str) -> PutCondResult
+    needs { http.Client, std.sys.Clock, std.sys.Fs } fails { artery.core.Error } {
+    let name = head_name(branch)
+    match r.client.put_if_match(rkey(r, name), bytes, old_etag)? {
+        .Ok { etag } => {
+            cache_write(r, name, bytes)?
+            .Ok { etag }
+        }
+        .PreconditionFailed => .PreconditionFailed,
+    }
+}
+
+/// Create a new branch head only if it does not exist.
+pub fn raw_create_head_only(r: Remote, head: str, bytes: [u8]) -> PutCondResult
+    needs { http.Client, std.sys.Clock, std.sys.Fs } fails { artery.core.Error } {
+    match r.client.put_if_none_match(rkey(r, head), bytes)? {
+        .Ok { etag } => {
+            cache_write(r, head, bytes)?
+            .Ok { etag }
+        }
+        .PreconditionFailed => .PreconditionFailed,
+    }
+}
+
+/// Remote counters: reserve new manifest/log/segment numbers with CAS on `COUNTERS`.
+pub fn raw_remote_allocate(r: Remote, min_manifest: u64, min_log: u64, min_segment: u64, new_log: bool, reserve: u32) -> Numbers
+    needs { http.Client, std.sys.Clock, std.sys.Fs } fails { artery.core.Error } {
+    for attempt in 0..64 {
+        let got = try { r.client.get(rkey(r, "COUNTERS"))? } catch {
+            artery.core.Error.NotFound { .. } => {
+                seed_remote_counters(r)?
+                continue
+            }
+            e => fail e
+        }
+        cache_write(r, "COUNTERS", got.body.view_of())?
+        let c = read_counters(r.cache_dir)?
+        let manifest = std.num.max(c.next_manifest, min_manifest)
+        let log = if new_log { std.num.max(c.next_log, min_log) } else { c.next_log }
+        let start = std.num.max(c.next_segment, min_segment)
+        if start + reserve.to_u64() > LOG_SEGMENT.to_u64() { fail .Invalid { what: "out of segment ids" } }
+        let next = Counters {
+            next_manifest: manifest + 1
+            next_log: if new_log { log + 1 } else { c.next_log }
+            next_segment: start + reserve.to_u64()
+        }
+        let body = encode_counters(next)
+        let etag = if got.etag.is_empty() { "" } else { got.etag.clone() }
+        let res = if etag.is_empty() {
+            r.client.put_if_none_match(rkey(r, "COUNTERS"), body.view_of())?
+        } else {
+            r.client.put_if_match(rkey(r, "COUNTERS"), body.view_of(), etag)?
+        }
+        match res {
+            .Ok { etag: _ } => {
+                cache_write(r, "COUNTERS", body.view_of())?
+                return Numbers { manifest, log, seg_start: start.to_u32(), next_segment: next.next_segment.to_u32() }
+            }
+            .PreconditionFailed => {
+                let _ = attempt
+            }
+        }
+    }
+    fail remote_conflict("counters did not settle")
+}
+
+priv fn seed_remote_counters(r: Remote) -> () needs { http.Client, std.sys.Clock, std.sys.Fs } fails { artery.core.Error } {
+    let c = Counters { next_manifest: 1, next_log: 1, next_segment: 0 }
+    let listed = r.client.list("${r.table_key}/")?
+    for e in listed {
+        let name = relative_table_key(r, e.key)
+        if name.starts_with("MANIFEST-") {
+            let n = artery.core.parse_u64(name["MANIFEST-".len()..]) ?? 0
+            if n + 1 > c.next_manifest { c.next_manifest = n + 1 }
+        } else if name.starts_with("wal-") && name.ends_with(".log") {
+            let n = artery.core.parse_u64(name[4..name.len() - 4]) ?? 0
+            if n + 1 > c.next_log { c.next_log = n + 1 }
+        } else if name.starts_with("seg-") && name.ends_with(".art") {
+            let n = artery.core.parse_u64(name[4..name.len() - 4]) ?? 0
+            if n + 1 > c.next_segment { c.next_segment = n + 1 }
+        }
+    }
+    let body = encode_counters(c)
+    let res = r.client.put_if_none_match(rkey(r, "COUNTERS"), body.view_of())?
+    match res {
+        .Ok { .. } => { cache_write(r, "COUNTERS", body.view_of())? }
+        .PreconditionFailed => ()
+    }
+}
+
+priv fn relative_table_key(r: Remote, full_key: str) -> str {
+    let prefix = r.client.config.prefix
+    let mut_key: str = full_key.clone()
+    if !prefix.is_empty() && mut_key.starts_with(prefix) {
+        let p = trims(prefix)
+        if mut_key.starts_with(p) {
+            mut_key = mut_key[p.len..].clone()
+            if mut_key.starts_with("/") { mut_key = mut_key[1..].clone() }
+        }
+    }
+    let tk = r.table_key
+    if mut_key.starts_with(tk) {
+        let after = mut_key[tk.len..].clone()
+        if after.starts_with("/") { return after[1..].clone() }
+    }
+    mut_key
+}
+
+/// List table names from remote keys `<prefix>/<name>.artery/CURRENT`.
+pub fn raw_remote_list_tables(r: Remote) -> Vec<str>
+    needs {http.Client, std.sys.Clock} fails { artery.core.Error } {
+    let entries = r.client.list("")?
+    let names: Vec<str> = []
+    let prefix = trims(r.client.config.prefix)
+    for e in entries {
+        let mut_key: str = e.key.clone()
+        if !prefix.is_empty() && mut_key.starts_with(prefix) {
+            mut_key = mut_key[prefix.len..].clone()
+            if mut_key.starts_with("/") { mut_key = mut_key[1..].clone() }
+        }
+        if !mut_key.ends_with(".artery/CURRENT") { continue }
+        let name = mut_key[0..mut_key.len - ".artery/CURRENT".len]
+        if name.is_empty() || name.contains("/") { continue }
+        if !names.contains(name) { names.push(name.clone()) }
+    }
+    artery.core.sort(mut names)
+    names
+}
+
+/// Acquire the per-table remote write lease with `If-None-Match: *`, waiting with backoff and
+/// breaking a lease older than [[LOCK_LEASE_MS]].
+pub fn raw_lock_remote(r: Remote) -> str
+    needs { http.Client, std.sys.Clock } fails { artery.core.Error } {
+    let started = now_ms()
+    loop (attempt: u64 = 0) {
+        let now = now_ms()
+        let token = "$now-$attempt-${std.hash.mix64(now ^ attempt)}"
+        let key = rkey(r, "LOCK")
+        match r.client.put_if_none_match(key, std.bytes.of_str(token))? {
+            .Ok { .. } => return token
+            .PreconditionFailed => {
+                let got = try { r.client.get(key)? } catch {
+                    artery.core.Error.NotFound { .. } => {
+                        if attempt >= 300 || now_ms() - started > 60_000 { fail .Locked { path: key } }
+                        let pause = std.num.min(2 + attempt * 2, 100)
+                        std.sys.Clock.sleep(std.time.millis(pause.to_i64()))
+                        continue(attempt + 1)
+                    }
+                    e => fail e
+                }
+                let st = lock_stamp(got.body.view_of())
+                if st > 0 && now > st && now - st > LOCK_LEASE_MS {
+                    if (try r.client.delete(key)) is .Err(e) { let _ = e }
+                    continue(attempt + 1)
+                }
+                if attempt >= 300 || now_ms() - started > 60_000 { fail .Locked { path: key } }
+            }
+        }
+        let pause = std.num.min(2 + attempt * 2, 100)
+        std.sys.Clock.sleep(std.time.millis(pause.to_i64()))
+        continue(attempt + 1)
+    }
+}
+
+priv const LOCK_LEASE_MS: u64 = 300_000
+
+priv fn lock_stamp(body: [u8]) -> u64 {
+    let dash: u64 = 0
+    while dash < body.len() && body[dash] != '-' { dash += 1 }
+    if dash == 0 { return 0 }
+    let raw = body[0..dash]
+    let text = std.bytes.to_str(raw) ?? ""
+    std.num.parse_u64(text) ?? 0
+}
+
+/// Release the lease only when it is still ours.
+pub fn raw_unlock_remote(r: Remote, token: str) needs { http.Client, std.sys.Clock } {
+    if token.is_empty() { return }
+    let key = rkey(r, "LOCK")
+    let same = match (try r.client.get(key)) {
+        .Ok(obj) => obj.body.view_of() == std.bytes.of_str(token)
+        .Err(_) => false
+    }
+    if same {
+        if (try r.client.delete(key)) is .Err(e) { let _ = e }
+    }
+}
+
+/// Delete remote table objects not named by main, any branch, its kept history, or tags.
+pub fn raw_remote_sweep(r: Remote, branch: Option<str>)
+    needs { std.sys.Fs, http.Client, std.sys.Clock } fails { artery.core.Error } {
+    let listed = r.client.list("${r.table_key}/")?
+    let names: Vec<str> = []
+    for e in listed { names.push(relative_table_key(r, e.key)) }
+    let live: Vec<str> = ["LOCK"]
+    if names.contains("CURRENT") {
+        let bytes = raw_remote_get_bytes(r, "CURRENT")?
+        cache_write(r, "CURRENT", bytes.view_of())?
+        let n = current_number(bytes.view_of())?
+        raw_sync_manifest_tree(r, n, .None)?
+        let m = decode_manifest(read_file(cache_path(r, "MANIFEST-$n"))?.view_of())?
+        for name in live_files(m) { if !live.contains(name) { live.push(name.clone()) } }
+        live.push("CURRENT")
+    }
+    for name in names {
+        if !name.starts_with("BRANCH-") { continue }
+        if live.contains(name) { continue }
+        let bytes = raw_remote_get_bytes(r, name)?
+        cache_write(r, name, bytes.view_of())?
+        match (try decode_branch_head(bytes.view_of(), name["BRANCH-".len..])) {
+            .Ok(info) => {
+                match (try raw_sync_manifest_tree(r, info.manifest, .None)) {
+                    .Ok(_) => {
+                        let m = decode_manifest(read_file(cache_path(r, "MANIFEST-${info.manifest}"))?.view_of())?
+                        for f in live_files(m) { if !live.contains(f) { live.push(f.clone()) } }
+                        live.push(name.clone())
+                    }
+                    .Err(_) => {
+                        return
+                    }
+                }
+            }
+            .Err(_) => return
+        }
+    }
+    if names.contains("COUNTERS") && !live.contains("COUNTERS") { live.push("COUNTERS") }
+    for name in names {
+        if live.contains(name) { continue }
+        if name.contains("/") || name.is_empty() { continue }
+        if name == "LOCK" || name.starts_with(".") { continue }
+        let _ = r.client.delete(rkey(r, name))?
+    }
+    let _ = branch
+}
+
+
+priv fn raw_delete_object(r: Remote, name: str) -> () needs { http.Client, std.sys.Clock } fails { artery.core.Error } {
+    r.client.delete(rkey(r, name))?
+}
+
+priv fn raw_put_if_none_match(r: Remote, name: str, bytes: [u8]) -> PutCondResult needs { http.Client, std.sys.Clock } fails { artery.core.Error } {
+    r.client.put_if_none_match(rkey(r, name), bytes)?
+}
+
+priv fn raw_list_entries(r: Remote, prefix: str) -> Vec<ListEntry> needs { http.Client, std.sys.Clock } fails { artery.core.Error } {
+    r.client.list(prefix)?
+}
+
+priv fn raw_branch_names(r: Remote) -> Vec<str> needs { http.Client, std.sys.Clock } fails { artery.core.Error } {
+    let listed = r.client.list("${r.table_key}/")?
+    let names: Vec<str> = []
+    for e in listed {
+        let rel = relative_table_key(r, e.key)
+        if rel.starts_with("BRANCH-") && !rel.contains("/") {
+            let name = rel["BRANCH-".len..].clone()
+            if !name.is_empty() && !names.contains(name) { names.push(name) }
+        }
+    }
+    artery.core.sort(mut names)
+    names
+}
+
+priv fn raw_branch_infos(r: Remote) -> Vec<BranchInfo> needs { http.Client, std.sys.Clock, std.sys.Fs } fails { artery.core.Error } {
+    let out: Vec<BranchInfo> = []
+    for name in raw_branch_names(r)? {
+        let head = raw_fetch_head(r, .Some(name.clone()), "")?
+        out.push(decode_branch_head(head.body.view_of(), name)?)
+    }
+    out
+}
+
+/// Capability that performs remote object-store I/O. `Off` is used on WebAssembly and in local
+/// tests; `Live` uses the pure-Blood S3 client over HTTP on native targets.
+pub service StoreOps {
+    fn open_remote(database_uri: str, options_json: str, name: str) -> Remote fails { artery.core.Error };
+    fn open_remote_at(database_uri: str, options_json: str, table_key: str) -> Remote fails { artery.core.Error };
+    fn fetch_head(r: Remote, branch: Option<str>, known_etag: str) -> RemoteHead fails { artery.core.Error };
+    fn ensure_cached(r: Remote, name: str) -> Vec<u8> fails { artery.core.Error };
+    fn sync_manifest_tree(r: Remote, first_manifest: u64, fresh: Option<Vec<u8>>) -> () fails { artery.core.Error };
+    fn remote_head_exists(r: Remote, branch: Option<str>) -> bool fails { artery.core.Error };
+    fn get_bytes(r: Remote, name: str) -> Vec<u8> fails { artery.core.Error };
+    fn put_immutable(r: Remote, name: str, bytes: [u8]) -> () fails { artery.core.Error };
+    fn upload_cached(r: Remote, name: str) -> () fails { artery.core.Error };
+    fn swap_head(r: Remote, branch: Option<str>, bytes: [u8], old_etag: str) -> PutCondResult fails { artery.core.Error };
+    fn create_head_only(r: Remote, head: str, bytes: [u8]) -> PutCondResult fails { artery.core.Error };
+    fn allocate(r: Remote, min_manifest: u64, min_log: u64, min_segment: u64, new_log: bool, reserve: u32) -> Numbers fails { artery.core.Error };
+    fn list_tables(r: Remote) -> Vec<str> fails { artery.core.Error };
+    fn lock(r: Remote) -> str fails { artery.core.Error };
+    fn unlock(r: Remote, token: str) -> ();
+    fn sweep(r: Remote, branch: Option<str>) -> () fails { artery.core.Error };
+    fn delete_object(r: Remote, name: str) -> () fails { artery.core.Error };
+    fn put_if_none_match(r: Remote, name: str, bytes: [u8]) -> PutCondResult fails { artery.core.Error };
+    fn list_entries(r: Remote, prefix: str) -> Vec<ListEntry> fails { artery.core.Error };
+    fn branch_names(r: Remote) -> Vec<str> fails { artery.core.Error };
+    fn branch_infos(r: Remote) -> Vec<BranchInfo> fails { artery.core.Error };
+    fn sleep_ms(ms: u64) -> ();
+    fn first_number() -> u64;
+}
+
+pub layer StoreOps.Off: StoreOps {
+    fn open_remote(_database_uri: str, _options_json: str, _name: str) -> Remote fails { artery.core.Error } { fail .Unsupported { what: "S3 storage is not supported on WebAssembly" } }
+    fn open_remote_at(_database_uri: str, _options_json: str, _table_key: str) -> Remote fails { artery.core.Error } { fail .Unsupported { what: "S3 storage is not supported on WebAssembly" } }
+    fn fetch_head(_r: Remote, _branch: Option<str>, _known_etag: str) -> RemoteHead fails { artery.core.Error } { fail .Unsupported { what: "S3 storage is not supported on WebAssembly" } }
+    fn ensure_cached(_r: Remote, _name: str) -> Vec<u8> fails { artery.core.Error } { fail .Unsupported { what: "S3 storage is not supported on WebAssembly" } }
+    fn sync_manifest_tree(_r: Remote, _first_manifest: u64, _fresh: Option<Vec<u8>>) -> () fails { artery.core.Error } { fail .Unsupported { what: "S3 storage is not supported on WebAssembly" } }
+    fn remote_head_exists(_r: Remote, _branch: Option<str>) -> bool fails { artery.core.Error } { fail .Unsupported { what: "S3 storage is not supported on WebAssembly" } }
+    fn get_bytes(_r: Remote, _name: str) -> Vec<u8> fails { artery.core.Error } { fail .Unsupported { what: "S3 storage is not supported on WebAssembly" } }
+    fn put_immutable(_r: Remote, _name: str, _bytes: [u8]) -> () fails { artery.core.Error } { fail .Unsupported { what: "S3 storage is not supported on WebAssembly" } }
+    fn upload_cached(_r: Remote, _name: str) -> () fails { artery.core.Error } { fail .Unsupported { what: "S3 storage is not supported on WebAssembly" } }
+    fn swap_head(_r: Remote, _branch: Option<str>, _bytes: [u8], _old_etag: str) -> PutCondResult fails { artery.core.Error } { fail .Unsupported { what: "S3 storage is not supported on WebAssembly" } }
+    fn create_head_only(_r: Remote, _head: str, _bytes: [u8]) -> PutCondResult fails { artery.core.Error } { fail .Unsupported { what: "S3 storage is not supported on WebAssembly" } }
+    fn allocate(_r: Remote, _min_manifest: u64, _min_log: u64, _min_segment: u64, _new_log: bool, _reserve: u32) -> Numbers fails { artery.core.Error } { fail .Unsupported { what: "S3 storage is not supported on WebAssembly" } }
+    fn list_tables(_r: Remote) -> Vec<str> fails { artery.core.Error } { fail .Unsupported { what: "S3 storage is not supported on WebAssembly" } }
+    fn lock(_r: Remote) -> str fails { artery.core.Error } { fail .Unsupported { what: "S3 storage is not supported on WebAssembly" } }
+    fn unlock(_r: Remote, _token: str) -> () {}
+    fn sweep(_r: Remote, _branch: Option<str>) -> () fails { artery.core.Error } { fail .Unsupported { what: "S3 storage is not supported on WebAssembly" } }
+    fn delete_object(_r: Remote, _name: str) -> () fails { artery.core.Error } { fail .Unsupported { what: "S3 storage is not supported on WebAssembly" } }
+    fn put_if_none_match(_r: Remote, _name: str, _bytes: [u8]) -> PutCondResult fails { artery.core.Error } { fail .Unsupported { what: "S3 storage is not supported on WebAssembly" } }
+    fn list_entries(_r: Remote, _prefix: str) -> Vec<ListEntry> fails { artery.core.Error } { fail .Unsupported { what: "S3 storage is not supported on WebAssembly" } }
+    fn branch_names(_r: Remote) -> Vec<str> fails { artery.core.Error } { fail .Unsupported { what: "S3 storage is not supported on WebAssembly" } }
+    fn branch_infos(_r: Remote) -> Vec<BranchInfo> fails { artery.core.Error } { fail .Unsupported { what: "S3 storage is not supported on WebAssembly" } }
+    fn sleep_ms(_ms: u64) -> () {}
+    fn first_number() -> u64 { 1 }
+}
+
+pub layer StoreOps.Live: StoreOps needs { std.sys.Fs, std.sys.Env, std.sys.Clock, http.Client } {
+    fn open_remote(database_uri: str, options_json: str, name: str) -> Remote fails { artery.core.Error } { raw_remote_table(database_uri, options_json, name)? }
+    fn open_remote_at(database_uri: str, options_json: str, table_key: str) -> Remote fails { artery.core.Error } { raw_remote_at(database_uri, options_json, table_key)? }
+    fn fetch_head(r: Remote, branch: Option<str>, known_etag: str) -> RemoteHead fails { artery.core.Error } { raw_fetch_head(r, branch, known_etag)? }
+    fn ensure_cached(r: Remote, name: str) -> Vec<u8> fails { artery.core.Error } { raw_ensure_cached(r, name)? }
+    fn sync_manifest_tree(r: Remote, first_manifest: u64, fresh: Option<Vec<u8>>) -> () fails { artery.core.Error } { raw_sync_manifest_tree(r, first_manifest, fresh)? }
+    fn remote_head_exists(r: Remote, branch: Option<str>) -> bool fails { artery.core.Error } { raw_remote_head_exists(r, branch)? }
+    fn get_bytes(r: Remote, name: str) -> Vec<u8> fails { artery.core.Error } { raw_remote_get_bytes(r, name)? }
+    fn put_immutable(r: Remote, name: str, bytes: [u8]) -> () fails { artery.core.Error } { raw_remote_put_immutable(r, name, bytes)? }
+    fn upload_cached(r: Remote, name: str) -> () fails { artery.core.Error } { raw_upload_cached(r, name)? }
+    fn swap_head(r: Remote, branch: Option<str>, bytes: [u8], old_etag: str) -> PutCondResult fails { artery.core.Error } { raw_swap_head(r, branch, bytes, old_etag)? }
+    fn create_head_only(r: Remote, head: str, bytes: [u8]) -> PutCondResult fails { artery.core.Error } { raw_create_head_only(r, head, bytes)? }
+    fn allocate(r: Remote, min_manifest: u64, min_log: u64, min_segment: u64, new_log: bool, reserve: u32) -> Numbers fails { artery.core.Error } { raw_remote_allocate(r, min_manifest, min_log, min_segment, new_log, reserve)? }
+    fn list_tables(r: Remote) -> Vec<str> fails { artery.core.Error } { raw_remote_list_tables(r)? }
+    fn lock(r: Remote) -> str fails { artery.core.Error } { raw_lock_remote(r)? }
+    fn unlock(r: Remote, token: str) -> () { raw_unlock_remote(r, token) }
+    fn sweep(r: Remote, branch: Option<str>) -> () fails { artery.core.Error } { raw_remote_sweep(r, branch)? }
+    fn delete_object(r: Remote, name: str) -> () fails { artery.core.Error } { raw_delete_object(r, name)? }
+    fn put_if_none_match(r: Remote, name: str, bytes: [u8]) -> PutCondResult fails { artery.core.Error } { raw_put_if_none_match(r, name, bytes)? }
+    fn list_entries(r: Remote, prefix: str) -> Vec<ListEntry> fails { artery.core.Error } { raw_list_entries(r, prefix)? }
+    fn branch_names(r: Remote) -> Vec<str> fails { artery.core.Error } { raw_branch_names(r)? }
+    fn branch_infos(r: Remote) -> Vec<BranchInfo> fails { artery.core.Error } { raw_branch_infos(r)? }
+    fn sleep_ms(ms: u64) -> () {
+        if ms > 0 { std.sys.Clock.sleep(std.time.millis(ms.to_i64())) }
+    }
+    fn first_number() -> u64 { std.num.max(std.time.wall_ns() / 1_000, 1).to_u64() }
+}

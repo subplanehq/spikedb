@@ -3,21 +3,16 @@
 /// ask for pages many at a time first, and the search proper then finds them there.
 namespace artery.engine
 
-/// How many searches after opening a table do this. By then the pages most searches share are in
-/// memory, and what this costs when everything is, a second walk of the graph, stops being paid.
 priv const COLD_SEARCHES: u32 = 16
 
-/// Asks for parts of a section, each a start and a length.
 priv fn read_parts(m: artery.storage.Mapped, kind: artery.format.SectionKind, field: u32, parts: [(u64, u64)]) needs { std.sys.Fs } {
     for part in parts { m.read_part_ahead(kind, field, part.0, part.1) }
 }
 
-/// Which section has the codes of `field`, if any does: segments from before rows were turned have the other.
 priv fn codes_kind(m: artery.storage.Mapped, field: u32) -> artery.format.SectionKind {
     if m.has(.TurnedCodes, field) { .TurnedCodes } else { .VectorCodes }
 }
 
-/// Brings into memory what a search of `graph` keeping `ef` candidates will read.
 priv fn warm_up(
     m: artery.storage.Mapped,
     field: u32,
@@ -53,7 +48,6 @@ priv fn read_rows(m: artery.storage.Mapped, field: u32, vectors: artery.vector.V
     read_parts(m, .VectorSide, field, [p.1 for p in places])
 }
 
-/// Asks for the picked columns of `hits`, all at once.
 priv fn warm_values(t: Table, picked: [u64], hits: [artery.core.RowId]) needs { std.sys.Fs } fails { artery.core.Error } {
     let segments = t.store.segments()
     for i in 0..segments.len() {

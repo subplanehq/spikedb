@@ -15,7 +15,6 @@ pub fn eight_of(xs: [f32], i: u64, pad: f32) -> simd<f32, 8> {
 /// `std.simd.f32x8.to_i32` takes any float, and goes lane by lane to do it.
 @inline(always)
 pub fn cut(v: simd<f32, 8>) -> simd<i32, 8> {
-    // Floats from 2^23 up are whole numbers, held in the low bits. Adding it rounds to the nearest.
     let shift = std.simd.f32x8.splat(8_388_608.0)
     let moved = v + shift
     let one = std.simd.i32x8.select(moved - shift > v, std.simd.i32x8.splat(1), std.simd.i32x8.splat(0))
@@ -91,7 +90,6 @@ priv fn whole_steps(xs: simd<f32, 8>, scale: f32) -> [i32; 8] {
     let zero = std.simd.i32x8.splat(0)
     let size = std.simd.f32x8.min(std.simd.f32x8.abs(xs) / std.simd.f32x8.splat(scale), std.simd.f32x8.splat(127.0))
     let whole = cut(size)
-    // Adding a half before cutting would round up the number just below a half.
     let up = size - whole.to_f32() >= std.simd.f32x8.splat(0.5)
     let steps = whole.wrapping_add(std.simd.i32x8.select(up, std.simd.i32x8.splat(1), zero))
     std.simd.i32x8.select(xs < std.simd.f32x8.splat(0.0), zero.wrapping_sub(steps), steps).to_array()
@@ -101,7 +99,6 @@ priv fn whole_steps(xs: simd<f32, 8>, scale: f32) -> [i32; 8] {
 pub fn store_signs(xs: [f32], mut out: [u8]) {
     let i: u64 = 0
     while i < xs.len() {
-        // -1 pads with clear bits.
         out[i / 8] = std.simd.boolx8.bitmask(eight_of(xs, i, -1.0) >= std.simd.f32x8.splat(0.0)).to_u8()
         i += 8
     }

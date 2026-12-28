@@ -14,10 +14,9 @@ export type Kind =
   | { type: "timestamp"; unit: Unit; zone: string }
   | { type: "decimal"; bits: number; precision: number; scale: number }
   | { type: "fixed"; size: number }
-  /** Of 32-bit floats, or of bytes that are compared bit by bit. */
   | { type: "vector"; dim: number; bytes: boolean }
   | { type: "struct"; fields: ColumnField[] }
-  | { type: "list"; size: number; item: ColumnField };
+  | { type: "list"; size: number; item: ColumnField; sorted?: boolean };
 
 export interface ColumnField {
   name: string;
@@ -33,16 +32,9 @@ export type Numbers =
 
 /** One column laid out as Arrow lays it out. */
 export interface Column {
-  /**
-   * Bits for `bool`, UTF-8 for `text`, bytes for `bytes`, `fixed` and `decimal`, 16-bit patterns for the
-   * smallest `float`, otherwise one element a value. Empty for what holds other columns.
-   */
   values: Numbers;
-  /** Where each text or list ends, after a leading 0. */
   offsets?: Int32Array;
-  /** A bit a row, set where there is a value. Absent when there are no nulls. */
   valid?: Uint8Array;
-  /** The fields of a struct, or the items of all lists together. */
   inside?: Column[];
 }
 
@@ -77,6 +69,7 @@ const LIST = 12;
 const STRUCT = 13;
 const FIXED_SIZE_BINARY = 15;
 const FIXED_SIZE_LIST = 16;
+const MAP = 17;
 const DURATION = 18;
 
 /** How a column's numbers are held, for the kinds that hold numbers. */
@@ -122,7 +115,6 @@ export function encode({ fields, batches }: Rows): Uint8Array {
   return out;
 }
 
-/** The bytes of each buffer in `batch`, where they go, and the null count of each node. */
 function layout(fields: ColumnField[], batch: Batch) {
   const nodes: [number, number][] = [];
   const buffers: [number, number][] = [];
@@ -154,7 +146,6 @@ function layout(fields: ColumnField[], batch: Batch) {
   return { nodes, buffers, bodies, length };
 }
 
-/** A framed message: a marker, the header's length, and the header padded to 8 bytes. */
 function message(type: number, header: (b: Builder) => Ref, bodyLength: number): Uint8Array {
   const b = new Builder();
   const at = header(b);
@@ -216,7 +207,7 @@ function typeRef(b: Builder, kind: Kind): [number, Ref] {
     case "decimal": return [DECIMAL, b.table([b.i32(kind.precision), b.i32(kind.scale), b.i32(kind.bits)])];
     case "fixed": return [FIXED_SIZE_BINARY, b.table([b.i32(kind.size)])];
     case "struct": return [STRUCT, b.table([])];
-    case "list": return kind.size > 0 ? [FIXED_SIZE_LIST, b.table([b.i32(kind.size)])] : [LIST, b.table([])];
+    case "list": return kind.sorted !== undefined ? [MAP, b.table([b.i8(kind.sorted ? 1 : 0)])] : kind.size > 0 ? [FIXED_SIZE_LIST, b.table([b.i32(kind.size)])] : [LIST, b.table([])];
     case "vector": return [FIXED_SIZE_LIST, b.table([b.i32(kind.dim)])];
   }
 }
@@ -228,7 +219,7 @@ export function decode(bytes: Uint8Array): Rows {
   let at = 0;
   while (at + 8 <= bytes.length) {
     const length = view.getInt32(at + 4, true);
-    if (view.getInt32(at, true) !== -1) throw new ArteryError("Corrupt", "the engine returned a damaged result");
+    if (view.getInt32(at, true) !== -1) throw new ArteryError("Corrupt", "Damaged result");
     if (length === 0) break;
     const head = Reader.root(view, at + 8);
     const body = at + 8 + length;
@@ -245,7 +236,6 @@ function readField(f: Reader, inList = false): ColumnField {
   return { name: f.string(0), kind: readKind(f, inList), nullable: f.i8(1) !== 0, metadata };
 }
 
-/** The engine writes every number of a type, also those that Arrow lets a writer leave out. */
 function readKind(f: Reader, inList: boolean): Kind {
   const type = f.table(3)!;
   switch (f.i8(2)) {
@@ -263,6 +253,7 @@ function readKind(f: Reader, inList: boolean): Kind {
     case FIXED_SIZE_BINARY: return { type: "fixed", size: type.i32(0) };
     case STRUCT: return { type: "struct", fields: f.tables(5).map((child) => readField(child, inList)) };
     case LIST: return { type: "list", size: 0, item: readField(f.tables(5)[0]!, true) };
+    case MAP: return { type: "list", size: 0, sorted: type.i8(0) !== 0, item: readField(f.tables(5)[0]!, true) };
     case FIXED_SIZE_LIST: {
       const item = readField(f.tables(5)[0]!, true);
       const size = type.i32(0);
@@ -271,7 +262,7 @@ function readKind(f: Reader, inList: boolean): Kind {
       return { type: "list", size, item };
     }
   }
-  throw new ArteryError("Unsupported", `the engine returned a type this package does not know in '${f.string(0)}'`);
+  throw new ArteryError("Unsupported", `Unknown type '${f.string(0)}'`);
 }
 
 function readBatch(fields: ColumnField[], head: Reader, bytes: Uint8Array, body: number): Batch {
@@ -300,7 +291,7 @@ function readBatch(fields: ColumnField[], head: Reader, bytes: Uint8Array, body:
         return { values: NOTHING, offsets, inside: [read(kind.item.kind, offsets.at(-1) ?? 0)], ...valid };
       }
       case "vector": {
-        take(); // Elements are never null.
+        take();
         return { values: typed<Numbers>(kind.bytes ? Uint8Array : Float32Array, take(), rows * kind.dim), ...valid };
       }
       default: return { values: take(), ...valid };

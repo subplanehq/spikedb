@@ -13,9 +13,9 @@ import pyarrow as pa
 
 from .db import DBConnection, connect
 from .fulltext import FullTextQuery
-from .index import IndexConfig
+from .index import IndexConfig, IndexStatistics
 from .merge import MergeInsertBuilder, MergeResult
-from .query import QueryBuilder
+from .query import QueryBuilder, _normalize_ordering
 from .table import Table
 from .versions import (
     AddColumnsResult,
@@ -29,9 +29,23 @@ from .versions import (
 )
 
 
-async def connect_async(uri: str | os.PathLike, *, auto_optimize: bool = True) -> "AsyncConnection":
+async def connect_async(
+    uri: str | os.PathLike,
+    *,
+    auto_optimize: bool = True,
+    storage_options: dict[str, str] | None = None,
+    verify_on_open: bool = False,
+) -> "AsyncConnection":
     """Takes what `connect` takes."""
-    return AsyncConnection(await asyncio.to_thread(connect, uri, auto_optimize=auto_optimize))
+    return AsyncConnection(
+        await asyncio.to_thread(
+            connect,
+            uri,
+            auto_optimize=auto_optimize,
+            storage_options=storage_options,
+            verify_on_open=verify_on_open,
+        )
+    )
 
 
 class AsyncConnection:
@@ -132,9 +146,24 @@ class AsyncTable:
     def tags(self) -> "AsyncTags":
         return AsyncTags(self._table.tags)
 
+    async def current_branch(self) -> str | None:
+        return await asyncio.to_thread(self._table.current_branch)
+
+    @property
+    def branches(self) -> "AsyncBranches":
+        return AsyncBranches(self._table.branches)
+
     async def create_index(self, column: str, *, config: Any = None, **options: Any) -> None:
         """Indexes one column, with a configuration from `arterydb.index` if given."""
         await asyncio.to_thread(self._table.create_index, column, config=config, **options)
+
+    async def embedding_functions(self) -> dict[str, Any]:
+        """Mapping from vector column name to its configured `EmbeddingFunctionConfig`."""
+        return await asyncio.to_thread(lambda: self._table.embedding_functions)
+
+    async def index_stats(self, index_name: str) -> IndexStatistics | None:
+        """Statistics for an index by name (or column name), or `None` if it does not exist."""
+        return await asyncio.to_thread(self._table.index_stats, index_name)
 
     async def list_indices(self) -> list[IndexConfig]:
         return await asyncio.to_thread(self._table.list_indices)
@@ -177,14 +206,45 @@ class AsyncTable:
         *,
         operator: str | None = None,
     ) -> "AsyncQuery":
-        """Takes what `Table.search` takes, except that a hybrid search starts from `query()`."""
+        """Takes what `Table.search` takes."""
         if query_type == "hybrid":
-            raise NotImplementedError("use query().nearest_to(vector).nearest_to_text(words) for a hybrid search")
-        self._table.search(query, vector_column_name, query_type, fts_columns, operator=operator)  # refuses bad arguments
+            if query is None:
+                self._table.search(None, vector_column_name, query_type, fts_columns, operator=operator)
+                found = self.query()
+                if vector_column_name is not None:
+                    found.column(vector_column_name)
+                if fts_columns is not None:
+                    found._text_column = fts_columns
+                return found
+            if isinstance(query, str):
+                qb = await asyncio.to_thread(
+                    self._table.search, query, vector_column_name, query_type, fts_columns, operator=operator
+                )
+                found = self.query().nearest_to(qb._vector).nearest_to_text(qb._text, fts_columns, operator=operator)
+                if "vector_column" in qb._options:
+                    found.column(qb._options["vector_column"])
+                return found
+            if isinstance(query, FullTextQuery):
+                column = vector_column_name if vector_column_name is not None else "vector"
+                raise ValueError(f"Column '{column}' has no registered embedding function.")
+            self._table.search(query, vector_column_name, query_type, fts_columns, operator=operator)
+            raise ValueError("Hybrid search requires a text query")
+        if isinstance(query, str):
+            qb = await asyncio.to_thread(
+                self._table.search, query, vector_column_name, query_type, fts_columns, operator=operator
+            )
+            found = self.query()
+            if qb._vector is not None:
+                found.nearest_to(qb._vector)
+                if "vector_column" in qb._options:
+                    found.column(qb._options["vector_column"])
+                return found
+            return found.nearest_to_text(query, fts_columns, operator=operator)
+        self._table.search(query, vector_column_name, query_type, fts_columns, operator=operator)
         found = self.query()
         if query is None:
             return found
-        if isinstance(query, (str, FullTextQuery)):
+        if isinstance(query, FullTextQuery):
             return found.nearest_to_text(query, fts_columns, operator=operator)
         found.nearest_to(query)
         return found if vector_column_name is None else found.column(vector_column_name)
@@ -215,6 +275,38 @@ class AsyncTags:
         await asyncio.to_thread(self._tags.delete, tag)
 
 
+class AsyncBranches:
+    """`Branches`, whose calls are to be awaited."""
+
+    def __init__(self, branches: Any):
+        self._branches = branches
+
+    async def list(self) -> dict[str, dict[str, Any]]:
+        return await asyncio.to_thread(self._branches.list)
+
+    async def create(
+        self,
+        name: str,
+        from_ref: str | None = None,
+        from_version: int | None = None,
+        *,
+        from_tag: str | None = None,
+    ) -> "AsyncTable":
+        return AsyncTable(await asyncio.to_thread(self._branches.create, name, from_ref, from_version, from_tag=from_tag))
+
+    async def checkout(self, name: str, version: int | None = None) -> "AsyncTable":
+        return AsyncTable(await asyncio.to_thread(self._branches.checkout, name, version))
+
+    async def delete(self, name: str) -> None:
+        await asyncio.to_thread(self._branches.delete, name)
+
+    async def diff(self, from_branch: str) -> dict[str, Any]:
+        return await asyncio.to_thread(self._branches.diff, from_branch)
+
+    async def cherry_pick(self, from_branch: str, dry_run: bool = False) -> dict[str, Any]:
+        return await asyncio.to_thread(self._branches.cherry_pick, from_branch, dry_run)
+
+
 class AsyncMergeInsertBuilder(MergeInsertBuilder):
     async def execute(self, new_data: Any, *arguments: Any, **options: Any) -> MergeResult:
         return await asyncio.to_thread(super().execute, new_data, *arguments, **options)
@@ -230,11 +322,15 @@ class AsyncQuery:
         self._operator: str | None = None
         self._vector_column: str | None = None
         self._text_column: str | list[str] | None = None
-        self._steps: list[tuple[str, tuple]] = []
+        self._postfilter = False
+        self._steps: list[tuple[str, tuple, dict[str, Any]]] = []
 
     def nearest_to(self, query_vector: Any) -> "AsyncQuery":
         self._vector = query_vector
         return self
+
+    def vector(self, vector: Any) -> "AsyncQuery":
+        return self.nearest_to(vector)
 
     def nearest_to_text(
         self, query: str | FullTextQuery, columns: str | list[str] | None = None, *, operator: str | None = None
@@ -242,24 +338,34 @@ class AsyncQuery:
         self._text, self._text_column, self._operator = query, columns, operator
         return self
 
+    def text(self, text: str | FullTextQuery) -> "AsyncQuery":
+        return self.nearest_to_text(text, self._text_column, operator=self._operator)
+
     def column(self, column: str) -> "AsyncQuery":
         """The vector column to search."""
         self._vector_column = column
         return self
 
-    def _step(self, method: str, *arguments: Any) -> "AsyncQuery":
-        self._steps.append((method, arguments))
+    def _step(self, method: str, *arguments: Any, **options: Any) -> "AsyncQuery":
+        self._steps.append((method, arguments, options))
         return self
 
-    # These are the methods of `QueryBuilder`, which checks the arguments when the query runs.
     def where(self, predicate: str) -> "AsyncQuery":
         return self._step("where", predicate)
+
+    def postfilter(self) -> "AsyncQuery":
+        self._postfilter = True
+        return self
 
     def limit(self, limit: int) -> "AsyncQuery":
         return self._step("limit", limit)
 
     def offset(self, offset: int) -> "AsyncQuery":
         return self._step("offset", offset)
+
+    def order_by(self, ordering: Any = None) -> "AsyncQuery":
+        normalized = _normalize_ordering(ordering)
+        return self._step("order_by", normalized)
 
     def select(self, columns: list[str] | dict[str, str]) -> "AsyncQuery":
         return self._step("select", columns)
@@ -282,8 +388,14 @@ class AsyncQuery:
     def refine_factor(self, refine_factor: int) -> "AsyncQuery":
         return self._step("refine_factor", refine_factor)
 
-    def rerank(self, *reranker: Any) -> "AsyncQuery":
-        return self._step("rerank", *reranker)
+    def fast_search(self) -> "AsyncQuery":
+        return self
+
+    def bypass_vector_index(self) -> "AsyncQuery":
+        return self
+
+    def rerank(self, reranker: Any = None, *, query_string: str | None = None) -> "AsyncQuery":
+        return self._step("rerank", reranker, query_string=query_string)
 
     def _build(self) -> QueryBuilder:
         if self._vector is not None and self._text is not None:
@@ -297,8 +409,11 @@ class AsyncQuery:
             query = self._table.search(self._text, None, "fts", self._text_column, operator=self._operator)
         else:
             query = self._table.search()
-        for method, arguments in self._steps:
-            getattr(query, method)(*arguments)
+        for method, arguments, options in self._steps:
+            if method == "where" and self._postfilter:
+                query.where(*arguments, prefilter=False)
+            else:
+                getattr(query, method)(*arguments, **options)
         return query
 
     async def _run(self, method: str, *arguments: Any) -> Any:

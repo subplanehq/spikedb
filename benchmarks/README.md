@@ -26,6 +26,7 @@ Passages of English Wikipedia with their 768-dimensional Cohere embeddings, from
 - **Open and first result** starts with the index files dropped from the page cache and Python's imports done, in a new process. Median of 5.
 - **Disk** is measured right after the build, and again after `cleanup_old_versions`: ArteryDB keeps the rows as they were before the first `optimize` as an earlier version, for a week.
 - **Resident** is the growth of the process's memory from before opening the index, with the engine's code already imported, to after the last query. It counts mapped file pages that were touched, which the system can take back.
+- **Disk** is measured after the build has finished and both ArteryDB and LanceDB have removed the versions of the bulk load before the final one (`cleanup_older_than=0`). ArteryDB also builds with its background optimizer off, so a bulk load is one build.
 
 ## The rematch
 

@@ -7,6 +7,7 @@ vectors where it can, because that is what the README's targets are about.
 
 import importlib
 import importlib.metadata
+import warnings
 from datetime import timedelta
 from pathlib import Path
 
@@ -15,8 +16,6 @@ import numpy as np
 from data import Data
 
 
-# How many rows of each ranking a hybrid search merges, the same for every engine: deeper lists cost
-# more and find rows that are middling in both. ArteryDB merges as many as its `ef`, so at least this.
 FUSED = 64
 
 
@@ -36,14 +35,13 @@ class ArteryDB:
         )
         schema = pa.schema([("id", pa.int64()), vector, ("tag", pa.string()), ("text", pa.string())])
         table = arterydb.connect(path, auto_optimize=False).create_table("bench", schema=schema)
-        # Every engine splits the text into the same words: no stemming, no stop words.
         table.create_fts_index("text", stem=False, remove_stop_words=False)
         for rows in _arrow_batches(data):
             table.add(rows)
         self._index(table)
 
     def _index(self, table) -> None:
-        table.optimize()
+        table.optimize(cleanup_older_than=timedelta(0))
 
     def clean(self, path: Path) -> None:
         """Removes the versions before the last, which are otherwise kept for a week."""
@@ -74,6 +72,7 @@ class ArteryDBFilter(ArteryDB):
 
     def _index(self, table) -> None:
         table.create_index(filter_column="tag")
+        table.cleanup_old_versions(timedelta(0))
 
 
 class LanceDB:
@@ -106,7 +105,9 @@ class LanceDB:
         self._create_vector_index(table, data)
         table.create_scalar_index("tag", index_type="BITMAP")
         table.create_fts_index("text", stem=False, remove_stop_words=False)
-        table.optimize()
+        with warnings.catch_warnings():
+            warnings.filterwarnings("ignore", message="optimize\\(cleanup_older_than=0\\)", category=UserWarning)
+            table.optimize(cleanup_older_than=timedelta(0))
 
     def open(self, path: Path) -> None:
         import lancedb
@@ -115,7 +116,6 @@ class LanceDB:
 
     def _tune(self, query, effort, k, limit):
         nprobes, refine = effort
-        # It scores `refine` times `limit` candidates again. Keep that many the same when `limit` grows.
         return query.nprobes(nprobes).refine_factor(-(-refine * k // limit))
 
     def search(self, k, effort, vector, where=None, text=None) -> list[int]:
@@ -125,7 +125,6 @@ class LanceDB:
             query = self.table.search(query_type="hybrid").vector(vector).text(text)
         if where is not None:
             query = query.where(f"tag = '{where}'")
-        # LanceDB merges as many rows of each ranking as it is asked to return.
         limit = k if text is None else FUSED
         return self._tune(query, effort, k, limit).select(["id"]).limit(limit).to_arrow().column("id").to_pylist()[:k]
 
@@ -182,8 +181,6 @@ class QdrantEdge:
     module = "qdrant_edge"
     index = "HNSW, int8, re-scored if needed"
     kinds = ("vector", "filtered", "hybrid")
-    # (ef, how many times `k` candidates to score again with the original vectors, or 0). Its int8
-    # scores alone stop short of 95% recall on some data, whatever the ef.
     efforts = ((16, 0), (64, 0), (16, 2), (24, 2), (32, 2), (48, 2), (64, 2), (96, 2), (128, 2), (128, 4), (256, 4))
 
     def build(self, path: Path, data: Data) -> None:

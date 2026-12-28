@@ -60,7 +60,7 @@ def main(root: str, steps: list) -> None:
     def note(text: str) -> None:
         os.write(notes, f"{text}\n".encode())
 
-    db, table = None, None
+    db, table, branch = None, None, None
     for at, (what, *arguments) in enumerate(steps):
         note(f"begin {at}")
         try:
@@ -75,10 +75,24 @@ def main(root: str, steps: list) -> None:
                 table = None
                 db.drop_table("t")
             elif what in ("reopen", "heal"):
+                if branch is not None:
+                    branch.close()
+                    branch = None
                 if table is not None:
                     table.close()
                 table = None
                 table = db.open_table("t")
+            elif what == "branch_create":
+                branch = table.branches.create(arguments[0])
+            elif what == "branch_add":
+                branch.add(rows(*arguments))
+            elif what == "branch_optimize":
+                branch.optimize()
+            elif what == "branch_delete":
+                if branch is not None:
+                    branch.close()
+                    branch = None
+                table.branches.delete(arguments[0])
             elif what == "add":
                 table.add(rows(*arguments))
             elif what == "delete":
@@ -101,7 +115,6 @@ def main(root: str, steps: list) -> None:
         except PoisonedError:
             note(f"unknown {at}")
         except (arterydb.exceptions.ArteryError, AttributeError) as e:
-            # A drop that fails may have got as far as removing the table.
             note(f"{'unknown' if what == 'drop' else 'failed'} {at} {type(e).__name__}: {e}")
         if table is not None:
             try:

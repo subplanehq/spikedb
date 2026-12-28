@@ -1,7 +1,7 @@
-/** The engine's other files: that calls fetch them when they need them, and what happens when they are not there. */
 import assert from "node:assert/strict";
 import { readdir, readFile } from "node:fs/promises";
 import { test } from "node:test";
+import { Binary, Decimal, Field, FixedSizeBinary, Map_ as ArrowMap, Schema, Struct, Uint64, Utf8, Int64 } from "apache-arrow";
 import * as arterydb from "arterydb-wasm";
 import { suite } from "../../node/test/suite.ts";
 
@@ -13,7 +13,6 @@ const regex = await WebAssembly.compile(await file("arterydb-regex.wasm"));
 const all = { text, extras, regex };
 await arterydb.init(core, all);
 
-/** A file, but asking the core for its memory under another version's name. */
 async function renamed(name: string): Promise<Uint8Array> {
   const bytes = await file(name);
   const version = WebAssembly.Module.imports(extras).find(({ kind }) => kind === "memory")!.name;
@@ -21,7 +20,6 @@ async function renamed(name: string): Promise<Uint8Array> {
   return bytes;
 }
 
-// Every storage has an engine of its own, so each of these tests starts without the extras.
 const storages = new Map<string, arterydb.MemoryStorage>();
 suite(arterydb as never, (name) => {
   if (!storages.has(name)) storages.set(name, new arterydb.MemoryStorage());
@@ -35,7 +33,6 @@ const DOCS = [
 ];
 const HARD = [{ id: 1, tags: ["a", "b"], at: new Date(5000) }, { id: 2, tags: [], at: new Date(6000) }];
 
-/** A copy of a database with four tables, which no engine has opened. */
 async function copy(): Promise<arterydb.MemoryStorage> {
   const to = new arterydb.MemoryStorage();
   for (const [path, bytes] of made.entries()) to.write(path, bytes);
@@ -52,6 +49,21 @@ const made = new arterydb.MemoryStorage();
   const placed = await db.createTable("placed", DOCS);
   await placed.createIndex("text", { config: arterydb.Index.fts({ withPosition: true, customStopWords: ["crash"] }) });
   await placed.close();
+  const extraSchema = new Schema([
+    new Field("id", new Int64(), false),
+    new Field("u", new Uint64(), true),
+    new Field("d", new Decimal(2, 10, 128), true),
+    new Field("b", new Binary(), true),
+    new Field("f", new FixedSizeBinary(2), true),
+    new Field("m", new ArrowMap(new Field("entries", new Struct<{ key: Utf8; value: Int64 }>([
+      new Field("key", new Utf8(), false),
+      new Field("value", new Int64(), true),
+    ]), false), false), true),
+  ]);
+  await (await db.createTable("extra", [
+    { id: 1n, u: 18446744073709551615n, d: "1.50", b: Uint8Array.of(0x01, 0x02), f: Uint8Array.of(0x0a, 0x0b), m: new Map([["a", 7n]]) },
+    { id: 2n, u: 42n, d: "-2.75", b: Uint8Array.of(), f: Uint8Array.of(0x00, 0x01), m: new Map([["b", 9n]]) },
+  ], { schema: extraSchema })).close();
 }
 
 type Step = (db: arterydb.Connection) => Promise<unknown>;
@@ -60,7 +72,6 @@ const on = (name: string, step: (table: arterydb.Table) => Promise<unknown>): St
 
 const ANEW = "adding and deleting until the log is written anew";
 
-/** Calls that need only the core. */
 const PLAIN: Record<string, Step> = {
   "a new table": async (db) => rows(await db.createTable("more", DOCS)),
   "adding rows": on("docs", async (t) => { await t.add([DOCS[0]!]); return rows(t); }),
@@ -77,7 +88,6 @@ const PLAIN: Record<string, Step> = {
   "vector search": on("indexed", async (t) => (await t.search([1, 0]).where("tag IN ('systems')").select(["id"]).toArray()).map((r) => r.id)),
   "verifying": on("indexed", (t) => t.verify()),
 };
-/** Calls that need the text file. */
 const TEXT: Record<string, Step> = {
   "text search": on("indexed", async (t) => (await t.search("memories").select(["id"]).toArray()).map((r) => r.id).sort()),
   "hybrid search": on("indexed", async (t) => (await t.query().nearestTo([1, 0]).fullTextSearch("memory").select(["id"]).toArray()).map((r) => r.id)),
@@ -87,7 +97,6 @@ const TEXT: Record<string, Step> = {
   }),
   "text search for no more than stop words": on("docs", (t) => t.search("the of").toArray()),
 };
-/** Calls that need the extras. */
 const RARE: Record<string, Step> = {
   [ANEW]: on("indexed", async (t) => {
     const many = Array.from({ length: 6000 }, (_, i) => ({ ...DOCS[i % 3]!, id: i }));
@@ -136,9 +145,33 @@ const RARE: Record<string, Step> = {
   "a table with lists": async (db) => rows(await db.createTable("lists", HARD)),
   "opening a table with lists": on("hard", rows),
   "adding dates": async (db) => rows(await db.createTable("dates", [{ at: new Date(7) }])),
+  "postfilter": on("indexed", async (t) => [
+    await t.search([1, 0]).limit(1).where("tag = 'storage'").postfilter().toArray(),
+    (await t.search("memory").limit(2).where("tag = 'storage'").postfilter().toArray()).map((r) => r.id),
+    await t.query().nearestTo([1, 0]).fullTextSearch("memory").limit(1).where("tag = 'storage'").postfilter().toArray(),
+  ]),
+  "returnScore all": on("indexed", async (t) => {
+    const r = await arterydb.rerankers.RRFReranker.create(60, "all");
+    return (await t.query().nearestTo([1, 0]).fullTextSearch("memory").select(["id"]).rerank(r).toArray())
+      .map((row) => [row.id, typeof row._rowid, row._distance, row._score === null, typeof row._relevance_score]);
+  }),
+  "orderBy": on("indexed", async (t) => (await t.query().orderBy([{ column: "id", ascending: false }]).limit(2).select(["id"]).toArray()).map((r) => r.id)),
+  "combined fields": on("indexed", async (t) =>
+    (await t.search(new arterydb.CombinedFieldsQuery("memory storage", ["text", "tag"], { operator: arterydb.Operator.And })).select(["id"]).toArray()).map((r) => r.id)),
+  "indexStats": on("indexed", (t) => t.indexStats("vector_idx")),
+  "UInt64 filter and orderBy": on("extra", async (t) => [
+    await t.countRows("u = 18446744073709551615"),
+    (await t.query().orderBy("u").select(["id"]).toArray()).map((r) => r.id),
+  ]),
+  "Map element_at": on("extra", (t) => t.countRows("element_at(m, 'a')[1] = 7")),
+  "Decimal and Binary filters": on("extra", async (t) => [
+    await t.countRows("d = CAST('1.50' AS DECIMAL(10, 2))"),
+    await t.countRows("b = X'0102'"),
+    await t.countRows("f = X'0a0b'"),
+  ]),
+  "array_element": on("hard", (t) => t.countRows("array_element(tags, 1) = 'a'")),
 };
 
-/** Calls that need the file for regular expressions. */
 const REGEX: Record<string, Step> = {
   "a regular expression in a filter": on("indexed", (t) => t.countRows("tag ~ '^s.*s$'")),
   "regexp_match as a condition": on("docs", (t) => t.countRows("NOT regexp_match(tag, 'ms$')")),
@@ -171,7 +204,6 @@ for (const [what, [source, why]] of Object.entries(BAD)) {
   for (const name of ["text", "extras", "regex"]) {
     test(`with the ${name} file ${what}, calls that need it say so and change nothing, and the rest work`, async () => {
       const bad = (await source(`arterydb-${name}.wasm`)) as arterydb.ModuleSource;
-      // A file is only of use with those before it.
       const [fail, work] = name === "text" ? [{ ...TEXT, ...RARE, ...REGEX }, PLAIN]
         : name === "extras" ? [{ ...RARE, ...REGEX }, { ...PLAIN, ...TEXT }] : [REGEX, { ...PLAIN, ...TEXT, ...RARE }];
       const want: Record<string, unknown> = {};
@@ -185,11 +217,9 @@ for (const [what, [source, why]] of Object.entries(BAD)) {
           const db = await arterydb.connect("db", { storage });
           await assert.rejects(step(db), (error: arterydb.ArteryError) =>
             error.kind === "Io" && error.message.includes(`arterydb-${name}.wasm`) && why.test(error.message), call);
-          // These add rows first, which works without the files.
           if (!["optimizing again", "text search in new rows", ANEW].includes(call)) assert.deepEqual(storage.entries(), before, call);
-          assert.deepEqual(await db.tableNames(), ["docs", "hard", "indexed", "placed"], call);
+          assert.deepEqual(await db.tableNames(), ["docs", "extra", "hard", "indexed", "placed"], call);
         }
-        // Once it can be loaded, the same engine goes on with it.
         const table = await (await started()).openTable("docs");
         await assert.rejects(REGEX["a regular expression in a filter"]!(await started()), { kind: "Io" });
         await arterydb.init(core, all);
@@ -253,7 +283,6 @@ test("preload gets every file", async () => {
   await arterydb.init(core, all);
 });
 
-/** A saved table as other builds left it. */
 async function saved(sample: string, table: string): Promise<arterydb.MemoryStorage> {
   const from = new URL(`../../../pkg/engine/samples/${sample}/${table}.artery/`, import.meta.url);
   const to = new arterydb.MemoryStorage();

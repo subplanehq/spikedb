@@ -1,6 +1,5 @@
 namespace artery.graph.tests
 
-/// Points held as plain `f32` rows, compared by squared distance.
 priv struct Cloud { rows: Vec<f32>, dim: u64 }
 
 priv struct FromPoint { cloud: view Cloud, query: Vec<f32> }
@@ -28,8 +27,6 @@ impl artery.core.Scorer for FromPoint {
     fn dist(s: Self, doc: u32) -> f32 { squared(s.query, s.cloud.row(doc)) }
 }
 
-/// `n` points around `centers` random centers, stored center by center: the order that is hardest
-/// on a graph built by insertion.
 priv fn clustered(seed: u64, n: u32, dim: u64, centers: u32) -> Cloud {
     let rng = std.rand.seeded(seed)
     let rows: Vec<f32> = []
@@ -47,7 +44,6 @@ priv fn query_near(cloud: Cloud, mut rng: std.rand.Rng) -> Vec<f32> {
     [x + 0.5 * rng.normal_f32() for x in cloud.row(doc)]
 }
 
-/// Mean recall@10 over 50 queries, against exact search with the same filter.
 priv fn recall<D: artery.core.DocSet>(cloud: Cloud, section: [u8], docs: D, ef: u32) -> f64 fails { artery.core.Error } {
     recall_in(cloud, artery.graph.Graph.open(section, cloud.count())?, docs, ef)?
 }
@@ -81,7 +77,6 @@ test "both layouts find over 95% of the true neighbors, filtered or not" {
     for doc in 0..3000u32 {
         if doc % 2 == 0 { half.insert(doc) }
         if doc % 6 == 1 { sixth.insert(doc) }
-        // Whole clusters, so most queries start far from anything that passes.
         if doc >= 1000 && doc < 1600 { run.insert(doc) }
         if doc % 100 == 7 { few.insert(doc) }
     }
@@ -98,8 +93,6 @@ test "both layouts find over 95% of the true neighbors, filtered or not" {
     }
 }
 
-/// A filter on what a document is about lets through whole clusters, here one in twelve. For a query
-/// about something else those that pass lie apart, with nothing that passes between them.
 test "a filter on the subject finds its nearest documents whatever the query is about" {
     let cloud = clustered(5, 20_000, 16, 1000)
     let pass = artery.core.DocBits.none(20_000)
@@ -108,7 +101,6 @@ test "a filter on the subject finds its nearest documents whatever the query is 
     assert recall(cloud, section, pass, 16)? > 0.9
 }
 
-/// Distances up to a tenth off, always by the same amount for the same document, times `times`.
 priv struct Rough { cloud: view Cloud, query: Vec<f32>, times: f32 = 1.0 }
 
 impl artery.core.Scorer for Rough {
@@ -134,7 +126,6 @@ test "rough distances find the candidates and exact ones rank them" {
         let section = provide { std.tasks.PoolTasks } { artery.graph.build_coarse(cloud, RoughProbes { cloud: lent }, options)? }
         assert reached(section, entry(section)) == 3000
         let g = artery.graph.Graph.open(section, 3000)?
-        // One in 1, 2, 6 and 100 pass: a walk, a walk through the rest, one past them, and a scan.
         for step in [1u32, 2, 6, 100] {
             let docs = artery.core.DocBits.none(3000)
             for doc in 0..3000u32 { if doc % step == 0 { docs.insert(doc) } }
@@ -162,8 +153,6 @@ test "rough distances find the candidates and exact ones rank them" {
     }
 }
 
-/// Recall@10 of queries far from every point, as captions are from pictures, so that all points are
-/// about equally far from them. With rough distances that are all `rough` times too large, or without.
 priv fn far_recall(cloud: Cloud, g: artery.graph.Graph, rough: Option<f32>) -> f64 fails { artery.core.Error } {
     let lent: view Cloud = cloud
     let every = artery.core.AllDocs { n: cloud.count() }
@@ -184,14 +173,99 @@ test "queries far from every point find over 95% of their true neighbors too" {
     let cloud = clustered(5, 5000, 32, 50)
     let section = provide { std.tasks.PoolTasks } { artery.graph.build(cloud, artery.graph.BuildOptions { m: 8, ef: 64 })? }
     let g = artery.graph.Graph.open(section, 5000)?
-    // As it goes when nothing says that distances are in proportion.
     assert far_recall(cloud, g, .None)? < 0.9
     assert far_recall(cloud, g.with_proportional(), .None)? > 0.95
-    // Estimates that are too small claim more than is true, and those too large promise too little.
     for times in [1.0f32, 1.5] { assert far_recall(cloud, g.with_proportional(), .Some(times))? > 0.95 }
 }
 
-/// Rough distances that are right on average, and off by more than what tells the nearest from the rest.
+priv fn cosine_dist(a: [f32], b: [f32]) -> f32 {
+    let (dot, na, nb): (f32, f32, f32) = (0.0, 0.0, 0.0)
+    for i in 0..a.len() {
+        dot += a[i] * b[i]
+        na += a[i] * a[i]
+        nb += b[i] * b[i]
+    }
+    if na == 0.0 || nb == 0.0 { 1.0 } else { 1.0 - dot / (na.sqrt() * nb.sqrt()) }
+}
+
+@derive(Copy)
+priv struct CosineCloud { cloud: view Cloud }
+
+impl artery.core.Points for CosineCloud {
+    fn len(s: Self) -> u32 { s.cloud.count() }
+    fn dist_between(s: Self, a: u32, b: u32) -> f32 { cosine_dist(s.cloud.row(a), s.cloud.row(b)) }
+}
+
+priv struct CosineCounted { cloud: view Cloud, query: Vec<f32>, asked: std.sync.Atomic<u64> }
+
+impl artery.core.Scorer for CosineCounted {
+    fn len(s: Self) -> u32 { s.cloud.count() }
+    fn dist(s: Self, doc: u32) -> f32 {
+        let _ = s.asked.fetch_add(1, .Relaxed)
+        cosine_dist(s.query, s.cloud.row(doc))
+    }
+}
+
+test "queries like what is stored do not widen though the nearest are about equally far" {
+    let cloud = clustered(9, 6000, 128, 6)
+    let lent: view Cloud = cloud
+    let section = provide { std.tasks.PoolTasks } { artery.graph.build(CosineCloud { cloud: lent }, artery.graph.BuildOptions {})? }
+    let g = artery.graph.Graph.open(section, 6000)?.with_proportional()
+    let every = artery.core.AllDocs { n: 6000 }
+    let scratch = artery.graph.Scratch.new()
+    let rng = std.rand.seeded(10)
+    let (asked, wide_asked, crowded): (u64, u64, u64) = (0, 0, 0)
+    for _ in 0..20 {
+        let query = query_near(cloud, mut rng)
+        let scorer = CosineCounted { cloud: lent, query, asked: std.sync.Atomic.new(0) }
+        let near = artery.core.flat_search(scorer, every, 64)
+        if near[63].dist < near[15].dist * 1.084 { crowded += 1 }
+        scorer.asked.store(0, .Relaxed)
+        let _ = artery.graph.search(g, scorer, every, 10, 64, mut scratch)?
+        asked += scorer.asked.load(.Relaxed)
+        scorer.asked.store(0, .Relaxed)
+        let _ = artery.graph.search(g, scorer, every, 10, 256, mut scratch)?
+        wide_asked += scorer.asked.load(.Relaxed)
+    }
+    assert crowded > 12
+    assert asked < wide_asked
+}
+
+test "out-of-distribution 64d cosine queries widen at default ef while in-distribution queries do not" {
+    let cloud = clustered(4, 5000, 64, 50)
+    let lent: view Cloud = cloud
+    let section = provide { std.tasks.PoolTasks } { artery.graph.build(CosineCloud { cloud: lent }, artery.graph.BuildOptions {})? }
+    let g = artery.graph.Graph.open(section, 5000)?.with_proportional()
+    let every = artery.core.AllDocs { n: 5000 }
+    let scratch = artery.graph.Scratch.new()
+    let rng = std.rand.seeded(6)
+    let (hit, ood_asked): (u64, u64) = (0, 0)
+    for _ in 0..30 {
+        let query = [rng.normal_f32() for _ in 0..64u64]
+        let scorer = CosineCounted { cloud: lent, query, asked: std.sync.Atomic.new(0) }
+        let want = artery.core.flat_search(scorer, every, 10)
+        scorer.asked.store(0, .Relaxed)
+        let got = artery.graph.search(g, scorer, every, 10, 64, mut scratch)?
+        ood_asked += scorer.asked.load(.Relaxed)
+        for near in got { if want.contains(near) { hit += 1 } }
+    }
+    assert hit.to_f64() / 300.0 >= 0.9
+    let rng_in = std.rand.seeded(5)
+    let (in_asked, wide_asked): (u64, u64) = (0, 0)
+    for _ in 0..30 {
+        let doc = rng_in.below(5000).to_u32()
+        let query = [x + 0.2 * rng_in.normal_f32() for x in cloud.row(doc)]
+        let scorer = CosineCounted { cloud: lent, query, asked: std.sync.Atomic.new(0) }
+        let _ = artery.graph.search(g, scorer, every, 10, 64, mut scratch)?
+        in_asked += scorer.asked.load(.Relaxed)
+        scorer.asked.store(0, .Relaxed)
+        let _ = artery.graph.search(g, scorer, every, 10, 256, mut scratch)?
+        wide_asked += scorer.asked.load(.Relaxed)
+    }
+    assert ood_asked > in_asked
+    assert in_asked * 2 < wide_asked
+}
+
 priv struct Blurred { cloud: view Cloud, query: Vec<f32>, by: f32 }
 
 impl artery.core.Scorer for Blurred {
@@ -220,7 +294,6 @@ test "more are kept when rough distances cannot tell which are the nearest" {
     assert hit >= 475
 }
 
-/// Neighbor `i` of the row at byte `at`, read bit by bit, or `.None` at its end.
 priv fn packed(section: [u8], at: u64, i: u64) -> Option<u32> {
     let bits = std.bytes.load_u32_le(section, 20).to_u64()
     let id: u64 = 0
@@ -231,7 +304,6 @@ priv fn packed(section: [u8], at: u64, i: u64) -> Option<u32> {
     if id == (1u64 << bits) - 1 { .None } else { .Some(id.to_u32()) }
 }
 
-/// Follows the bottom layer's links as `docs/format.md` lays them out, counting the documents met.
 priv fn reached(section: [u8], entry: u32) -> u64 {
     let (docs, width) = (std.bytes.load_u32_le(section, 4), std.bytes.load_u32_le(section, 8).to_u64() * 2)
     let row = (width * std.bytes.load_u32_le(section, 20).to_u64() + 7) / 8
@@ -265,7 +337,6 @@ priv fn exact_and_connected(cloud: Cloud, options: artery.graph.BuildOptions) ->
     reached(section, entry(section)) == n.to_u64() && got == artery.core.flat_search(scorer, docs, n.to_u64() - 1)
 }
 
-/// Coordinates are small whole numbers, so distances tie and vectors repeat.
 test "every document can be reached, and a search that keeps enough is exact" {
     verify.property(seed: 7, trials: 60) { mut t =>
         let n = (2 + t.pick(150)).to_u32()
@@ -277,7 +348,6 @@ test "every document can be reached, and a search that keeps enough is exact" {
     }
 }
 
-/// How many documents fewer than `few` others link to.
 priv fn rarely_linked(section: [u8], few: u32) -> u64 {
     let (docs, width) = (std.bytes.load_u32_le(section, 4).to_u64(), std.bytes.load_u32_le(section, 8).to_u64() * 2)
     let row = (width * std.bytes.load_u32_le(section, 20).to_u64() + 7) / 8
@@ -293,15 +363,12 @@ priv fn rarely_linked(section: [u8], few: u32) -> u64 {
     n
 }
 
-/// Pruning alone leaves many documents with one or two links to them, which searches then miss however many
-/// candidates they keep.
 test "nearly every document has links from several others" {
     let cloud = clustered(12, 5000, 24, 5000)
     let section = provide { std.tasks.PoolTasks } { artery.graph.build(cloud, artery.graph.BuildOptions { ef: 60 })? }
     assert rarely_linked(section, 8) <= 50
 }
 
-/// The document at the entry slot of the top layer.
 priv fn entry(section: [u8]) -> u32 {
     let (m, upper) = (std.bytes.load_u32_le(section, 8).to_u64(), std.bytes.load_u32_le(section, 16).to_u64())
     let slot = std.bytes.load_u32_le(section, 12)
@@ -323,7 +390,6 @@ test "a thousand copies of one vector are all found" {
 test "copies of one vector do not hide the others" {
     let cloud = clustered(8, 6000, 24, 6000)
     for doc in 0..6000u64 {
-        // Every other row is a copy of row 0, spread over the whole table.
         if doc % 2 == 0 { for i in 0..24u64 { cloud.rows[doc * 24 + i] = cloud.rows[i] } }
     }
     let g = provide { std.tasks.PoolTasks } { artery.graph.build(cloud, artery.graph.BuildOptions { m: 8, ef: 32 })? }
@@ -334,14 +400,12 @@ test "copies of one vector do not hide the others" {
         let scorer = FromPoint { cloud: lent, query: query_near(cloud, mut rng) }
         let want = artery.core.flat_search(scorer, artery.core.AllDocs { n: 6000 }, 10)
         let got = artery.graph.search(artery.graph.Graph.open(g, 6000)?, scorer, artery.core.AllDocs { n: 6000 }, 10, 64, mut scratch)?
-        // Any copy is as good as another.
         for near in got { if near.dist <= want[want.len() - 1].dist { close += 1 } }
         all += want.len()
     }
     assert close * 100 >= all * 95
 }
 
-/// Five groups of 1,600 among 8,000 documents, the last without links of its own.
 priv fn group_of(doc: u32) -> u32 { if doc % 5 == 4 { artery.graph.NO_GROUP } else { doc % 5 } }
 
 priv fn build_groups(cloud: Cloud, groups: [u32]) -> std.bytes.Bytes needs { std.tasks.Tasks } fails { artery.core.Error } {
@@ -363,11 +427,9 @@ test "links within groups serve a filter on one group and leave other searches a
         if doc % 5 == 1 && doc % 3 == 0 { part.insert(doc) }
     }
     assert recall_in(cloud, g.in_one_group(), one, 32)? > 0.95
-    // A group without links, and a filter that keeps only some of a group.
     assert recall_in(cloud, g.in_one_group(), loose, 16)? > 0.9
     assert recall_in(cloud, g.in_one_group(), part, 10)? > 0.9
     assert recall_in(cloud, g, two, 32)? > 0.95
-    // Without the promise of one group nothing changes at all.
     let lent: view Cloud = cloud
     let plain = provide { std.tasks.PoolTasks } { artery.graph.build_coarse(cloud, RoughProbes { cloud: lent }, artery.graph.BuildOptions { m: 8, ef: 64 })? }
     let scratch = artery.graph.Scratch.new()
@@ -375,7 +437,6 @@ test "links within groups serve a filter on one group and leave other searches a
     let was = artery.graph.Graph.open(plain, n)?
     assert artery.graph.search(g, scorer, one, 10, 12, mut scratch)? == artery.graph.search(was, scorer, one, 10, 12, mut scratch)?
     assert artery.graph.search(g, scorer, artery.core.AllDocs { n }, 10, 12, mut scratch)? == artery.graph.search(was, scorer, artery.core.AllDocs { n }, 10, 12, mut scratch)?
-    // Damage is refused or survived, wherever it is.
     let rng = std.rand.seeded(12)
     for _ in 0..300 {
         let bad = section.clone()
@@ -389,7 +450,6 @@ test "links within groups serve a filter on one group and leave other searches a
     }
 }
 
-/// Counts the distances asked for.
 priv struct Counted { cloud: view Cloud, query: Vec<f32>, asked: std.sync.Atomic<u64> }
 
 impl artery.core.Scorer for Counted {
@@ -400,7 +460,6 @@ impl artery.core.Scorer for Counted {
     }
 }
 
-/// Each group is a cluster far from the others, so no walk that starts near the query meets the group.
 test "a search of one group for something unlike it does not score the whole group" {
     let cloud = clustered(17, 20_000, 8, 10)
     for i in 0..cloud.rows.len() { cloud.rows[i] += (i / cloud.dim / 2000 * 20).to_f32() }
@@ -426,8 +485,6 @@ test "a search of one group for something unlike it does not score the whole gro
     }
 }
 
-/// Can tell which documents are likely, and counts the distances asked for. It goes by the distance itself, or
-/// by luck alone when `by_luck`.
 priv struct Picky { cloud: view Cloud, query: Vec<f32>, by_luck: bool, asked: std.sync.Atomic<u64> }
 
 impl artery.core.Scorer for Picky {
@@ -473,7 +530,6 @@ test "a filtered scan stops once going on brings little, if the scorer can tell 
             let asked = scorer.asked.load(.Relaxed)
             assert if by_luck { asked >= 5000 } else { asked < 2500 }
         }
-        // All of them when they are few.
         let scorer = Picky { cloud: lent, query: move query, by_luck: false, asked: std.sync.Atomic.new(0) }
         let _ = artery.graph.search(g, scorer, few, 10, 64, mut scratch)?
         assert scorer.asked.load(.Relaxed) == 2000
@@ -501,7 +557,6 @@ test "the same points, options and seed give the same bytes on any number of thr
         let options = artery.graph.BuildOptions { m: 6, ef: 20, layout }
         let first = provide { std.tasks.PoolTasks } { artery.graph.build(cloud, options)? }
         let again = provide { std.tasks.PoolTasks } { artery.graph.build(cloud, options)? }
-        // Runs everything on this thread.
         let alone = provide { std.tasks.Tasks.Deterministic } { artery.graph.build(cloud, options)? }
         let other = provide { std.tasks.PoolTasks } { artery.graph.build(cloud, artery.graph.BuildOptions { seed: 1, ..options })? }
         assert first.view_of() == again.view_of() && first.view_of() == alone.view_of()
@@ -509,9 +564,6 @@ test "the same points, options and seed give the same bytes on any number of thr
     }
 }
 
-/// Damage may be reported or give wrong neighbors, but never a trap or a document out of range.
-/// The documents a step-by-step walk ends with, in order, after checking that all it asks for is in
-/// the section.
 priv fn explored<S: artery.core.Scorer>(g: artery.graph.Graph, scorer: S, ef: u32, section: u64) -> Vec<u32> fails { artery.core.Error } {
     for part in artery.graph.Explorer.prelude(g) { assert part.0 + part.1 <= section }
     let walk = artery.graph.Explorer.new(g, ef)

@@ -38,7 +38,6 @@ def read_trace(path: Path) -> list[Change]:
 @dataclass
 class File:
     flushed: bytearray = field(default_factory=bytearray)
-    # (offset, bytes), or (length, None) for a cut.
     pending: list[tuple[int, bytes | None]] = field(default_factory=list)
 
 
@@ -67,7 +66,6 @@ class Disk:
     def __init__(self):
         self.now: dict[str, File | Folder] = {"": Folder()}
         self.flushed: dict[str, File | Folder] = {"": Folder()}
-        # Changes to names, each a list of (path, what is there or None).
         self.pending: list[list[tuple[str, File | Folder | None]]] = []
 
     def _name(self, *entries: tuple[str, File | Folder | None]) -> None:
@@ -83,7 +81,6 @@ class Disk:
             case "U":
                 self._name((c.path, None))
             case "R":
-                # A folder takes along what is in it.
                 moved = [p for p in self.now if p == c.path or p.startswith(c.path + "/")]
                 self._name(*[e for p in moved for e in ((p, None), (c.second + p[len(c.path) :], self.now[p]))])
             case "W":
@@ -133,7 +130,6 @@ def _survivor(f: File, keep: float, rng: random.Random) -> bytes:
             if rng.random() < keep:
                 _cut(content, at)
             continue
-        # The new length can be flushed before the bytes are, which then read as zeros.
         if rng.random() < keep and len(content) < at + len(data):
             _cut(content, at + len(data))
         start = at

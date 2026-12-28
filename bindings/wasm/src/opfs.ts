@@ -1,16 +1,6 @@
 import { ArteryError } from "../../node/src/api/errors.js";
 import { type Blob, FileError, NO_SPACE, type Store } from "./files.js";
 
-/**
- * The browser's private file system opens files asynchronously, which the engine cannot wait for. So
- * a pool of files is opened ahead of time, and each says in its own header which path it is, if any.
- * Renaming or removing a file rewrites a header.
- *
- * A header has two slots. A change goes to the older one and is flushed, so a crash part way through
- * leaves the newer one readable. Each change is numbered: the higher number is the later slot, and if
- * a crash during a rename leaves two files with one path, the later file.
- */
-
 interface SyncHandle {
   read(into: Uint8Array, options: { at: number }): number;
   write(bytes: Uint8Array, options: { at: number }): number;
@@ -22,9 +12,8 @@ interface SyncHandle {
 
 const SLOT = 4096;
 const DATA = SLOT * 2;
-const MAGIC = 0x4c4f4f50; // "POOL"
+const MAGIC = 0x4c4f4f50;
 const FIXED = 24;
-/** Free files kept ready: more than one engine call creates. */
 const READY = 16;
 
 class PoolFile implements Blob {
@@ -39,7 +28,6 @@ class PoolFile implements Blob {
     }
   }
 
-  /** Durably makes this file `path`, or free. */
   assign(path: string | null, change: number): void {
     const text = new TextEncoder().encode(path ?? "");
     if (text.length > SLOT - FIXED) throw new FileError(NO_SPACE);
@@ -92,7 +80,6 @@ function writeAll(handle: SyncHandle, bytes: Uint8Array, at: number): void {
   if (handle.write(bytes, { at }) !== bytes.length) throw new FileError(NO_SPACE);
 }
 
-/** FNV-1a. It tells a torn header from a whole one, and need do no more. */
 function checksum(bytes: Uint8Array): number {
   let hash = 0x811c9dc5;
   for (const byte of bytes) hash = Math.imul(hash ^ byte, 0x01000193) >>> 0;
@@ -104,7 +91,6 @@ function checksum(bytes: Uint8Array): number {
  * dedicated worker, and only for one worker at a time.
  */
 export class BrowserStorage implements Store {
-  /** @internal */
   readonly files = new Map<string, PoolFile>();
   private readonly free: PoolFile[] = [];
   private change = 0;
@@ -112,7 +98,6 @@ export class BrowserStorage implements Store {
 
   private constructor(private readonly dir: FileSystemDirectoryHandle) {}
 
-  /** Opens the storage called `name`, creating it if it is missing. */
   static async open(name = "arterydb"): Promise<BrowserStorage> {
     const supported = typeof FileSystemFileHandle !== "undefined" && "createSyncAccessHandle" in FileSystemFileHandle.prototype;
     if (!supported) {
@@ -137,7 +122,7 @@ export class BrowserStorage implements Store {
     for (const name of names) {
       const file = await this.openOne(name);
       found.push(file);
-      this.free.push(file); // So that `close` finds it if a later one fails.
+      this.free.push(file);
       this.count = Math.max(this.count, Number(name) + 1);
     }
     this.free.length = 0;
@@ -163,12 +148,10 @@ export class BrowserStorage implements Store {
     }
   }
 
-  /** @internal */
   async prepare(): Promise<void> {
     while (this.free.length < READY) this.free.push(await this.openOne(String(this.count++)));
   }
 
-  /** @internal */
   create(path: string): Blob {
     const file = this.free.pop();
     if (!file) throw new FileError(NO_SPACE);
@@ -182,33 +165,27 @@ export class BrowserStorage implements Store {
     return file;
   }
 
-  /** @internal */
   rename(from: string, to: string): void {
     const file = this.files.get(from)!;
     const replaced = this.files.get(to);
     file.assign(to, ++this.change);
     this.files.delete(from);
     this.files.set(to, file);
-    // The rename has happened. After a crash here, loading drops the older of the two.
     replaced?.assign(null, ++this.change);
   }
 
-  /** @internal */
   remove(path: string): void {
     this.files.get(path)!.assign(null, ++this.change);
     this.files.delete(path);
   }
 
-  /** @internal */
   recycle(blob: Blob): void {
     const file = blob as PoolFile;
-    // Still named only if freeing it failed the first time.
     if (file.path !== null) file.assign(null, ++this.change);
     file.truncate(0);
     this.free.push(file);
   }
 
-  /** Lets another tab or worker open the storage. Close every connection to it first. */
   close(): void {
     for (const file of [...this.files.values(), ...this.free]) file.handle.close();
     this.files.clear();

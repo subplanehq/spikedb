@@ -1,7 +1,6 @@
 /// The functions on text. Positions and lengths count characters, from 1.
 namespace artery.filter
 
-/// Where character `n` of `text` starts, or the end if there are no more than `n`.
 priv fn char_at(text: [u8], n: u64) -> u64 {
     let i: u64 = 0
     let left = n
@@ -18,7 +17,6 @@ priv fn count_chars(text: [u8]) -> u64 {
     n
 }
 
-/// The character at `i`. Bytes that are not UTF-8, as in a damaged file, count as they are.
 priv fn char_code(text: [u8], i: u64) -> u32 {
     let end = next_char(text, i)
     if end == i + 1 { return text[i].to_u32() }
@@ -40,7 +38,6 @@ priv fn push_char(mut out: Vec<u8>, code: u32) {
     }
 }
 
-/// `text` with every character replaced by `change`'s, ASCII letters by flipping them to `lower` or not.
 @inline priv fn change_case(text: [u8], lower: bool, mut out: Vec<u8>, change: |std.text.Char| -> u32) {
     let i: u64 = 0
     while i < text.len() {
@@ -57,12 +54,9 @@ priv fn push_char(mut out: Vec<u8>, code: u32) {
     }
 }
 
-/// Unicode's simple mappings, and the special ones that languages use: a sigma at the end of a word, and the
-/// Turkish dotted capital I.
 priv fn push_lower(text: [u8], mut out: Vec<u8>) {
     let i: u64 = 0
     while i < text.len() {
-        // Up to the next capital sigma or dotted I.
         let end = i
         while end < text.len() && !(text[end] == 0xce && end + 1 < text.len() && text[end + 1] == 0xa3) && !(text[end] == 0xc4 && end + 1 < text.len() && text[end + 1] == 0xb0) { end += 1 }
         change_case(text[i..end], true, mut out) { c => lower(c) }
@@ -81,7 +75,6 @@ priv fn push_lower(text: [u8], mut out: Vec<u8>) {
     }
 }
 
-/// Unicode's simple mappings, and `ß` as `SS`.
 priv fn push_upper(text: [u8], mut out: Vec<u8>) {
     let i: u64 = 0
     while i < text.len() {
@@ -95,7 +88,6 @@ priv fn push_upper(text: [u8], mut out: Vec<u8>) {
 
 priv fn lower(c: std.text.Char) -> u32 { if SMALL { artery.text.lower(c) } else { std.text.lower_char(c) } }
 
-/// The browser goes without the standard library's tables: see `letters.blood` in [[artery.text]].
 priv fn upper(c: std.text.Char) -> u32 { if SMALL { artery.text.upper(c) } else { std.text.upper_char(c) } }
 
 priv fn is_letter(code: u32) -> bool {
@@ -109,17 +101,14 @@ priv fn folded(text: [u8]) -> Vec<u8> {
     out
 }
 
-/// Characters `from..to` of `text`, which count from 0.
 priv fn push_chars(mut out: Vec<u8>, text: [u8], from: u64, to: u64) {
     let start = char_at(text, from)
     let end = if to == std.u64.MAX { text.len() } else { start + char_at(text[start..text.len()], to - std.num.min(from, to)) }
     append(mut out, text[start..end])
 }
 
-/// A count of characters that may be negative, as a number from 0.
 priv fn at_least_0(n: i64) -> u64 { std.num.max(n, 0).to_u64() }
 
-/// Whether `f` is asked about its two texts: they start, end or hold the second.
 priv fn finds(f: Func, text: [u8], part: [u8]) -> bool {
     match f {
         .StartsWith => std.bytes.starts_with(text, part)
@@ -128,9 +117,7 @@ priv fn finds(f: Func, text: [u8], part: [u8]) -> bool {
     }
 }
 
-/// Runs a function on text, adding a text without ending it. False, having added nothing, if it is null.
 priv fn text_row(f: Func, args: [Block], i: u64, mut out: Block, mut patterns: Patterns) -> bool fails { artery.core.Error } {
-    // `concat` alone is given nulls. It passes over them.
     if f is .Concat | .ConcatWs {
         let first = if f is .Concat { 0u64 } else { 1 }
         if first == 1 && !args[0].has(i) { return false }
@@ -178,7 +165,6 @@ priv fn text_row(f: Func, args: [Block], i: u64, mut out: Block, mut patterns: P
             if args.len() > 2 {
                 let n = args[2].int(i)
                 if n < 0 { fail failed("substr takes a length of 0 or more") }
-                // Characters before the first count too. Neither number is so large that this overflows.
                 to = at_least_0(std.num.max(from, -(1i64 << 62)) - 1 + std.num.min(n, 1i64 << 40))
                 if from > 1i64 << 40 { to = 0 }
             }
@@ -224,7 +210,6 @@ priv fn text_row(f: Func, args: [Block], i: u64, mut out: Block, mut patterns: P
 
 priv fn holds_char(set: [u8], c: [u8]) -> bool { place_of(set, c) is .Some(_) }
 
-/// Which character of `set` is `c`.
 priv fn place_of(set: [u8], c: [u8]) -> Option<u64> {
     let (at, n) = (0u64, 0u64)
     while at < set.len() {
@@ -236,7 +221,6 @@ priv fn place_of(set: [u8], c: [u8]) -> Option<u64> {
     .None
 }
 
-/// Where the parts of `text` between each `mark` start and end.
 priv fn pieces(text: [u8], mark: [u8]) -> Vec<(u64, u64)> {
     let out: Vec<(u64, u64)> = []
     let at: u64 = 0

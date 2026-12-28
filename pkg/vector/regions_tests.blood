@@ -1,6 +1,5 @@
 namespace artery.vector.tests
 
-/// `n` rows of `dim` elements around 40 centers, which lie in few directions.
 priv fn around_centers(seed: u64, dim: u64, n: u64) -> Vec<f32> {
     let rng = std.rand.seeded(seed)
     let centers = [rng.normal_f32() * (if i % dim < 40 { 3.0f32 } else { 0.2 }) for i in 0..40 * dim]
@@ -18,7 +17,6 @@ test "the regions near a query hold nearly all of the nearest that pass a filter
         let bytes = artery.vector.encode_codes(v)
         let codes = artery.vector.Codes.open(bytes, dim.to_u32(), n.to_u32())?
         let maker = artery.vector.RegionMaker.new(codes)
-        // Made in parts, they are the same.
         let parts: Vec<std.bytes.Bytes> = [maker.rows(0, 1000), maker.rows(1000, n.to_u32())]
         let whole = maker.rows(0, n.to_u32())
         let section = maker.finish(move parts)
@@ -33,7 +31,6 @@ test "the regions near a query hold nearly all of the nearest that pass a filter
             assert codes.with_regions(regions).query(query)?.likely(docs, 85, mut out, mut sizes)
             let first = sizes[0] + sizes[1]
             assert first * 5 > docs.len() && first * 2 < docs.len()
-            // Each document is in one part, and in each they keep their order.
             let all: Vec<u32> = []
             for part in 0..4u64 {
                 let docs_of = out.view_of()[part * docs.len()..part * docs.len() + sizes[part]]
@@ -49,7 +46,6 @@ test "the regions near a query hold nearly all of the nearest that pass a filter
             for near in artery.core.flat_search(v.query(query, metric)?, bits, 10) { if likely.contains(near.doc) { hit += 1 } }
         }
         assert hit >= 380
-        // Those around one of the centers lie together, and then their regions are no guide.
         let one = [d for d in docs if d * 7 % 40 == 7]
         assert !codes.with_regions(regions).query(rows.view_of()[0..dim])?.likely(one, 85, mut out, mut sizes)
     }

@@ -1,10 +1,3 @@
-/*
- * Runs the ArteryDB C ABI on threads of its own. One JavaScript function, `run`, covers every
- * call: an operation, a handle and up to two byte arrays in, a number or bytes out.
- *
- * The library is loaded at run time, so this file needs no ArteryDB header and one build of it serves
- * any library with the same ABI version.
- */
 #define NAPI_VERSION 8
 #include <node_api.h>
 
@@ -21,13 +14,14 @@
 #include <stdlib.h>
 #include <string.h>
 
-/* The numbers are shared with src/driver.ts. */
 enum op {
   OP_CONNECT, OP_DISCONNECT, OP_TABLE_NAMES, OP_CREATE_TABLE, OP_OPEN_TABLE, OP_DROP_TABLE,
   OP_CLOSE_TABLE, OP_SCHEMA, OP_ADD, OP_DELETE, OP_COUNT, OP_OPTIMIZE, OP_CREATE_INDEX, OP_SEARCH,
   OP_SEARCH_VECTOR, OP_VERIFY, OP_REPLACE_TABLE, OP_UPDATE, OP_MERGE, OP_CHANGE_COLUMNS,
   OP_OPTIMIZE_ONLY, OP_CLEAN, OP_VERSION, OP_VERSIONS, OP_OPEN_VERSION, OP_RESTORE, OP_TAG,
-  OP_SET_AUTO_OPTIMIZE,
+  OP_SET_AUTO_OPTIMIZE, OP_INDEX_STATS,
+  OP_CURRENT_BRANCH, OP_BRANCHES, OP_CREATE_BRANCH, OP_CHECKOUT_BRANCH, OP_DELETE_BRANCH,
+  OP_BRANCH_DIFF, OP_BRANCH_CHERRY_PICK, OP_CONNECT_WITH, OP_SET_VERIFY_ON_OPEN,
   OP_COUNT_OF
 };
 
@@ -35,8 +29,10 @@ static struct {
   uint32_t (*abi_version)(void);
   size_t (*last_error)(uint8_t *, size_t);
   int32_t (*connect)(const uint8_t *, size_t, uint64_t *);
+  int32_t (*connect_with)(const uint8_t *, size_t, const uint8_t *, size_t, uint64_t *);
   int32_t (*disconnect)(uint64_t);
   int32_t (*set_auto_optimize)(uint64_t, uint32_t);
+  int32_t (*set_verify_on_open)(uint64_t, uint32_t);
   int32_t (*table_names)(uint64_t, uint64_t *);
   int32_t (*create_table)(uint64_t, const uint8_t *, size_t, const uint8_t *, size_t, uint64_t *);
   int32_t (*replace_table)(uint64_t, const uint8_t *, size_t, const uint8_t *, size_t, uint64_t *);
@@ -58,9 +54,17 @@ static struct {
   int32_t (*table_open_version)(uint64_t, uint64_t, uint64_t *);
   int32_t (*table_restore)(uint64_t, uint64_t);
   int32_t (*table_tag)(uint64_t, const uint8_t *, size_t);
+  int32_t (*table_current_branch)(uint64_t, uint64_t *);
+  int32_t (*table_branches)(uint64_t, uint64_t *);
+  int32_t (*table_create_branch)(uint64_t, const uint8_t *, size_t, uint64_t *);
+  int32_t (*table_checkout_branch)(uint64_t, const uint8_t *, size_t, uint64_t *);
+  int32_t (*table_delete_branch)(uint64_t, const uint8_t *, size_t);
+  int32_t (*table_branch_diff)(uint64_t, const uint8_t *, size_t, uint64_t *);
+  int32_t (*table_branch_cherry_pick)(uint64_t, const uint8_t *, size_t, uint64_t *);
   uint64_t (*last_version)(void);
   int32_t (*table_verify)(uint64_t);
   int32_t (*table_create_index)(uint64_t, const uint8_t *, size_t);
+  int32_t (*table_index_stats)(uint64_t, const uint8_t *, size_t, uint64_t *);
   int32_t (*table_search)(uint64_t, const uint8_t *, size_t, uint64_t *);
   int32_t (*table_search_vector)(uint64_t, const uint8_t *, size_t, const float *, size_t, uint64_t *);
   const uint8_t *(*result_data)(uint64_t, uint64_t *);
@@ -74,16 +78,15 @@ static bool loaded = false;
 struct bytes {
   const uint8_t *data;
   size_t len;
-  napi_ref ref; /* keeps the JavaScript array alive while a worker reads it */
+  napi_ref ref;
 };
 
 struct call {
-  struct call *next; /* while it waits for a thread */
+  struct call *next;
   napi_deferred deferred;
   enum op op;
   uint64_t handle;
   struct bytes a, b;
-  /* Filled in by the worker. */
   int32_t status;
   uint64_t number, version;
   uint8_t *result;
@@ -91,20 +94,18 @@ struct call {
   char *error;
 };
 
-/* Status for a library trap: outside the ABI's codes, and kind "Trap" in src/api/errors.ts. */
 #define STATUS_TRAP 1000
 
 static bool returns_bytes(enum op op) {
   return op == OP_TABLE_NAMES || op == OP_SCHEMA || op == OP_SEARCH || op == OP_SEARCH_VECTOR ||
-         op == OP_UPDATE || op == OP_MERGE || op == OP_CLEAN || op == OP_VERSIONS;
+         op == OP_UPDATE || op == OP_MERGE || op == OP_CLEAN || op == OP_VERSIONS || op == OP_INDEX_STATS ||
+         op == OP_CURRENT_BRANCH || op == OP_BRANCHES || op == OP_BRANCH_DIFF || op == OP_BRANCH_CHERRY_PICK;
 }
 
-/* Whether the promise is for [answer, version] rather than the answer alone. */
 static bool returns_version(enum op op) {
   return op == OP_ADD || op == OP_DELETE || op == OP_UPDATE || op == OP_MERGE || op == OP_CHANGE_COLUMNS;
 }
 
-/* The number that src/driver.ts wrote as eight bytes. */
 static uint64_t eight(const uint8_t *from, size_t len) {
   uint64_t n = 0;
   if (len == sizeof n) memcpy(&n, from, sizeof n);
@@ -116,6 +117,7 @@ static int32_t dispatch(struct call *c, uint64_t *out) {
   size_t an = c->a.len, bn = c->b.len;
   switch (c->op) {
     case OP_CONNECT: return lib.connect(a, an, out);
+    case OP_CONNECT_WITH: return lib.connect_with(a, an, b, bn, out);
     case OP_DISCONNECT: return lib.disconnect(c->handle);
     case OP_TABLE_NAMES: return lib.table_names(c->handle, out);
     case OP_CREATE_TABLE: return lib.create_table(c->handle, a, an, b, bn, out);
@@ -128,6 +130,7 @@ static int32_t dispatch(struct call *c, uint64_t *out) {
     case OP_COUNT: return lib.table_count(c->handle, a, an, out);
     case OP_OPTIMIZE: return lib.table_optimize(c->handle);
     case OP_CREATE_INDEX: return lib.table_create_index(c->handle, a, an);
+    case OP_INDEX_STATS: return lib.table_index_stats(c->handle, a, an, out);
     case OP_SEARCH: return lib.table_search(c->handle, a, an, out);
     case OP_SEARCH_VECTOR:
       return lib.table_search_vector(c->handle, a, an, (const float *)b, bn / sizeof(float), out);
@@ -143,13 +146,20 @@ static int32_t dispatch(struct call *c, uint64_t *out) {
     case OP_OPEN_VERSION: return lib.table_open_version(c->handle, eight(a, an), out);
     case OP_RESTORE: return lib.table_restore(c->handle, eight(a, an));
     case OP_TAG: return lib.table_tag(c->handle, a, an);
+    case OP_CURRENT_BRANCH: return lib.table_current_branch(c->handle, out);
+    case OP_BRANCHES: return lib.table_branches(c->handle, out);
+    case OP_CREATE_BRANCH: return lib.table_create_branch(c->handle, a, an, out);
+    case OP_CHECKOUT_BRANCH: return lib.table_checkout_branch(c->handle, a, an, out);
+    case OP_DELETE_BRANCH: return lib.table_delete_branch(c->handle, a, an);
+    case OP_BRANCH_DIFF: return lib.table_branch_diff(c->handle, a, an, out);
+    case OP_BRANCH_CHERRY_PICK: return lib.table_branch_cherry_pick(c->handle, a, an, out);
     case OP_SET_AUTO_OPTIMIZE: return lib.set_auto_optimize(c->handle, eight(a, an) != 0);
+    case OP_SET_VERIFY_ON_OPEN: return lib.set_verify_on_open(c->handle, eight(a, an) != 0);
     case OP_COUNT_OF: break;
   }
   return 1;
 }
 
-/* Copies out the message for the call that just failed on this thread. */
 static char *last_error(void) {
   size_t len = lib.last_error(NULL, 0);
   char *text = malloc(len + 1);
@@ -159,7 +169,6 @@ static char *last_error(void) {
   return text;
 }
 
-/* A trap makes any library call return zero, so success is only success once this says so. */
 static bool trapped(struct call *c) {
   int32_t code = lib.last_trap_code();
   if (code == 0) return false;
@@ -198,7 +207,6 @@ static void execute(struct call *c) {
   lib.result_free(out);
 }
 
-/* `env` is NULL once JavaScript has ended, and its references with it. */
 static void release(napi_env env, struct call *c) {
   if (env && c->a.ref) napi_delete_reference(env, c->a.ref);
   if (env && c->b.ref) napi_delete_reference(env, c->b.ref);
@@ -207,14 +215,12 @@ static void release(napi_env env, struct call *c) {
   free(c);
 }
 
-/* Settles the call's promise. */
 static void complete(napi_env env, struct call *c) {
   napi_value value = NULL;
   if (c->status != 0) {
     napi_value code, message;
     napi_create_int32(env, c->status, &code);
     napi_create_string_utf8(env, c->error ? c->error : "", NAPI_AUTO_LENGTH, &message);
-    /* [status, message]: src/driver.ts makes the error, which keeps its class in one place. */
     napi_create_array_with_length(env, 2, &value);
     napi_set_element(env, value, 0, code);
     napi_set_element(env, value, 1, message);
@@ -248,11 +254,6 @@ static void complete(napi_env env, struct call *c) {
   release(env, c);
 }
 
-/*
- * The threads. Node's own take turns, so a search would find what the last one left in memory in the
- * cache of another processor, which doubles its time. Here the thread that worked last works next,
- * and another one only starts or wakes when calls overlap.
- */
 #ifdef _WIN32
 typedef SRWLOCK lock_t;
 typedef CONDITION_VARIABLE signal_t;
@@ -286,7 +287,6 @@ static void signal_send(signal_t *s) { pthread_cond_signal(s); }
 static void thread_join(thread_t t) { pthread_join(t, NULL); }
 #endif
 
-/* As much as Node's threads have. macOS would give half a megabyte. */
 #define STACK_SIZE (8u << 20)
 
 struct worker {
@@ -297,18 +297,14 @@ struct worker {
   struct worker *next_idle, *next;
 };
 
-/* One for each JavaScript environment, of which every `Worker` is one. */
 struct pool {
   lock_t lock;
-  /* The worker idle for the shortest time comes first. */
   struct worker *idle;
   struct worker *all;
   uint32_t count, most;
-  /* Calls that wait because all `most` threads are busy. */
   struct call *first, *last;
   bool stopping;
   napi_threadsafe_function done;
-  /* Calls not settled yet. Used by JavaScript's thread only. */
   uint32_t open;
 };
 
@@ -323,7 +319,6 @@ static THREAD_RESULT work(void *data) {
     unlock(&pool->lock);
     execute(c);
     lock(&pool->lock);
-    /* Being ready again before the answer is out makes sure that the next call comes here. */
     me->job = pool->first;
     if (me->job) {
       pool->first = me->job->next;
@@ -353,7 +348,6 @@ static bool start(struct worker *w) {
 #endif
 }
 
-/* Gives `c` to a thread. False if there is none and none can be started. */
 static bool submit(struct pool *pool, struct call *c) {
   lock(&pool->lock);
   struct worker *w = pool->idle;
@@ -385,7 +379,6 @@ static bool submit(struct pool *pool, struct call *c) {
   return taken;
 }
 
-/* On JavaScript's thread, for each call that ended. */
 static void settle(napi_env env, napi_value unused, void *context, void *data) {
   (void)unused;
   struct pool *pool = context;
@@ -394,11 +387,9 @@ static void settle(napi_env env, napi_value unused, void *context, void *data) {
     return;
   }
   complete(env, data);
-  /* Only calls under way keep the process running. */
   if (--pool->open == 0) napi_unref_threadsafe_function(env, pool->done);
 }
 
-/* JavaScript ends: waits for the calls under way, which read its memory, and drops the others. */
 static void stop(void *data) {
   struct pool *pool = data;
   lock(&pool->lock);
@@ -440,7 +431,6 @@ static struct pool *new_pool(napi_env env, uint32_t most) {
     return NULL;
   }
   napi_unref_threadsafe_function(env, pool->done);
-  /* Runs before Node ends the function above, as the last hook added is the first to run. */
   napi_add_env_cleanup_hook(env, stop, pool);
   napi_set_instance_data(env, pool, NULL, NULL);
   return pool;
@@ -451,7 +441,6 @@ static napi_value fail(napi_env env, const char *message) {
   return NULL;
 }
 
-/* Reads a Uint8Array, or leaves `out` empty for null. */
 static bool take_bytes(napi_env env, napi_value value, struct bytes *out) {
   napi_valuetype type;
   if (napi_typeof(env, value, &type) != napi_ok) return false;
@@ -467,7 +456,6 @@ static bool take_bytes(napi_env env, napi_value value, struct bytes *out) {
   return napi_create_reference(env, value, 1, &out->ref) == napi_ok;
 }
 
-/* run(op: number, handle: bigint, a: Uint8Array | null, b: Uint8Array | null): Promise */
 static napi_value run(napi_env env, napi_callback_info info) {
   size_t argc = 4;
   napi_value argv[4];
@@ -503,7 +491,6 @@ static napi_value run(napi_env env, napi_callback_info info) {
   return promise;
 }
 
-/* Opens the library at a UTF-8 path. */
 static void *open_library(const char *path) {
 #ifdef _WIN32
   int len = MultiByteToWideChar(CP_UTF8, 0, path, -1, NULL, 0);
@@ -536,7 +523,6 @@ static const char *open_error(void) {
 #endif
 }
 
-/* load(path: string, threads: number): number, the library's ABI version. */
 static napi_value load(napi_env env, napi_callback_info info) {
   size_t argc = 2, len = 0;
   uint32_t threads = 0;
@@ -564,8 +550,10 @@ static napi_value load(napi_env env, napi_callback_info info) {
   if (!(*(void **)&lib.field = symbol_in(so, symbol))) return fail(env, "the ArteryDB library lacks " symbol)
     NEED(last_error, "artery_last_error");
     NEED(connect, "artery_connect");
+    NEED(connect_with, "artery_connect_with");
     NEED(disconnect, "artery_disconnect");
     NEED(set_auto_optimize, "artery_set_auto_optimize");
+    NEED(set_verify_on_open, "artery_set_verify_on_open");
     NEED(table_names, "artery_table_names");
     NEED(create_table, "artery_create_table");
     NEED(replace_table, "artery_replace_table");
@@ -587,9 +575,17 @@ static napi_value load(napi_env env, napi_callback_info info) {
     NEED(table_open_version, "artery_table_open_version");
     NEED(table_restore, "artery_table_restore");
     NEED(table_tag, "artery_table_tag");
+    NEED(table_current_branch, "artery_table_current_branch");
+    NEED(table_branches, "artery_table_branches");
+    NEED(table_create_branch, "artery_table_create_branch");
+    NEED(table_checkout_branch, "artery_table_checkout_branch");
+    NEED(table_delete_branch, "artery_table_delete_branch");
+    NEED(table_branch_diff, "artery_table_branch_diff");
+    NEED(table_branch_cherry_pick, "artery_table_branch_cherry_pick");
     NEED(last_version, "artery_last_version");
     NEED(table_verify, "artery_table_verify");
     NEED(table_create_index, "artery_table_create_index");
+    NEED(table_index_stats, "artery_table_index_stats");
     NEED(table_search, "artery_table_search");
     NEED(table_search_vector, "artery_table_search_vector");
     NEED(result_data, "artery_result_data");

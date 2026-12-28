@@ -4,7 +4,6 @@ test "the small LZ4 and the lz4 package read each other" (seed: u64) {
     let rng = std.tape.fresh(seed)
     let scratch = lz4.CompressScratch.new()
     for _ in 0..60 {
-        // Few letters or many, so that some blocks repeat a lot and some not at all.
         let letters = 1 + rng.pick(if rng.pick(2) == 0 { 3 } else { 250 })
         let block: Vec<u8> = [rng.pick(letters).to_u8() for _ in 0..rng.pick(if rng.pick(3) == 0 { 40 } else { 9000 })]
         for i in block.len() / 2..block.len() { if rng.pick(50) > 0 { block[i] = block[i - block.len() / 2] } }
@@ -16,7 +15,6 @@ test "the small LZ4 and the lz4 package read each other" (seed: u64) {
         let _ = lz4.compress_block_into(block, mut scratch, mut other)?
         assert small_decompress(other, block.len()) == .Some(block.clone())
         assert small_decompress(other, block.len() + 1) is .None
-        // Damage may go unseen, but never traps.
         for _ in 0..20 {
             if other.is_empty() { break }
             let bad = other.clone()

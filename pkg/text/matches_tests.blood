@@ -17,7 +17,6 @@ priv fn column(rows: [str]) -> artery.core.Batch {
 
 priv fn with_places() -> artery.core.TextRules { artery.core.TextRules { positions: true, ..artery.core.TextRules.plain() } }
 
-/// `n` rows of up to `longest` words, low numbers much the most common.
 priv fn sample(mut rng: std.Tape, n: u64, vocab: u64, longest: u64) -> Vec<str> {
     let rows: Vec<str> = []
     for _ in 0..n {
@@ -31,7 +30,6 @@ priv fn sample(mut rng: std.Tape, n: u64, vocab: u64, longest: u64) -> Vec<str> 
     rows
 }
 
-/// Whether `words` has a term of each place of `w`, for a phrase from where the one before was on.
 priv fn is_match(words: [str], w: artery.text.Wanted) -> bool {
     let groups: Vec<(u32, Vec<u64>)> = []
     for i in 0..w.terms.len() {
@@ -55,7 +53,6 @@ priv fn is_match(words: [str], w: artery.text.Wanted) -> bool {
 test "phrases and all of some words are found where they are" (seed: u64) {
     let rng = std.tape.fresh(seed)
     let n = [3u64, 127, 128, 300, 6000, 9000][seed % 6]
-    // Long rows of few words have counts over what a dense list has codes for.
     let (vocab, longest) = if seed % 2 == 0 { (12u64, 60u64) } else { (300u64, 12u64) }
     let rows = sample(mut rng, n, vocab, longest)
     let e = artery.text.build(column(rows), 0, with_places(), [])?
@@ -70,7 +67,6 @@ test "phrases and all of some words are found where they are" (seed: u64) {
         for i in 0..rng.pick(4) + 1 {
             if i > 0 { place += [0u32, 1, 1, 1, 2][rng.pick(5)] }
             let term = "w${rng.pick(rng.pick(vocab + 2) + 1)}"
-            // The same word twice at one place is one word.
             let twice = false
             for j in 0..w.terms.len() { twice = twice || (w.places[j] == place && w.terms[j] == term) }
             if twice { continue }
@@ -84,7 +80,6 @@ test "phrases and all of some words are found where they are" (seed: u64) {
         for doc in 0..n { if rng.pick(keep) == 0 { docs.insert(doc.to_u32()) } }
         let sorted = w.terms.clone()
         sorted.sort()
-        // The index with places answers other searches as one without.
         let sorted_stats = artery.text.Stats { found: Vec.filled(sorted.len(), 0) }
         without.add_stats(sorted, mut sorted_stats)?
         let any = without.search(sorted, sorted_stats, artery.text.Bm25 {}, docs, n.to_u32())?
@@ -102,7 +97,6 @@ test "phrases and all of some words are found where they are" (seed: u64) {
     }
 }
 
-/// The same documents with the same scores, up to what rounding does to a word that is there twice.
 priv fn same(a: [artery.core.Match], b: [artery.core.Match]) -> bool {
     if a.len() != b.len() { return false }
     let x = a.to_vec()
@@ -135,7 +129,6 @@ test "words left out keep their places" {
 test "a name and its first part are at one place" {
     let rules = artery.core.TextRules { words: .Code { rules: artery.core.CodeRules { split: true } }, stem: false, drop_stop_words: false, max_len: 12 }
     let places: Vec<u32> = []
-    // As LanceDB numbers them. The second name is too long to be kept whole.
     assert artery.text.tokenize_at("getUserName2 now x_y", rules, [], mut places)? == ["get", "user", "name", "2", "now", "x_y", "x", "y"]
     assert places == [0u32, 1, 2, 3, 4, 5, 5, 6]
     places.clear()

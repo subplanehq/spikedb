@@ -1,0 +1,1374 @@
+/// Pure-Blood S3 client: URI and options parsing, AWS Signature Version 4, XML responses,
+/// retries with exponential backoff, conditional requests, range reads and multipart uploads.
+///
+/// Everything here is native-only. WebAssembly modules never load this file's HTTP, TLS or XML
+/// code: the object-store package calls these functions only behind a target check.
+///
+/// Failures are always `artery.core.Error`. HTTP status mapping: `404` -> `.NotFound`, `401`/`403`
+/// -> `.Io` (permission), `412`/`409` -> `.Invalid` except the conditional PUTs that report
+/// `.PreconditionFailed` as data, and other persistent HTTP or transport failures -> `.Io`.
+namespace artery.storage
+
+/// Parsed `s3://bucket/prefix` (or `s3://bucket`).
+@derive(Eq, Show)
+pub struct S3Uri {
+    pub bucket: str
+    pub prefix: str = ""
+}
+
+/// Credentials and transport policy for one bucket/prefix.
+@derive(Eq, Show)
+pub struct S3Config {
+    pub bucket: str = ""
+    pub prefix: str = ""
+    /// Base URL with scheme, host, optional port and optional path prefix.
+    pub endpoint: str = ""
+    pub aws_region: str = "us-east-1"
+    pub access_key_id: str = ""
+    pub secret_access_key: str = ""
+    pub session_token: str = ""
+    /// Whether cleartext `http://` endpoints are allowed.
+    pub allow_http: bool = false
+    /// `true` addresses `<bucket>.<host>/<key>`; `false` addresses `<host>/<bucket>/<key>`.
+    pub virtual_hosted: bool = false
+    /// Anonymous requests: no Authorization, `x-amz-date` or `x-amz-content-sha256` header.
+    pub skip_signature: bool = false
+    /// Optional local cache directory recorded for callers that cache objects on disk.
+    pub cache_dir: str = ""
+    pub max_retries: u64 = 4
+    pub timeout_ms: u64 = 60_000
+    /// `put` switches to a multipart upload above this many bytes.
+    pub multipart_threshold: u64 = 5_242_880
+    pub part_size: u64 = 5_242_880
+    /// Retry backoff base/cap in milliseconds.
+    pub retry_base_ms: u64 = 100
+    pub retry_max_ms: u64 = 10_000
+    /// Buffered response body ceiling passed to `http.ClientRequest`.
+    pub max_response_bytes: u64 = 67_108_864
+    /// `max-keys` requested from `ListObjectsV2` (clamped to 1000 by S3).
+    pub list_page_size: u64 = 1000
+}
+
+/// One object body returned by [[S3Client.get]].
+@derive(Eq, Show)
+pub struct S3Object {
+    pub body: Vec<u8>
+    pub etag: str
+    pub content_length: u64
+    /// `true` when a `304 Not Modified` response carried no body.
+    pub not_modified: bool = false
+}
+
+/// Metadata returned by [[S3Client.head]].
+@derive(Eq, Show)
+pub struct ObjectMeta {
+    pub etag: str
+    pub size: u64
+}
+
+/// Result of a conditional PUT.
+@derive(Eq, Show)
+pub enum PutCondResult {
+    Ok { etag: str }
+    PreconditionFailed
+}
+
+/// One item from `ListObjectsV2`.
+@derive(Eq, Show)
+pub struct ListEntry {
+    pub key: str
+    /// ETag exactly as returned, usually including surrounding quotes.
+    pub etag: str
+    pub size: u64
+    pub last_modified: str = ""
+}
+
+/// One page of `ListObjectsV2` output.
+@derive(Eq, Show)
+pub struct ListPage {
+    pub entries: Vec<ListEntry>
+    pub is_truncated: bool
+    pub next_token: str = ""
+}
+
+/// Output of the pure SigV4 signer.
+@derive(Eq, Show)
+pub struct SigV4Result {
+    pub amz_date: str
+    pub date: str
+    pub scope: str
+    pub signed_headers: str
+    pub canonical_request: str
+    pub string_to_sign: str
+    pub signature: str
+    pub authorization: str
+}
+
+
+/// Parse `s3://bucket/prefix`. Returns `.None` for another scheme or an empty bucket.
+pub fn parse_s3_uri(uri: str) -> Option<S3Uri> {
+    if !uri.starts_with("s3://") { return .None }
+    let rest: view str = uri[5..]
+    let slash = std.text.find_byte_in(rest, 0, rest.len(), '/')
+    let bucket: view str = rest[..slash]
+    if bucket.is_empty() { return .None }
+    let prefix: view str = if slash < rest.len() { rest[slash + 1..] } else { "" }
+    .Some(S3Uri { bucket: bucket.to_owned(), prefix: prefix.to_owned() })
+}
+
+/// Like [[parse_s3_uri]], but fails with `.Invalid` for anything else.
+pub fn require_s3_uri(uri: str) -> S3Uri fails { artery.core.Error } {
+    let .Some(u) = parse_s3_uri(uri) else { fail .Invalid { what: "not an s3://bucket[/prefix] URI: $uri" } }
+    u
+}
+
+/// `file:///abs/path` (and `file://localhost/abs/path`) to a local path.
+/// Percent escapes are decoded; `.None` for another scheme, a remote host or bad UTF-8.
+pub fn parse_file_uri(uri: str) -> Option<str> {
+    if !uri.starts_with("file://") { return .None }
+    let rest: view str = uri[7..]
+    let path: view str = if rest.starts_with("/") {
+        rest
+    } else if rest.starts_with("localhost/") {
+        rest[9..]
+    } else {
+        return .None
+    }
+    if !path.starts_with("/") { return .None }
+    let bytes: [u8] = path
+    let decoded: Vec<u8> = try { std.enc.percent_decode_bytes(bytes)? } catch { std.Malformed { .. } => return .None }
+    let text = try { std.text.from_utf8(decoded)? } catch { std.Malformed { .. } => return .None }
+    .Some(text)
+}
+
+priv fn option_lower(s: str) -> str { std.text.ascii_lower_str(s) }
+
+priv fn option_trim(s: str) -> str { std.text.trim(s) }
+
+priv fn parse_bool_option(name: str, value: str) -> bool fails { artery.core.Error } {
+    let v: str = option_lower(option_trim(value))
+    if v == "true" || v == "1" || v == "yes" || v == "on" { return true }
+    if v == "false" || v == "0" || v == "no" || v == "off" || v.is_empty() { return false }
+    fail .Invalid { what: "storage option $name must be true or false, got: $value" }
+}
+
+priv fn parse_u64_option(name: str, value: str) -> u64 fails { artery.core.Error } {
+    let v: str = option_trim(value)
+    let n: u64 = try { std.num.parse_u64(v)? } catch {
+        std.Malformed { .. } | std.Overflow { .. } => fail .Invalid { what: "storage option $name must be an unsigned integer, got: $value" },
+    }
+    n
+}
+
+priv fn option_find(pairs: Vec<(str, str)>, name: str) -> Option<str> {
+    for p in pairs {
+        if option_lower(p.0) == name && !option_trim(p.1).is_empty() { return .Some(option_trim(p.1)) }
+    }
+    .None
+}
+
+priv fn env_find(names: [str]) -> Option<str> needs { std.sys.Env } {
+    for n in names {
+        if std.sys.Env.var_non_empty(n) is .Some(v) { return .Some(v) }
+    }
+    .None
+}
+
+/// Parse a flat JSON object of storage options into ordered `(name, value)` pairs.
+/// String, boolean and unsigned-integer values are accepted; nested values are skipped.
+pub fn parse_storage_options_json(text: str) -> Vec<(str, str)> fails { artery.core.Error } {
+    let value: std.json.Value = try { std.json.decode_value_bytes(text, 8)? } catch {
+        std.json.Bad { .. } => fail .Invalid { what: "storage_options is not valid JSON" },
+    }
+    let .Object { keys, values } = value else { fail .Invalid { what: "storage_options must be a JSON object" } }
+    let out: Vec<(str, str)> = []
+    for i in 0..keys.len() {
+        let key: str = keys.get(i)
+        let item: std.json.Value = values.get(i)
+        let as_num: Option<u64> = item.as_u64()
+        let rendered: Option<str> = match item {
+            .Str { value } => .Some(value.clone()),
+            .Bool { value } => .Some(if value { "true" } else { "false" }),
+            .Number { .. } => match as_num {
+                .Some(n) => .Some("$n"),
+                .None => .None,
+            },
+            _ => .None,
+        }
+        if rendered is .Some(v) { out.push((option_trim(key), v)) }
+    }
+    out
+}
+
+/// Alias for [[parse_storage_options_json]].
+pub fn parse_storage_options(text: str) -> Vec<(str, str)> fails { artery.core.Error } {
+    parse_storage_options_json(text)?
+}
+
+    /// Empty configuration with defaults; no credentials and no endpoint yet.
+pub fn S3Config.default() -> S3Config { S3Config {} }
+
+    /// Parse `s3://bucket/prefix` with environment fallbacks only.
+pub fn S3Config.from_uri(uri: str) -> S3Config needs { std.sys.Env } fails { artery.core.Error } {
+        S3Config.from_options(uri, [])?
+    }
+
+    /// Parse a URI plus `(name, value)` storage options, using AWS environment variables as
+    /// fallbacks for credentials, region and endpoint.
+pub fn S3Config.from_options(uri: str, pairs: Vec<(str, str)>) -> S3Config needs { std.sys.Env } fails { artery.core.Error } {
+        let parsed: S3Uri = require_s3_uri(uri)?
+        let cfg: S3Config = S3Config {
+            bucket: parsed.bucket.clone(),
+            prefix: parsed.prefix.clone(),
+        }
+
+        let access = option_find(pairs, "aws_access_key_id")
+            ?? option_find(pairs, "access_key_id")
+            ?? option_find(pairs, "aws_access_key")
+            ?? env_find(["AWS_ACCESS_KEY_ID"])
+            ?? ""
+        let secret = option_find(pairs, "aws_secret_access_key")
+            ?? option_find(pairs, "secret_access_key")
+            ?? option_find(pairs, "aws_secret_key")
+            ?? env_find(["AWS_SECRET_ACCESS_KEY"])
+            ?? ""
+        let token = option_find(pairs, "aws_session_token")
+            ?? option_find(pairs, "session_token")
+            ?? option_find(pairs, "aws_security_token")
+            ?? env_find(["AWS_SESSION_TOKEN"])
+            ?? ""
+        let aws_region = option_find(pairs, "aws_region")
+            ?? option_find(pairs, "region")
+            ?? env_find(["AWS_REGION", "AWS_DEFAULT_REGION"])
+            ?? "us-east-1"
+        let endpoint_opt_text = option_find(pairs, "aws_endpoint")
+            ?? option_find(pairs, "endpoint")
+            ?? option_find(pairs, "endpoint_url")
+            ?? option_find(pairs, "aws_endpoint_url")
+            ?? env_find(["AWS_ENDPOINT_URL", "AWS_ENDPOINT", "AWS_ENDPOINT_URL_S3"])
+            ?? ""
+        let endpoint_opt: Option<str> = if endpoint_opt_text.is_empty() { .None } else { .Some(endpoint_opt_text.clone()) }
+
+        let allow_http = if option_find(pairs, "allow_http") is .Some(v) {
+            parse_bool_option("allow_http", v)?
+        } else if option_find(pairs, "aws_allow_http") is .Some(v) {
+            parse_bool_option("aws_allow_http", v)?
+        } else {
+            false
+        }
+        let explicit_virtual = option_find(pairs, "virtual_hosted_style_request")
+            ?? option_find(pairs, "aws_virtual_hosted_style_request")
+            ?? option_find(pairs, "virtual_hosted_style")
+            ?? ""
+        let virtual_given = !explicit_virtual.is_empty()
+        let virtual_value = if virtual_given { parse_bool_option("virtual_hosted_style_request", explicit_virtual)? } else { false }
+        let explicit_skip = option_find(pairs, "aws_skip_signature")
+            ?? option_find(pairs, "skip_signature")
+            ?? ""
+        let skip_option = if !explicit_skip.is_empty() { parse_bool_option("skip_signature", explicit_skip)? } else { false }
+
+        let cache_dir = option_find(pairs, "cache_dir") ?? ""
+        let max_retries = if option_find(pairs, "max_retries") is .Some(v) {
+            parse_u64_option("max_retries", v)?
+        } else if option_find(pairs, "aws_max_retries") is .Some(v) {
+            parse_u64_option("aws_max_retries", v)?
+        } else {
+            cfg.max_retries
+        }
+        let timeout_ms = if option_find(pairs, "timeout_ms") is .Some(v) {
+            parse_u64_option("timeout_ms", v)?
+        } else if option_find(pairs, "aws_timeout_ms") is .Some(v) {
+            parse_u64_option("aws_timeout_ms", v)?
+        } else {
+            cfg.timeout_ms
+        }
+        let multipart_threshold = if option_find(pairs, "multipart_threshold") is .Some(v) {
+            parse_u64_option("multipart_threshold", v)?
+        } else {
+            cfg.multipart_threshold
+        }
+        let part_size = option_find(pairs, "part_size") ?? option_find(pairs, "multipart_part_size") ?? ""
+        let part_size_value = if !part_size.is_empty() { parse_u64_option("part_size", part_size)? } else { cfg.part_size }
+        let list_page_size = if option_find(pairs, "list_page_size") is .Some(v) {
+            parse_u64_option("list_page_size", v)?
+        } else {
+            cfg.list_page_size
+        }
+
+        if !access.is_empty() && secret.is_empty() {
+            fail .Invalid { what: "storage option access_key_id was given without secret_access_key" }
+        }
+        if access.is_empty() && !secret.is_empty() {
+            fail .Invalid { what: "storage option secret_access_key was given without access_key_id" }
+        }
+        let anonymous = skip_option || access.is_empty()
+
+        let custom_endpoint = endpoint_opt is .Some(_)
+        let endpoint = if endpoint_opt is .Some(e) {
+            let trimmed = option_trim(e)
+            let cleaned = trim_trailing_slash(trimmed)
+            if !cleaned.starts_with("http://") && !cleaned.starts_with("https://") {
+                fail .Invalid { what: "endpoint must start with http:// or https://: $e" }
+            }
+            cleaned
+        } else {
+            "https://s3.$aws_region.amazonaws.com"
+        }
+        if endpoint.starts_with("http://") && !allow_http {
+            fail .Invalid { what: "endpoint uses http:// but allow_http is false" }
+        }
+        let virtual_hosted = if virtual_given { virtual_value } else { !custom_endpoint }
+
+        S3Config {
+            bucket: cfg.bucket,
+            prefix: cfg.prefix,
+            endpoint,
+            aws_region,
+            access_key_id: access,
+            secret_access_key: secret,
+            session_token: token,
+            allow_http,
+            virtual_hosted,
+            skip_signature: anonymous,
+            cache_dir,
+            max_retries,
+            timeout_ms,
+            multipart_threshold,
+            part_size: part_size_value,
+            retry_base_ms: cfg.retry_base_ms,
+            retry_max_ms: cfg.retry_max_ms,
+            max_response_bytes: cfg.max_response_bytes,
+            list_page_size,
+        }
+    }
+
+    /// Parse a JSON options object together with a URI.
+pub fn S3Config.from_json(uri: str, json: str) -> S3Config needs { std.sys.Env } fails { artery.core.Error } {
+        S3Config.from_options(uri, parse_storage_options_json(json)?)?
+    }
+
+    /// Alias for [[S3Config.from_json]].
+pub fn S3Config.from_json_options(uri: str, json: str) -> S3Config needs { std.sys.Env } fails { artery.core.Error } {
+        S3Config.from_json(uri, json)?
+    }
+
+priv fn trim_trailing_slash(s: str) -> str {
+    let out: str = s.clone()
+    while out.len > 1 && out.byte(out.len - 1) == '/' {
+        out = out[0..out.len - 1].clone()
+    }
+    out
+}
+
+
+/// SHA-256 hex digest used as `x-amz-content-sha256`.
+pub fn sigv4_payload_hash(body: [u8]) -> str {
+    std.enc.hex_32(std.crypto.sha256(body))
+}
+
+/// Scope of a SigV4 signing key.
+@derive(Eq, Show)
+pub struct SigV4Scope {
+    pub aws_region: str
+    pub service: str = "s3"
+}
+
+/// Credentials and region used to sign a request.
+@derive(Eq, Show)
+pub struct SigV4Key {
+    pub access_key: str
+    pub secret_key: str
+    pub aws_region: str
+}
+
+/// `HMAC(HMAC(HMAC(HMAC("AWS4"+secret, date), region), service), "aws4_request")`.
+pub fn sigv4_signing_key(secret: str, date: str, scope: SigV4Scope) -> [u8; 32] {
+    let k0: [u8; 32] = std.crypto.hmac_sha256("AWS4$secret", date)
+    let k1: [u8; 32] = std.crypto.hmac_sha256(k0, scope.aws_region)
+    let k2: [u8; 32] = std.crypto.hmac_sha256(k1, scope.service)
+    std.crypto.hmac_sha256(k2, "aws4_request")
+}
+
+priv fn percent_encode(s: str, slash: bool) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len + 16)
+    let bytes: [u8] = s
+    for c in bytes {
+        let plain = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
+            || c == '-' || c == '.' || c == '_' || c == '~' || (slash && c == '/')
+        if plain {
+            out.push_byte(c)
+        } else {
+            out.push_byte('%')
+            out.push_byte(std.enc.hex_digit_upper(c.to_u64() / 16))
+            out.push_byte(std.enc.hex_digit_upper(c.to_u64() % 16))
+        }
+    }
+    out.to_str_ascii() ?? ""
+}
+
+/// Percent-encode bytes as an S3 object key path, keeping `/` separators unencoded.
+pub fn encode_path(s: str) -> str { percent_encode(s, true) }
+
+/// Percent-encode one RFC 3986 unreserved component (bucket, query name or query value).
+pub fn encode_component(s: str) -> str { percent_encode(s, false) }
+
+priv fn canonical_uri_from(path: str) -> str {
+    if std.text.find_byte_in(path, 0, path.len(), '%') == path.len() {
+        return encode_path(path)
+    }
+    let decoded: Vec<u8> = try { std.enc.percent_decode_bytes(path)? } catch {
+        std.Malformed { .. } => return encode_path(path),
+    }
+    let plain = try { std.text.from_utf8(decoded)? } catch {
+        std.Malformed { .. } => return encode_path(path),
+    }
+    encode_path(plain)
+}
+
+priv fn sorted_query_pairs(query: Vec<(str, str)>) -> Vec<(str, str)> {
+    let encoded: Vec<(str, str)> = []
+    for p in query {
+        let k: str = encode_component(p.0)
+        let v: str = encode_component(p.1)
+        encoded.push((move k, move v))
+    }
+    artery.core.sort_by(mut encoded) { a, b =>
+        let c = std.text.cmp(a.0, b.0)
+        if c is .Equal { std.text.cmp(a.1, b.1) } else { c }
+    }
+    encoded
+}
+
+/// Canonical query string, sorted by name then value, each name and value RFC 3986-encoded.
+pub fn canonical_query(query: Vec<(str, str)>) -> str {
+    let sorted = sorted_query_pairs(query)
+    let out = std.bytes.Bytes.with_capacity(64)
+    for i in 0..sorted.len() {
+        if i > 0 { out.push_byte('&') }
+        out.push_str(sorted[i].0)
+        out.push_byte('=')
+        out.push_str(sorted[i].1)
+    }
+    out.to_str_ascii() ?? ""
+}
+
+/// Wire query string (`a=1&b=2` without `?`): values are encoded and sorted like the canonical
+/// query, but an empty value is written as just its name (`uploads`, not `uploads=`).
+pub fn wire_query(query: Vec<(str, str)>) -> str {
+    let sorted = sorted_query_pairs(query)
+    let out = std.bytes.Bytes.with_capacity(64)
+    for i in 0..sorted.len() {
+        if i > 0 { out.push_byte('&') }
+        out.push_str(sorted[i].0)
+        if !sorted[i].1.is_empty() {
+            out.push_byte('=')
+            out.push_str(sorted[i].1)
+        }
+    }
+    out.to_str_ascii() ?? ""
+}
+
+priv fn squeezed_value(value: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(value.len)
+    let bytes: [u8] = value
+    let at: u64 = 0
+    let any = false
+    while at < bytes.len {
+        let c = bytes[at]
+        if c == ' ' || c == '\t' || c == '\r' || c == '\n' { at += 1; continue }
+        if any { out.push_byte(' ') }
+        any = true
+        let start = at
+        while at < bytes.len && bytes[at] != ' ' && bytes[at] != '\t' && bytes[at] != '\r' && bytes[at] != '\n' { at += 1 }
+        out.push_bytes(bytes[start..at])
+    }
+    out.to_str_ascii() ?? ""
+}
+
+priv fn canonical_headers(headers: Vec<(str, str)>) -> (str, str) {
+    let lows: Vec<(str, str)> = []
+    for h in headers {
+        let name: str = option_lower(h.0)
+        let value: str = squeezed_value(h.1)
+        lows.push((move name, move value))
+    }
+    artery.core.sort_by(mut lows) { a, b =>
+        let c = std.text.cmp(a.0, b.0)
+        if c is .Equal { std.text.cmp(a.1, b.1) } else { c }
+    }
+    let names: Vec<str> = []
+    let line = std.bytes.Bytes.with_capacity(128)
+    let i: u64 = 0
+    while i < lows.len() {
+        let name: str = lows[i].0
+        if names.is_empty() || names[names.len() - 1] != name {
+            if !names.is_empty() { line.push_byte('\n') }
+            names.push(name.clone())
+            line.push_str(name)
+            line.push_byte(':')
+            line.push_str(lows[i].1)
+        } else {
+            line.push_byte(',')
+            line.push_str(lows[i].1)
+        }
+        i += 1
+    }
+    let signed = std.bytes.Bytes.with_capacity(64)
+    for i in 0..names.len() {
+        if i > 0 { signed.push_byte(';') }
+        signed.push_str(names[i])
+    }
+    (line.to_str_ascii() ?? "", signed.to_str_ascii() ?? "")
+}
+
+/// Canonical request of AWS Signature Version 4 for `AWS4-HMAC-SHA256`, plus `SignedHeaders`.
+pub fn sigv4_canonical_request(
+    method: str,
+    uri: str,
+    query: Vec<(str, str)>,
+    headers: Vec<(str, str)>,
+    payload_hash: str,
+) -> (str, str) {
+    let canon_uri: str = canonical_uri_from(uri)
+    let canon_query: str = canonical_query(query)
+    let (canon_headers, signed_headers): (str, str) = canonical_headers(headers)
+    let out = std.bytes.Bytes.with_capacity(512)
+    out.push_str(method)
+    out.push_byte('\n')
+    out.push_str(canon_uri)
+    out.push_byte('\n')
+    out.push_str(canon_query)
+    out.push_byte('\n')
+    out.push_str(canon_headers)
+    out.push_byte('\n')
+    out.push_byte('\n')
+    out.push_str(signed_headers)
+    out.push_byte('\n')
+    out.push_str(payload_hash)
+    (out.to_str_ascii() ?? "", signed_headers)
+}
+
+/// String-to-sign: algorithm, date, scope, and SHA-256 of the canonical request.
+pub fn sigv4_string_to_sign(amz_date: str, scope: str, canonical_request: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_str("AWS4-HMAC-SHA256\n")
+    out.push_str(amz_date)
+    out.push_byte('\n')
+    out.push_str(scope)
+    out.push_byte('\n')
+    out.push_str(std.enc.hex_32(std.crypto.sha256(canonical_request)))
+    out.to_str_ascii() ?? ""
+}
+
+/// HMAC-SHA256 hex signature of `string_to_sign` with a derived signing key.
+pub fn sigv4_signature(signing_key: [u8; 32], string_to_sign: str) -> str {
+    std.enc.hex_32(std.crypto.hmac_sha256(signing_key, string_to_sign))
+}
+
+/// Sign one request. `headers` must include `host`, `x-amz-content-sha256` and `x-amz-date`
+/// (and `x-amz-security-token` when a token is used).
+pub fn sigv4_sign(
+    method: str,
+    uri: str,
+    query: Vec<(str, str)>,
+    headers: Vec<(str, str)>,
+    payload_hash: str,
+    key: SigV4Key,
+    amz_date: str,
+) -> SigV4Result {
+    let date: str = if amz_date.len >= 8 && amz_date.is_char_boundary(8) { amz_date[0..8].clone() } else { amz_date.clone() }
+    let scope: str = "$date/${key.aws_region}/s3/aws4_request"
+    let (canonical_request, signed_headers): (str, str) = sigv4_canonical_request(method, uri, query, headers, payload_hash)
+    let string_to_sign: str = sigv4_string_to_sign(amz_date, scope, canonical_request)
+    let signing_key: [u8; 32] = sigv4_signing_key(key.secret_key, date, SigV4Scope { aws_region: key.aws_region.clone(), service: "s3" })
+    let signature: str = sigv4_signature(signing_key, string_to_sign)
+    let authorization = "AWS4-HMAC-SHA256 Credential=${key.access_key}/$scope, SignedHeaders=$signed_headers, Signature=$signature"
+    SigV4Result {
+        amz_date: amz_date.clone(),
+        date,
+        scope,
+        signed_headers,
+        canonical_request,
+        string_to_sign,
+        signature,
+        authorization,
+    }
+}
+
+priv fn push_two(mut s: str, n: u64) {
+    if n < 10 { s.push("0") }
+    std.text.push_u64(mut s, n)
+}
+
+/// Format epoch milliseconds as AWS `YYYYMMDDTHHMMSSZ`. Clamps out-of-range times.
+pub fn amz_date_from_ms(ms: u64) -> str {
+    let capped = if ms > 253_402_300_799_000 { 253_402_300_799_000 } else { ms }
+    let d = std.time.civil_from_days((capped / 86_400_000).to_i64())
+    let secs = capped / 1000 % 86_400
+    let out: str = ""
+    std.text.push_u64(mut out, d.year.to_u64())
+    push_two(mut out, d.month.to_u64())
+    push_two(mut out, d.day.to_u64())
+    out.push("T")
+    push_two(mut out, secs / 3600)
+    push_two(mut out, secs / 60 % 60)
+    push_two(mut out, secs % 60)
+    out.push("Z")
+    out
+}
+
+
+priv fn xml_invalid(detail: str) -> artery.core.Error {
+    .Invalid { what: "invalid XML in S3 response: $detail" }
+}
+
+/// Parse one `ListObjectsV2` page from XML.
+pub fn parse_list_page(body: [u8]) -> ListPage fails { artery.core.Error } {
+    let s = xml.Scanner.new()
+    s.push(body)
+    s.finish()
+    let entries: Vec<ListEntry> = []
+    let key: str = ""
+    let etag: str = ""
+    let last_modified: str = ""
+    let size: u64 = 0
+    let cap: str = ""
+    let capture: u64 = 0
+    let in_contents = false
+    let is_truncated = false
+    let next_token: str = ""
+    loop {
+        let step: xml.Step = try { s.next()? } catch { _ => fail xml_invalid("bad token") }
+        match step {
+            .Eof => break,
+            .NeedMore => (),
+            .Token { token } => {
+                let buf: [u8] = s.buffer()
+                match token.kind {
+                    .StartTag => {
+                        if token.named(buf, "Contents") {
+                            in_contents = true
+                            key = ""
+                            etag = ""
+                            last_modified = ""
+                            size = 0
+                            capture = 0
+                        } else if in_contents && token.named(buf, "Key") {
+                            capture = 1; cap = ""
+                        } else if in_contents && token.named(buf, "ETag") {
+                            capture = 2; cap = ""
+                        } else if in_contents && token.named(buf, "Size") {
+                            capture = 3; cap = ""
+                        } else if in_contents && token.named(buf, "LastModified") {
+                            capture = 4; cap = ""
+                        } else if !in_contents && token.named(buf, "IsTruncated") {
+                            capture = 5; cap = ""
+                        } else if !in_contents && token.named(buf, "NextContinuationToken") {
+                            capture = 6; cap = ""
+                        }
+                    },
+                    .EmptyTag => {
+                        if !in_contents && token.named(buf, "IsTruncated") { is_truncated = false }
+                    },
+                    .EndTag => {
+                        if token.named(buf, "Contents") && in_contents {
+                            entries.push(ListEntry {
+                                key: key.clone(),
+                                etag: etag.clone(),
+                                size,
+                                last_modified: last_modified.clone(),
+                            })
+                            in_contents = false
+                            capture = 0
+                        } else if capture == 1 && token.named(buf, "Key") {
+                            key = cap.clone(); capture = 0
+                        } else if capture == 2 && token.named(buf, "ETag") {
+                            etag = cap.clone(); capture = 0
+                        } else if capture == 3 && token.named(buf, "Size") {
+                            size = try { std.num.parse_u64(cap.trim())? } catch {
+                                std.Malformed { .. } | std.Overflow { .. } => fail xml_invalid("Size is not a number"),
+                            }
+                            capture = 0
+                        } else if capture == 4 && token.named(buf, "LastModified") {
+                            last_modified = cap.clone(); capture = 0
+                        } else if capture == 5 && token.named(buf, "IsTruncated") {
+                            is_truncated = cap.trim() == "true"
+                            capture = 0
+                        } else if capture == 6 && token.named(buf, "NextContinuationToken") {
+                            next_token = cap.clone(); capture = 0
+                        }
+                    },
+                    .Text => {
+                        if capture != 0 {
+                            let decoded: str = xml.decode(token.content(buf))
+                            cap.push(decoded)
+                        }
+                    },
+                    _ => (),
+                }
+            },
+        }
+    }
+    ListPage { entries, is_truncated, next_token }
+}
+
+/// First text content of `<wanted>` in an XML document, entity-decoded; `.None` when absent or
+/// when the document is malformed.
+pub fn xml_first_text(body: [u8], wanted: str) -> Option<str> {
+    let s = xml.Scanner.new()
+    s.push(body)
+    s.finish()
+    let capture = false
+    let cap: str = ""
+    loop {
+        let step: xml.Step = try { s.next()? } catch {
+            xml.Error.Malformed { .. }
+                | xml.Error.Truncated { .. }
+                | xml.Error.TooLarge { .. }
+                | xml.Error.TooManyAttributes { .. }
+                | xml.Error.WrongState { .. } => return .None,
+        }
+        match step {
+            .Eof => break,
+            .NeedMore => (),
+            .Token { token } => {
+                let buf: [u8] = s.buffer()
+                match token.kind {
+                    .StartTag => {
+                        if token.named(buf, wanted) { capture = true; cap = "" }
+                    },
+                    .EndTag => {
+                        if capture && token.named(buf, wanted) { return .Some(cap.clone()) }
+                    },
+                    .Text => {
+                        if capture {
+                            let decoded: str = xml.decode(token.content(buf))
+                            cap.push(decoded)
+                        }
+                    },
+                    _ => (),
+                }
+            },
+        }
+    }
+    if capture { .Some(cap) } else { .None }
+}
+
+/// Parse `<UploadId>` from `InitiateMultipartUploadResult`.
+pub fn parse_upload_id(body: [u8]) -> str fails { artery.core.Error } {
+    let .Some(id) = xml_first_text(body, "UploadId") else { fail xml_invalid("missing UploadId") }
+    if id.is_empty() { fail xml_invalid("empty UploadId") }
+    id
+}
+
+/// Parse `<ETag>` from `CompleteMultipartUploadResult`, if present.
+pub fn parse_complete_etag(body: [u8]) -> Option<str> {
+    xml_first_text(body, "ETag")
+}
+
+/// Parse `<Code>` and `<Message>` from an S3 error body.
+pub fn parse_error_response(body: [u8]) -> Option<(str, str)> {
+    let .Some(code) = xml_first_text(body, "Code") else { return .None }
+    let message: str = xml_first_text(body, "Message") ?? ""
+    .Some((code, message))
+}
+
+
+/// Whether an HTTP status is transient and may be retried.
+pub fn is_retryable_status(status: u16) -> bool {
+    status == 408 || status == 425 || status == 429 || status == 500 || status == 502 || status == 503 || status == 504
+}
+
+/// Whether a buffered HTTP client failure may be retried (connection, DNS, timeout or transport,
+/// not malformed inputs, cancellation or TLS policy errors).
+pub fn is_retryable_client_error(err: http.ClientError) -> bool {
+    match err {
+        http.ClientError.Request { kind, .. } => match kind {
+            http.RequestError.Connect { .. }
+                | http.RequestError.Dns { .. }
+                | http.RequestError.Timeout { .. }
+                | http.RequestError.Transport { .. }
+                | http.RequestError.BodyRead { .. } => true,
+            http.RequestError.InvalidUrl { .. }
+                | http.RequestError.InvalidHeader { .. }
+                | http.RequestError.Insecure
+                | http.RequestError.Downgrade { .. }
+                | http.RequestError.BadRedirect { .. }
+                | http.RequestError.TooManyRedirects { .. }
+                | http.RequestError.Tls { .. }
+                | http.RequestError.Cancelled => false,
+        },
+        http.ClientError.Response { status, .. } => is_retryable_status(status),
+    }
+}
+
+/// Exponential backoff with deterministic jitter in `[cap/2, cap]`, capped at `max_ms`.
+pub fn backoff_ms(attempt: u64, base_ms: u64, max_ms: u64) -> u64 {
+    if base_ms == 0 || max_ms == 0 { return 0 }
+    let cap: u64 = base_ms
+    let shift = if attempt > 30 { 30 } else { attempt }
+    let i: u64 = 0
+    while i < shift && cap < max_ms {
+        if cap > max_ms / 2 { cap = max_ms } else { cap = cap * 2 }
+        i += 1
+    }
+    let capped: u64 = if cap > max_ms { max_ms } else { cap }
+    let j = std.hash.mix64(attempt + 0x9e37_79b9_7f4a_7c15)
+    let low = capped / 2
+    let span = capped - low
+    if span == 0 { low } else { low + j % (span + 1) }
+}
+
+/// Map an HTTP error status and optional S3 XML error body to `artery.core.Error`.
+pub fn error_for_status(status: u16, body: [u8], what: str) -> artery.core.Error {
+    let code = ""
+    let message = ""
+    if parse_error_response(body) is .Some((c, m)) {
+        code = c.clone()
+        message = m.clone()
+    }
+    let detail = if !code.is_empty() {
+        if !message.is_empty() { "$code: $message" } else { code.clone() }
+    } else {
+        "HTTP $status"
+    }
+    if status == 404 {
+        return .NotFound { what: if detail.is_empty() { what.clone() } else { "$what ($detail)" } }
+    }
+    if status == 401 || status == 403 {
+        return .Io { path: what.clone(), what: "S3 permission denied ($detail)" }
+    }
+    if status == 412 || status == 409 {
+        return .Invalid { what: "S3 precondition failed ($detail) for $what" }
+    }
+    if status == 429 || status >= 500 {
+        return .Io { path: what.clone(), what: "S3 server error ($detail)" }
+    }
+    .Invalid { what: "S3 request failed ($detail) for $what" }
+}
+
+priv fn error_for_client_error(err: http.ClientError, what: str) -> artery.core.Error {
+    match err {
+        http.ClientError.Request { kind, .. } => {
+            let detail: str = std.text.show(kind)
+            .Io { path: what.clone(), what: "S3 request failed: $detail" }
+        },
+        http.ClientError.Response { status, .. } => {
+            if status == 404 { return .NotFound { what: what.clone() } }
+            .Io { path: what.clone(), what: "S3 HTTP $status response could not be read" }
+        },
+    }
+}
+
+
+priv struct Endpoint {
+    scheme: str
+    host: str
+    port: u16
+    default_port: u16
+    authority: str
+    base_path: str
+}
+
+priv struct S3Reply {
+    status: u16
+    headers: http.ClientHeaders
+    body: Vec<u8>
+}
+
+priv struct S3Target {
+    url: str
+    host_header: str
+    uri: str
+}
+
+/// Stateless S3 client; all configuration lives in `config`.
+pub struct S3Client {
+    pub config: S3Config
+}
+
+pub fn S3Client.new(move config: S3Config) -> S3Client {
+    S3Client { config }
+}
+
+/// Build a client from `s3://bucket/prefix` and environment options.
+pub fn S3Client.from_uri(uri: str) -> S3Client needs { std.sys.Env } fails { artery.core.Error } {
+    S3Client { config: S3Config.from_uri(uri)? }
+}
+
+/// Build a client from a URI, storage option pairs and environment fallbacks.
+pub fn S3Client.from_options(uri: str, options: Vec<(str, str)>) -> S3Client needs { std.sys.Env } fails { artery.core.Error } {
+    S3Client { config: S3Config.from_options(uri, options)? }
+}
+
+pub fn S3Client.from_json(uri: str, options: str) -> S3Client needs { std.sys.Env } fails { artery.core.Error } {
+    S3Client { config: S3Config.from_json(uri, options)? }
+}
+
+priv fn parse_endpoint(raw: str) -> Endpoint fails { artery.core.Error } {
+    let text: str = trim_trailing_slash(raw)
+    let sep = try { std.text.find(text, "://")? } catch { std.NotFound { .. } => fail .Invalid { what: "endpoint is missing a scheme: $raw" } }
+    let scheme: str = option_lower(text[0..sep].clone())
+    let default_port: u16 = if scheme == "http" { 80u16 } else if scheme == "https" { 443u16 } else {
+        fail .Invalid { what: "endpoint scheme must be http or https: $raw" }
+    }
+    let rest: str = text[sep + 3..].clone()
+    if rest.is_empty() { fail .Invalid { what: "endpoint has no host: $raw" } }
+    let slash = std.text.find_byte_in(rest, 0, rest.len, '/')
+    let authority_and_port: str = rest[0..slash].clone()
+    let raw_path: str = if slash < rest.len { rest[slash..].clone() } else { "" }
+    if authority_and_port.contains("@") || authority_and_port.contains("?") || authority_and_port.contains("#") {
+        fail .Invalid { what: "endpoint authority has unsupported characters: $raw" }
+    }
+    let host: str = ""
+    let port: u16 = 0u16
+    let explicit_port: Option<u16> = .None
+    let close = std.text.find_byte_in(authority_and_port, 0, authority_and_port.len, ']')
+    if authority_and_port.starts_with("[") {
+        if close == authority_and_port.len { fail .Invalid { what: "bad IPv6 host in endpoint: $raw" } }
+        host = authority_and_port[0..close + 1].clone()
+        if close + 1 < authority_and_port.len {
+            if authority_and_port.byte(close + 1) != ':' { fail .Invalid { what: "bad host suffix in endpoint: $raw" } }
+            if close + 2 >= authority_and_port.len { fail .Invalid { what: "endpoint port is empty: $raw" } }
+            explicit_port = .Some(parse_port(authority_and_port[close + 2..])?)
+        }
+    } else {
+        let colon = std.text.find_byte_in(authority_and_port, 0, authority_and_port.len, ':')
+        if colon == authority_and_port.len {
+            host = authority_and_port.clone()
+        } else {
+            if std.text.find_byte_in(authority_and_port, colon + 1, authority_and_port.len, ':') != authority_and_port.len {
+                fail .Invalid { what: "bad host in endpoint: $raw" }
+            }
+            host = authority_and_port[0..colon].clone()
+            if colon + 1 >= authority_and_port.len { fail .Invalid { what: "endpoint port is empty: $raw" } }
+            explicit_port = .Some(parse_port(authority_and_port[colon + 1..])?)
+        }
+    }
+    host = option_lower(host)
+    if host.is_empty() { fail .Invalid { what: "endpoint host is empty: $raw" } }
+    if explicit_port is .Some(p) { port = p } else { port = default_port }
+    let authority: str = if explicit_port is .Some(_) && port != default_port {
+        "$host:$port"
+    } else {
+        host.clone()
+    }
+    let base_path: str = if raw_path.is_empty() || raw_path == "/" { "" } else { trim_trailing_slash(raw_path) }
+    Endpoint { scheme, host, port, default_port, authority, base_path }
+}
+
+priv fn parse_port(s: str) -> u16 fails { artery.core.Error } {
+    let n: u64 = try { std.num.parse_u64(s)? } catch {
+        std.Malformed { .. } | std.Overflow { .. } => fail .Invalid { what: "endpoint port is not a number: $s" },
+    }
+    if n == 0 || n > 65_535 { fail .Invalid { what: "endpoint port is out of range: $s" } }
+    n.to_u16()
+}
+
+priv fn join_path(base: str, rest: str) -> str {
+    if base.is_empty() { rest.clone() } else { "$base$rest" }
+}
+
+priv fn scoped_key(c: S3Client, key: str) -> str {
+    let prefix: str = c.config.prefix
+    if prefix.is_empty() { return key.clone() }
+    if key.is_empty() { return prefix.clone() }
+    let p = if prefix.ends_with("/") { prefix[0..prefix.len - 1].clone() } else { prefix.clone() }
+    let k = if key.starts_with("/") { key[1..].clone() } else { key.clone() }
+    if p.is_empty() { return k }
+    "$p/$k"
+}
+
+priv fn build_target(c: S3Client, key: str, bucket_level: bool, query: Vec<(str, str)>) -> S3Target fails { artery.core.Error } {
+    let ep: Endpoint = parse_endpoint(c.config.endpoint)?
+    if c.config.bucket.is_empty() { fail .Invalid { what: "S3 bucket is empty" } }
+    let bucket_enc: str = encode_component(c.config.bucket)
+    let host_header: str = if c.config.virtual_hosted {
+        "${c.config.bucket}.${ep.authority}"
+    } else {
+        ep.authority.clone()
+    }
+    let uri: str = if c.config.virtual_hosted {
+        if bucket_level {
+            join_path(ep.base_path, "/")
+        } else {
+            join_path(ep.base_path, "/${encode_path(scoped_key(c, key))}")
+        }
+    } else if bucket_level {
+        join_path(ep.base_path, "/$bucket_enc")
+    } else {
+        join_path(ep.base_path, "/$bucket_enc/${encode_path(scoped_key(c, key))}")
+    }
+    let q: str = wire_query(query)
+    let suffix: str = if q.is_empty() { "" } else { "?$q" }
+    let url = "${ep.scheme}://$host_header$uri$suffix"
+    S3Target { url, host_header, uri }
+}
+
+priv fn current_ms() -> u64 needs { std.sys.Clock } {
+    let ns: i64 = std.time.wall_ns()
+    if ns <= 0 { return 0 }
+    (ns / 1_000_000).to_u64()
+}
+
+priv fn apply_headers(move req: http.ClientRequest, headers: Vec<(str, str)>) -> http.ClientRequest fails { http.InvalidHeader } {
+    for h in headers {
+        req = (move req).with_header(h.0, h.1)?
+    }
+    req
+}
+
+priv fn execute_attempt(
+    c: S3Client,
+    target: S3Target,
+    method: http.Method,
+    method_name: str,
+    query: Vec<(str, str)>,
+    extra_headers: Vec<(str, str)>,
+    body: [u8],
+    now_ms: u64,
+) -> Result<S3Reply, http.ClientError> needs { http.Client } {
+    let send_headers: Vec<(str, str)> = []
+    for h in extra_headers { send_headers.push((h.0.clone(), h.1.clone())) }
+    if !c.config.skip_signature {
+        let payload_hash: str = sigv4_payload_hash(body)
+        let amz_date: str = amz_date_from_ms(now_ms)
+        let sign_headers: Vec<(str, str)> = [
+            ("host", target.host_header.clone()),
+            ("x-amz-content-sha256", payload_hash.clone()),
+            ("x-amz-date", amz_date.clone()),
+        ]
+        if !c.config.session_token.is_empty() {
+            sign_headers.push(("x-amz-security-token", c.config.session_token.clone()))
+        }
+        let signed = sigv4_sign(
+            method_name,
+            target.uri,
+            query,
+            sign_headers,
+            payload_hash,
+            SigV4Key {
+                access_key: c.config.access_key_id.clone(),
+                secret_key: c.config.secret_access_key.clone(),
+                aws_region: c.config.aws_region.clone(),
+            },
+            amz_date,
+        )
+        send_headers.push(("x-amz-content-sha256", payload_hash))
+        send_headers.push(("x-amz-date", amz_date))
+        if !c.config.session_token.is_empty() {
+            send_headers.push(("x-amz-security-token", c.config.session_token.clone()))
+        }
+        send_headers.push(("authorization", signed.authorization))
+    }
+    let req0 = http.ClientRequest.new(method, target.url)
+    let req1 = try { apply_headers(req0, send_headers)? } catch {
+        err => return .Err(http.ClientError.Request {
+            method,
+            url: target.url.clone(),
+            kind: http.RequestError.InvalidHeader { err },
+        }),
+    }
+    let req2 = if body.len > 0 {
+        req1.with_bytes_body(body.to_vec())
+    } else {
+        req1
+    }
+    let req3 = (move req2)
+        .with_timeout(http.ClientTimeout {
+            connect_ms: c.config.timeout_ms,
+            headers_ms: c.config.timeout_ms,
+            total_ms: c.config.timeout_ms,
+            idle_ms: c.config.timeout_ms,
+        })
+        .with_max_response_bytes(c.config.max_response_bytes)
+    let resp: http.ClientResponse = try { http.Client.execute(req3)? } catch {
+        err => return .Err(err),
+    }
+    let headers: http.ClientHeaders = resp.headers.clone()
+    let body_out: Vec<u8> = resp.body.clone()
+    .Ok { value: S3Reply { status: resp.status, headers, body: body_out } }
+}
+
+priv fn send(
+    c: S3Client,
+    method: http.Method,
+    method_name: str,
+    key: str,
+    bucket_level: bool,
+    query: Vec<(str, str)>,
+    extra_headers: Vec<(str, str)>,
+    body: [u8],
+) -> S3Reply needs { http.Client, std.sys.Clock } fails { artery.core.Error } {
+    let target: S3Target = build_target(c, key, bucket_level, query)?
+    let what: str = if bucket_level { "s3://${c.config.bucket}/" } else { "s3://${c.config.bucket}/${scoped_key(c, key)}" }
+    let attempt: u64 = 0
+    let max_retries: u64 = c.config.max_retries
+    loop {
+        let res: Result<S3Reply, http.ClientError> = execute_attempt(
+            c, target, method, method_name, query, extra_headers, body, current_ms()
+        )
+        match res {
+            .Ok { value: reply } => {
+                if is_retryable_status(reply.status) && attempt < max_retries {
+                    let delay: u64 = backoff_ms(attempt, c.config.retry_base_ms, c.config.retry_max_ms)
+                    if delay > 0 { std.sys.Clock.sleep(std.time.millis(delay.to_i64())) }
+                    attempt += 1
+                    continue
+                }
+                return reply
+            },
+            .Err { error } => {
+                if is_retryable_client_error(error) && attempt < max_retries {
+                    let delay: u64 = backoff_ms(attempt, c.config.retry_base_ms, c.config.retry_max_ms)
+                    if delay > 0 { std.sys.Clock.sleep(std.time.millis(delay.to_i64())) }
+                    attempt += 1
+                    continue
+                }
+                fail error_for_client_error(error, what)
+            },
+        }
+    }
+}
+
+priv fn header_u64(reply: S3Reply, name: str, fallback: u64) -> u64 {
+    match reply.headers.get(name) {
+        .Some(v) => {
+            let t: str = v.trim()
+            std.num.parse_u64(t) ?? fallback
+        },
+        .None => fallback,
+    }
+}
+
+priv fn require_etag(reply: S3Reply) -> str fails { artery.core.Error } {
+    let .Some(etag) = reply.headers.get("etag") else { fail .Invalid { what: "S3 response has no ETag" } }
+    etag
+}
+
+priv fn object_of(move reply: S3Reply) -> S3Object {
+    let etag: str = reply.headers.get("etag") ?? ""
+    let len: u64 = header_u64(reply, "content-length", reply.body.len())
+    let body: Vec<u8> = reply.body
+    S3Object { body, etag, content_length: len, not_modified: false }
+}
+
+    /// Bucket name from the configured URI.
+pub fn S3Client.bucket(c: S3Client) -> str { c.config.bucket.clone() }
+
+    /// Prefix from the configured URI.
+pub fn S3Client.prefix(c: S3Client) -> str { c.config.prefix.clone() }
+
+    /// Create the configured bucket if it does not exist yet.
+pub fn S3Client.create_bucket(c: S3Client) -> () needs { http.Client, std.sys.Clock } fails { artery.core.Error } {
+        let reply: S3Reply = send(c, http.Method.Put, "PUT", "", true, [], [], b"")?
+        if reply.status == 200 || reply.status == 201 || reply.status == 204 || reply.status == 409 { return }
+        let what = "s3://${c.config.bucket}/"
+        fail error_for_status(reply.status, reply.body.view_of(), what)
+    }
+
+    /// Buffered GET. Sends `If-None-Match` when `etag` is non-empty; `.None` on 304.
+pub fn S3Client.get_if_none_match(c: S3Client, key: str, etag: str) -> Option<S3Object> needs { http.Client, std.sys.Clock } fails { artery.core.Error } {
+        let headers: Vec<(str, str)> = if etag.is_empty() { [] } else { [("if-none-match", etag.clone())] }
+        let reply: S3Reply = send(c, http.Method.Get, "GET", key, false, [], headers, b"")?
+        if reply.status == 304 { return .None }
+        if reply.status == 200 || reply.status == 206 { return .Some(object_of(reply)) }
+        let what = "s3://${c.config.bucket}/${scoped_key(c, key)}"
+        fail error_for_status(reply.status, reply.body.view_of(), what)
+    }
+
+    /// Buffered GET returning body, ETag and Content-Length.
+pub fn S3Client.get(c: S3Client, key: str) -> S3Object needs { http.Client, std.sys.Clock } fails { artery.core.Error } {
+        let reply: S3Reply = send(c, http.Method.Get, "GET", key, false, [], [], b"")?
+        if reply.status == 200 || reply.status == 206 { return object_of(reply) }
+        if reply.status == 304 {
+            let etag: str = reply.headers.get("etag") ?? ""
+            return S3Object { body: [], etag, content_length: 0, not_modified: true }
+        }
+        let what = "s3://${c.config.bucket}/${scoped_key(c, key)}"
+        fail error_for_status(reply.status, reply.body.view_of(), what)
+    }
+
+    /// Inclusive byte range read: sends `Range: bytes=start-end`. Accepts `206` and `200`.
+pub fn S3Client.get_range(c: S3Client, key: str, start: u64, end_inclusive: u64) -> Vec<u8> needs { http.Client, std.sys.Clock } fails { artery.core.Error } {
+        if end_inclusive < start { fail .Invalid { what: "get_range: end $end_inclusive is before start $start" } }
+        let range: str = "bytes=$start-$end_inclusive"
+        let reply: S3Reply = send(c, http.Method.Get, "GET", key, false, [], [("range", range)], b"")?
+        if reply.status == 206 { return reply.body.clone() }
+        if reply.status == 200 {
+            let total: u64 = reply.body.len()
+            if start >= total { return [] }
+            let last: u64 = std.num.min(end_inclusive, total - 1)
+            let out: Vec<u8> = Vec.with_capacity_u8(last - start + 1)
+            out.push_bytes(reply.body.view_of()[start..last + 1])
+            return out
+        }
+        let what = "s3://${c.config.bucket}/${scoped_key(c, key)}"
+        fail error_for_status(reply.status, reply.body.view_of(), what)
+    }
+
+    /// HEAD metadata. Returns `.None` on `404`.
+pub fn S3Client.head(c: S3Client, key: str) -> Option<ObjectMeta> needs { http.Client, std.sys.Clock } fails { artery.core.Error } {
+        let reply: S3Reply = send(c, http.Method.Head, "HEAD", key, false, [], [], b"")?
+        if reply.status == 404 { return .None }
+        if reply.status == 200 {
+            let etag: str = reply.headers.get("etag") ?? ""
+            let size: u64 = header_u64(reply, "content-length", 0)
+            return .Some(ObjectMeta { etag, size })
+        }
+        let what = "s3://${c.config.bucket}/${scoped_key(c, key)}"
+        fail error_for_status(reply.status, reply.body.view_of(), what)
+    }
+
+    /// PUT an object. Bodies above `multipart_threshold` use [[S3Client.put_multipart]].
+pub fn S3Client.put(c: S3Client, key: str, body: [u8]) -> str needs { http.Client, std.sys.Clock } fails { artery.core.Error } {
+        if body.len > c.config.multipart_threshold {
+            let size: u64 = if c.config.part_size == 0 { 5_242_880 } else { c.config.part_size }
+            let e = S3Client.put_multipart(c, key, body, size)?
+            return e
+        }
+        let reply: S3Reply = send(c, http.Method.Put, "PUT", key, false, [], [], body)?
+        if reply.status == 200 || reply.status == 201 || reply.status == 204 {
+            return require_etag(reply)?
+        }
+        let what = "s3://${c.config.bucket}/${scoped_key(c, key)}"
+        fail error_for_status(reply.status, reply.body.view_of(), what)
+    }
+
+    /// Conditional PUT with `If-None-Match: *`.
+pub fn S3Client.put_if_none_match(c: S3Client, key: str, body: [u8]) -> PutCondResult needs { http.Client, std.sys.Clock } fails { artery.core.Error } {
+        let reply: S3Reply = send(c, http.Method.Put, "PUT", key, false, [], [("if-none-match", "*")], body)?
+        if reply.status == 200 || reply.status == 201 || reply.status == 204 {
+            return .Ok { etag: require_etag(reply)? }
+        }
+        if reply.status == 412 || reply.status == 409 { return .PreconditionFailed }
+        let what = "s3://${c.config.bucket}/${scoped_key(c, key)}"
+        fail error_for_status(reply.status, reply.body.view_of(), what)
+    }
+
+    /// Conditional PUT with `If-Match: <etag>`.
+pub fn S3Client.put_if_match(c: S3Client, key: str, body: [u8], etag: str) -> PutCondResult needs { http.Client, std.sys.Clock } fails { artery.core.Error } {
+        let reply: S3Reply = send(c, http.Method.Put, "PUT", key, false, [], [("if-match", etag.clone())], body)?
+        if reply.status == 200 || reply.status == 201 || reply.status == 204 {
+            return .Ok { etag: require_etag(reply)? }
+        }
+        if reply.status == 412 || reply.status == 409 { return .PreconditionFailed }
+        let what = "s3://${c.config.bucket}/${scoped_key(c, key)}"
+        fail error_for_status(reply.status, reply.body.view_of(), what)
+    }
+
+    /// Delete an object. `204`, `200` and `404` are all success.
+pub fn S3Client.delete(c: S3Client, key: str) -> () needs { http.Client, std.sys.Clock } fails { artery.core.Error } {
+        let reply: S3Reply = send(c, http.Method.Delete, "DELETE", key, false, [], [], b"")?
+        if reply.status == 204 || reply.status == 200 || reply.status == 404 { return }
+        let what = "s3://${c.config.bucket}/${scoped_key(c, key)}"
+        fail error_for_status(reply.status, reply.body.view_of(), what)
+    }
+
+    /// List every object under `prefix`, following `ListObjectsV2` continuation tokens.
+pub fn S3Client.list(c: S3Client, prefix: str) -> Vec<ListEntry> needs { http.Client, std.sys.Clock } fails { artery.core.Error } {
+        let out: Vec<ListEntry> = []
+        let token: str = ""
+        let base_prefix: str = if prefix.is_empty() { c.config.prefix.clone() } else { scoped_key(c, prefix) }
+        let pages: u64 = 0
+        loop {
+            let page_size: u64 = if c.config.list_page_size == 0 { 1000 } else { std.num.min(c.config.list_page_size, 1000) }
+            let params: Vec<(str, str)> = [("list-type", "2"), ("max-keys", "$page_size")]
+            if !base_prefix.is_empty() { params.push(("prefix", base_prefix.clone())) }
+            if !token.is_empty() { params.push(("continuation-token", token.clone())) }
+            let reply: S3Reply = send(c, http.Method.Get, "GET", "", true, params, [], b"")?
+            if reply.status != 200 {
+                let what = "s3://${c.config.bucket}/?list-type=2&prefix=$base_prefix"
+                fail error_for_status(reply.status, reply.body.view_of(), what)
+            }
+            let page: ListPage = parse_list_page(reply.body.view_of())?
+            for e in page.entries { out.push(e.clone()) }
+            pages += 1
+            if !page.is_truncated { break }
+            if page.next_token.is_empty() { fail .Invalid { what: "S3 ListObjectsV2 truncated response has no NextContinuationToken" } }
+            if page.next_token == token { fail .Invalid { what: "S3 ListObjectsV2 repeated continuation token" } }
+            if pages > 100_000 { fail .Invalid { what: "S3 ListObjectsV2 returned too many pages" } }
+            token = page.next_token.clone()
+        }
+        out
+    }
+
+    /// Multipart upload: create, upload parts of `part_size` bytes, complete; aborts on failure.
+pub fn S3Client.put_multipart(c: S3Client, key: str, body: [u8], part_size: u64) -> str needs { http.Client, std.sys.Clock } fails { artery.core.Error } {
+        if part_size == 0 { fail .Invalid { what: "multipart part_size must be greater than zero" } }
+        if body.len == 0 { return S3Client.put(c, key, body)? }
+        let create_reply: S3Reply = send(c, http.Method.Post, "POST", key, false, [("uploads", "")], [], b"")?
+        if create_reply.status != 200 && create_reply.status != 201 {
+            let what = "s3://${c.config.bucket}/${scoped_key(c, key)}"
+            fail error_for_status(create_reply.status, create_reply.body.view_of(), what)
+        }
+        let upload_id: str = parse_upload_id(create_reply.body.view_of())?
+        let parts: Vec<(u32, str)> = []
+        let offset: u64 = 0
+        let part_no: u32 = 1u32
+        let failure: Option<artery.core.Error> = .None
+        while offset < body.len {
+            if part_no > 10_000u32 {
+                failure = .Some(.Invalid { what: "multipart upload would exceed 10,000 parts" })
+                break
+            }
+            let remaining: u64 = body.len - offset
+            let take: u64 = if part_size < remaining { part_size } else { remaining }
+            let end: u64 = offset + take
+            let chunk: [u8] = body[offset..end]
+            let params: Vec<(str, str)> = [
+                ("partNumber", "$part_no"),
+                ("uploadId", upload_id.clone()),
+            ]
+            let reply: S3Reply = send(c, http.Method.Put, "PUT", key, false, params, [], chunk)?
+            if reply.status != 200 && reply.status != 201 {
+                let what = "s3://${c.config.bucket}/${scoped_key(c, key)} part $part_no"
+                failure = .Some(error_for_status(reply.status, reply.body.view_of(), what))
+                break
+            }
+            let .Some(etag) = reply.headers.get("etag") else {
+                failure = .Some(.Invalid { what: "UploadPart response has no ETag" })
+                break
+            }
+            parts.push((part_no, etag))
+            offset = end
+            part_no += 1
+        }
+        if failure is .Some(err) {
+            let _ = S3Client.abort_upload(c, key, upload_id) ?? ()
+            fail err
+        }
+        let xml_out = std.bytes.Bytes.with_capacity(parts.len() * 96 + 64)
+        xml_out.push_str("<CompleteMultipartUpload>")
+        for p in parts {
+            xml_out.push_str("<Part><PartNumber>")
+            xml_out.push_u64(p.0.to_u64())
+            xml_out.push_str("</PartNumber><ETag>")
+            xml.escape_text(mut xml_out, p.1)
+            xml_out.push_str("</ETag></Part>")
+        }
+        xml_out.push_str("</CompleteMultipartUpload>")
+        let complete_body: Vec<u8> = xml_out.into_vec()
+        let complete_reply: S3Reply = send(
+            c, http.Method.Post, "POST", key, false, [("uploadId", upload_id.clone())], [], complete_body.view_of()
+        )?
+        if complete_reply.status != 200 && complete_reply.status != 201 {
+            let what = "s3://${c.config.bucket}/${scoped_key(c, key)}"
+            let err = error_for_status(complete_reply.status, complete_reply.body.view_of(), what)
+            let _ = S3Client.abort_upload(c, key, upload_id) ?? ()
+            fail err
+        }
+        if parse_complete_etag(complete_reply.body.view_of()) is .Some(etag) { return etag }
+        let .Some(etag) = complete_reply.headers.get("etag") else {
+            fail .Invalid { what: "CompleteMultipartUpload response has no ETag" }
+        }
+        etag
+    }
+
+    /// Abort an unfinished multipart upload.
+pub fn S3Client.abort_upload(c: S3Client, key: str, upload_id: str) -> () needs { http.Client, std.sys.Clock } fails { artery.core.Error } {
+        let reply: S3Reply = send(c, http.Method.Delete, "DELETE", key, false, [("uploadId", upload_id.clone())], [], b"")?
+        if reply.status == 204 || reply.status == 200 || reply.status == 404 { return }
+        let what = "s3://${c.config.bucket}/${scoped_key(c, key)}?uploadId=$upload_id"
+        fail error_for_status(reply.status, reply.body.view_of(), what)
+    }

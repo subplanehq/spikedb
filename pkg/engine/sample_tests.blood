@@ -3,14 +3,10 @@
 namespace artery.engine
 
 priv const SAMPLES: str = "pkg/engine/samples"
-/// Enough rows for a graph, and for value indexes whose bins hold several values.
 priv const SAMPLE_ROWS: u32 = 1100
 
-/// From 0 to 1, and different for every row.
 priv fn mixed(i: u32, j: u32) -> f32 { ((i * 7919 + j * j * 104_729 + i * j * 31) % 100_003).to_f32() / 100_003.0 }
 
-/// Rows `from..to`. `near` is far from the origin, where a wrong stored length shows. `wide` is long
-/// enough to have codes and mostly zeros, so that the files compress. The words are of several scripts.
 priv fn sample_rows(from: u32, to: u32) -> artery.core.Batch {
     let words = ["Straße", "ÉCOLE", "東京", "МОСКВА", "e\u{301}te\u{301}", "plain"]
     let (ids, ranks, weights, flags): (Vec<i64>, Vec<i64>, Vec<f64>, Vec<bool>) = ([], [], [], [])
@@ -63,9 +59,7 @@ priv fn sample_strings(words: [str]) -> artery.core.ColumnData {
     .Str { ends, bytes }
 }
 
-/// A table with something in every place the format has: two segments, one with deleted rows, and a log
-/// that adds rows and deletes some from a segment and from the log itself.
-priv fn write_sample(db: Database) needs { std.sys.Fs, std.tasks.Tasks } fails { artery.core.Error } {
+priv fn write_sample(db: Database) needs { std.sys.Fs, std.tasks.Tasks, artery.storage.StoreOps } fails { artery.core.Error } {
     let t = db.create_table("sample", sample_rows(0, SAMPLE_ROWS))?
     defer t.close()?
     t.optimize()?
@@ -76,19 +70,16 @@ priv fn write_sample(db: Database) needs { std.sys.Fs, std.tasks.Tasks } fails {
     let _ = t.delete("id = 5 OR id = ${SAMPLE_ROWS + 1} OR id = ${SAMPLE_ROWS + 21}")?
 }
 
-/// The ids [[write_sample]] leaves in the table.
 priv fn sample_ids() -> Vec<u32> {
     [i for i in 0..SAMPLE_ROWS + 40 if i != 5 && (i < 100 || i >= 110) && i != SAMPLE_ROWS + 1 && i != SAMPLE_ROWS + 21]
 }
 
-/// The ids of `b`'s rows, in order.
 priv fn sample_found(b: artery.core.Batch) -> Vec<u32> {
     let seen = artery.core.DocBits.none(SAMPLE_ROWS + 40)
     for row in 0..b.rows { seen.insert(artery.core.Columns.int_at(b, 0, row).to_u32()) }
     docs_of(seen)
 }
 
-/// Every row, every kind of index and every kind of query, against what [[sample_rows]] says.
 priv fn check_sample(mut t: Table) needs { std.sys.Fs, std.tasks.Tasks } fails { artery.core.Error } {
     let kept = sample_ids()
     let all = t.search(artery.core.Query { limit: 10_000 })?
@@ -122,7 +113,6 @@ priv fn check_sample(mut t: Table) needs { std.sys.Fs, std.tasks.Tasks } fails {
 
     for at in [0u32, 77, 333, 640, 1050, SAMPLE_ROWS + 5, SAMPLE_ROWS + 30] {
         let query = sample_vector(sample_rows(at, at + 1), 6, 0)
-        // The query as it is rounded for an `I8` column, which is what distances are measured from.
         let top: f32 = 0.0
         for x in query { top = std.num.max(top, x) }
         let scale = top / 4095.0
@@ -131,11 +121,9 @@ priv fn check_sample(mut t: Table) needs { std.sys.Fs, std.tasks.Tasks } fails {
         for by in filters {
             let near = t.search(artery.core.Query { vector: .Some(query.clone()), vector_column: .Some("near"), limit: 5, filter: by.clone() })?
             assert near.rows == 5
-            // Rows 13 apart are closer together than `I8` can tell, so the row itself need not be first.
             let ids = [artery.core.Columns.int_at(near, 0, row) for row in 0..5u32]
             assert by is .Some(_) || ids.contains(at.to_i64())
             for row in 0..5u32 {
-                // Logged rows are not encoded yet.
                 if artery.core.Columns.int_at(near, 0, row) >= (SAMPLE_ROWS + 20).to_i64() { continue }
                 let (exact, stored): (f32, Vec<f32>) = (0.0, sample_vector(near, 6, row))
                 for j in 0..8u64 { exact += (stored[j] - held[j]) * (stored[j] - held[j]) }
@@ -153,8 +141,7 @@ priv fn sample_vector(b: artery.core.Batch, column: u64, row: u32) -> Vec<f32> {
     values[at..at + dim.to_u64()].to_vec()
 }
 
-/// Set `ARTERY_SAMPLE` to a new directory to have this leave a sample there.
-test "a new table passes the checks that saved ones have to" {
+test "a new table passes the checks that saved ones have to" { provide { artery.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("artery")?
         defer std.r#test.TempDir.close_quiet(move dir)
@@ -164,14 +151,13 @@ test "a new table passes the checks that saved ones have to" {
         defer t.close()?
         check_sample(mut t)?
     }
-}
+ } }}
 
-/// Rows enough for links between those of one tag, which the graph of [[write_sample]] is too small for.
 priv const LINKED_ROWS: u32 = 2400
 
 priv fn linked_vector(i: u32) -> Vec<f32> { [mixed(i, j) for j in 0..8u32] }
 
-priv fn write_linked(db: Database) needs { std.sys.Fs, std.tasks.Tasks } fails { artery.core.Error } {
+priv fn write_linked(db: Database) needs { std.sys.Fs, std.tasks.Tasks, artery.storage.StoreOps } fails { artery.core.Error } {
     let values: Vec<f32> = []
     for i in 0..LINKED_ROWS { values.append_copy(linked_vector(i)) }
     let t = db.create_table("linked", artery.core.Batch {
@@ -193,7 +179,6 @@ priv fn write_linked(db: Database) needs { std.sys.Fs, std.tasks.Tasks } fails {
     t.create_index(.None, .None, .None, .Some("tag"))?
 }
 
-/// A row is the nearest to its own vector, with or without its tag for a filter.
 priv fn check_linked(mut t: Table) needs { std.sys.Fs, std.tasks.Tasks } fails { artery.core.Error } {
     assert t.filter_fields[2] == .Some(1)
     for m in t.store.segments() { assert std.bytes.load_u32_le(m.head.bytes(m.bytes(), .Graph, 2)?, 60) > 0 }
@@ -209,8 +194,7 @@ priv fn check_linked(mut t: Table) needs { std.sys.Fs, std.tasks.Tasks } fails {
     assert hits >= 195
 }
 
-/// Set `ARTERY_LINKED_SAMPLE` to a new directory to have this leave a sample there.
-test "a table with links by tag passes the check that saved ones have to" {
+test "a table with links by tag passes the check that saved ones have to" { provide { artery.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("artery")?
         defer std.r#test.TempDir.close_quiet(move dir)
@@ -220,9 +204,9 @@ test "a table with links by tag passes the check that saved ones have to" {
         defer t.close()?
         check_linked(mut t)?
     }
-}
+ } }}
 
-test "saved tables with links by tag still pass" {
+test "saved tables with links by tag still pass" { provide { artery.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let seen: u32 = 0
         for writer in std.sys.Fs.list(SAMPLES)? {
@@ -239,7 +223,7 @@ test "saved tables with links by tag still pass" {
         }
         assert seen >= 1
     }
-}
+ } }}
 
 priv fn copy_table(from: str, to: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     std.sys.Fs.make_dir_all(to)?
@@ -250,7 +234,6 @@ priv fn field_of(name: str, kind: artery.core.ColumnType, meaning: artery.core.M
     artery.core.Field { name: name.clone(), kind, nullable: true, meaning: .Some(meaning.clone()) }
 }
 
-/// Rows `from..to` with a column of every [[artery.core.Meaning]]. Row `i` has nulls where `i % 5` is 0.
 priv fn typed_rows(from: u32, to: u32) -> artery.core.Batch {
     let fields: Vec<artery.core.Field> = [
         artery.core.Field { name: "id", kind: .I64, notes: [("unit", "row")] }
@@ -291,21 +274,18 @@ priv fn typed_rows(from: u32, to: u32) -> artery.core.Batch {
     artery.core.Batch { schema: artery.core.Schema { fields }, rows: to - from, columns }
 }
 
-/// What a column held as bytes has in row `i`. A list is written out by hand: this is its format.
 priv fn typed_bytes(name: str, i: u32) -> Vec<u8> {
     let low = (i % 256).to_u8()
     if name == "price" { return [if j == 0 { low } else { 0u8 } for j in 0..16u32] }
     if name == "hash" { return [low, 0, 255] }
     if name == "blob" { return [0xff for _ in 0..i % 4] }
     if name == "who.name" { return std.bytes.of_str("name$i") }
-    // Two items, of which the second is null.
     [2, 0, 0, 0, 1, 1, 1, 0, 0, 0, 'a' + low % 26, 0]
 }
 
 priv const TYPED_ROWS: u32 = 60
 
-/// A segment, with a deleted row, and a log.
-priv fn write_typed(db: Database) needs { std.sys.Fs, std.tasks.Tasks } fails { artery.core.Error } {
+priv fn write_typed(db: Database) needs { std.sys.Fs, std.tasks.Tasks, artery.storage.StoreOps } fails { artery.core.Error } {
     let t = db.create_table("typed", typed_rows(0, TYPED_ROWS - 10))?
     defer t.close()?
     t.optimize()?
@@ -315,7 +295,6 @@ priv fn write_typed(db: Database) needs { std.sys.Fs, std.tasks.Tasks } fails { 
 
 priv fn check_typed(mut t: Table) needs { std.sys.Fs, std.tasks.Tasks } fails { artery.core.Error } {
     let want = typed_rows(0, TYPED_ROWS)
-    // Tables of manifest version 2 split text by the rules of their time.
     for i in 0..want.schema.fields.len() { want.schema.fields[i].text = t.schema().fields[i].text.clone() }
     assert t.schema() == want.schema
     let all = t.search(artery.core.Query { limit: 1000 })?
@@ -337,22 +316,19 @@ priv fn check_typed(mut t: Table) needs { std.sys.Fs, std.tasks.Tasks } fails { 
     for f in want.schema.fields {
         if f.nullable { assert t.count_rows(.Some("${f.name} IS NULL"))? == (if f.name == "nothing" { 59 } else { 12 }) }
     }
-    // Tags are a letter and a null. One of the rows with "d" is deleted and one is null.
     for (text, n) in [
         ("array_has(tags, 'b')", 3u64), ("array_has(tags, 'z')", 1), ("array_has(tags, 'bb')", 0), ("not array_has(tags, 'b')", 44)
         ("array_has_any(tags, ['b', 'd'])", 4), ("array_has_all(tags, ['b', null])", 3), ("array_has_all(tags, ['b', 'd'])", 0)
     ] { assert t.count_rows(.Some(text.clone()))? == n }
     assert t.count_rows(.Some("who.age >= 50"))? == 8 && t.count_rows(.Some("small = 7 AND half = 1.75"))? == 1
 
-    // A struct comes whole, however its parts were asked for, and a part by itself under its path.
     let picked = t.search(artery.core.Query { limit: 1, select: .Some(["who.age", "who", "who.name"]) })?
     assert [f.name.clone() for f in picked.schema.fields] == ["who", "who.name", "who.age", "_rowid"]
     let part = t.search(artery.core.Query { limit: 1, select: .Some(["who.name"]) })?
     assert part.schema.fields[0].name == "who.name"
 }
 
-/// Set `ARTERY_TYPED_SAMPLE` to a new directory to have this leave a sample there.
-test "a table of every type passes the check that saved ones have to" {
+test "a table of every type passes the check that saved ones have to" { provide { artery.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("artery")?
         defer std.r#test.TempDir.close_quiet(move dir)
@@ -362,13 +338,13 @@ test "a table of every type passes the check that saved ones have to" {
         defer t.close()?
         check_typed(mut t)?
     }
-}
+ } }}
 
-test "saved tables of every type still pass" {
+test "saved tables of every type still pass" { provide { artery.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let seen: u32 = 0
         for writer in std.sys.Fs.list(SAMPLES)? {
-            if !writer.name.starts_with("types-") { continue }
+            if !writer.name.starts_with("types-") || writer.name.starts_with("types-3-extra") { continue }
             seen += 1
             let dir = std.r#test.TempDir.with_prefix("artery")?
             defer std.r#test.TempDir.close_quiet(move dir)
@@ -382,10 +358,9 @@ test "saved tables of every type still pass" {
         }
         assert seen >= 1
     }
-}
+ } }}
 
-/// A log with an update and a merge in it, of rows in a segment and of rows in the log.
-priv fn write_changed(db: Database) needs { std.sys.Fs, std.tasks.Tasks } fails { artery.core.Error } {
+priv fn write_changed(db: Database) needs { std.sys.Fs, std.tasks.Tasks, artery.storage.StoreOps } fails { artery.core.Error } {
     let t = db.create_table("changed", plain_batch(changed_start(), ALL_PLAIN))?
     defer t.close()?
     t.optimize()?
@@ -399,13 +374,12 @@ priv fn changed_row(id: i64, mark: i64) -> Plain { Plain { id: .Some(id), mark: 
 
 priv fn changed_start() -> Vec<Plain> { [changed_row(i, 0) for i in 0i64..20] }
 
-priv fn check_changed(mut t: Table) needs { std.sys.Fs, std.tasks.Tasks } fails { artery.core.Error } {
+priv fn check_changed(mut t: Table) needs { std.sys.Fs, std.tasks.Tasks, artery.storage.StoreOps } fails { artery.core.Error } {
     let want = [if i >= 30 { Plain { id: .Some(i), mark: .Some(200), kept: 0 } } else { changed_row(i, if i >= 27 { 200 } else if i < 5 || i >= 25 { 100 } else { 0 }) } for i in 0i64..33 if i != 12]
     assert read_plain(mut t)? == want
 }
 
-/// Set `ARTERY_CHANGED_SAMPLE` to a new directory to have this leave a sample there.
-test "a table with changed rows passes the check that saved ones have to" {
+test "a table with changed rows passes the check that saved ones have to" { provide { artery.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("artery")?
         defer std.r#test.TempDir.close_quiet(move dir)
@@ -415,9 +389,9 @@ test "a table with changed rows passes the check that saved ones have to" {
         defer t.close()?
         check_changed(mut t)?
     }
-}
+ } }}
 
-test "saved tables with changed rows still pass" {
+test "saved tables with changed rows still pass" { provide { artery.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let seen: u32 = 0
         for writer in std.sys.Fs.list(SAMPLES)? {
@@ -434,10 +408,9 @@ test "saved tables with changed rows still pass" {
         }
         assert seen >= 1
     }
-}
+ } }}
 
-/// Segments whose columns have been added to, dropped, renamed and given other types, and a logged row.
-priv fn write_columns(db: Database) needs { std.sys.Fs, std.tasks.Tasks } fails { artery.core.Error } {
+priv fn write_columns(db: Database) needs { std.sys.Fs, std.tasks.Tasks, artery.storage.StoreOps } fails { artery.core.Error } {
     let t = db.create_table("columns", plain_batch(changed_start(), ALL_PLAIN))?
     defer t.close()?
     t.optimize()?
@@ -494,8 +467,7 @@ priv fn check_columns(mut t: Table) needs { std.sys.Fs, std.tasks.Tasks } fails 
     assert found.rows == 1
 }
 
-/// Set `ARTERY_COLUMNS_SAMPLE` to a new directory to have this leave a sample there.
-test "a table with changed columns passes the check that saved ones have to" {
+test "a table with changed columns passes the check that saved ones have to" { provide { artery.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("artery")?
         defer std.r#test.TempDir.close_quiet(move dir)
@@ -505,9 +477,9 @@ test "a table with changed columns passes the check that saved ones have to" {
         defer t.close()?
         check_columns(mut t)?
     }
-}
+ } }}
 
-test "saved tables with changed columns still pass" {
+test "saved tables with changed columns still pass" { provide { artery.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let seen: u32 = 0
         for writer in std.sys.Fs.list(SAMPLES)? {
@@ -527,7 +499,7 @@ test "saved tables with changed columns still pass" {
         }
         assert seen >= 1
     }
-}
+ } }}
 
 priv fn ints(n: i64, move meaning: Option<artery.core.Meaning>) -> artery.core.Batch {
     artery.core.Batch {
@@ -542,21 +514,19 @@ priv fn goes_into(move b: artery.core.Batch, kind: artery.core.ColumnType, move 
     (try conform(move b, schema)) is .Ok(_)
 }
 
-test "only values of a column's type, or numbers that fit it, go in" {
+test "only values of a column's type, or numbers that fit it, go in" { provide { artery.storage.StoreOps.Off } { provide { std.sys.Clock.Live, std.sys.Env.Empty, http.Client.Stub(http.ClientStubConfig.empty()) } {
     assert goes_into(ints(127, .None), .I64, .Some(.Int { bits: 8, signed: true }))
     assert !goes_into(ints(128, .None), .I64, .Some(.Int { bits: 8, signed: true }))
     assert goes_into(ints(255, .None), .I64, .Some(.Int { bits: 8, signed: false }))
     assert !goes_into(ints(-1, .None), .I64, .Some(.Int { bits: 32, signed: false }))
     assert goes_into(ints(5, .Some(.Int { bits: 8, signed: true })), .F64, .Some(.Float { bits: 32 }))
-    // A moment is not a number, and units are not mixed up.
     assert !goes_into(ints(5, .None), .I64, .Some(.Date { bits: 32 }))
     assert !goes_into(ints(5, .Some(.Timestamp { unit: .Milli, zone: "" })), .I64, .Some(.Timestamp { unit: .Micro, zone: "" }))
     assert !goes_into(ints(5, .None), .Bool, .None)
-}
+ } }}
 
 priv const HASHED_ROWS: u32 = 1500
 
-/// Eight bytes, of which any two rows differ in some bits.
 priv fn hashed_vector(i: u32) -> Vec<f32> { [((i * 40_503 + j * 7919) * (2 * j + 1) / 7 % 256).to_f32() for j in 0..8u32] }
 
 priv fn hashed_rows(from: u32, to: u32) -> artery.core.Batch {
@@ -577,15 +547,13 @@ priv fn hashed_rows(from: u32, to: u32) -> artery.core.Batch {
     }
 }
 
-/// A segment with a graph, and a log.
-priv fn write_hashed(db: Database) needs { std.sys.Fs, std.tasks.Tasks } fails { artery.core.Error } {
+priv fn write_hashed(db: Database) needs { std.sys.Fs, std.tasks.Tasks, artery.storage.StoreOps } fails { artery.core.Error } {
     let t = db.create_table("hashed", hashed_rows(0, HASHED_ROWS - 100))?
     defer t.close()?
     t.optimize()?
     t.add(hashed_rows(HASHED_ROWS - 100, HASHED_ROWS))?
 }
 
-/// Every row as it went in, and distances that count the bits that differ, in the order of a full scan.
 priv fn check_hashed(mut t: Table) needs { std.sys.Fs, std.tasks.Tasks } fails { artery.core.Error } {
     assert t.schema() == hashed_rows(0, 1).schema
     let all = t.search(artery.core.Query { limit: 10_000 })?
@@ -615,8 +583,7 @@ priv fn bits_apart(a: [f32], b: [f32]) -> u32 {
     n
 }
 
-/// Set `ARTERY_HASHED_SAMPLE` to a new directory to have this leave a sample there.
-test "a table with vectors of bytes passes the check that saved ones have to" {
+test "a table with vectors of bytes passes the check that saved ones have to" { provide { artery.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("artery")?
         defer std.r#test.TempDir.close_quiet(move dir)
@@ -626,9 +593,9 @@ test "a table with vectors of bytes passes the check that saved ones have to" {
         defer t.close()?
         check_hashed(mut t)?
     }
-}
+ } }}
 
-test "only bytes go into a vector of bytes, and only hamming distance compares them" {
+test "only bytes go into a vector of bytes, and only hamming distance compares them" { provide { artery.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("artery")?
         defer std.r#test.TempDir.close_quiet(move dir)
@@ -646,9 +613,9 @@ test "only bytes go into a vector of bytes, and only hamming distance compares t
         t.create_index(.None, .Some(.Hamming), .Some(.U8), .None)?
         check_hashed(mut t)?
     }
-}
+ } }}
 
-test "saved tables with vectors of bytes still pass" {
+test "saved tables with vectors of bytes still pass" { provide { artery.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let seen: u32 = 0
         for writer in std.sys.Fs.list(SAMPLES)? {
@@ -665,4 +632,274 @@ test "saved tables with vectors of bytes still pass" {
         }
         assert seen >= 1
     }
+ } }}
+
+priv fn extra_dec128(n: i64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled(16, 0)
+    std.bytes.store_u64_le_slice(mut out, 0, n.cast_unsigned())
+    std.bytes.store_u64_le_slice(mut out, 8, if n < 0 { ~0u64 } else { 0 })
+    out
+}
+
+priv fn extra_map_cell(i: u32) -> Vec<u8> {
+    let out: Vec<u8> = [2, 0, 0, 0, 0]
+    out.push(1)
+    out.push_bytes([1, 0, 0, 0, 'a'])
+    out.push(1)
+    let raw = (i.to_i64() * 2).cast_unsigned()
+    for shift in [0u64, 8, 16, 24, 32, 40, 48, 56] { out.push(((raw >> shift) & 0xff).to_u8()) }
+    out.push(1)
+    out.push_bytes([1, 0, 0, 0, 'b'])
+    out.push(0)
+    out
+}
+
+priv const EXTRA_TYPED_ROWS: u32 = 60
+
+priv fn extra_typed_rows(from: u32, to: u32) -> artery.core.Batch {
+    let map_items: Vec<artery.core.Field> = [
+        artery.core.Field { name: "entries", kind: .Bool, nullable: false, meaning: .Some(.Struct { fields: 2 }) }
+        artery.core.Field { name: "entries.key", kind: .Str, nullable: false }
+        artery.core.Field { name: "entries.value", kind: .I64, nullable: true }
+    ]
+    let fields: Vec<artery.core.Field> = [
+        artery.core.Field { name: "id", kind: .I64 }
+        artery.core.Field { name: "u", kind: .I64, nullable: true, meaning: .Some(.Int { bits: 64, signed: false }) }
+        artery.core.Field { name: "m", kind: .Bytes, nullable: true, meaning: .Some(.Map { sorted: false, items: map_items }) }
+        artery.core.Field { name: "price", kind: .Bytes, nullable: true, meaning: .Some(.Decimal { bits: 128, precision: 10, scale: 2 }) }
+        artery.core.Field { name: "raw", kind: .Bytes, nullable: true }
+    ]
+    let valid = artery.core.DocBits.all(to - from)
+    let u_vals: Vec<i64> = []
+    let (m_ends, m_bytes): (Vec<u32>, Vec<u8>) = ([], [])
+    let (p_ends, p_bytes): (Vec<u32>, Vec<u8>) = ([], [])
+    let (r_ends, r_bytes): (Vec<u32>, Vec<u8>) = ([], [])
+    for i in from..to {
+        let is_null = i % 7 == 0 && i != 0
+        if is_null { valid.remove(i - from) }
+        let u: u64 = match i {
+            0 => 0
+            1 => 9223372036854788153
+            2 => 18446744073709551615
+            _ => i.to_u64() * 10
+        }
+        u_vals.push(u.cast_signed())
+        if !is_null {
+            m_bytes.push_bytes(extra_map_cell(i))
+            let cents: i64 = (i.to_i64() - 10) * 25
+            p_bytes.push_bytes(extra_dec128(cents))
+            r_bytes.push_bytes([0x00, 0xff, (i % 256).to_u8()])
+        }
+        m_ends.push(m_bytes.len().to_u32())
+        p_ends.push(p_bytes.len().to_u32())
+        r_ends.push(r_bytes.len().to_u32())
+    }
+    artery.core.Batch {
+        schema: artery.core.Schema { fields }
+        rows: to - from
+        columns: [
+            artery.core.Column { data: .I64([i.to_i64() for i in from..to]) }
+            artery.core.Column { data: .I64(u_vals), valid: .Some(valid.clone()) }
+            artery.core.Column { data: .Str { ends: m_ends, bytes: m_bytes }, valid: .Some(valid.clone()) }
+            artery.core.Column { data: .Str { ends: p_ends, bytes: p_bytes }, valid: .Some(valid.clone()) }
+            artery.core.Column { data: .Str { ends: r_ends, bytes: r_bytes }, valid: .Some(valid) }
+        ]
+    }
+}
+
+priv fn write_extra_typed(db: Database) needs { std.sys.Fs, std.tasks.Tasks, artery.storage.StoreOps } fails { artery.core.Error } {
+    let t = db.create_table("extra", extra_typed_rows(0, EXTRA_TYPED_ROWS - 10))?
+    defer t.close()?
+    t.optimize()?
+    let _ = t.delete("id = 3")?
+    t.add(extra_typed_rows(EXTRA_TYPED_ROWS - 10, EXTRA_TYPED_ROWS))?
+}
+
+priv fn check_extra_typed(mut t: Table) needs { std.sys.Fs, std.tasks.Tasks } fails { artery.core.Error } {
+    let want = extra_typed_rows(0, EXTRA_TYPED_ROWS)
+    assert t.schema() == want.schema
+    let all = t.search(artery.core.Query { limit: 1000 })?
+    assert all.rows == EXTRA_TYPED_ROWS - 1
+    for row in 0..all.rows {
+        let id = artery.core.Columns.int_at(all, 0, row).to_u32()
+        assert id != 3
+        for f in 1..5u32 {
+            assert artery.core.Columns.is_null(all, f, row) == artery.core.Columns.is_null(want, f, id)
+            if artery.core.Columns.is_null(want, f, id) { continue }
+            if f == 1 {
+                assert artery.core.Columns.int_at(all, f, row).cast_unsigned() == artery.core.Columns.int_at(want, f, id).cast_unsigned()
+            } else {
+                assert artery.core.Columns.bytes_at(all, f, row) == artery.core.Columns.bytes_at(want, f, id)
+            }
+        }
+    }
+    assert t.count_rows(.Some("u = 0"))? == 1
+    assert t.count_rows(.Some("u = 9223372036854788153"))? == 1
+    assert t.count_rows(.Some("u = 18446744073709551615"))? == 1
+    assert t.count_rows(.Some("u >= 9223372036854788153"))? == 2
+    assert t.count_rows(.Some("u > -1"))? == 51
+    assert t.count_rows(.Some("price = -2.50"))? == 1
+    assert t.count_rows(.Some("price < 0"))? == 8
+    assert t.count_rows(.Some("raw = X'00ff02'"))? == 1
+    assert t.count_rows(.Some("element_at(m, 'a')[1] = 4"))? == 1
+    assert t.count_rows(.Some("array_element(element_at(m, 'a'), 1) = 100"))? == 1
+    let top = t.search(artery.core.Query { limit: 2, order_by: [artery.core.OrderTerm { sql: "u", ascending: false, nulls_first: false }] })?
+    assert artery.core.Columns.int_at(top, 0, 0) == 2 && artery.core.Columns.int_at(top, 0, 1) == 1
+    assert !t.store.segments()[0].has(.ColumnIndex, 1)
+}
+
+test "a table of extra v8 types passes the check that saved ones have to" { provide { artery.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("artery")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let db = connect(std.sys.Env.var_non_empty("ARTERY_SAMPLE") ?? dir.join("db")?)?
+        write_extra_typed(db)?
+        let t = db.open_table("extra")?
+        defer t.close()?
+        check_extra_typed(mut t)?
+    }
+ } }}
+
+test "saved tables of extra v8 types still pass" { provide { artery.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let seen: u32 = 0
+        for writer in std.sys.Fs.list(SAMPLES)? {
+            if !writer.name.starts_with("types-3-extra") { continue }
+            seen += 1
+            let dir = std.r#test.TempDir.with_prefix("artery")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            copy_table("$SAMPLES/${writer.name}/extra.artery", dir.join("extra.artery")?)?
+            let t = connect(dir.path())?.open_table("extra")?
+            defer t.close()?
+            check_extra_typed(mut t)?
+            t.optimize()?
+            check_extra_typed(mut t)?
+            t.create_index(.None, .None, .None, .None)?
+            check_extra_typed(mut t)?
+        }
+        assert seen >= 1
+    }
+ } }}
+
+
+
+priv fn branch_rows(from: i64, to: i64) -> artery.core.Batch {
+  let (ends, bytes): (Vec<u32>, Vec<u8>) = ([], [])
+  for i in from..to {
+    bytes.push_str("branch row $i")
+    ends.push(bytes.len().to_u32())
+  }
+  let values: Vec<f32> = []
+  for i in from..to {
+    for j in 0..4i64 { values.push((i + j).to_f32()) }
+  }
+  artery.core.Batch {
+    schema: artery.core.Schema { fields: [
+      artery.core.Field { name: "id", kind: .I64 }
+      artery.core.Field { name: "text", kind: .Str }
+      artery.core.Field { name: "vector", kind: .Vector { dim: 4, encoding: .F32 } }
+    ] }
+    rows: (to - from).to_u32()
+    columns: [
+      artery.core.Column { data: .I64([i for i in from..to]) }
+      artery.core.Column { data: .Str { ends, bytes } }
+      artery.core.Column { data: .Vector { dim: 4, values } }
+    ]
+  }
+}
+
+priv fn branch_write_sample(db: Database) needs { std.sys.Fs, std.tasks.Tasks, artery.storage.StoreOps } fails { artery.core.Error } {
+  let t = db.create_table("sample", branch_rows(0, 12))?
+  defer t.close()?
+  t.optimize()?
+  t.set_tag("base", .Some(2), false)?
+  let _ = t.create_branch("dev", .None, .None, .None)?
+  let _ = t.create_branch("tagged", .None, .None, .Some("base"))?
+  let dev = db.open_branch("sample", "dev")?
+  defer dev.close()?
+  dev.add(branch_rows(12, 15))?
+  let _ = dev.delete("id = 1")?
+  dev.optimize()?
+  t.add(branch_rows(20, 22))?
+}
+
+priv fn branch_ids(mut t: Table) -> Vec<i64> needs { std.sys.Fs, std.tasks.Tasks } fails { artery.core.Error } {
+  let all = t.search(artery.core.Query { limit: 1000 })?
+  [artery.core.Columns.int_at(all, 0, row) for row in 0..all.rows]
+}
+
+priv fn check_branches(db: Database) needs { std.sys.Fs, std.tasks.Tasks, artery.storage.StoreOps } fails { artery.core.Error } {
+  let t = db.open_table("sample")?
+  defer t.close()?
+  let infos = t.list_branches()?
+  let names = [i.name.clone() for i in infos]
+  assert names == ["dev", "tagged"]
+  for info in infos {
+    assert info.parent_branch is .None && info.parent_version == 2 && info.manifest_size > 0
+  }
+  assert branch_ids(mut t)? == [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 20, 21]
+  let dev = db.open_branch("sample", "dev")?
+  defer dev.close()?
+  assert dev.current_branch() is .Some("dev")
+  assert branch_ids(mut dev)? == [0, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]
+  assert dev.version() == 5
+  let old = db.open_branch_version("sample", "dev", 2)?
+  defer old.close()?
+  assert branch_ids(mut old)? == [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
+  assert (try old.add(branch_rows(100, 101))) is .Err(.Invalid { .. })
+  let tagged = db.open_branch("sample", "tagged")?
+  defer tagged.close()?
+  assert tagged.version() == 2 && branch_ids(mut tagged)? == [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
+  let diff = t.diff_branch("dev")?
+  assert diff.branch_version == 5 && !diff.schema_changed && diff.rows_added == 3 && diff.rows_deleted == 1 && !diff.conflict
+  t.store.verify()?
+  dev.store.verify()?
+}
+
+test "a table with branches passes the check that saved ones have to" { provide { artery.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+  provide { std.sys.Host, std.tasks.PoolTasks } {
+    let dir = std.r#test.TempDir.with_prefix("artery")?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let db = connect(std.sys.Env.var_non_empty("ARTERY_BRANCHES_SAMPLE") ?? dir.join("db")?)?
+    branch_write_sample(db)?
+    check_branches(db)?
+  }
+ } }}
+
+test "saved tables with branches still pass" { provide { artery.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+  provide { std.sys.Host, std.tasks.PoolTasks } {
+    let seen: u32 = 0
+    for writer in std.sys.Fs.list(SAMPLES)? {
+      if !writer.name.starts_with("branches-") { continue }
+      seen += 1
+      let dir = std.r#test.TempDir.with_prefix("artery")?
+      defer std.r#test.TempDir.close_quiet(move dir)
+      copy_table("$SAMPLES/${writer.name}/sample.artery", dir.join("sample.artery")?)?
+      let db = connect(dir.path())?
+      check_branches(db)?
+      let t = db.open_table("sample")?
+      defer t.close()?
+      t.optimize()?
+      check_branches(db)?
+      let dev = db.open_branch("sample", "dev")?
+      defer dev.close()?
+      dev.add(branch_rows(30, 32))?
+      dev.optimize()?
+      assert dev.version() == 7
+      dev.delete_branch("tagged")?
+      check_branches_after(db)?
+    }
+    assert seen >= 1
+  }
+ } }}
+
+priv fn check_branches_after(db: Database) needs { std.sys.Fs, std.tasks.Tasks, artery.storage.StoreOps } fails { artery.core.Error } {
+  let t = db.open_table("sample")?
+  defer t.close()?
+  assert t.version() == 4
+  assert branch_ids(mut t)? == [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 20, 21]
+  let dev = db.open_branch("sample", "dev")?
+  defer dev.close()?
+  assert branch_ids(mut dev)? == [0, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 30, 31]
+  assert [i.name.clone() for i in t.list_branches()?] == ["dev"]
 }

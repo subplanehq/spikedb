@@ -5,7 +5,6 @@
 /// once the file is there, JavaScript makes the same call again.
 namespace artery.core
 
-// Bits, which `src/engine.ts` in the browser package knows too. Each file uses those before it.
 priv const TEXT: u32 = 1
 priv const EXTRAS: u32 = 2
 priv const REGEX: u32 = 4
@@ -26,9 +25,10 @@ priv fn need(part: u32) fails { Error } {
 /// `tools/wasm-cc` gives this another body, which asks `tools/wasm-small.c`.
 @inline(never) priv fn has_part(_part: u32) -> bool { true }
 
-/// [[need_extras]] for a table with lists or with the positions of words, which only the extras can read or write.
+/// [[need_extras]] for a table with lists, maps, unsigned 64-bit integers, or the positions of words,
+/// which only the extras can read or write.
 pub fn need_extras_for(schema: Schema) fails { Error } {
     for field in schema.fields {
-        if field.meaning is .Some(.List { .. }) || (field.kind is .Str && field.text.positions) { need_extras()? }
+        if field.meaning is .Some(.List { .. } | .Map { .. } | .Int { bits: 64, signed: false }) || (field.kind is .Str && field.text.positions) { need_extras()? }
     }
 }

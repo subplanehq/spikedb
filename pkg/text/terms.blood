@@ -20,10 +20,8 @@ namespace artery.text
 priv const TERMS_HEADER: u64 = 16
 priv const TERMS_ENTRY: u64 = 16
 priv const TERMS_PER_BLOCK: u64 = 64
-/// No block can unpack to more: 64 terms of at most 255 bytes, plus their numbers.
 priv const MAX_TERM_BLOCK: u64 = 8 + TERMS_PER_BLOCK * (2 + MAX_TERM + 5 + 10)
 
-/// Where a term's postings are, and how many documents have it.
 @derive(Copy)
 struct Found { docs: u32, at: u64, len: u64 }
 
@@ -50,7 +48,6 @@ fn TermsWriter.new() -> TermsWriter {
     }
 }
 
-/// Adds the next term in byte order.
 fn TermsWriter.add(mut w: TermsWriter, term: [u8], found: Found) fails { artery.core.Error } {
     if w.count.to_u64() % TERMS_PER_BLOCK == 0 {
         w.flush()?
@@ -66,11 +63,11 @@ fn TermsWriter.add(mut w: TermsWriter, term: [u8], found: Found) fails { artery.
     w.block.push_bytes(term[shared..term.len()])
     push_varint(mut w.block, found.docs.to_u64())
     push_varint(mut w.block, found.len)
-    w.last = term.to_vec()
+    w.last.clear()
+    w.last.push_bytes(term)
     w.count += 1
 }
 
-/// Ends the open block, if any.
 fn TermsWriter.flush(mut w: TermsWriter) fails { artery.core.Error } {
     if w.block.is_empty() { return }
     w.table.push_u32_le(w.block.len().to_u32())
@@ -100,7 +97,6 @@ fn TermsWriter.finish(move w: TermsWriter) -> std.bytes.Bytes fails { artery.cor
     out
 }
 
-/// Checks that the header, table and first terms fit in `terms`.
 priv fn check_terms(terms: [u8]) fails { artery.core.Error } {
     if terms.len() < TERMS_HEADER + TERMS_ENTRY { fail .Corrupt { what: "text terms shorter than their header", at: 0 } }
     let count = std.bytes.load_u32_le(terms, 0).to_u64()
@@ -112,11 +108,9 @@ priv fn check_terms(terms: [u8]) fails { artery.core.Error } {
     }
 }
 
-/// Looks `term` up. `.None` when no document has it.
 fn Index.find(index: Index, term: str) -> Option<Found> fails { artery.core.Error } {
     let want: [u8] = term
     let blocks = std.bytes.load_u32_le(index.terms, 4).to_u64()
-    // The last block whose first term is not after `term`.
     let lo: u64 = 0
     let hi = blocks
     while lo < hi {
@@ -124,10 +118,15 @@ fn Index.find(index: Index, term: str) -> Option<Found> fails { artery.core.Erro
         if std.bytes.cmp(index.first_term(mid)?, want) is .Greater { hi = mid } else { lo = mid + 1 }
     }
     if lo == 0 { return .None }
-    scan_terms(index.term_block(lo - 1)?, want, lo - 1)?
+    let block = lo - 1
+    let (stored, len) = index.stored_term_block(block)?
+    if stored.len() == len { return scan_terms(stored, want, block)? }
+    let at = TERMS_HEADER + block * TERMS_ENTRY
+    let .Some(out) = unpack(stored, len) else { fail .Corrupt { what: "term block does not unpack", at } }
+    if out.len() != len { fail .Corrupt { what: "term block does not unpack", at } }
+    scan_terms(out, want, block)?
 }
 
-/// The first term of a block.
 fn Index.first_term(index: Index, block: u64) -> [u8] from { index } fails { artery.core.Error } {
     let blocks = std.bytes.load_u32_le(index.terms, 4).to_u64()
     let at = TERMS_HEADER + block * TERMS_ENTRY
@@ -138,8 +137,7 @@ fn Index.first_term(index: Index, block: u64) -> [u8] from { index } fails { art
     index.terms[start + from..start + to]
 }
 
-/// A block, unpacked.
-fn Index.term_block(index: Index, block: u64) -> Vec<u8> fails { artery.core.Error } {
+priv fn Index.stored_term_block(index: Index, block: u64) -> ([u8], u64) from { index } fails { artery.core.Error } {
     let terms = index.terms
     let blocks = std.bytes.load_u32_le(terms, 4).to_u64()
     let at = TERMS_HEADER + block * TERMS_ENTRY
@@ -148,8 +146,13 @@ fn Index.term_block(index: Index, block: u64) -> Vec<u8> fails { artery.core.Err
     let to = std.bytes.load_u64_le(terms, at + TERMS_ENTRY)
     let len = std.bytes.load_u32_le(terms, at + 12).to_u64()
     if from > to || to > data.len() || len > MAX_TERM_BLOCK { fail .Corrupt { what: "term block out of place", at } }
-    let stored = data[from..to]
+    (data[from..to], len)
+}
+
+fn Index.term_block(index: Index, block: u64) -> Vec<u8> fails { artery.core.Error } {
+    let (stored, len) = index.stored_term_block(block)?
     if stored.len() == len { return stored.to_vec() }
+    let at = TERMS_HEADER + block * TERMS_ENTRY
     let .Some(out) = unpack(stored, len) else { fail .Corrupt { what: "term block does not unpack", at } }
     if out.len() != len { fail .Corrupt { what: "term block does not unpack", at } }
     out
@@ -160,12 +163,9 @@ priv fn unpack(stored: [u8], len: u64) -> Option<Vec<u8>> {
     try lz4.decompress_block(stored, len)
 }
 
-/// A term in an unpacked block: how much of the one before it starts with, where the rest is, how many
-/// documents have it, and how long its postings are.
 @derive(Copy)
 struct Entry { shared: u64, from: u64, to: u64, docs: u64, len: u64 }
 
-/// Reads the term at `pos`, and moves past it. `at` says which block it is, for errors.
 @inline
 fn next_term(block: [u8], mut pos: u64, at: u64) -> Entry fails { artery.core.Error } {
     if block.len() < 8 || block.len() - pos < 2 { fail .Corrupt { what: "term block cut short", at } }
@@ -178,13 +178,10 @@ fn next_term(block: [u8], mut pos: u64, at: u64) -> Entry fails { artery.core.Er
     Entry { shared, from, to, docs, len: read_varint(block, mut pos, at)? }
 }
 
-/// Finds `want` in an unpacked block. `at` is as for [[next_term]].
 priv fn scan_terms(block: [u8], want: [u8], at: u64) -> Option<Found> fails { artery.core.Error } {
     if block.len() < 8 { fail .Corrupt { what: "term block cut short", at } }
     let postings = std.bytes.load_u64_le(block, 0)
     let pos: u64 = 8
-    // How much of `want` the term before matched. Terms ascend, so one that shares less than that
-    // with its predecessor is already past `want`.
     let same: u64 = 0
     while pos < block.len() {
         let Entry { shared, from, to, docs, len } = next_term(block, mut pos, at)?
