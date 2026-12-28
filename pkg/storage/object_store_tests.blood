@@ -23,10 +23,12 @@ priv struct MemState {
     drop_put_contains: str
     drop_put_pending: bool
     requests: Vec<str>
+    earlier: Vec<MemObject>
+    until_get: str
 }
 
 priv fn MemState.new(cap: http.BodyMintCap) -> MemState {
-    MemState { cap, objects: [], slots: [], fail_next_cas: false, drop_put_contains: "", drop_put_pending: false, requests: [] }
+    MemState { cap, objects: [], slots: [], fail_next_cas: false, drop_put_contains: "", drop_put_pending: false, requests: [], earlier: [], until_get: "" }
 }
 
 pub service MemS3Ctrl {
@@ -37,6 +39,8 @@ pub service MemS3Ctrl {
     fn has_object(key: str) -> bool;
     fn keys() -> Vec<str>;
     fn request_count() -> u64;
+    fn remember();
+    fn go_back_until_get(part: str);
 }
 
 priv fn mem_find(st: MemState, key: str) -> Option<u64> {
@@ -120,6 +124,10 @@ priv fn mem_handle(mut st: MemState, req: http.ClientRequest) -> MemAnswer {
     let is_list = match (try std.text.find(req.url, "list-type=2")) {
         .Ok(_) => true,
         .Err(_) => false,
+    }
+    if is_get && !is_list && !st.until_get.is_empty() && key.contains(st.until_get) {
+        st.until_get = ""
+        st.objects = std.mem.replace(mut st.earlier, [])
     }
     if is_get && is_list {
         let prefix = mem_query_value(req.url, "prefix") ?? ""
@@ -320,6 +328,16 @@ priv layer MemS3(): http.Client, MemS3Ctrl {
         })
         out
     }
+    fn remember() {
+        std.sync.Shared.with_mutex<MemState, ()>(store, |mut st: MemState| { st.earlier = st.objects.clone() })
+    }
+    fn go_back_until_get(part: str) {
+        std.sync.Shared.with_mutex<MemState, ()>(store, |mut st: MemState| {
+            st.until_get = part.clone()
+            let now = std.mem.replace(mut st.objects, [])
+            st.objects = std.mem.replace(mut st.earlier, move now)
+        })
+    }
     fn request_count() -> u64 {
         let n = 0
         std.sync.Shared.with_mutex<MemState, ()>(store, |mut st: MemState| { n = st.requests.len() })
@@ -499,5 +517,64 @@ test "S3 a table made again under a dropped name never shows or brings back the 
         let rows = try { mem_first(after)? }
         let logged = mem_ids(move after)?
         assert rows? == [500] && logged == [900]
+    }
+}
+
+priv fn mem_add(mut t: artery.storage.Table, id: i64) needs { std.sys.Fs, artery.storage.StoreOps, std.tasks.Tasks } fails { artery.core.Error } {
+    let _ = t.begin()?
+    let added = try { t.append(.Insert(mem_rows(id, 1)))? }
+    t.end()
+    let _ = added?
+}
+
+priv fn cached_count(dir: str, kind: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let n: u64 = 0
+    for table in std.sys.Fs.list(dir)? {
+        for file in std.sys.Fs.list("$dir/${table.name}")? { if file.name.starts_with(kind) { n += 1 } }
+    }
+    n
+}
+
+test "S3 many small adds leave one log and one manifest, there and in every cache" {
+    provide { std.sys.Host, MemS3, artery.storage.StoreOps.Live, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("artery-s3-adds")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let (here, there) = (mem_options_at(dir, "here"), mem_options_at(dir, "there"))
+        artery.storage.create_table_remote("s3://testbucket/db", here, "t", mem_schema(), [], .{})?.close()?
+        let writer = artery.storage.open_table_remote("s3://testbucket/db", here, "t", .{ shared: true })?
+        defer writer.close()?
+        let other = artery.storage.open_table_remote("s3://testbucket/db", there, "t", .{ shared: true })?
+        defer other.close()?
+        for id in 1..=8i64 {
+            mem_add(mut writer, id)?
+            assert mem_count("wal-") == 1 && mem_count("MANIFEST-") == 1
+            let _ = other.refresh()?
+        }
+        for machine in ["here", "there"] {
+            assert cached_count("${dir.path()}/$machine", "wal-")? == 1
+            assert cached_count("${dir.path()}/$machine", "MANIFEST-")? == 1
+        }
+        mem_add(mut other, 9)?
+        let reader = artery.storage.open_table_remote("s3://testbucket/db", here, "t", .{ read_only: true })?
+        assert mem_ids(move reader)? == [1, 2, 3, 4, 5, 6, 7, 8, 9]
+    }
+}
+
+test "S3 a table opens though an add replaces what is being read" {
+    provide { std.sys.Host, MemS3, artery.storage.StoreOps.Live, std.tasks.PoolTasks } {
+        for part in ["MANIFEST-", "wal-"] {
+            let dir = std.r#test.TempDir.with_prefix("artery-s3-late")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let (here, there) = (mem_options_at(dir, "here"), mem_options_at(dir, "there"))
+            let name = "t$part"
+            artery.storage.create_table_remote("s3://testbucket/db", here, name, mem_schema(), [], .{})?.close()?
+            let writer = artery.storage.open_table_remote("s3://testbucket/db", here, name, .{ shared: true })?
+            defer writer.close()?
+            MemS3Ctrl.remember()
+            mem_add(mut writer, 1)?
+            MemS3Ctrl.go_back_until_get("$name.artery/$part")
+            let reader = artery.storage.open_table_remote("s3://testbucket/db", there, name, .{ read_only: true })?
+            assert mem_ids(move reader)? == [1]
+        }
     }
 }

@@ -151,7 +151,6 @@ pub fn create_table_remote(
         match StoreOps.put_if_none_match(r, "CURRENT", head_bytes)? {
             .Ok { etag } => {
                 cache_write(r, "CURRENT", head_bytes)?
-                cache_write(r, ".remote-etag-CURRENT", std.bytes.of_str(etag))?
                 etag
             }
             .PreconditionFailed => fail .Exists { what: "table $name" },
@@ -174,20 +173,48 @@ pub fn create_table_remote(
     }
 }
 
+priv fn newest_head(r: Remote, branch: Option<str>) -> RemoteHead needs { StoreOps } fails { artery.core.Error } {
+    try { StoreOps.fetch_head(r, branch, "")? } catch {
+        artery.core.Error.NotFound { .. } => match branch {
+            .Some(name) => fail .NotFound { what: "branch '$name'" }
+            .None => fail .NotFound { what: "table ${r.table_key[..r.table_key.len() - TABLE_SUFFIX.len()]}" }
+        }
+        e => fail e
+    }
+}
+
+priv fn open_remote_head(r: Remote, branch: Option<str>, options: Options, version: Option<u64>, move known: Option<RemoteHead>, sweep: bool) -> Table
+    needs { std.sys.Fs, StoreOps, std.tasks.Tasks } fails { artery.core.Error } {
+    for _ in 0..READER_TRIES {
+        let head = std.mem.replace(mut known, .None) ?? newest_head(r, branch)?
+        let number = head_manifest_number(head, branch)?
+        let opened = try {
+            StoreOps.sync_manifest_tree(r, number, .None)?
+            match branch {
+                .Some(name) => open_branch_files(r.cache_dir, options, .None, version, name)?
+                .None => open_files(r.cache_dir, options, .None, version)?
+            }
+        }
+        match move opened {
+            .Ok(t) => {
+                if version is .Some(_) || t.manifest == number {
+                    attach_remote(mut t, r, head.etag, sweep)
+                    return t
+                }
+                t.abandon()
+            }
+            .Err(e) => if !StoreOps.fetch_head(r, branch, head.etag)?.changed { fail e }
+        }
+    }
+    fail .Io { path: r.table_key.clone(), what: "republished faster than it can be opened" }
+}
+
 /// Opens the live state of a table in the S3 database as a shared writer handle.
 pub fn open_table_remote(database_uri: str, options_json: str, name: str, options: Options) -> Table
     needs { std.sys.Fs, StoreOps, std.tasks.Tasks } fails { artery.core.Error } {
     if std.os.target() is .Wasm { fail .Unsupported { what: "S3 storage is not supported on WebAssembly" } }
     let r = StoreOps.open_remote(database_uri, options_json, name)?
-    let head = match (try { StoreOps.fetch_head(r, .None, "")? }) {
-        .Ok(h) => h
-        .Err(e) => if e is .NotFound { fail .NotFound { what: "table $name" } } else { fail e.clone() },
-    }
-    let n = head_manifest_number(r, .None)?
-    StoreOps.sync_manifest_tree(r, n, .None)?
-    let mut_t = open_files(r.cache_dir, options, .None, .None)?
-    attach_remote(mut mut_t, r, head.etag, true)
-    mut_t
+    open_remote_head(r, .None, options, .None, .None, true)?
 }
 
 /// Opens version `v` of a table in the S3 database, read-only.
@@ -195,15 +222,7 @@ pub fn open_version_remote(database_uri: str, options_json: str, name: str, v: u
     needs { std.sys.Fs, StoreOps, std.tasks.Tasks } fails { artery.core.Error } {
     if std.os.target() is .Wasm { fail .Unsupported { what: "S3 storage is not supported on WebAssembly" } }
     let r = StoreOps.open_remote(database_uri, options_json, name)?
-    let head = match (try { StoreOps.fetch_head(r, .None, "")? }) {
-        .Ok(h) => h
-        .Err(e) => if e is .NotFound { fail .NotFound { what: "table $name" } } else { fail e.clone() },
-    }
-    let n = head_manifest_number(r, .None)?
-    StoreOps.sync_manifest_tree(r, n, .None)?
-    let mut_t = open_files(r.cache_dir, .{ read_only: true }, .None, .Some(v))?
-    attach_remote(mut mut_t, r, head.etag, false)
-    mut_t
+    open_remote_head(r, .None, .{ read_only: true }, .Some(v), .None, false)?
 }
 
 /// Removes a table from the S3 database: `CURRENT` goes first, then every object of the table.

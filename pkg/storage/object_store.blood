@@ -128,8 +128,6 @@ priv fn rkey(r: Remote, name: str) -> str { "${r.table_key}/$name" }
 
 pub fn cache_path(r: Remote, name: str) -> str { "${r.cache_dir}/$name" }
 
-priv fn etag_path(r: Remote, head: str) -> str { "${r.cache_dir}/.remote-etag-${head}" }
-
 priv fn has_cached(r: Remote, name: str) -> bool needs { std.sys.Fs } {
     match (try std.sys.Fs.exists(cache_path(r, name))) {
         .Ok(v) => v
@@ -150,35 +148,16 @@ pub fn head_name(branch: Option<str>) -> str {
     }
 }
 
-/// Fetch the head object of `branch`, using `known_etag` or the cached ETag for a 304 check.
-/// Writes the head and ETag into the cache when it changed.
+/// Fetch the head object of `branch` and write it into the cache. With `known_etag`, that of the head
+/// the caller read before, an unchanged one is not sent again: then `changed` is false and `body` empty.
 pub fn raw_fetch_head(r: Remote, branch: Option<str>, known_etag: str) -> RemoteHead
     needs { std.sys.Fs, http.Client, std.sys.Clock } fails { artery.core.Error } {
     let name = head_name(branch)
-    let cached_head = cache_path(r, name)
-    let cached_ok = has_cached(r, name)
-    let mut_etag: str = known_etag.clone()
-    if mut_etag.is_empty() && cached_ok {
-        let ep = etag_path(r, name)
-        if has_cached(r, ".remote-etag-$name") {
-            mut_etag = match (try read_file(ep)) {
-                .Ok(b) => match (try std.bytes.to_str(b.view_of())) { .Ok(s) => s.clone(), .Err(_) => "" }
-                .Err(_) => ""
-            }
-        }
-    }
-    if !cached_ok { mut_etag = "" }
-    let key = rkey(r, name)
-    match r.client.get_if_none_match(key, mut_etag)? {
-        .None => {
-            let body = read_file(cached_head)?
-            RemoteHead { changed: false, body: body.into_vec(), etag: mut_etag }
-        }
+    match r.client.get_if_none_match(rkey(r, name), known_etag)? {
+        .None => RemoteHead { changed: false, body: [], etag: known_etag.clone() }
         .Some(obj) => {
             cache_write(r, name, obj.body.view_of())?
-            let etag = if obj.etag.is_empty() { mut_etag } else { obj.etag.clone() }
-            cache_write(r, ".remote-etag-$name", std.bytes.of_str(etag))?
-            RemoteHead { changed: true, body: obj.body, etag }
+            RemoteHead { changed: true, body: obj.body, etag: obj.etag }
         }
     }
 }
@@ -211,17 +190,11 @@ priv fn current_number(bytes: [u8]) -> u64 fails { artery.core.Error } {
     }
 }
 
-/// Read the manifest number named by the cached head of `branch`.
-pub fn head_manifest_number(r: Remote, branch: Option<str>) -> u64
-    needs { std.sys.Fs } fails { artery.core.Error } {
-    let name = head_name(branch)
-    let bytes = read_file(cache_path(r, name))?
+/// The number of the manifest that `head`, fetched for `branch`, names.
+pub fn head_manifest_number(head: RemoteHead, branch: Option<str>) -> u64 fails { artery.core.Error } {
     match branch {
-        .None => current_number(bytes.view_of())?
-        .Some(b) => {
-            let info = decode_branch_head(bytes.view_of(), b)?
-            info.manifest
-        }
+        .None => current_number(head.body.view_of())?
+        .Some(name) => decode_branch_head(head.body.view_of(), name)?.manifest
     }
 }
 
@@ -287,13 +260,6 @@ priv fn is_segment_cached(r: Remote, name: str, len: u64, head: u64) -> bool nee
     same is .Ok(true)
 }
 
-/// After a head was fetched into cache, mirror this head's manifest and all its files.
-pub fn raw_sync_head_tree(r: Remote, branch: Option<str>)
-    needs { std.sys.Fs, http.Client, std.sys.Clock } fails { artery.core.Error } {
-    let number = head_manifest_number(r, branch)?
-    raw_sync_manifest_tree(r, number, .None)?
-}
-
 /// Whether the remote head object exists.
 pub fn raw_remote_head_exists(r: Remote, branch: Option<str>) -> bool
     needs {http.Client, std.sys.Clock} fails { artery.core.Error } {
@@ -346,7 +312,6 @@ pub fn raw_swap_head(r: Remote, branch: Option<str>, bytes: [u8], old_etag: str)
     match r.client.put_if_match(rkey(r, name), bytes, old_etag)? {
         .Ok { etag } => {
             cache_write(r, name, bytes)?
-            cache_write(r, ".remote-etag-$name", std.bytes.of_str(etag))?
             .Ok { etag }
         }
         .PreconditionFailed => .PreconditionFailed,
@@ -359,7 +324,6 @@ pub fn raw_create_head_only(r: Remote, head: str, bytes: [u8]) -> PutCondResult
     match r.client.put_if_none_match(rkey(r, head), bytes)? {
         .Ok { etag } => {
             cache_write(r, head, bytes)?
-            cache_write(r, ".remote-etag-$head", std.bytes.of_str(etag))?
             .Ok { etag }
         }
         .PreconditionFailed => .PreconditionFailed,
@@ -553,7 +517,6 @@ pub fn raw_remote_sweep(r: Remote, branch: Option<str>)
         cache_write(r, name, bytes.view_of())?
         match (try decode_branch_head(bytes.view_of(), name["BRANCH-".len..])) {
             .Ok(info) => {
-                cache_write(r, ".remote-etag-$name", std.bytes.of_str(""))?
                 match (try raw_sync_manifest_tree(r, info.manifest, .None)) {
                     .Ok(_) => {
                         let m = decode_manifest(read_file(cache_path(r, "MANIFEST-${info.manifest}"))?.view_of())?
@@ -608,9 +571,8 @@ priv fn raw_branch_names(r: Remote) -> Vec<str> needs { http.Client, std.sys.Clo
 priv fn raw_branch_infos(r: Remote) -> Vec<BranchInfo> needs { http.Client, std.sys.Clock, std.sys.Fs } fails { artery.core.Error } {
     let out: Vec<BranchInfo> = []
     for name in raw_branch_names(r)? {
-        let _ = raw_fetch_head(r, .Some(name.clone()), "")?
-        let bytes = read_file(cache_path(r, "BRANCH-$name"))?
-        out.push(decode_branch_head(bytes.view_of(), name)?)
+        let head = raw_fetch_head(r, .Some(name.clone()), "")?
+        out.push(decode_branch_head(head.body.view_of(), name)?)
     }
     out
 }
@@ -623,7 +585,6 @@ pub service StoreOps {
     fn fetch_head(r: Remote, branch: Option<str>, known_etag: str) -> RemoteHead fails { artery.core.Error };
     fn ensure_cached(r: Remote, name: str) -> Vec<u8> fails { artery.core.Error };
     fn sync_manifest_tree(r: Remote, first_manifest: u64, fresh: Option<Vec<u8>>) -> () fails { artery.core.Error };
-    fn sync_head_tree(r: Remote, branch: Option<str>) -> () fails { artery.core.Error };
     fn remote_head_exists(r: Remote, branch: Option<str>) -> bool fails { artery.core.Error };
     fn get_bytes(r: Remote, name: str) -> Vec<u8> fails { artery.core.Error };
     fn put_immutable(r: Remote, name: str, bytes: [u8]) -> () fails { artery.core.Error };
@@ -650,7 +611,6 @@ pub layer StoreOps.Off: StoreOps {
     fn fetch_head(_r: Remote, _branch: Option<str>, _known_etag: str) -> RemoteHead fails { artery.core.Error } { fail .Unsupported { what: "S3 storage is not supported on WebAssembly" } }
     fn ensure_cached(_r: Remote, _name: str) -> Vec<u8> fails { artery.core.Error } { fail .Unsupported { what: "S3 storage is not supported on WebAssembly" } }
     fn sync_manifest_tree(_r: Remote, _first_manifest: u64, _fresh: Option<Vec<u8>>) -> () fails { artery.core.Error } { fail .Unsupported { what: "S3 storage is not supported on WebAssembly" } }
-    fn sync_head_tree(_r: Remote, _branch: Option<str>) -> () fails { artery.core.Error } { fail .Unsupported { what: "S3 storage is not supported on WebAssembly" } }
     fn remote_head_exists(_r: Remote, _branch: Option<str>) -> bool fails { artery.core.Error } { fail .Unsupported { what: "S3 storage is not supported on WebAssembly" } }
     fn get_bytes(_r: Remote, _name: str) -> Vec<u8> fails { artery.core.Error } { fail .Unsupported { what: "S3 storage is not supported on WebAssembly" } }
     fn put_immutable(_r: Remote, _name: str, _bytes: [u8]) -> () fails { artery.core.Error } { fail .Unsupported { what: "S3 storage is not supported on WebAssembly" } }
@@ -677,7 +637,6 @@ pub layer StoreOps.Live: StoreOps needs { std.sys.Fs, std.sys.Env, std.sys.Clock
     fn fetch_head(r: Remote, branch: Option<str>, known_etag: str) -> RemoteHead fails { artery.core.Error } { raw_fetch_head(r, branch, known_etag)? }
     fn ensure_cached(r: Remote, name: str) -> Vec<u8> fails { artery.core.Error } { raw_ensure_cached(r, name)? }
     fn sync_manifest_tree(r: Remote, first_manifest: u64, fresh: Option<Vec<u8>>) -> () fails { artery.core.Error } { raw_sync_manifest_tree(r, first_manifest, fresh)? }
-    fn sync_head_tree(r: Remote, branch: Option<str>) -> () fails { artery.core.Error } { raw_sync_head_tree(r, branch)? }
     fn remote_head_exists(r: Remote, branch: Option<str>) -> bool fails { artery.core.Error } { raw_remote_head_exists(r, branch)? }
     fn get_bytes(r: Remote, name: str) -> Vec<u8> fails { artery.core.Error } { raw_remote_get_bytes(r, name)? }
     fn put_immutable(r: Remote, name: str, bytes: [u8]) -> () fails { artery.core.Error } { raw_remote_put_immutable(r, name, bytes)? }

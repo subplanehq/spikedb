@@ -767,15 +767,28 @@ priv fn Table.ends_cleanly(t: Table) -> bool needs { std.sys.Fs } fails { artery
 priv fn Table.remote_sync(mut t: Table) -> Change needs { std.sys.Fs, StoreOps, std.tasks.Tasks } fails { artery.core.Error } {
     let r = match remote_copy(t) { .Some(r) => r, .None => return .None }
     let fetched = StoreOps.fetch_head(r, t.branch, t.head_etag)?
-    let etag = fetched.etag.clone()
-    if !fetched.changed {
-        t.head_etag = etag
-        return .None
-    }
-    StoreOps.sync_head_tree(r, t.branch)?
-    t.head_etag = etag
-    let _ = t.reopen()?
+    if !fetched.changed { return .None }
+    let before = (t.manifest, t.log_number)
+    let fresh = open_remote_head(r, t.branch.clone(), t.options, .None, .Some(move fetched), t.sweep_needed)?
+    t.become(move fresh)
+    for name in t.superseded_files(before) { discard_file("${t.dir}/$name") }
     .Published
+}
+
+priv fn Table.superseded_files(t: Table, before: (u64, u64)) -> Vec<str> {
+    let (manifest, log) = before
+    let names: Vec<str> = []
+    if manifest != t.manifest && !(t.line.old.any { o => o.manifest == manifest }) { names.push("MANIFEST-$manifest") }
+    if log != t.log_number && !(t.line.old.any { o => o.log == log }) { names.push("wal-$log.log") }
+    names
+}
+
+priv fn Table.become(mut t: Table, move fresh: Table) needs { std.sys.Fs } {
+    let old = std.mem.replace(mut t, move fresh)
+    t.held = old.held
+    t.lock_token = old.lock_token.clone()
+    close_some(std.mem.replace(mut t.lock, std.mem.replace(mut old.lock, .None)))
+    old.abandon()
 }
 
 priv fn Table.remote_begin(mut t: Table) -> Change needs { std.sys.Fs, StoreOps, std.tasks.Tasks } fails { artery.core.Error } {
@@ -869,33 +882,15 @@ priv fn Table.rows_at(t: Table) -> Vec<(u32, Vec<u64>)> {
 
 priv fn Table.reopen(mut t: Table) -> Change needs { std.sys.Fs, std.tasks.Tasks } fails { artery.core.Error } {
     if std.os.target() is .Wasm {
-        let fresh = open_reader(t.dir, t.options)?
-        let old = std.mem.replace(mut t, move fresh)
-        let held = old.held
-        close_some(std.mem.replace(mut t.lock, std.mem.replace(mut old.lock, .None)))
-        t.held = held
-        old.abandon()
+        t.become(open_reader(t.dir, t.options)?)
         return .Published
     }
-    let keep_remote = t.remote
-    t.remote = 0
-    let keep_etag = t.head_etag.clone()
-    let keep_token = t.lock_token.clone()
-    let keep_sweep = t.sweep_needed
     let fresh = if CAN_BRANCH && t.branch is .Some(name) {
         open_reader_branch(t.dir, t.options, name)?
     } else {
         open_reader(t.dir, t.options)?
     }
-    let old = std.mem.replace(mut t, move fresh)
-    let held = old.held
-    close_some(std.mem.replace(mut t.lock, std.mem.replace(mut old.lock, .None)))
-    t.held = held
-    t.remote = keep_remote
-    t.head_etag = keep_etag
-    t.lock_token = keep_token
-    t.sweep_needed = keep_sweep
-    old.abandon()
+    t.become(move fresh)
     .Published
 }
 
@@ -930,7 +925,7 @@ priv fn Table.append_remote(mut t: Table, op: Op) -> u64
         let got = StoreOps.allocate(r, t.manifest + 1, t.log_number + 1, 0, true, 0)?
         let log_name = "wal-${got.log}.log"
         let manifest_name = "MANIFEST-${got.manifest}"
-        let mut_m = read_head_manifest(t.dir, t.branch.clone())?
+        let mut_m = manifest_numbered(t.dir, t.manifest)?
         let m = Manifest {
             number: got.manifest
             log: got.log
@@ -980,6 +975,7 @@ priv fn Table.append_remote(mut t: Table, op: Op) -> u64
                 let new_fd = open_file(cache_path(r, log_name), .ReadWrite)?
                 let old_fd = std.mem.replace(mut t.log, move new_fd)
                 std.sys.Fs.close_quiet(move old_fd)
+                let before = (t.manifest, t.log_number)
                 t.manifest = got.manifest
                 t.log_number = got.log
                 t.log_end += size
@@ -989,6 +985,10 @@ priv fn Table.append_remote(mut t: Table, op: Op) -> u64
                 t.tail = .None
                 t.opened = .None
                 t.head_etag = etag
+                for name in t.superseded_files(before) {
+                    discard_file("${t.dir}/$name")
+                    if (try StoreOps.delete_object(r, name)) is .Err(_) { t.sweep_needed = true }
+                }
                 if t.sweep_needed {
                     let swept = try { StoreOps.sweep(r, t.branch)?; true }
                     if swept is .Ok(_) { t.sweep_needed = false } else { t.sweep_needed = true }

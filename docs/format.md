@@ -156,8 +156,15 @@ uses `If-Match` with the previous ETag (or `If-None-Match: *` when creating a ta
 when seeding `COUNTERS`), and `412 Precondition Failed` causes a head refresh and a bounded retry.
 `LOCK` holds `<timestamp>-<attempt>-<token>` and is broken when it is older than 300 seconds; unlock
 deletes it only if it still holds the same token. Remote manifests, logs, segments and heads are
-mirrored into a local cache directory and read through the same mapping path as local files; cached
-heads remember their ETags so a refresh can send `If-None-Match` and accept `304 Not Modified`.
+mirrored into a local cache directory and read through the same mapping path as local files. An open
+table remembers the ETag of the head it shows, so a refresh can send `If-None-Match` and accept
+`304 Not Modified`.
+
+Objects cannot be appended to, so every add uploads the log again under a new number, with a manifest
+that names it. Once the head points at them, the writer deletes the log and manifest they replace,
+unless a kept version still needs them. A reader that finds an object gone fetches the head again, and
+if that has changed starts over from it.
+
 A table can be dropped and another made under its name while some machine still has the old one's files
 or an open handle. So a new table's first manifest and log are not 1 but the microseconds since 1970
 when it is made, and `COUNTERS` goes on from there: no manifest, log or head of one table has the name
