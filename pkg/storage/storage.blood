@@ -257,7 +257,7 @@ pub fn Table.create_with(dir: str, schema: artery.core.Schema, ops: [Op], option
             fail e.clone()
         }
     }
-    let staged = try stage_new(dir, schema, ops, options, .Some(move lock))
+    let staged = try stage_new(dir, schema, ops, options, .Some(move lock), 1)
     match move staged {
         .Err(e) => fail e
         .Ok(t) => {
@@ -294,15 +294,15 @@ priv fn lock_new(dir: str, wait: bool) -> std.os.Fd needs { std.sys.Fs } fails {
     fail .Io { path: dir.clone(), what: "dropped faster than it can be created" }
 }
 
-priv fn stage_new(dir: str, schema: artery.core.Schema, ops: [Op], options: Options, move lock: Option<std.os.Fd>) -> Table needs { std.sys.Fs, StoreOps, std.tasks.Tasks } fails { artery.core.Error } {
+priv fn stage_new(dir: str, schema: artery.core.Schema, ops: [Op], options: Options, move lock: Option<std.os.Fd>, first: u64) -> Table needs { std.sys.Fs, StoreOps, std.tasks.Tasks } fails { artery.core.Error } {
     let line = Line { head: ops.len(), time: options.now }
     let opened = try {
         sweep(dir, [], true, false)?
-        if exists(seal_path(dir, 1))? { fail .Io { path: seal_path(dir, 1), what: "cannot be removed" } }
-        write_new(log_path(dir, 1), log_header(0, 0))?
-        let m = Manifest { number: 1, log: 1, published: 0, next_segment: 0, schema: schema.clone(), segments: [], line: line.clone() }
-        write_new(manifest_path(dir, 1), encode_manifest(m))?
-        open_file(log_path(dir, 1), .ReadWrite)?
+        if exists(seal_path(dir, first))? { fail .Io { path: seal_path(dir, first), what: "cannot be removed" } }
+        write_new(log_path(dir, first), log_header(0, 0))?
+        let m = Manifest { number: first, log: first, published: 0, next_segment: 0, schema: schema.clone(), segments: [], line: line.clone() }
+        write_new(manifest_path(dir, first), encode_manifest(m))?
+        open_file(log_path(dir, first), .ReadWrite)?
     }
     let log = match move opened {
         .Ok(fd) => fd
@@ -321,8 +321,8 @@ priv fn stage_new(dir: str, schema: artery.core.Schema, ops: [Op], options: Opti
         options
         branch: .None
         segments: Vec.new_linear()
-        manifest: 1
-        log_number: 1
+        manifest: first
+        log_number: first
         published: 0
         line
         time: options.now
@@ -1440,6 +1440,7 @@ priv fn Table.stage(t: Table, m: Manifest, add: [std.bytes.Bytes], ops: [Op], mo
         let id = first_segment + i.to_u32()
         let local_only = std.os.target() is .Wasm || t.remote == 0
         let saved = CAN_SHARE && local_only && t.ahead.contains(ahead_path(t.dir, id)) && (try std.sys.Fs.rename(ahead_path(t.dir, id), segment_path(t.dir, id))) is .Ok(_)
+        if !local_only { discard_file(segment_path(t.dir, id)) }
         if !saved { write_new(segment_path(t.dir, id), add[i])? }
         if !(std.os.target() is .Wasm) && t.remote != 0 {
             let r = match remote_copy(t) { .Some(r) => r, .None => fail .Invalid { what: "not a remote table" } }

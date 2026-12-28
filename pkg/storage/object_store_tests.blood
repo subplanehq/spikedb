@@ -19,7 +19,6 @@ priv struct MemState {
     cap: http.BodyMintCap
     objects: Vec<MemObject>
     slots: Vec<MemSlot>
-    next_etag: u64
     fail_next_cas: bool
     drop_put_contains: str
     drop_put_pending: bool
@@ -27,7 +26,7 @@ priv struct MemState {
 }
 
 priv fn MemState.new(cap: http.BodyMintCap) -> MemState {
-    MemState { cap, objects: [], slots: [], next_etag: 1, fail_next_cas: false, drop_put_contains: "", drop_put_pending: false, requests: [] }
+    MemState { cap, objects: [], slots: [], fail_next_cas: false, drop_put_contains: "", drop_put_pending: false, requests: [] }
 }
 
 pub service MemS3Ctrl {
@@ -156,8 +155,7 @@ priv fn mem_handle(mut st: MemState, req: http.ClientRequest) -> MemAnswer {
                 st.objects.len() - 1
             }
         }
-        let etag = "\"e${st.next_etag}\""
-        st.next_etag += 1
+        let etag = "\"${std.hash.xxh64(body, 0)}\""
         st.objects[idx].body = body.clone()
         st.objects[idx].etag = etag.clone()
         return MemAnswer.Reply { status: 200, etag, body: [] }
@@ -342,8 +340,14 @@ priv fn mem_rows(start: i64, n: u32) -> artery.core.Batch {
     }
 }
 
-priv fn mem_options(dir: std.r#test.TempDir) -> str {
-    "{\"endpoint\":\"https://stub.test\",\"aws_region\":\"us-east-1\",\"access_key_id\":\"AK\",\"secret_access_key\":\"SK\",\"max_retries\":0,\"cache_dir\":\"${dir.path()}/cache\"}"
+priv fn mem_options(dir: std.r#test.TempDir) -> str { mem_options_at(dir, "cache") }
+
+priv fn mem_options_at(dir: std.r#test.TempDir, machine: str) -> str {
+    "{\"endpoint\":\"https://stub.test\",\"aws_region\":\"us-east-1\",\"access_key_id\":\"AK\",\"secret_access_key\":\"SK\",\"max_retries\":0,\"cache_dir\":\"${dir.path()}/$machine\"}"
+}
+
+priv fn mem_count(kind: str) -> u64 needs { MemS3Ctrl } {
+    [k.len() for k in MemS3Ctrl.keys() if k.starts_with("db/t.artery/$kind")].len()
 }
 
 priv fn mem_ids(move t: artery.storage.Table) -> Vec<i64> needs { std.sys.Fs, artery.storage.StoreOps } fails { artery.core.Error } {
@@ -385,7 +389,7 @@ test "S3 mid-upload connection drop leaves the table intact" {
         let reader = artery.storage.open_table_remote("s3://testbucket/db", opts, "t", .{ read_only: true })?
         assert mem_ids(move reader)? == [1, 2, 3]
         assert MemS3Ctrl.has_object("db/t.artery/CURRENT")
-        assert MemS3Ctrl.has_object("db/t.artery/MANIFEST-1")
+        assert mem_count("MANIFEST-") == 1
     }
 }
 
@@ -442,9 +446,58 @@ test "S3 sweep removes orphan uploads and keeps live files" {
         assert !MemS3Ctrl.has_object("db/t.artery/MANIFEST-999")
         assert !MemS3Ctrl.has_object("db/t.artery/wal-999.log")
         assert MemS3Ctrl.has_object("db/t.artery/CURRENT")
-        assert MemS3Ctrl.has_object("db/t.artery/MANIFEST-1")
-        assert MemS3Ctrl.has_object("db/t.artery/wal-1.log")
+        assert mem_count("MANIFEST-") == 1
+        assert mem_count("wal-") == 1
         let reader = artery.storage.open_table_remote("s3://testbucket/db", opts, "t", .{ read_only: true })?
         assert mem_ids(move reader)? == [1, 2]
+    }
+}
+
+priv fn mem_segment(start: i64, n: u32) -> std.bytes.Bytes fails { artery.core.Error } {
+    artery.format.encode_segment(n, artery.storage.encode_columns(mem_rows(start, n))?)
+}
+
+priv fn mem_make(options: str, start: i64, rows: u32) needs { std.sys.Fs, artery.storage.StoreOps, std.tasks.Tasks } fails { artery.core.Error } {
+    let t = artery.storage.create_table_remote("s3://testbucket/db", options, "t", mem_schema(), [], .{})?
+    t.close()?
+    let w = artery.storage.open_table_remote("s3://testbucket/db", options, "t", .{ shared: true })?
+    defer w.close()?
+    let _ = w.begin()?
+    let done = try { w.publish([mem_segment(start, rows)?], [], [], 0)? }
+    w.end()
+    done?
+}
+
+priv fn mem_first(t: artery.storage.Table) -> Vec<i64> fails { artery.core.Error } {
+    [s.columns()?.int_at(0, 0) for s in t.segments()]
+}
+
+test "S3 a table made again under a dropped name never shows or brings back the old rows" {
+    provide { std.sys.Host, MemS3, artery.storage.StoreOps.Live, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("artery-s3-again")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let (here, there) = (mem_options_at(dir, "here"), mem_options_at(dir, "there"))
+        mem_make(here, 100, 3)?
+        let held = artery.storage.open_table_remote("s3://testbucket/db", here, "t", .{ shared: true })?
+        defer held.close()?
+        assert mem_first(held)? == [100]
+
+        artery.storage.drop_table_remote("s3://testbucket/db", there, "t", true)?
+        mem_make(there, 500, 3)?
+
+        let fresh = artery.storage.open_table_remote("s3://testbucket/db", here, "t", .{ read_only: true })?
+        let seen = try { mem_first(fresh)? }
+        fresh.close()?
+        assert seen? == [500]
+
+        let _ = held.begin()?
+        let added = try { held.append(.Insert(mem_rows(900, 1)))? }
+        held.end()
+        let _ = added?
+        assert mem_first(held)? == [500]
+        let after = artery.storage.open_table_remote("s3://testbucket/db", there, "t", .{ read_only: true })?
+        let rows = try { mem_first(after)? }
+        let logged = mem_ids(move after)?
+        assert rows? == [500] && logged == [900]
     }
 }

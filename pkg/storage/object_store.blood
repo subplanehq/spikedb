@@ -58,6 +58,8 @@ pub fn local_database_path(uri: str) -> str fails { artery.core.Error } {
     uri.clone()
 }
 
+priv const SEGMENT_START: u64 = 40
+
 priv fn now_ms() -> u64 needs { std.sys.Clock } {
     let ns: i64 = std.time.wall_ns()
     if ns <= 0 { return 0 }
@@ -260,11 +262,29 @@ priv fn ensure_manifest_files(r: Remote, m: Manifest)
     needs { std.sys.Fs, http.Client, std.sys.Clock } fails { artery.core.Error } {
     raw_ensure_cached(r, "wal-${m.log}.log")?
     for s in m.segments {
-        raw_ensure_cached(r, "seg-${s.id}.art")?
-        for x in s.extras { raw_ensure_cached(r, "seg-${x.id}.art")? }
+        ensure_segment(r, s.id, s.file_len, s.head)?
+        for x in s.extras { ensure_segment(r, x.id, x.file_len, x.head)? }
     }
     for id in m.line.kept { raw_ensure_cached(r, "seg-$id.art")? }
     for o in m.line.old { raw_ensure_cached(r, "wal-${o.log}.log")? }
+}
+
+priv fn ensure_segment(r: Remote, id: u32, len: u64, head: u64)
+    needs { std.sys.Fs, http.Client, std.sys.Clock } fails { artery.core.Error } {
+    let name = "seg-$id.art"
+    if is_segment_cached(r, name, len, head) { return }
+    let obj = r.client.get(rkey(r, name))?
+    cache_write(r, name, obj.body.view_of())?
+}
+
+priv fn is_segment_cached(r: Remote, name: str, len: u64, head: u64) -> bool needs { std.sys.Fs } {
+    let path = cache_path(r, name)
+    let same = try {
+        let fd = open_file(path, .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        file_size(fd, path)? == len && segment_checksum(read_prefix(fd, SEGMENT_START, path)?) == head
+    }
+    same is .Ok(true)
 }
 
 /// After a head was fetched into cache, mirror this head's manifest and all its files.
@@ -621,6 +641,8 @@ pub service StoreOps {
     fn branch_names(r: Remote) -> Vec<str> fails { artery.core.Error };
     fn branch_infos(r: Remote) -> Vec<BranchInfo> fails { artery.core.Error };
     fn sleep_ms(ms: u64) -> ();
+    /// What a new table's manifests and logs are numbered from. No two calls give the same.
+    fn first_number() -> u64;
 }
 
 pub layer StoreOps.Off: StoreOps {
@@ -647,6 +669,7 @@ pub layer StoreOps.Off: StoreOps {
     fn branch_names(_r: Remote) -> Vec<str> fails { artery.core.Error } { fail .Unsupported { what: "S3 storage is not supported on WebAssembly" } }
     fn branch_infos(_r: Remote) -> Vec<BranchInfo> fails { artery.core.Error } { fail .Unsupported { what: "S3 storage is not supported on WebAssembly" } }
     fn sleep_ms(_ms: u64) -> () {}
+    fn first_number() -> u64 { 1 }
 }
 
 pub layer StoreOps.Live: StoreOps needs { std.sys.Fs, std.sys.Env, std.sys.Clock, http.Client } {
@@ -675,4 +698,5 @@ pub layer StoreOps.Live: StoreOps needs { std.sys.Fs, std.sys.Env, std.sys.Clock
     fn sleep_ms(ms: u64) -> () {
         if ms > 0 { std.sys.Clock.sleep(std.time.millis(ms.to_i64())) }
     }
+    fn first_number() -> u64 { std.num.max(std.time.wall_ns() / 1_000, 1).to_u64() }
 }

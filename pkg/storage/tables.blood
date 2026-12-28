@@ -117,7 +117,8 @@ priv fn attach_remote(mut t: Table, r: Remote, etag: str, sweep: bool) needs { s
 }
 
 /// Creates a table in the S3 database, failing `Exists` if another writer already published
-/// `CURRENT` (via `If-None-Match: *`).
+/// `CURRENT` (via `If-None-Match: *`). Its manifests and logs are numbered from the time it is made, so
+/// that no name, and no ETag of `CURRENT`, ever stands for a table of that name dropped before.
 pub fn create_table_remote(
     database_uri: str,
     options_json: str,
@@ -135,17 +136,18 @@ pub fn create_table_remote(
     if (try std.sys.Fs.remove_tree(r.cache_dir)) is .Err(e) { let _ = e }
     try { std.sys.Fs.make_dir_all(r.cache_dir)? } catch { e => fail io_error(e, r.cache_dir) }
 
-    let staged = stage_new(r.cache_dir, schema, ops, options, .None)?
+    let first = StoreOps.first_number()
+    let staged = stage_new(r.cache_dir, schema, ops, options, .None, first)?
     let uploaded = try {
-        StoreOps.upload_cached(r, "wal-1.log")?
-        StoreOps.upload_cached(r, "MANIFEST-1")?
-        let counters = encode_counters(Counters { next_manifest: 2, next_log: 2, next_segment: 0 })
+        StoreOps.upload_cached(r, "wal-$first.log")?
+        StoreOps.upload_cached(r, "MANIFEST-$first")?
+        let counters = encode_counters(Counters { next_manifest: first + 1, next_log: first + 1, next_segment: 0 })
         match StoreOps.put_if_none_match(r, "COUNTERS", counters.view_of())? {
             .Ok { .. } => ()
             .PreconditionFailed => ()
         }
         cache_write(r, "COUNTERS", counters.view_of())?
-        let head_bytes = std.bytes.of_str("MANIFEST-1")
+        let head_bytes = std.bytes.of_str("MANIFEST-$first")
         match StoreOps.put_if_none_match(r, "CURRENT", head_bytes)? {
             .Ok { etag } => {
                 cache_write(r, "CURRENT", head_bytes)?

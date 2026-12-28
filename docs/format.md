@@ -136,6 +136,10 @@ from the largest files and manifest `next_segment` there are. Every new manifest
 further column file then takes its number from it, so two branches never write the same name. Gaps
 left by a failed call are never reused.
 
+A build that knows no branches would remove their files while it cleans up. It refuses a manifest of
+version 8, so making a branch of a table whose live manifest is older first publishes main as version 8,
+with the same rows, version and history. Only then is the branch head written.
+
 `Table.forget` and the sweep after opening or publishing consider every file named by `CURRENT`, by
 every live branch head, by every kept old version of main and each branch, and by every tag. A file
 still used by any branch is never removed. Deleting a branch writes no manifest: it removes its
@@ -154,6 +158,12 @@ when seeding `COUNTERS`), and `412 Precondition Failed` causes a head refresh an
 deletes it only if it still holds the same token. Remote manifests, logs, segments and heads are
 mirrored into a local cache directory and read through the same mapping path as local files; cached
 heads remember their ETags so a refresh can send `If-None-Match` and accept `304 Not Modified`.
+A table can be dropped and another made under its name while some machine still has the old one's files
+or an open handle. So a new table's first manifest and log are not 1 but the microseconds since 1970
+when it is made, and `COUNTERS` goes on from there: no manifest, log or head of one table has the name
+and bytes of another's, and a write that expects the old head gets `412`. Segment ids do start at 0
+again, so a cached segment is used only if its length and checksum are those in the manifest.
+
 Sweeping considers `CURRENT`, every `BRANCH-<name>`, every kept old version and tag, and `COUNTERS`;
 `LOCK` and dot files are never swept.
 
