@@ -222,3 +222,28 @@ def test_bad_vectors_of_bytes(tmp_path, how, vectors):
     table = arterydb.connect(tmp_path / "db").create_table("t", data=rows, on_bad_vectors=how)
     assert table.schema.field("vector").type == pa.list_(pa.uint8(), 2)
     assert [row["vector"] for row in table.to_arrow().to_pylist()] == vectors
+
+
+def test_a_filter_that_few_rows_pass_finds_the_nearest_in_a_large_table(db):
+    """Large enough that its rows have regions, which such a search goes by."""
+    rng = np.random.default_rng(4)
+    rows, dim = 66_000, 768
+    basis = rng.normal(size=(24, dim)).astype("f4")
+    vectors = rng.normal(size=(rows, 24)).astype("f4") @ basis + rng.normal(size=(rows, dim)).astype("f4") * 0.5
+    label = rng.integers(100, size=rows)
+    i8 = {"artery.encoding": "i8", "artery.metric": "cosine"}
+    schema = pa.schema([("id", pa.int64()), ("label", pa.int64()), pa.field("vector", pa.list_(pa.float32(), dim), metadata=i8)])
+    table = db.create_table("large", schema=schema)
+    column = pa.FixedSizeListArray.from_arrays(pa.array(vectors.reshape(-1)), dim)
+    table.add(pa.table({"id": np.arange(rows), "label": label, "vector": column}, schema=schema))
+    table.optimize()
+    unit = vectors / np.linalg.norm(vectors, axis=1, keepdims=True)
+    hits = 0
+    for i in range(100):
+        query = vectors[i] + rng.normal(size=dim).astype("f4") * 0.5
+        passing = np.flatnonzero(label == i)
+        want = passing[np.argsort(-(unit[passing] @ query))[:10]]
+        found = table.search(query).where(f"label = {i}").limit(10).to_arrow().column("id").to_pylist()
+        assert len(found) == 10 and all(label[x] == i for x in found)
+        hits += len(set(found) & set(want.tolist()))
+    assert hits >= 950

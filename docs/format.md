@@ -1,8 +1,13 @@
 # On-disk format
 
-Not frozen yet, but every version so far still opens: see [Versions](#versions) and
-[Changing the format](#changing-the-format). All integers and floats are little-endian.
-`pkg/format` implements the parts marked *built*; the rest is the plan for the package named.
+Frozen since 25 December 2026: every later version of ArteryDB opens the tables written from then on, with
+all their rows and with right answers. The [older ones](#versions) still open too. The format can grow, but
+only as [Changing the format](#changing-the-format) says. A table that a later version wrote may need that
+version: an older one then refuses it, and never misreads it. This holds for tables in a
+directory, as described here. A way to keep tables in object storage would be frozen on its own.
+
+All integers and floats are little-endian. `pkg/format` implements the parts marked *built*; the rest is the
+plan for the package named.
 
 ## Versions
 
@@ -29,6 +34,7 @@ to its own. A higher one fails `Version` (status 7) before anything else in the 
 | List index | 1 | the start | sections of kind 12, which older builds skip: they read the lists |
 | Vector codes | 0 | the start | sections of kind 11 |
 | | 1 | turned rows and heads | sections of kind 13, which older builds skip: they walk the graph by the rows |
+| Regions | 1 | December 2026 | sections of kind 14, which older builds skip: they score every row that passes a filter |
 | Graph | 0, 1 | the start, PR 55 | room for links within groups; 0 also stands for the unpacked layout below |
 | Text postings | 0, 1 | the start, PR 39 | four bits for every document for common words |
 
@@ -45,8 +51,9 @@ writes such a segment again from its rows, as version 2.
 
 ## Changing the format
 
-Rows must never be lost to an upgrade, and an older build must never misread a newer file. So, for any
-change to the bytes of a file or to what they mean, including how words are split:
+The format is frozen, so support for reading what an earlier version wrote is never dropped. Rows must never
+be lost to an upgrade, and an older build must never misread a newer file. So, for any change to the bytes of
+a file or to what they mean, including how words are split:
 
 1. Raise the version of what changed. If builds already released would accept the new bytes and
    misread them, raise that of the segment file, manifest or log too, so that they refuse the file.
@@ -268,6 +275,7 @@ header and table. Section checksums are checked on request, so readers bounds-ch
 | 11 | Vector codes as made before kind 13, optional | vector |
 | 12 | List index, optional | filter |
 | 13 | Vector codes, optional | vector |
+| 14 | Regions of a vector column, optional | vector |
 
 `field` is the column's position in the file's own schema, 0 for the schema itself. Which column of the
 table that is, the manifest says.
@@ -371,6 +379,25 @@ otherwise not at all.
 
 Sections of kind 11 say 0 for the version. They have no heads, and their rows and queries are not turned.
 They are still read, and `optimize` writes kind 13.
+
+## Regions (*built*)
+
+Which of 1,024 parts of the space each row of a vector column is in, so that a search with a filter that
+few rows pass can score only those near the query. It goes with a section of kind 13 that has heads, is written
+for columns of at least 65,536 rows, and can be left out at any time.
+
+| Bytes | Field |
+|---|---|
+| 0..4 | version of this layout, 1 |
+| 4..8 | number of regions, 1,024 |
+| 8..12 | number of heads, 32 |
+| 12..16 | number of documents |
+| 16..64 | zeros |
+
+Then a center of 32 `f32` for each region, and a `u16` for each document: the region whose center is
+nearest to what the levels of the row's heads stand for, `(h - 7.5) * step[j]`. A query is compared with the
+centers by its `dot(q, axis[j])`, where `q` is the query less the mean. Any centers would do, since a search only takes the
+regions in the order of their centers' distance until it has seen enough rows.
 
 ## Graph (*built*)
 

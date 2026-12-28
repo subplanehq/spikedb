@@ -24,8 +24,20 @@ Passages of English Wikipedia with their 768-dimensional Cohere embeddings, from
 - **Latency** is the time of one call from Python, one query at a time, including turning the result into a list of ids. There are 1,000 different queries, asked 5 times over, and each counts with its median, so the p99 is about slow queries and not about a busy machine.
 - **Recall** is the share of the exact 10 nearest rows, found by brute force, that the engine returned. Each engine starts at its cheapest setting and moves up until it reaches 95%, and its latency is reported there, so no engine looks fast by being wrong. Hybrid rankings have no exact answer, so hybrid search runs at the setting filtered search needed.
 - **Open and first result** starts with the index files dropped from the page cache and Python's imports done, in a new process. Median of 5.
+- **Disk** is measured right after the build, and again after `cleanup_old_versions`: ArteryDB keeps the rows as they were before the first `optimize` as an earlier version, for a week.
 - **Resident** is the growth of the process's memory from before opening the index, with the engine's code already imported, to after the last query. It counts mapped file pages that were touched, which the system can take back.
 - **Disk** is measured after the build has finished and both ArteryDB and LanceDB have removed the versions of the bulk load before the final one (`cleanup_older_than=0`). ArteryDB also builds with its background optimizer off, so a bulk load is one build.
+
+## The rematch
+
+`run.py` stops at the first setting over 95% recall, which compares engines at unequal recall, and one engine at a time, on machines whose speed drifts. `rematch.py` settles small differences between ArteryDB and Qdrant Edge:
+
+- It finds the cheapest setting of each engine that reaches 95, 97, 98 and 99% recall, then lets the engines take turns, one pass over the 1,000 queries each, seven or more times.
+- It has eight kinds of filter, from 1 row in 2 to 1 in 1,000, a range, two at once, and labels that follow the subject of the text, with a query about that subject or about another.
+- Hybrid search is compared with the exact answer: the exact nearest rows fused with the engine's own text ranking.
+- It measures searches per second with several threads and processes, and the speed of adding rows.
+
+Its first lines list the commands. [Results](results/rematch.md).
 
 ## What to keep in mind
 

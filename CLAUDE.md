@@ -95,8 +95,9 @@ just check
 - Every durable operation in `artery.storage` has a power-loss sweep like the
   ones in `pkg/storage/storage_tests.blood`.
 - Never edit or delete a table in `pkg/engine/samples`.
-- Changing a stored byte, or what it means, follows "Changing the format" in
-  `docs/format.md`.
+- The format of local tables is frozen: every later build opens the tables
+  written since 25 December 2026. Changing a stored byte, or what it means,
+  follows "Changing the format" in `docs/format.md`.
 
 ## 5. Working conventions
 

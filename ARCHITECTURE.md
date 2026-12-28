@@ -132,7 +132,9 @@ Tables also optimize themselves in the background after enough pending rows.
 deleted rows. Indexed filters use the stored column and list indexes, scanning
 rows not yet covered; vector search walks the graph using coarse codes to find
 candidates and scores finalists from their exact rows, falling back to scans
-for small result sets or mismatched metrics. Text search runs BM25 with
+for small result sets or mismatched metrics. When few rows pass a filter, a
+stored region number for each row lets the scan begin with the rows likely to be
+near and stop once going on brings little. Text search runs BM25 with
 table-wide statistics, and rows not yet in a segment are scanned. Candidates
 are merged by `RowId`.
 

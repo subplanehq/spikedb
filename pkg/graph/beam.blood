@@ -16,10 +16,11 @@ pub struct Scratch {
     priv trail: Vec<u64>
     priv hidden: Vec<u32>
     priv found: Vec<u64>
+    priv dealt: Vec<u32>
 }
 
 pub fn Scratch.new() -> Scratch {
-    Scratch { visited: [], looked: [], queued: [], n: 0, passed: [], docs: [], row: [], dists: [], frontier: std.BinaryHeap.new(), best: std.BinaryHeap.new(), near: std.BinaryHeap.new(), trail: [], hidden: [], found: [] }
+    Scratch { visited: [], looked: [], queued: [], n: 0, passed: [], docs: [], row: [], dists: [], frontier: std.BinaryHeap.new(), best: std.BinaryHeap.new(), near: std.BinaryHeap.new(), trail: [], hidden: [], found: [], dealt: [] }
 }
 
 @inline priv fn pack(dist: f32, slot: u32) -> u64 {
@@ -181,6 +182,45 @@ priv fn scan<S: artery.core.Scorer, D: artery.core.DocSet>(scorer: S, docs: D, k
         n = 0
     }
 }
+
+priv fn scan_likely<S: artery.core.Scorer, D: artery.core.DocSet>(scorer: S, docs: D, keep: u64, share: u64, patience: u64, mut t: Scratch) -> bool {
+    if std.os.target() is .Wasm { return false }
+    t.reset(0, 0, SCAN_BATCH, false)
+    t.make_room(docs.count().to_u64() + 64)
+    let n: u64 = 0
+    for w in 0..(scorer.len().to_u64() + 63) / 64 {
+        let word = docs.word(w.to_u32())
+        while word != 0 {
+            t.queued[n] = (w * 64 + word.trailing_zeros()).to_u32()
+            n += 1
+            word &= word - 1
+        }
+    }
+    let sizes: [u64; 4] = [0; 4]
+    if !scorer.likely(t.queued.view_of()[0..n], share, mut t.dealt, mut sizes) { return false }
+    for part in 0..4u64 {
+        t.trail.clear()
+        let (at, to) = (part * n, part * n + sizes[part])
+        while at < to {
+            let end = std.num.min(at + SCAN_BATCH, to)
+            scorer.dist_many(t.dealt[at..end], mut t.dists)
+            for i in at..end {
+                let key = pack(t.dists[i - at], t.dealt[i])
+                if t.best.len() >= keep && key >= t.worst() { continue }
+                t.trail.push(key)
+                t.keep(key, keep)
+            }
+            at = end
+        }
+        if part == 0 || t.best.len() < keep { continue }
+        let (worst, came) = (t.worst(), 0u64)
+        for key in t.trail { came += if key <= worst { 1u64 } else { 0 } }
+        if came * patience <= keep { return true }
+    }
+    true
+}
+
+priv fn patience(keep: u64) -> u64 { if keep < 64 { 2 } else { 4 } }
 
 priv const SCAN_BATCH: u64 = 256
 

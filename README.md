@@ -122,7 +122,7 @@ just check
 | Where | For |
 |---|---|
 | [Architecture](ARCHITECTURE.md) | Package map, data flow and system design |
-| [On-disk format](docs/format.md) | Manifest, segments and format change rules |
+| [On-disk format](docs/format.md) | Manifest, segments and format change rules; frozen for local tables |
 | [C ABI](docs/abi.md) | FFI boundary, types and status codes |
 | [Design laws](docs/laws.md) | Whole-system laws and verification gates |
 | [CODE_RULES.md](CODE_RULES.md) | Implementation design laws |
@@ -132,6 +132,7 @@ just check
 | [Node bindings](bindings/node/README.md) | TypeScript API and LanceDB differences |
 | [Wasm bindings](bindings/wasm/README.md) | Browser and edge build |
 | [Benchmarks](benchmarks/README.md) | Reproducible performance measurements |
+| [Rematch](benchmarks/results/rematch.md) | ArteryDB and Qdrant Edge side by side, wins and losses |
 | [Smoke tests](smoke/README.md) | Real use cases on LanceDB and ArteryDB |
 | [.github/SECURITY.md](.github/SECURITY.md) | Reporting a vulnerability privately |
 

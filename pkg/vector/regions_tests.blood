@@ -1,0 +1,83 @@
+namespace artery.vector.tests
+
+priv fn around_centers(seed: u64, dim: u64, n: u64) -> Vec<f32> {
+    let rng = std.rand.seeded(seed)
+    let centers = [rng.normal_f32() * (if i % dim < 40 { 3.0f32 } else { 0.2 }) for i in 0..40 * dim]
+    let rows: Vec<f32> = Vec.with_capacity(n * dim)
+    for r in 0..n { for i in 0..dim { rows.push(centers[r * 7 % 40 * dim + i] + rng.normal_f32() * 0.5) } }
+    rows
+}
+
+test "the regions near a query hold nearly all of the nearest that pass a filter" {
+    for metric in [artery.core.Metric.L2, .Cosine, .Dot] {
+        let (dim, n): (u64, u64) = (192, 6000)
+        let rows = around_centers(3, dim, n)
+        let e = artery.vector.encode(rows, dim.to_u32(), .F32, metric)?
+        let v = artery.vector.Vectors.open(e.rows, e.side, n.to_u32())?
+        let bytes = artery.vector.encode_codes(v)
+        let codes = artery.vector.Codes.open(bytes, dim.to_u32(), n.to_u32())?
+        let maker = artery.vector.RegionMaker.new(codes)
+        let parts: Vec<std.bytes.Bytes> = [maker.rows(0, 1000), maker.rows(1000, n.to_u32())]
+        let whole = maker.rows(0, n.to_u32())
+        let section = maker.finish(move parts)
+        assert section.len() == 64 + 1024 * 128 + n * 2
+        assert section.view_of()[section.len() - n * 2..] == whole.view_of()
+        let regions = artery.vector.Regions.open(section, n.to_u32())?
+        let docs = [d for d in 0..n.to_u32() if d % 3 == 1]
+        let (hit, out, sizes): (u64, Vec<u32>, [u64; 4]) = (0, [], [0; 4])
+        for i in 0..40u64 {
+            let query = rows.view_of()[i * 101 * dim..(i * 101 + 1) * dim]
+            assert !codes.query(query)?.likely(docs, 85, mut out, mut sizes)
+            assert codes.with_regions(regions).query(query)?.likely(docs, 85, mut out, mut sizes)
+            let first = sizes[0] + sizes[1]
+            assert first * 5 > docs.len() && first * 2 < docs.len()
+            let all: Vec<u32> = []
+            for part in 0..4u64 {
+                let docs_of = out.view_of()[part * docs.len()..part * docs.len() + sizes[part]]
+                for j in 1..docs_of.len() { assert docs_of[j - 1] < docs_of[j] }
+                for doc in docs_of { all.push(doc) }
+            }
+            artery.core.sort(mut all)
+            assert all.view_of() == docs.view_of()
+            let bits = artery.core.DocBits.none(n.to_u32())
+            for d in docs { bits.insert(d) }
+            let likely = artery.core.DocBits.none(n.to_u32())
+            for part in 0..2u64 { for d in out.view_of()[part * docs.len()..part * docs.len() + sizes[part]] { likely.insert(d) } }
+            for near in artery.core.flat_search(v.query(query, metric)?, bits, 10) { if likely.contains(near.doc) { hit += 1 } }
+        }
+        assert hit >= 380
+        let one = [d for d in docs if d * 7 % 40 == 7]
+        assert !codes.with_regions(regions).query(rows.view_of()[0..dim])?.likely(one, 85, mut out, mut sizes)
+    }
+}
+
+test "damaged regions are refused or pick something, and never trap" {
+    let (dim, n): (u64, u64) = (192, 100)
+    let rows = around_centers(5, dim, n)
+    let e = artery.vector.encode(rows, dim.to_u32(), .F32, .Cosine)?
+    let v = artery.vector.Vectors.open(e.rows, e.side, n.to_u32())?
+    let bytes = artery.vector.encode_codes(v)
+    let codes = artery.vector.Codes.open(bytes, dim.to_u32(), n.to_u32())?
+    let maker = artery.vector.RegionMaker.new(codes)
+    let all = maker.rows(0, n.to_u32())
+    let good = maker.finish([move all])
+    assert (try artery.vector.Regions.open(good, 99)) is .Err(.Corrupt { .. })
+    assert (try artery.vector.Regions.open(good.view_of()[0..60], 100)) is .Err(.Corrupt { .. })
+    let later = good.clone()
+    later.set(0, 2)
+    assert (try artery.vector.Regions.open(later, 100)) is .Err(.Version { found: 2, supported: 1 })
+    let rng = std.rand.seeded(1)
+    let docs = [d for d in 0..n.to_u32()]
+    let (out, sizes): (Vec<u32>, [u64; 4]) = ([], [0; 4])
+    for _ in 0..50 {
+        let bad = good.clone()
+        for _ in 0..500 { bad.set(64 + rng.below(bad.len() - 64), 0xff) }
+        assert codes.with_regions(artery.vector.Regions.open(bad, 100)?).query(rows.view_of()[0..dim])?.likely(docs, 64, mut out, mut sizes)
+        assert sizes[0] + sizes[1] + sizes[2] + sizes[3] == 100
+    }
+}
+
+test "only large columns with heads have regions" {
+    assert artery.vector.regions_help(100_000, .I8, 768) && artery.vector.regions_help(100_000, .F32, 256)
+    assert !artery.vector.regions_help(10_000, .I8, 768) && !artery.vector.regions_help(100_000, .F32, 128) && !artery.vector.regions_help(100_000, .I8, 256)
+}

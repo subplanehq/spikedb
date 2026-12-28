@@ -14,9 +14,16 @@ priv const COARSE_WALK: WalkCost = WalkCost { each: 60, sparse: 5 }
 priv const EXACT_GROUP: WalkCost = WalkCost { each: 18, sparse: 0 }
 priv const COARSE_GROUP: WalkCost = WalkCost { each: 30, sparse: 0 }
 
-priv fn scan_is_cheaper(passing: u64, all: u64, keep: u64, walk: WalkCost) -> bool {
-    passing <= keep || (passing < all && passing + all / 1024 <= keep * (walk.each + walk.sparse * all / passing))
+priv fn scan_is_cheaper(passing: u64, all: u64, keep: u64, share: u64, walk: WalkCost) -> bool {
+    let scored = if share < 256 { passing * (PICK_COST + share) * patience(keep) / 512 } else { passing }
+    passing <= keep || (passing < all && scored + all / 1024 <= keep * (walk.each + walk.sparse * all / passing))
 }
+
+priv const PICK_COST: u64 = 40
+
+priv const LIKELY_LEAST: u64 = 3072
+
+priv fn scan_share(keep: u64) -> u64 { std.num.min(16 + (keep.to_f32() * 27.5).sqrt().to_u64(), 256) }
 
 /// Up to `k` of the nearest documents in `docs`, best first, keeping `ef` candidates (at least
 /// `k`). Documents outside `docs` are still walked through, just never returned, so a selective
@@ -43,6 +50,10 @@ priv const WIDE: u64 = 256
 
 priv const WIDE_COARSE: u64 = 384
 
+priv const LONG_SCAN: u32 = 16_384
+
+priv const ROUGH_PART: u64 = 16
+
 priv const ENOUGH_TO_JUDGE: u64 = 96
 
 priv const CROWDED: f32 = 0.06
@@ -65,22 +76,38 @@ priv fn same_documents(g: Graph, scored: u32) fails { artery.core.Error } {
 /// candidates, and `exact` picks the best `k` of them and gives their distances. It keeps half as
 /// many candidates again as `ef` says, which makes up for the recall that `coarse` loses. When the
 /// candidates show that `coarse` is a vague guide for this query it searches again for more of them, and
-/// when it is a wrong one, with `exact` alone.
+/// when it is a wrong one, with `exact` alone, or by the best of all that pass a filter that few do.
 pub fn search_coarse<C: artery.core.Scorer, S: artery.core.Scorer, D: artery.core.DocSet>(g: Graph, coarse: C, exact: S, docs: D, k: u32, ef: u32, mut scratch: Scratch) -> Vec<artery.core.Near> fails { artery.core.Error } {
     same_documents(g, exact.len())?
     let passing = std.num.min(docs.count(), g.docs)
     let want = std.num.min(k, passing).to_u64()
     if want == 0 { return [] }
     let keep = std.num.max(k, ef).to_u64() * 3 / 2
-    let _ = collect(g, coarse, docs, std.num.min(std.num.max(keep, ENOUGH_TO_JUDGE), passing.to_u64()), keep, COARSE_WALK, COARSE_GROUP, mut scratch)?
+    let enough = if passing >= LONG_SCAN { std.num.clamp(keep * 4, ENOUGH_TO_JUDGE, WIDE_COARSE) } else { ENOUGH_TO_JUDGE }
+    let _ = collect(g, coarse, docs, std.num.min(std.num.max(enough, keep), passing.to_u64()), keep, COARSE_WALK, COARSE_GROUP, mut scratch)?
     let guide = rescore(exact, g.proportional, mut scratch)
-    for wide in [ENOUGH_TO_JUDGE, WIDE_COARSE] {
+    let bottom = stored_layer(g, 0)
+    let around = if bottom.alike > 0 { COARSE_GROUP } else { COARSE_WALK }
+    for wide in [ENOUGH_TO_JUDGE, 192, WIDE_COARSE] {
         let had = scratch.found.len()
         if !(guide is .Vague) || had >= wide || passing.to_u64() <= had { continue }
-        let _ = collect(g, coarse, docs, std.num.min(wide, passing.to_u64()), wide, COARSE_WALK, COARSE_GROUP, mut scratch)?
+        let last = wide > ENOUGH_TO_JUDGE || (should_pass(scratch, passing, g.docs, 3) && none_near(bottom, docs, mut scratch))
+        if last && scan_is_cheaper(passing.to_u64(), g.docs.to_u64(), std.num.max(wide, 192), 256, around) {
+            let most = std.num.min(WIDE_COARSE, passing.to_u64())
+            if !(passing.to_u64() > LIKELY_LEAST && scan_likely(coarse, docs, most, scan_share(wide), patience(wide), mut scratch)) {
+                scan(coarse, docs, most, mut scratch)
+            }
+        } else {
+            let _ = collect(g, coarse, docs, std.num.min(wide, passing.to_u64()), wide, COARSE_WALK, COARSE_GROUP, mut scratch)?
+        }
         guide = rescore(exact, g.proportional, mut scratch)
     }
-    if guide is .Wrong && passing.to_u64() > keep { walk_exact(g, exact, docs, want, std.num.max(k, ef).to_u64(), mut scratch)? }
+    if guide is .Wrong && passing >= LONG_SCAN && passing < g.docs / PAST_BELOW {
+        scan(coarse, docs, passing.to_u64() / ROUGH_PART, mut scratch)
+        let _ = rescore(exact, g.proportional, mut scratch)
+    } else if guide is .Wrong && passing.to_u64() > keep {
+        walk_exact(g, exact, docs, want, std.num.max(k, ef).to_u64(), mut scratch)?
+    }
     first_nearest(scratch, want)
 }
 
@@ -91,9 +118,15 @@ priv fn collect<S: artery.core.Scorer, D: artery.core.DocSet>(g: Graph, scorer: 
     let starts: Vec<u32> = []
     if !most_alike_pass(bottom, docs, mut starts, mut t) { bottom.alike = 0 }
     let cost = if bottom.alike > 0 { grouped } else { spread }
-    if scan_is_cheaper(passing.to_u64(), g.docs.to_u64(), keep, cost) {
-        scan(scorer, docs, want, mut t)
-        return false
+    let picks = !(std.os.target() is .Wasm) && passing.to_u64() > LIKELY_LEAST && scorer.likely([], 0, mut t.docs, mut [0; 4])
+    let share = if picks { scan_share(keep) } else { 256 }
+    if scan_is_cheaper(passing.to_u64(), g.docs.to_u64(), keep, share, cost) {
+        if share < 256 && scan_likely(scorer, docs, std.num.max(want, ENOUGH_TO_JUDGE), share, patience(keep), mut t) { return false }
+        share = 256
+        if scan_is_cheaper(passing.to_u64(), g.docs.to_u64(), keep, share, cost) {
+            scan(scorer, docs, want, mut t)
+            return false
+        }
     }
     if bottom.alike > 0 {
         let _ = beam(scorer, bottom, docs, starts, keep, .Past { near: 0 }, mut t)?
@@ -110,14 +143,37 @@ priv fn collect<S: artery.core.Scorer, D: artery.core.DocSet>(g: Graph, scorer: 
         slot = slot_below(layer, nearest(t, slot))?
         at -= 1
     }
+    let limit = passing.to_u64()
     if passing < g.docs / PAST_BELOW {
         let _ = beam(scorer, bottom, docs, [slot, root], keep, .Past { near: std.num.min(keep / 2, MOST_NEAR) }, mut t)?
+        if !(std.os.target() is .Wasm) && passing.to_u64() <= keep * SCAN_AFTER && should_pass(t, passing, g.docs, 10) && none_near(bottom, docs, mut t) {
+            scan(scorer, docs, want, mut t)
+            return false
+        }
         if t.best.len() == keep { return true }
+        limit /= GIVE_UP
     }
-    if beam(scorer, bottom, docs, [slot, root], keep, .Through { limit: passing.to_u64() }, mut t)? { return true }
+    if beam(scorer, bottom, docs, [slot, root], keep, .Through { limit }, mut t)? { return true }
     scan(scorer, docs, want, mut t)
     false
 }
+
+priv const SCAN_AFTER: u64 = 160
+
+priv fn should_pass(t: Scratch, passing: u32, all: u32, halves: u64) -> bool { t.near.len() * passing.to_u64() * 2 >= all.to_u64() * halves }
+
+priv fn none_near<D: artery.core.DocSet>(l: StoredLayer, docs: D, mut t: Scratch) -> bool {
+    if t.near.is_empty() { return false }
+    while t.near.pop() is .Some(key) {
+        if docs.contains(l.doc(key_slot(key))) {
+            t.near.clear()
+            return false
+        }
+    }
+    true
+}
+
+priv const GIVE_UP: u64 = 32
 
 priv const MOST_NEAR: u64 = 96
 

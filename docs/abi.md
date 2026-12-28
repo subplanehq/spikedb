@@ -427,6 +427,9 @@ The fields of `artery.core.Query`, all optional:
 }
 ```
 
+`ef` is how many candidates a search keeps: more find more of the true nearest, more slowly. With a filter
+that few rows pass, it also sets how many of them are scored.
+
 `metric` is `l2`, `cosine` or `dot`, or `hamming` for a vector of `UInt8`, whose query is whole numbers
 from 0 to 255. `fusion` is `{"rrf": {"k": 60}}` or `{"linear": {"weight": 0.7}}`.
 `postfilter` applies `filter` after ranking instead of before, so vector, text and hybrid queries rank

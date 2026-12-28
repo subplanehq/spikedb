@@ -127,6 +127,13 @@ priv fn encode_codes(v: artery.vector.Vectors) -> std.bytes.Bytes needs { std.ta
     maker.finish(move parts)
 }
 
+priv fn encode_regions(codes: artery.vector.Codes) -> std.bytes.Bytes needs { std.tasks.Tasks } {
+    let maker = artery.vector.RegionMaker.new(codes)
+    let starts: Vec<u32> = [i * CODES_TASK for i in 0..codes.len() / CODES_TASK + 1]
+    let parts = std.tasks.par_map_dynamic(starts, 1, { from => maker.rows(from, std.num.min(from + CODES_TASK, codes.len())) })
+    maker.finish(move parts)
+}
+
 priv struct RowProbes { codes: artery.vector.Codes, vectors: artery.vector.Vectors }
 
 impl artery.graph.Probes<artery.vector.CodeScorer> for RowProbes {
@@ -246,6 +253,9 @@ priv fn encode_batch(move batch: artery.core.Batch, move vectors: Vec<VectorColu
                 }
                 parts.push(artery.format.Part { kind: .Graph, field, bytes: graph })
                 if artery.vector.codes_help(encoded.header.encoding, encoded.header.dim) {
+                    if !(std.os.target() is .Wasm) && artery.vector.regions_help(docs, encoded.header.encoding, encoded.header.dim) {
+                        parts.push(artery.format.Part { kind: .Regions, field, bytes: encode_regions(codes) })
+                    }
                     parts.push(artery.format.Part { kind: .TurnedCodes, field, bytes: move bytes })
                 }
             } else {

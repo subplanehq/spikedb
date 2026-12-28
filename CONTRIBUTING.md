@@ -92,7 +92,7 @@ Run additional recipes based on what changed:
 `blood build` is what finds link errors like missing Wasm doors. Design laws for
 every change live in [CODE_RULES.md](CODE_RULES.md) and
 [AGENTS.md](AGENTS.md); package boundaries are mapped in
-[docs/architecture.md](docs/architecture.md), stored bytes in
+[ARCHITECTURE.md](ARCHITECTURE.md), stored bytes in
 [docs/format.md](docs/format.md), and the C ABI in [docs/abi.md](docs/abi.md).
 
 ## Pull requests
@@ -111,5 +111,5 @@ every change live in [CODE_RULES.md](CODE_RULES.md) and
   [AGENTS.md](AGENTS.md) for change sizes, package boundaries, permanent tags
   and status codes, and format changes.
 
-New to the code? Start with [docs/architecture.md](docs/architecture.md),
+New to the code? Start with [ARCHITECTURE.md](ARCHITECTURE.md),
 [CODE_RULES.md](CODE_RULES.md), and [AGENTS.md](AGENTS.md).

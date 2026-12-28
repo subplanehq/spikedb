@@ -392,7 +392,10 @@ class QueryBuilder:
         return self
 
     def ef(self, ef: int) -> "QueryBuilder":
-        """How many candidates graph search keeps. Higher finds more true neighbors, more slowly."""
+        """How many candidates a search keeps, 64 by default. Higher finds more true neighbors, more slowly.
+
+        That goes for filtered searches too: where few rows pass, it sets how many of them are scored.
+        """
         if ef <= 0:
             raise ValueError("ef must be positive")
         self._options["ef"] = ef

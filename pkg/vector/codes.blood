@@ -334,6 +334,7 @@ pub struct Codes {
     priv stride: u64
     priv start: [u8]
     priv rows: [u8]
+    priv regions: Option<Regions>
 }
 
 /// Fails `Corrupt` unless `bytes` hold the codes of `docs` vectors of `dim` elements, and `Version` if they
@@ -354,8 +355,14 @@ pub fn Codes.open(bytes: [u8], dim: u32, docs: u32) -> Codes fails { artery.core
     if bits < 1 || bits > 4 || stride != code_stride(dim, bits, heads) || bytes.len() != start + docs.to_u64() * stride {
         fail .Corrupt { what: "vector codes do not hold $docs rows", at: 0 }
     }
-    Codes { metric, dim, bits, heads, turned: version > 0, docs, stride, start: bytes[0..start], rows: bytes[start..] }
+    Codes { metric, dim, bits, heads, turned: version > 0, docs, stride, start: bytes[0..start], rows: bytes[start..], regions: .None }
 }
+
+/// The same codes, whose queries now also go by the regions of the same column.
+pub fn Codes.with_regions(c: Codes, regions: Regions) -> Codes { Codes { regions: .Some(regions), ..c } }
+
+/// How many rows have codes.
+pub fn Codes.len(c: Codes) -> u32 { c.docs }
 
 /// A query prepared to be scored against a column's codes by the metric they were made for.
 pub struct CodeScorer {
@@ -367,6 +374,7 @@ pub struct CodeScorer {
     priv shift: f32
     priv head: Vec<i16>
     priv head_unit: f32
+    priv point: std.bytes.Bytes
 }
 
 /// Prepares `query` to be scored. NaN and infinities give meaningless distances but do no harm.
@@ -418,10 +426,12 @@ priv fn Codes.prepare(c: Codes, move xs: Vec<f32>) -> CodeScorer {
     let shift = match c.metric { .L2 => artery.kernel.norm2(xs), .Dot | .Cosine | .Hamming => 1.0 - toward }
 
     let adds: Vec<f32> = []
+    let point = std.bytes.Bytes.new()
     let top: f32 = 0.0
     for head in 0..c.heads.to_u64() {
         let along = take_head(c.start, c.dim, c.heads, head, mut xs)
         let add = along * head_step(c.start, c.dim, head) * (if c.metric is .L2 { -2.0f32 } else { -1.0 })
+        if !(std.os.target() is .Wasm) && c.regions is .Some(_) { point.push_u32_le(along.to_bits()) }
         shift -= 7.5 * add
         top = if add.abs() > top { add.abs() } else { top }
         adds.push(add)
@@ -465,7 +475,7 @@ priv fn Codes.prepare(c: Codes, move xs: Vec<f32>) -> CodeScorer {
         i += 8
     }
     let middle = ((1u32 << c.bits) - 1).to_f32() / 2.0 * sum
-    CodeScorer { codes: c, planes, step, low, middle, shift, head, head_unit }
+    CodeScorer { codes: c, planes, step, low, middle, shift, head, head_unit, point }
 }
 
 /// Where the code of `doc` is in the section, as a start and a length. For reading ahead; does not
@@ -473,7 +483,7 @@ priv fn Codes.prepare(c: Codes, move xs: Vec<f32>) -> CodeScorer {
 pub fn Codes.place(c: Codes, doc: u32) -> (u64, u64) { (c.start.len() + doc.to_u64() * c.stride, c.stride) }
 
 @inline(always)
-priv fn Codes.row(c: Codes, doc: u32) -> [u8] {
+fn Codes.row(c: Codes, doc: u32) -> [u8] {
     assert doc < c.docs
     let at = doc.to_u64() * c.stride
     c.rows[at..at + c.stride]
@@ -541,5 +551,11 @@ impl artery.core.Scorer for CodeScorer {
             for i in at..end { out[i] = s.estimate(docs[i]) }
             at = end
         }
+    }
+
+    fn likely(s: Self, docs: [u32], share: u64, mut out: Vec<u32>, mut sizes: [u64; 4]) -> bool {
+        if std.os.target() is .Wasm { return false }
+        let .Some(regions) = s.codes.regions else { return false }
+        docs.is_empty() || regions.pick(s.point, s.codes.metric is .Dot, docs, share, mut out, mut sizes)
     }
 }

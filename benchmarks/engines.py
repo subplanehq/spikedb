@@ -24,7 +24,7 @@ class ArteryDB:
     module = "arterydb"
     index = "graph, int8"
     kinds = ("vector", "filtered", "hybrid")
-    efforts = (16, 32, 64, 128, 256, 512)
+    efforts = (16, 24, 32, 48, 64, 96, 128, 256, 512)
 
     def build(self, path: Path, data: Data) -> None:
         import arterydb
@@ -35,6 +35,7 @@ class ArteryDB:
         )
         schema = pa.schema([("id", pa.int64()), vector, ("tag", pa.string()), ("text", pa.string())])
         table = arterydb.connect(path, auto_optimize=False).create_table("bench", schema=schema)
+        table.create_fts_index("text", stem=False, remove_stop_words=False)
         for rows in _arrow_batches(data):
             table.add(rows)
         self._index(table)
@@ -42,10 +43,16 @@ class ArteryDB:
     def _index(self, table) -> None:
         table.optimize(cleanup_older_than=timedelta(0))
 
+    def clean(self, path: Path) -> None:
+        """Removes the versions before the last, which are otherwise kept for a week."""
+        import arterydb
+
+        arterydb.connect(path, auto_optimize=False).open_table("bench").cleanup_old_versions(timedelta(0))
+
     def open(self, path: Path) -> None:
         import arterydb
 
-        self.table = arterydb.connect(path).open_table("bench")
+        self.table = arterydb.connect(path, auto_optimize=False).open_table("bench")
 
     def search(self, k, effort, vector, where=None, text=None) -> list[int]:
         if text is None:
@@ -174,7 +181,7 @@ class QdrantEdge:
     module = "qdrant_edge"
     index = "HNSW, int8, re-scored if needed"
     kinds = ("vector", "filtered", "hybrid")
-    efforts = ((16, 0), (64, 0), (16, 2), (32, 2), (64, 2), (64, 4), (128, 4), (256, 4))
+    efforts = ((16, 0), (64, 0), (16, 2), (24, 2), (32, 2), (48, 2), (64, 2), (96, 2), (128, 2), (128, 4), (256, 4))
 
     def build(self, path: Path, data: Data) -> None:
         import qdrant_edge as q
