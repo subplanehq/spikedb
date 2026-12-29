@@ -1,0 +1,313 @@
+namespace artery.storage
+
+/// Parsed `s3://bucket/prefix` (or `s3://bucket`).
+@derive(Eq, Show)
+pub struct S3Uri {
+    pub bucket: str
+    pub prefix: str = ""
+}
+
+/// Credentials and transport policy for one bucket/prefix.
+@derive(Eq)
+pub struct S3Config {
+    pub bucket: str = ""
+    pub prefix: str = ""
+    /// Base URL with scheme, host, optional port and optional path prefix.
+    pub endpoint: str = ""
+    pub aws_region: str = "us-east-1"
+    pub access_key_id: str = ""
+    pub secret_access_key: str = ""
+    pub session_token: str = ""
+    /// Whether cleartext `http://` endpoints are allowed.
+    pub allow_http: bool = false
+    /// `true` addresses `<bucket>.<host>/<key>`; `false` addresses `<host>/<bucket>/<key>`.
+    pub virtual_hosted: bool = false
+    /// Anonymous requests: no Authorization, `x-amz-date` or `x-amz-content-sha256` header.
+    pub skip_signature: bool = false
+    /// Optional local cache directory recorded for callers that cache objects on disk.
+    pub cache_dir: str = ""
+    pub max_retries: u64 = 4
+    pub timeout_ms: u64 = 60_000
+    /// `put` switches to a multipart upload above this many bytes.
+    pub multipart_threshold: u64 = 5_242_880
+    pub part_size: u64 = 5_242_880
+    /// Retry backoff base/cap in milliseconds.
+    pub retry_base_ms: u64 = 100
+    pub retry_max_ms: u64 = 10_000
+    /// Buffered response body ceiling passed to `http.ClientRequest`.
+    pub max_response_bytes: u64 = 67_108_864
+    /// `max-keys` requested from `ListObjectsV2` (clamped to 1000 by S3).
+    pub list_page_size: u64 = 1000
+}
+
+priv fn valid_bucket_name(bucket: str) -> bool {
+    if bucket.is_empty() || bucket.len > 255 { return false }
+    for b in std.bytes.of_str(bucket) {
+        if b <= 0x20 || b > 0x7e { return false }
+        if b == '@' || b == '?' || b == '#' || b == ':' || b == '/' || b == '|' || b == '\\' { return false }
+    }
+    true
+}
+
+/// Parse `s3://bucket/prefix`. Returns `.None` for another scheme, an empty bucket or an invalid bucket name.
+pub fn parse_s3_uri(uri: str) -> Option<S3Uri> {
+    if !uri.starts_with("s3://") { return .None }
+    let rest: view str = uri[5..]
+    let slash = std.text.find_byte_in(rest, 0, rest.len(), '/')
+    let bucket: view str = rest[..slash]
+    if !valid_bucket_name(bucket) { return .None }
+    let prefix: view str = if slash < rest.len() { rest[slash + 1..] } else { "" }
+    .Some(S3Uri { bucket: bucket.to_owned(), prefix: prefix.to_owned() })
+}
+
+/// Like [[parse_s3_uri]], but fails with `.Invalid` for anything else.
+pub fn require_s3_uri(uri: str) -> S3Uri fails { artery.core.Error } {
+    let .Some(u) = parse_s3_uri(uri) else { fail .Invalid { what: "not an s3://bucket[/prefix] URI" } }
+    u
+}
+
+/// `file:///abs/path` (and `file://localhost/abs/path`) to a local path.
+/// Percent escapes are decoded; `.None` for another scheme, a remote host or bad UTF-8.
+pub fn parse_file_uri(uri: str) -> Option<str> {
+    if !uri.starts_with("file://") { return .None }
+    let rest: view str = uri[7..]
+    let path: view str = if rest.starts_with("/") {
+        rest
+    } else if rest.starts_with("localhost/") {
+        rest[9..]
+    } else {
+        return .None
+    }
+    if !path.starts_with("/") { return .None }
+    let bytes: [u8] = path
+    let decoded: Vec<u8> = try { std.enc.percent_decode_bytes(bytes)? } catch { std.Malformed { .. } => return .None }
+    let text = try { std.text.from_utf8(decoded)? } catch { std.Malformed { .. } => return .None }
+    .Some(text)
+}
+
+priv fn option_lower(s: str) -> str { std.text.ascii_lower_str(s) }
+
+priv fn option_trim(s: str) -> str { std.text.trim(s) }
+
+priv fn parse_bool_option(name: str, value: str) -> bool fails { artery.core.Error } {
+    let v: str = option_lower(option_trim(value))
+    if v == "true" || v == "1" || v == "yes" || v == "on" { return true }
+    if v == "false" || v == "0" || v == "no" || v == "off" || v.is_empty() { return false }
+    fail .Invalid { what: "storage option $name must be true or false" }
+}
+
+priv fn parse_u64_option(name: str, value: str) -> u64 fails { artery.core.Error } {
+    let v: str = option_trim(value)
+    let n: u64 = try { std.num.parse_u64(v)? } catch {
+        std.Malformed { .. } | std.Overflow { .. } => fail .Invalid { what: "storage option $name must be an unsigned integer" },
+    }
+    n
+}
+
+priv fn option_find(pairs: Vec<(str, str)>, name: str) -> Option<str> {
+    for p in pairs {
+        if option_lower(p.0) == name && !option_trim(p.1).is_empty() { return .Some(option_trim(p.1)) }
+    }
+    .None
+}
+
+priv fn env_find(names: [str]) -> Option<str> needs { std.sys.Env } {
+    for n in names {
+        if std.sys.Env.var_non_empty(n) is .Some(v) { return .Some(v) }
+    }
+    .None
+}
+
+/// Parse a flat JSON object of storage options into ordered `(name, value)` pairs.
+/// String, boolean and unsigned-integer values are accepted; nested values are skipped.
+pub fn parse_storage_options_json(text: str) -> Vec<(str, str)> fails { artery.core.Error } {
+    let value: std.json.Value = try { std.json.decode_value_bytes(text, 8)? } catch {
+        std.json.Bad { .. } => fail .Invalid { what: "storage_options is not valid JSON" },
+    }
+    let .Object { keys, values } = value else { fail .Invalid { what: "storage_options must be a JSON object" } }
+    let out: Vec<(str, str)> = []
+    for i in 0..keys.len() {
+        let key: str = keys.get(i)
+        let item: std.json.Value = values.get(i)
+        let as_num: Option<u64> = item.as_u64()
+        let rendered: Option<str> = match item {
+            .Str { value } => .Some(value.clone()),
+            .Bool { value } => .Some(if value { "true" } else { "false" }),
+            .Number { .. } => match as_num {
+                .Some(n) => .Some("$n"),
+                .None => .None,
+            },
+            _ => .None,
+        }
+        if rendered is .Some(v) { out.push((option_trim(key), v)) }
+    }
+    out
+}
+
+/// Alias for [[parse_storage_options_json]].
+pub fn parse_storage_options(text: str) -> Vec<(str, str)> fails { artery.core.Error } {
+    parse_storage_options_json(text)?
+}
+
+    /// Empty configuration with defaults; no credentials and no endpoint yet.
+pub fn S3Config.default() -> S3Config { S3Config {} }
+
+    /// Parse `s3://bucket/prefix` with environment fallbacks only.
+pub fn S3Config.from_uri(uri: str) -> S3Config needs { std.sys.Env } fails { artery.core.Error } {
+        S3Config.from_options(uri, [])?
+    }
+
+    /// Parse a URI plus `(name, value)` storage options, using AWS environment variables as
+    /// fallbacks for credentials, region and endpoint.
+pub fn S3Config.from_options(uri: str, pairs: Vec<(str, str)>) -> S3Config needs { std.sys.Env } fails { artery.core.Error } {
+        let parsed: S3Uri = require_s3_uri(uri)?
+        let cfg: S3Config = S3Config {
+            bucket: parsed.bucket.clone(),
+            prefix: parsed.prefix.clone(),
+        }
+
+        let access = option_find(pairs, "aws_access_key_id")
+            ?? option_find(pairs, "access_key_id")
+            ?? option_find(pairs, "aws_access_key")
+            ?? env_find(["AWS_ACCESS_KEY_ID"])
+            ?? ""
+        let secret = option_find(pairs, "aws_secret_access_key")
+            ?? option_find(pairs, "secret_access_key")
+            ?? option_find(pairs, "aws_secret_key")
+            ?? env_find(["AWS_SECRET_ACCESS_KEY"])
+            ?? ""
+        let token = option_find(pairs, "aws_session_token")
+            ?? option_find(pairs, "session_token")
+            ?? option_find(pairs, "aws_security_token")
+            ?? env_find(["AWS_SESSION_TOKEN"])
+            ?? ""
+        let aws_region = option_find(pairs, "aws_region")
+            ?? option_find(pairs, "region")
+            ?? env_find(["AWS_REGION", "AWS_DEFAULT_REGION"])
+            ?? "us-east-1"
+        let endpoint_opt_text = option_find(pairs, "aws_endpoint")
+            ?? option_find(pairs, "endpoint")
+            ?? option_find(pairs, "endpoint_url")
+            ?? option_find(pairs, "aws_endpoint_url")
+            ?? env_find(["AWS_ENDPOINT_URL", "AWS_ENDPOINT", "AWS_ENDPOINT_URL_S3"])
+            ?? ""
+        let endpoint_opt: Option<str> = if endpoint_opt_text.is_empty() { .None } else { .Some(endpoint_opt_text.clone()) }
+
+        let allow_http = if option_find(pairs, "allow_http") is .Some(v) {
+            parse_bool_option("allow_http", v)?
+        } else if option_find(pairs, "aws_allow_http") is .Some(v) {
+            parse_bool_option("aws_allow_http", v)?
+        } else {
+            false
+        }
+        let explicit_virtual = option_find(pairs, "virtual_hosted_style_request")
+            ?? option_find(pairs, "aws_virtual_hosted_style_request")
+            ?? option_find(pairs, "virtual_hosted_style")
+            ?? ""
+        let virtual_given = !explicit_virtual.is_empty()
+        let virtual_value = if virtual_given { parse_bool_option("virtual_hosted_style_request", explicit_virtual)? } else { false }
+        let explicit_skip = option_find(pairs, "aws_skip_signature")
+            ?? option_find(pairs, "skip_signature")
+            ?? ""
+        let skip_option = if !explicit_skip.is_empty() { parse_bool_option("skip_signature", explicit_skip)? } else { false }
+
+        let cache_dir = option_find(pairs, "cache_dir") ?? ""
+        let max_retries = if option_find(pairs, "max_retries") is .Some(v) {
+            parse_u64_option("max_retries", v)?
+        } else if option_find(pairs, "aws_max_retries") is .Some(v) {
+            parse_u64_option("aws_max_retries", v)?
+        } else {
+            cfg.max_retries
+        }
+        let timeout_ms = if option_find(pairs, "timeout_ms") is .Some(v) {
+            parse_u64_option("timeout_ms", v)?
+        } else if option_find(pairs, "aws_timeout_ms") is .Some(v) {
+            parse_u64_option("aws_timeout_ms", v)?
+        } else {
+            cfg.timeout_ms
+        }
+        let multipart_threshold = if option_find(pairs, "multipart_threshold") is .Some(v) {
+            parse_u64_option("multipart_threshold", v)?
+        } else {
+            cfg.multipart_threshold
+        }
+        let part_size = option_find(pairs, "part_size") ?? option_find(pairs, "multipart_part_size") ?? ""
+        let part_size_value = if !part_size.is_empty() { parse_u64_option("part_size", part_size)? } else { cfg.part_size }
+        let list_page_size = if option_find(pairs, "list_page_size") is .Some(v) {
+            parse_u64_option("list_page_size", v)?
+        } else {
+            cfg.list_page_size
+        }
+
+        if !access.is_empty() && secret.is_empty() {
+            fail .Invalid { what: "storage option access_key_id was given without secret_access_key" }
+        }
+        if access.is_empty() && !secret.is_empty() {
+            fail .Invalid { what: "storage option secret_access_key was given without access_key_id" }
+        }
+        let anonymous = skip_option || access.is_empty()
+
+        let custom_endpoint = endpoint_opt is .Some(_)
+        let endpoint = if endpoint_opt is .Some(e) {
+            let trimmed = option_trim(e)
+            let cleaned = trim_trailing_slash(trimmed)
+            if !cleaned.starts_with("http://") && !cleaned.starts_with("https://") {
+                fail .Invalid { what: "endpoint must start with http:// or https://" }
+            }
+            cleaned
+        } else {
+            "https://s3.$aws_region.amazonaws.com"
+        }
+        if endpoint.starts_with("http://") && !allow_http {
+            fail .Invalid { what: "endpoint uses http:// but allow_http is false" }
+        }
+        let _ = parse_endpoint(endpoint)?
+        let virtual_hosted = if virtual_given { virtual_value } else { !custom_endpoint }
+
+        S3Config {
+            bucket: cfg.bucket,
+            prefix: cfg.prefix,
+            endpoint,
+            aws_region,
+            access_key_id: access,
+            secret_access_key: secret,
+            session_token: token,
+            allow_http,
+            virtual_hosted,
+            skip_signature: anonymous,
+            cache_dir,
+            max_retries,
+            timeout_ms,
+            multipart_threshold,
+            part_size: part_size_value,
+            retry_base_ms: cfg.retry_base_ms,
+            retry_max_ms: cfg.retry_max_ms,
+            max_response_bytes: cfg.max_response_bytes,
+            list_page_size,
+        }
+    }
+
+    /// Parse a JSON options object together with a URI.
+pub fn S3Config.from_json(uri: str, json: str) -> S3Config needs { std.sys.Env } fails { artery.core.Error } {
+        S3Config.from_options(uri, parse_storage_options_json(json)?)?
+    }
+
+    /// Alias for [[S3Config.from_json]].
+pub fn S3Config.from_json_options(uri: str, json: str) -> S3Config needs { std.sys.Env } fails { artery.core.Error } {
+        S3Config.from_json(uri, json)?
+    }
+
+impl std.Show for S3Config {
+    fn show(c: S3Config, mut s: str) {
+        s.push("S3Config { bucket: ${c.bucket}, prefix: ${c.prefix}, endpoint: ${c.endpoint}, aws_region: ${c.aws_region}, access_key_id: <redacted>, secret_access_key: <redacted>, session_token: <redacted>, allow_http: ${c.allow_http}, virtual_hosted: ${c.virtual_hosted}, skip_signature: ${c.skip_signature}, cache_dir: ${c.cache_dir}, max_retries: ${c.max_retries}, timeout_ms: ${c.timeout_ms}, multipart_threshold: ${c.multipart_threshold}, part_size: ${c.part_size}, retry_base_ms: ${c.retry_base_ms}, retry_max_ms: ${c.retry_max_ms}, max_response_bytes: ${c.max_response_bytes}, list_page_size: ${c.list_page_size} }")
+    }
+}
+
+priv fn trim_trailing_slash(s: str) -> str {
+    let out: str = s.clone()
+    while out.len > 1 && out.byte(out.len - 1) == '/' {
+        out = out[0..out.len - 1].clone()
+    }
+    out
+}
+

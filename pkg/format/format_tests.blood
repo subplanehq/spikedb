@@ -122,7 +122,7 @@ test "only a file with turned vectors gets the version that older builds refuse"
         h.push(mut rows)
         rows.resize(64 + 64, 0)
         assert artery.format.VectorHeader.open(rows, 1)? == h
-        let file = artery.format.encode_segment(1, [artery.format.Part { kind: .Vectors, field: 0, bytes: rows }])
+        let file = artery.format.encode_segment(1, [artery.format.Part { kind: .Vectors, field: 0, bytes: rows.clone() }])
         assert artery.format.Segment.open(file)?.version == if turned { 3u32 } else { 2 }
     }
     let odd = std.bytes.Bytes.new()
@@ -141,3 +141,37 @@ test "row stride pads to a cache line only when it is cheap" {
     assert artery.format.row_stride(.I8, 100) == 100
     assert artery.format.row_stride(.Bit, 9) == 4
 }
+
+test "a turned vector header needs a segment of version 3 or later" {
+    let h = artery.format.VectorHeader.new(.I8, .Cosine, 64)
+    h.turned = true
+    let rows = std.bytes.Bytes.new()
+    h.push(mut rows)
+    rows.resize(64 + 64, 0)
+    let file = artery.format.encode_segment(1, [artery.format.Part { kind: .Vectors, field: 0, bytes: rows.clone() }])
+    let s = artery.format.Segment.open(file)?
+    assert s.version == 3
+    s.verify(file)?
+    file.put_u32_le(8, 2)
+    let h2 = std.hash.Xxh64.new(0)
+    h2.update(file.view_of()[0..32])
+    h2.update(file.view_of()[40..64 + 40])
+    file.put_u64_le(32, h2.finish())
+    assert (try artery.format.Segment.open(file)) is .Err(.Corrupt { .. })
+    assert (try artery.format.VectorHeader.open_versioned(2, rows, 1)) is .Err(.Corrupt { .. })
+    assert (try artery.format.VectorHeader.open_versioned(3, rows, 1)) is .Ok(_)
+}
+
+test "section bounds and alignment checks never trap on impossible values" {
+    let file = sample()
+    let bad = artery.format.Section { kind: .Graph, field: 2, offset: file.len() + 1, len: 1, checksum: 0 }
+    assert (try bad.verify(file)) is .Err(.Corrupt { .. })
+    let bad2 = artery.format.Section { kind: .Graph, field: 2, offset: file.len(), len: 1, checksum: 0 }
+    assert (try bad2.verify(file)) is .Err(.Corrupt { .. })
+    let bad3 = artery.format.Section { kind: .Graph, field: 2, offset: std.u64.MAX, len: std.u64.MAX, checksum: 0 }
+    assert (try bad3.verify(file)) is .Err(.Corrupt { .. })
+    assert artery.format.align_up(5, 0) == 5
+    assert artery.format.align_up(std.u64.MAX, 8) == std.u64.MAX
+    assert artery.format.align_up(std.u64.MAX - 7, 8) == std.u64.MAX - 7
+}
+

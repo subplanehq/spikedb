@@ -78,7 +78,12 @@ priv fn hash_pair(seed: u64, s: str) -> (u64, u64) {
 }
 
 priv fn cache_hash(cfg: S3Config, table_key: str) -> str {
-    let text = "${cfg.endpoint}|${cfg.bucket}|${cfg.prefix}|$table_key"
+    let text: str = ""
+    for part in [cfg.endpoint.clone(), cfg.bucket.clone(), cfg.prefix.clone(), table_key.clone()] {
+        std.text.push_u64(mut text, part.len)
+        text.push(":")
+        text.push(part)
+    }
     let (a, b) = hash_pair(0x6172_7465_7279u64, text)
     let out: str = ""
     std.text.push_u64(mut out, a)
@@ -103,6 +108,7 @@ priv fn raw_remote_table(database_uri: str, options_json: str, name: str) -> Rem
     let opts_json: str = if options_json.is_empty() { "{}" } else { options_json.clone() }
     let cfg = S3Config.from_json(database_uri, opts_json)?
     let cache_root = remote_cache_root(opts_json)?
+    check_table_name(name)?
     let table_key = "${name}.artery"
     let hash = cache_hash(cfg, table_key)
     let client = S3Client.new(move cfg)
@@ -152,6 +158,7 @@ pub fn head_name(branch: Option<str>) -> str {
 /// the caller read before, an unchanged one is not sent again: then `changed` is false and `body` empty.
 pub fn raw_fetch_head(r: Remote, branch: Option<str>, known_etag: str) -> RemoteHead
     needs { std.sys.Fs, http.Client, std.sys.Clock } fails { artery.core.Error } {
+    match branch { .Some(name) => check_branch_name(name)?, .None => () }
     let name = head_name(branch)
     match r.client.get_if_none_match(rkey(r, name), known_etag)? {
         .None => RemoteHead { changed: false, body: [], etag: known_etag.clone() }
@@ -308,6 +315,8 @@ pub fn raw_upload_cached(r: Remote, name: str)
 /// Conditional head update with `If-Match: <old_etag>`.
 pub fn raw_swap_head(r: Remote, branch: Option<str>, bytes: [u8], old_etag: str) -> PutCondResult
     needs { http.Client, std.sys.Clock, std.sys.Fs } fails { artery.core.Error } {
+    if old_etag.is_empty() { return .PreconditionFailed }
+    match branch { .Some(name) => check_branch_name(name)?, .None => () }
     let name = head_name(branch)
     match r.client.put_if_match(rkey(r, name), bytes, old_etag)? {
         .Ok { etag } => {
@@ -321,6 +330,9 @@ pub fn raw_swap_head(r: Remote, branch: Option<str>, bytes: [u8], old_etag: str)
 /// Create a new branch head only if it does not exist.
 pub fn raw_create_head_only(r: Remote, head: str, bytes: [u8]) -> PutCondResult
     needs { http.Client, std.sys.Clock, std.sys.Fs } fails { artery.core.Error } {
+    if head.starts_with("BRANCH-") { check_branch_name(head["BRANCH-".len..])? } else if head != "CURRENT" {
+        fail .Invalid { what: "invalid S3 head object name" }
+    }
     match r.client.put_if_none_match(rkey(r, head), bytes)? {
         .Ok { etag } => {
             cache_write(r, head, bytes)?
@@ -346,11 +358,11 @@ pub fn raw_remote_allocate(r: Remote, min_manifest: u64, min_log: u64, min_segme
         let manifest = std.num.max(c.next_manifest, min_manifest)
         let log = if new_log { std.num.max(c.next_log, min_log) } else { c.next_log }
         let start = std.num.max(c.next_segment, min_segment)
-        if start + reserve.to_u64() > LOG_SEGMENT.to_u64() { fail .Invalid { what: "out of segment ids" } }
+        let end = segment_end(start, reserve)?
         let next = Counters {
-            next_manifest: manifest + 1
-            next_log: if new_log { log + 1 } else { c.next_log }
-            next_segment: start + reserve.to_u64()
+            next_manifest: next_counter(manifest, "manifest")?
+            next_log: if new_log { next_counter(log, "log")? } else { c.next_log }
+            next_segment: end
         }
         let body = encode_counters(next)
         let etag = if got.etag.is_empty() { "" } else { got.etag.clone() }
@@ -372,20 +384,53 @@ pub fn raw_remote_allocate(r: Remote, min_manifest: u64, min_log: u64, min_segme
     fail remote_conflict("counters did not settle")
 }
 
+priv fn seed_from_manifest(r: Remote, number: u64, mut c: Counters) -> Counters needs { http.Client, std.sys.Clock } fails { artery.core.Error } {
+    let bytes = raw_remote_get_bytes(r, "MANIFEST-$number")?
+    let m = decode_manifest(bytes.view_of())?
+    let next_manifest = next_counter(m.number, "manifest")?
+    let next_log = next_counter(m.log, "log")?
+    if next_manifest > c.next_manifest { c.next_manifest = next_manifest }
+    if next_log > c.next_log { c.next_log = next_log }
+    if m.next_segment.to_u64() > c.next_segment { c.next_segment = m.next_segment.to_u64() }
+    c
+}
+
 priv fn seed_remote_counters(r: Remote) -> () needs { http.Client, std.sys.Clock, std.sys.Fs } fails { artery.core.Error } {
     let c = Counters { next_manifest: 1, next_log: 1, next_segment: 0 }
     let listed = r.client.list("${r.table_key}/")?
+    let names: Vec<str> = []
     for e in listed {
         let name = relative_table_key(r, e.key)
+        names.push(name.clone())
         if name.starts_with("MANIFEST-") {
             let n = artery.core.parse_u64(name["MANIFEST-".len()..]) ?? 0
-            if n + 1 > c.next_manifest { c.next_manifest = n + 1 }
+            let next = next_counter(n, "manifest")?
+            if next > c.next_manifest { c.next_manifest = next }
         } else if name.starts_with("wal-") && name.ends_with(".log") {
             let n = artery.core.parse_u64(name[4..name.len() - 4]) ?? 0
-            if n + 1 > c.next_log { c.next_log = n + 1 }
+            let next = next_counter(n, "log")?
+            if next > c.next_log { c.next_log = next }
         } else if name.starts_with("seg-") && name.ends_with(".art") {
             let n = artery.core.parse_u64(name[4..name.len() - 4]) ?? 0
-            if n + 1 > c.next_segment { c.next_segment = n + 1 }
+            let next = next_counter(n, "segment")?
+            if next > c.next_segment { c.next_segment = next }
+        }
+    }
+    for name in names {
+        if name == "CURRENT" {
+            let head = raw_remote_get_bytes(r, "CURRENT")?
+            let n = current_number(head.view_of())?
+            let next = next_counter(n, "manifest")?
+            if next > c.next_manifest { c.next_manifest = next }
+            c = seed_from_manifest(r, n, mut c)?
+        } else if name.starts_with("BRANCH-") {
+            let bn = name["BRANCH-".len..]
+            if !valid_branch_name(bn) { continue }
+            let head = raw_remote_get_bytes(r, name)?
+            let info = decode_branch_head(head.view_of(), bn)?
+            let next = next_counter(info.manifest, "manifest")?
+            if next > c.next_manifest { c.next_manifest = next }
+            c = seed_from_manifest(r, info.manifest, mut c)?
         }
     }
     let body = encode_counters(c)
@@ -422,13 +467,13 @@ pub fn raw_remote_list_tables(r: Remote) -> Vec<str>
     let prefix = trims(r.client.config.prefix)
     for e in entries {
         let mut_key: str = e.key.clone()
-        if !prefix.is_empty() && mut_key.starts_with(prefix) {
-            mut_key = mut_key[prefix.len..].clone()
-            if mut_key.starts_with("/") { mut_key = mut_key[1..].clone() }
+        if !prefix.is_empty() {
+            if !mut_key.starts_with("$prefix/") { continue }
+            mut_key = mut_key[prefix.len + 1..].clone()
         }
         if !mut_key.ends_with(".artery/CURRENT") { continue }
         let name = mut_key[0..mut_key.len - ".artery/CURRENT".len]
-        if name.is_empty() || name.contains("/") { continue }
+        if !valid_table_name(name) { continue }
         if !names.contains(name) { names.push(name.clone()) }
     }
     artery.core.sort(mut names)
@@ -497,6 +542,7 @@ pub fn raw_unlock_remote(r: Remote, token: str) needs { http.Client, std.sys.Clo
 /// Delete remote table objects not named by main, any branch, its kept history, or tags.
 pub fn raw_remote_sweep(r: Remote, branch: Option<str>)
     needs { std.sys.Fs, http.Client, std.sys.Clock } fails { artery.core.Error } {
+    match branch { .Some(name) => check_branch_name(name)?, .None => () }
     let listed = r.client.list("${r.table_key}/")?
     let names: Vec<str> = []
     for e in listed { names.push(relative_table_key(r, e.key)) }
@@ -513,6 +559,7 @@ pub fn raw_remote_sweep(r: Remote, branch: Option<str>)
     for name in names {
         if !name.starts_with("BRANCH-") { continue }
         if live.contains(name) { continue }
+        if !valid_branch_name(name["BRANCH-".len..]) { continue }
         let bytes = raw_remote_get_bytes(r, name)?
         cache_write(r, name, bytes.view_of())?
         match (try decode_branch_head(bytes.view_of(), name["BRANCH-".len..])) {
@@ -561,7 +608,7 @@ priv fn raw_branch_names(r: Remote) -> Vec<str> needs { http.Client, std.sys.Clo
         let rel = relative_table_key(r, e.key)
         if rel.starts_with("BRANCH-") && !rel.contains("/") {
             let name = rel["BRANCH-".len..].clone()
-            if !name.is_empty() && !names.contains(name) { names.push(name) }
+            if valid_branch_name(name) && !names.contains(name) { names.push(name) }
         }
     }
     artery.core.sort(mut names)

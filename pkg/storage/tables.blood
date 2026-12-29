@@ -3,15 +3,32 @@ namespace artery.storage
 
 priv const TABLE_SUFFIX: str = ".artery"
 
-/// Where the table `name` lives. Fails `Invalid` for a name that is not a safe file name.
-pub fn table_dir(database: str, name: str) -> str fails { artery.core.Error } {
-    let bytes = std.bytes.of_str(name)
+priv fn valid_table_name(name: str) -> bool {
     let safe = !name.is_empty() && name.len() <= 200 && !name.starts_with(".")
-    for b in bytes {
+    for b in std.bytes.of_str(name) {
         let letter = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
         if !letter && b != '_' && b != '-' && b != '.' { safe = false }
     }
-    if !safe { fail .Invalid { what: "'$name' is not a table name: use letters, digits, '_', '-' and '.'" } }
+    safe
+}
+
+priv fn check_table_name(name: str) fails { artery.core.Error } {
+    if !valid_table_name(name) { fail .Invalid { what: "'$name' is not a table name: use letters, digits, '_', '-' and '.'" } }
+}
+
+priv fn next_counter(n: u64, what: str) -> u64 fails { artery.core.Error } {
+    n.checked_add(1) ?? { fail .Invalid { what: "out of $what numbers" } }
+}
+
+priv fn segment_end(start: u64, reserve: u32) -> u64 fails { artery.core.Error } {
+    let end = start.checked_add(reserve.to_u64()) ?? { fail .Invalid { what: "out of segment ids" } }
+    if end > (LOG_SEGMENT.to_u64()) { fail .Invalid { what: "out of segment ids" } }
+    end
+}
+
+/// Where the table `name` lives. Fails `Invalid` for a name that is not a safe file name.
+pub fn table_dir(database: str, name: str) -> str fails { artery.core.Error } {
+    check_table_name(name)?
     "$database/$name$TABLE_SUFFIX"
 }
 
@@ -41,7 +58,10 @@ pub fn drop_table(database: str, name: str, wait: bool) needs { std.sys.Fs } fai
     let current = current_path(dir)
     try { std.sys.Fs.remove(current)? } catch { e => fail io_error(e, current) }
     sync_dir(dir)?
-    let _ = try remove_table(dir)
+    match (try remove_table(dir)) {
+        .Ok(_) => ()
+        .Err(_) => ()
+    }
 }
 
 priv fn is_broken(e: artery.core.Error) -> bool {
@@ -141,7 +161,8 @@ pub fn create_table_remote(
     let uploaded = try {
         StoreOps.upload_cached(r, "wal-$first.log")?
         StoreOps.upload_cached(r, "MANIFEST-$first")?
-        let counters = encode_counters(Counters { next_manifest: first + 1, next_log: first + 1, next_segment: 0 })
+        let next = next_counter(first, "manifest")?
+        let counters = encode_counters(Counters { next_manifest: next, next_log: next_counter(first, "log")?, next_segment: 0 })
         match StoreOps.put_if_none_match(r, "COUNTERS", counters.view_of())? {
             .Ok { .. } => ()
             .PreconditionFailed => ()
@@ -233,19 +254,27 @@ pub fn drop_table_remote(database_uri: str, options_json: str, name: str, wait: 
     let r = StoreOps.open_remote(database_uri, options_json, name)?
     if !StoreOps.remote_head_exists(r, .None)? { fail .NotFound { what: "table '$name'" } }
     let token = StoreOps.lock(r)?
-    if !StoreOps.remote_head_exists(r, .None)? {
-        StoreOps.unlock(r, token)
-        fail .NotFound { what: "table '$name'" }
+    let dropped = try {
+        if !StoreOps.remote_head_exists(r, .None)? { fail .NotFound { what: "table '$name'" } }
+        StoreOps.delete_object(r, "CURRENT")?
+        let listed = StoreOps.list_entries(r, "${r.table_key}/")?
+        for e in listed {
+            let rel = relative_table_key(r, e.key)
+            if rel == "LOCK" { continue }
+            if (try StoreOps.delete_object(r, rel)) is .Err(e) { let _ = e }
+        }
+        true
     }
-    StoreOps.delete_object(r, "CURRENT")?
-    let listed = StoreOps.list_entries(r, "${r.table_key}/")?
-    for e in listed {
-        let rel = relative_table_key(r, e.key)
-        if rel == "LOCK" { continue }
-        if (try StoreOps.delete_object(r, rel)) is .Err(e) { let _ = e }
+    match move dropped {
+        .Ok(_) => {
+            StoreOps.unlock(r, token)
+            if (try std.sys.Fs.remove_tree(r.cache_dir)) is .Err(e) { let _ = e }
+        }
+        .Err(e) => {
+            StoreOps.unlock(r, token)
+            fail e.clone()
+        }
     }
-    StoreOps.unlock(r, token)
-    if (try std.sys.Fs.remove_tree(r.cache_dir)) is .Err(e) { let _ = e }
 }
 
 /// [[replace_table]] for the S3 database: creates or replaces the table whole, retrying races.

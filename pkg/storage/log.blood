@@ -228,3 +228,27 @@ priv fn scanned_frame(log: [u8], at: u64) -> artery.format.Frame {
         next: artery.format.align_up(end, 8)
     }
 }
+
+priv fn recover_log(fd: std.os.Fd, m: Manifest, path: str, seal: str, read_only: bool, mut bytes: std.bytes.Bytes) -> LogScan needs { std.sys.Fs } fails { artery.core.Error } {
+    let sealed = read_seal(seal)
+    read_from(fd, 0, mut bytes, path)?
+    let scan = scan_log(bytes)?
+    if scan.base != m.published { fail corrupt("log starts after operation ${scan.base}, expected ${m.published}") }
+    if scan.last < sealed { fail .Corrupt { what: "log ends at operation ${scan.last}, but it was closed with $sealed", at: scan.end } }
+    if !read_only {
+        if scan.end != bytes.len() { truncate_file(fd, scan.end, path)? }
+        sync_file(fd, path)?
+        note_durable(fd, scan.end, scan.last, path)
+    }
+    scan
+}
+
+priv fn note_durable(fd: std.os.Fd, end: u64, durable: u64, path: str) needs { std.sys.Fs } {
+    if end > LOG_HEADER {
+        let note = durable_note(durable)
+        match (try write_file_at(fd, end, note.view_of(), path)) {
+            .Ok(_) => ()
+            .Err(_) => ()
+        }
+    }
+}
