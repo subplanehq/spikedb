@@ -8,7 +8,8 @@ exported signatures and status codes versioned by `ABI_VERSION`.
 ## Entry points
 
 - `package.blood` — manifest exporting `artery_*`, linking `shim.c`, and building `.so`/Wasm roots.
-- `capi.blood` — `ABI_VERSION`, exported functions, handle tables, status codes, and error handling.
+- `capi.blood` — `ABI_VERSION`, handle tables, status codes, error handling, and call execution.
+- `exports.blood` — exported C ABI entry points and internal shim entry points.
 - `pool.blood` — per-handle table pool, read/write/build lanes, auto-optimize scheduling, fork guard.
 - `arrow_in.blood`, `arrow_out.blood` — Arrow IPC streams to and from `artery.core.Batch`.
 - `lists.blood` — Arrow list and map arrays between columnar buffers and per-row cell layout.

@@ -8,6 +8,23 @@ The contract `artery.capi` exports and every binding calls.
   finished its change, its locks are free, and the table can still be used, but what it had allocated
   is not freed. Other traps return 0 with outputs untouched, so callers that get `0` with a zero
   handle or length check `blood_last_trap_code()`.
+
+| Code | Meaning |
+|---|---|
+| `0` | success |
+| `1` | `Invalid`: unusable argument, option, name or batch |
+| `2` | `Dimension`: vector length does not match the column |
+| `3` | `Parse`: expression does not parse or type-check |
+| `4` | `NotFound` |
+| `5` | `Exists` |
+| `6` | `Corrupt`: stored bytes fail validation |
+| `7` | `Version`: written by a newer format version |
+| `8` | `Io` |
+| `9` | `Locked`: open for writing elsewhere |
+| `10` | `Poisoned`: reopen the table after an earlier failed write |
+| `11` | `Unsupported`: declared but not built |
+| `100` | bad handle |
+| `101` | out of memory or internal error; library remains usable |
 - Strings are UTF-8 pointer and length. Handles are nonzero `uint64_t`.
 - Rows cross as Arrow IPC streams, in both directions, which Python, Node and browsers all read
   without extra code. The library copies incoming rows; results are read in place until freed.
@@ -179,7 +196,7 @@ time, so with several most of the time went into waking each other up. Three fun
 - `artery_result_array` copies a result of either search function that takes one vector or none to an `ArrowArray`
   of [Arrow's C data interface](https://arrow.apache.org/docs/format/CDataInterface.html), whose address is
   `out`: a struct of the result's columns at the places in `columns`, each 4 bytes, little-endian, and none twice. It fails `1` for
-  other places. The array outlives the result, which still has to be freed, and its schema is the first message
+  other places or when the result is not an Arrow stream. The array outlives the result, which still has to be freed, and its schema is the first message
   of `artery_result_data`.
 
 In the WebAssembly module, `artery_end_turn` does nothing and the others fail `11`.

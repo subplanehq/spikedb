@@ -84,6 +84,7 @@ priv fn read_arrow(bytes: [u8]) -> artery.core.Batch fails { artery.core.Error }
         }
     }
     if !started { fail .Invalid { what: "Arrow data without a schema" } }
+    if fields.is_empty() && rows > 0 { fail .Invalid { what: "Arrow data has rows but no fields" } }
     let n = rows.to_u32()
     let columns: Vec<artery.core.Column> = []
     let i: u64 = 0
@@ -207,12 +208,19 @@ priv fn read_type(meta: [u8], tag: u64, kind: u64, name: str) -> (Layout, artery
     if tag == DECIMAL {
         let bits = if slot_at(meta, kind, 2)? is .Some(_) { number(meta, kind, 2, 4)?.to_u32() } else { 128 }
         if bits != 128 && bits != 256 { fail .Unsupported { what: "Arrow type Decimal$bits in column '$name'" } }
-        let meaning: artery.core.Meaning = .Decimal { bits, precision: number(meta, kind, 0, 4)?.to_u32(), scale: number(meta, kind, 1, 4)?.to_u32().cast_signed() }
+        let precision = number(meta, kind, 0, 4)?.to_u32()
+        let most = if bits == 128 { 38u32 } else { 76u32 }
+        if precision == 0 || precision > most { fail .Invalid { what: "'$name' has decimal precision $precision, not from 1 to $most" } }
+        let scale = number(meta, kind, 1, 4)?.to_u32().cast_signed()
+        if scale.to_i64() < -precision.to_i64() || scale.to_i64() > precision.to_i64() {
+            fail .Invalid { what: "'$name' has decimal scale $scale outside -$precision to $precision" }
+        }
+        let meaning: artery.core.Meaning = .Decimal { bits, precision, scale }
         return (.Fixed { width: bits.to_u64() / 8 }, .Bytes, .Some(move meaning))
     }
     if tag == FIXED_SIZE_BINARY {
         let size = number(meta, kind, 0, 4)?
-        if size > std.i32.MAX.to_u64() { fail damaged() }
+        if size == 0 || size > std.i32.MAX.to_u64() { fail damaged() }
         return (.Fixed { width: size }, .Bytes, .Some(.Fixed { size: size.to_u32() }))
     }
     fail .Unsupported { what: "Arrow type ${type_name(tag)} in column '$name'" }
@@ -334,7 +342,11 @@ priv fn next_buffer(meta: [u8], mut c: Cursor, body: [u8]) -> [u8] fails { arter
 priv fn read_rows(meta: [u8], header: u64, body: [u8], fields: [artery.core.Field], layouts: [Layout], mut sinks: Vec<Sink>, base: u64) -> u64 fails { artery.core.Error } {
     if slot_at(meta, header, 3)? is .Some(_) { fail .Unsupported { what: "compressed Arrow data" } }
     let rows = number(meta, header, 0, 8)?
+    if rows > MAX_ROWS || base > MAX_ROWS - rows { fail .Invalid { what: "more than $MAX_ROWS rows in one call" } }
     if rows >= std.u32.MAX.to_u64() - base { fail .Invalid { what: "more than 4 billion rows in one call" } }
+    let blank: u64 = 0
+    for layout in layouts { if layout is .Null | .Struct { .. } { blank += 1 } }
+    if blank > 0 && rows > MAX_VALUES / blank { fail .Invalid { what: "too many rows in zero-width Arrow columns" } }
     let (node, nodes) = vector_in(meta, header, 1, 16)?
     let (buffer, buffers) = vector_in(meta, header, 2, 16)?
     let c = Cursor { node, nodes_end: node + nodes * 16, buffer, buffers_end: buffer + buffers * 16 }
@@ -420,6 +432,7 @@ priv fn read_values(meta: [u8], mut c: Cursor, body: [u8], name: str, layout: La
             read_text(part(offsets, 0, (rows + 1) * width)?, data, width, valid, name, mut to)?
         }
         .Fixed { width } => {
+            if width == 0 { fail damaged() }
             let data = part(next_buffer(meta, mut c, body)?, 0, rows * width)?
             for i in 0..rows {
                 if has(valid, i) { to.bytes.push_bytes(data[i * width..(i + 1) * width]) }
