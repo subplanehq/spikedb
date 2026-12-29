@@ -425,3 +425,110 @@ test "S3 mock fault injection does not retry 403" { provide { std.sys.Env.Empty,
         assert http.ClientStubCtrl.request_count() == 1u64
     }
  }}
+
+test "S3 rejects authority injection and redacts credentials" { provide { std.sys.Clock.Live, std.sys.Env.Empty, http.Client.Stub(http.ClientStubConfig.empty()), artery.storage.StoreOps.Off } {
+    for bad in ["s3://b@evil/p", "s3://b?x/p", "s3://b#x/p", "s3://b:x/p", "s3://b|x/p", "s3://b c/p", "s3://b\tc/p"] {
+        assert parse_s3_uri(bad) is .None
+        assert (try { S3Config.from_options(bad, [])? }) is .Err(.Invalid { .. })
+    }
+    for bad in ["https://host/p?q=1", "https://host/p#f", "https://host/p q", "https://host/pa\tth"] {
+        assert (try { S3Config.from_options("s3://bucket", [("endpoint", bad.clone()), ("allow_http", "true")])? }) is .Err(.Invalid { .. })
+    }
+    let cfg = S3Config.from_options("s3://bucket", [
+        ("access_key_id", "AKIA_SECRET_VALUE"),
+        ("secret_access_key", "SUPER_SECRET_KEY_VALUE"),
+        ("session_token", "SESSION_SECRET_TOKEN_VALUE"),
+    ])?
+    let shown = "$cfg"
+    assert !shown.contains("AKIA_SECRET_VALUE") && !shown.contains("SUPER_SECRET_KEY_VALUE") && !shown.contains("SESSION_SECRET_TOKEN_VALUE")
+    let key = SigV4Key { access_key: "AKIA_SECRET_VALUE", secret_key: "SUPER_SECRET_KEY_VALUE", aws_region: "us-east-1" }
+    let key_shown = "$key"
+    assert !key_shown.contains("AKIA_SECRET_VALUE") && !key_shown.contains("SUPER_SECRET_KEY_VALUE")
+    let bad_cfg = S3Config { bucket: "bad@bucket", endpoint: "https://stub.test", skip_signature: true }
+    let client = S3Client.new(move bad_cfg)
+    assert (try client.put("k", b"x")) is .Err(.Invalid { .. })
+ }}
+
+test "S3 conditional puts reject empty etags before sending and cache keys are unambiguous" { provide { std.sys.Clock.Live, std.sys.Env.Empty, http.Client.Stub(http.ClientStubConfig.empty()), artery.storage.StoreOps.Off } {
+    let cfg = S3Config {
+        bucket: "b"
+        endpoint: "https://stub.test"
+        access_key_id: "AK"
+        secret_access_key: "SK"
+        skip_signature: true
+        max_retries: 0
+    }
+    let client = S3Client.new(cfg.clone())
+    assert client.put_if_match("k", b"x", "")? is .PreconditionFailed
+    assert http.ClientStubCtrl.request_count() == 0u64
+    let c1 = S3Config { bucket: "b", prefix: "p|q", endpoint: "https://e" }
+    let c2 = S3Config { bucket: "b", prefix: "p", endpoint: "https://e" }
+    assert cache_hash(c1, "t") != cache_hash(c2, "q|t")
+    provide { std.sys.MemFs } {
+        let remote = Remote { client: S3Client.new(cfg), table_key: "t.artery", cache_dir: "/cache" }
+        assert raw_swap_head(remote, .None, b"MANIFEST-1", "")? is .PreconditionFailed
+        assert http.ClientStubCtrl.request_count() == 0u64
+    }
+ }}
+
+test "S3 multipart validates part count up front and aborts on any failure" { provide { std.sys.Clock.Live, std.sys.Env.Empty, http.Client.Stub(http.ClientStubConfig.empty()), artery.storage.StoreOps.Off } {
+    let cfg = S3Config {
+        bucket: "b"
+        endpoint: "https://stub.test"
+        skip_signature: true
+        max_retries: 0
+    }
+    let client = S3Client.new(cfg)
+    let too_big: Vec<u8> = Vec.filled(10_001, 0u8)
+    assert (try client.put_multipart("k", too_big.view_of(), 1)) is .Err(.Invalid { .. })
+    assert http.ClientStubCtrl.request_count() == 0u64
+    http.ClientStubCtrl.add_route(http.StubRoute.text(
+        http.Method.Post,
+        http.StubMatch.Exact { path: "/b/k" },
+        200u16,
+        "<InitiateMultipartUploadResult><UploadId>up-1</UploadId></InitiateMultipartUploadResult>",
+    ))
+    http.ClientStubCtrl.add_route(http.StubRoute.text(
+        http.Method.Put,
+        http.StubMatch.Exact { path: "/b/k" },
+        403u16,
+        "<Error><Code>AccessDenied</Code></Error>",
+    ))
+    http.ClientStubCtrl.add_route(http.StubRoute.text(
+        http.Method.Delete,
+        http.StubMatch.Exact { path: "/b/k" },
+        204u16,
+        "",
+    ))
+    assert (try client.put_multipart("k", b"hello", 2)) is .Err(.Io { .. })
+    assert http.ClientStubCtrl.request_count() == 3u64
+    let reqs = http.ClientStubCtrl.requests()
+    assert reqs[2].method == http.Method.Delete && reqs[2].url.contains("uploadId=up-1")
+    http.ClientStubCtrl.clear_routes()
+    http.ClientStubCtrl.clear_requests()
+    let headers: http.ClientHeaders = http.ClientHeaders.new()
+    let _ = headers.set("etag", "\"part-1\"") ?? ()
+    http.ClientStubCtrl.add_route(http.StubRoute.text(
+        http.Method.Post,
+        http.StubMatch.Exact { path: "/b/k" },
+        200u16,
+        "<InitiateMultipartUploadResult><UploadId>up-2</UploadId></InitiateMultipartUploadResult>",
+    ))
+    http.ClientStubCtrl.add_route(http.StubRoute.ok(
+        http.Method.Put,
+        http.StubMatch.Exact { path: "/b/k" },
+        200u16,
+        headers,
+        [],
+    ))
+    http.ClientStubCtrl.add_route(http.StubRoute.text(
+        http.Method.Delete,
+        http.StubMatch.Exact { path: "/b/k" },
+        204u16,
+        "",
+    ))
+    assert (try client.put_multipart("k", b"hello", 5)) is .Err(.Invalid { .. })
+    assert http.ClientStubCtrl.request_count() == 4u64
+    let reqs2 = http.ClientStubCtrl.requests()
+    assert reqs2[3].method == http.Method.Delete && reqs2[3].url.contains("uploadId=up-2")
+ }}

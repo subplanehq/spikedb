@@ -1,0 +1,110 @@
+namespace artery.storage
+
+priv const MDIR: str = "/db/manifest.artery"
+
+priv fn m_schema() -> artery.core.Schema {
+    artery.core.Schema { fields: [artery.core.Field { name: "id", kind: .I64 }] }
+}
+
+priv fn m_rows(start: i64, n: u32) -> artery.core.Batch {
+    artery.core.Batch {
+        schema: m_schema()
+        rows: n
+        columns: [artery.core.Column { data: .I64([start + i.to_i64() for i in 0..n]) }]
+    }
+}
+
+priv fn manifest_bytes(old: [OldVersions]) -> std.bytes.Bytes {
+    encode_manifest(Manifest {
+        number: 1
+        log: 1
+        published: 0
+        next_segment: 1
+        schema: m_schema()
+        segments: []
+        line: Line { version: 10, old: old.to_vec() }
+    })
+}
+
+test "manifests refuse invalid old version runs" { provide { std.sys.Clock.Live, std.sys.Env.Empty, http.Client.Stub(http.ClientStubConfig.empty()), artery.storage.StoreOps.Off } {
+    let zero = manifest_bytes([OldVersions { manifest: 1, log: 1, first: 0, last: 2, time: 0 }])
+    assert (try decode_manifest(zero.view_of())) is .Err(.Corrupt { .. })
+    let reversed = manifest_bytes([OldVersions { manifest: 1, log: 1, first: 3, last: 2, time: 0 }])
+    assert (try decode_manifest(reversed.view_of())) is .Err(.Corrupt { .. })
+    let overlap = manifest_bytes([
+        OldVersions { manifest: 1, log: 1, first: 1, last: 3, time: 0 }
+        OldVersions { manifest: 2, log: 2, first: 3, last: 4, time: 0 }
+    ])
+    assert (try decode_manifest(overlap.view_of())) is .Err(.Corrupt { .. })
+    let unordered = manifest_bytes([
+        OldVersions { manifest: 1, log: 1, first: 4, last: 5, time: 0 }
+        OldVersions { manifest: 2, log: 2, first: 1, last: 2, time: 0 }
+    ])
+    assert (try decode_manifest(unordered.view_of())) is .Err(.Corrupt { .. })
+    let valid = manifest_bytes([
+        OldVersions { manifest: 1, log: 1, first: 1, last: 2, time: 0 }
+        OldVersions { manifest: 2, log: 2, first: 3, last: 5, time: 0 }
+    ])
+    let _ = decode_manifest(valid.view_of())?
+}}
+
+test "opening rejects a manifest whose head is past its log" { provide { std.sys.Env.Empty, artery.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } { provide { std.sys.Clock.Live } {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        {
+            let t = artery.storage.Table.create_with(MDIR, m_schema(), [.Insert(m_rows(1, 1))], .{})?
+            defer t.close()?
+        }
+        let m = read_manifest(MDIR)?
+        m.line.head = 2
+        replace_file(manifest_path(MDIR, m.number), encode_manifest(m).view_of())?
+        match try { artery.storage.Table.open(MDIR, .{})? } {
+            .Ok(t) => { artery.storage.Table.abandon(move t); assert false }
+            .Err(e) => assert e is .Corrupt { .. }
+        }
+    }
+ } } }}
+
+test "opening rejects a segment schema that disagrees with the manifest" { provide { std.sys.Env.Empty, artery.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } { provide { std.sys.Clock.Live } {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        {
+            let t = artery.storage.Table.create(MDIR, m_schema(), .{})?
+            defer t.close()?
+            let _ = t.append(.Insert(m_rows(1, 1)))?
+            let seg = artery.format.encode_segment(1, artery.storage.encode_columns(m_rows(1, 1))?)
+            let _ = t.publish([seg], [], [], 1)?
+        }
+        let path = "$MDIR/seg-0.art"
+        let file = std.sys.Fs.read(path)?
+        let head = artery.format.Segment.open(file)?
+        let .Some(section) = head.find(.Schema, 0) else { fail artery.core.Error.NotFound { what: "schema" } }
+        let own = decode_schema(head.bytes(file, .Schema, 0)?)?
+        own.fields[0].kind = .F64
+        let fresh = encode_schema(own).into_vec()
+        for i in 0..fresh.len() { file[section.offset + i] = fresh[i] }
+        let idx: u64 = 0
+        for i in 0..head.sections.len() {
+            if head.sections[i].kind is .Schema && head.sections[i].field == 0 { idx = i }
+        }
+        let sum = std.hash.xxh64(fresh, 0)
+        let at = 64 + idx * 40 + 24
+        for b in 0..8u64 { file[at + b] = ((sum >> (8 * b)) & 0xff).to_u8() }
+        let table_end = 64 + head.sections.len() * 40
+        let h = std.hash.Xxh64.new(0)
+        h.update(file[0..32])
+        h.update(file[40..table_end])
+        let head_sum = h.finish()
+        for b in 0..8u64 { file[32 + b] = ((head_sum >> (8 * b)) & 0xff).to_u8() }
+        std.sys.Fs.write(path, file)?
+        let m = read_manifest(MDIR)?
+        m.segments[0].head = std.bytes.load_u64_le(file.view_of(), 32)
+        replace_file(manifest_path(MDIR, m.number), encode_manifest(m).view_of())?
+        let reread = std.sys.Fs.read(path)?
+        let new_head = artery.format.Segment.open(reread)?
+        assert decode_schema(new_head.bytes(reread, .Schema, 0)?)?.fields[0].kind == .F64
+        assert read_manifest(MDIR)?.schema.fields[0].kind == .I64
+        match try { artery.storage.Table.open(MDIR, .{})? } {
+            .Ok(t) => { artery.storage.Table.abandon(move t); assert false }
+            .Err(e) => assert e is .Corrupt { .. }
+        }
+    }
+ } } }}

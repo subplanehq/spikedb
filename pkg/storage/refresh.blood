@@ -1,0 +1,131 @@
+namespace artery.storage
+
+priv fn remote_sync(mut t: Table) -> Change needs { std.sys.Fs, StoreOps, std.tasks.Tasks } fails { artery.core.Error } {
+    let r = match remote_copy(t) { .Some(r) => r, .None => return .None }
+    let fetched = StoreOps.fetch_head(r, t.branch, t.head_etag)?
+    if !fetched.changed { return .None }
+    let before = (t.manifest, t.log_number)
+    let fresh = open_remote_head(r, t.branch, t.options, .None, .Some(move fetched), t.sweep_needed)?
+    t.become(move fresh)
+    for name in superseded_files(t, before) { discard_file("${t.dir}/$name") }
+    .Published
+}
+
+priv fn superseded_files(t: Table, before: (u64, u64)) -> Vec<str> {
+    let (manifest, log) = before
+    let names: Vec<str> = []
+    if manifest != t.manifest && !(t.line.old.any { o => o.manifest == manifest }) { names.push("MANIFEST-$manifest") }
+    if log != t.log_number && !(t.line.old.any { o => o.log == log }) { names.push("wal-$log.log") }
+    names
+}
+
+priv fn Table.become(mut t: Table, move fresh: Table) needs { std.sys.Fs } {
+    let old = std.mem.replace(mut t, move fresh)
+    t.held = old.held
+    t.lock_token = old.lock_token.clone()
+    close_some(std.mem.replace(mut t.lock, std.mem.replace(mut old.lock, .None)))
+    old.abandon()
+}
+
+priv fn remote_begin(mut t: Table) -> Change needs { std.sys.Fs, StoreOps, std.tasks.Tasks } fails { artery.core.Error } {
+    if t.poisoned { fail .Poisoned }
+    if t.held { return .None }
+    let r = match remote_copy(t) { .Some(r) => r, .None => return .None }
+    let token = StoreOps.lock(r)?
+    t.lock_token = token
+    t.held = true
+    let res = try {
+        let change = remote_sync(mut t)?
+        if t.sweep_needed {
+            StoreOps.sweep(r, t.branch)?
+            t.sweep_needed = false
+        }
+        change
+    }
+    match res {
+        .Ok(change) => change
+        .Err(e) => {
+            t.end()
+            fail e.clone()
+        }
+    }
+}
+
+/// Brings a shared table up to date with what others have written, at the cost of a few calls to
+/// the system when that is nothing. Fails `NotFound` once the table was dropped.
+pub fn Table.refresh(mut t: Table) -> Change needs { std.sys.Fs, StoreOps, std.tasks.Tasks } fails { artery.core.Error } {
+    if CAN_REMOTE && t.remote != 0 { return remote_sync(mut t)? }
+    if !can_share(t.options) { return .None }
+    if t.poisoned { fail .Poisoned }
+    if superseded(t)? { return t.take_over()? }
+    let path = log_path(t.dir, t.log_number)
+    let size = file_size(t.log, path)?
+    if size < t.log_end { return t.reopen()? }
+    if t.tail is .Some((at, sum)) {
+        let head = std.bytes.Bytes.new()
+        let got = try { std.sys.Fs.read_at(t.log, at + 16, 8, mut head)? } catch { e => fail io_error(e, path) }
+        if got != 8 || std.bytes.load_u64_le(head, 0) != sum { return t.reopen()? }
+    }
+    if size <= t.log_end + NOTE_SIZE { return .None }
+    let bytes = std.bytes.Bytes.new()
+    read_from(t.log, t.log_end, mut bytes, path)?
+    let at: u64 = 0
+    while artery.format.read_frame(bytes, at) is .Frame(f) {
+        if f.seq != t.next_seq || !is_whole(bytes, f, t.log_version) { return t.reopen()? }
+        t.tail = .Some((t.log_end + at, std.bytes.load_u64_le(bytes, at + 16)))
+        t.next_seq += 1
+        if t.log_version > 1 { t.time = frame_time(bytes, at) }
+        at = f.next
+    }
+    if at == 0 { return .None }
+    bytes.truncate(at)
+    t.log_end += at
+    t.opened = .None
+    .Logged(LogReader { log: move bytes, at: 0, version: t.log_version, schema: t.schema.clone(), scanned: true })
+}
+
+priv fn superseded(t: Table) -> bool needs { std.sys.Fs } fails { artery.core.Error } {
+    let .Some(fd) = t.current else { return true }
+    let path = head_path_of(t.dir, t.branch)
+    try { !same_file(fd, path)? } catch {
+        e => if e.kind is .NotFound { fail .NotFound { what: "table ${t.dir}" } } else { fail io_error(e, path) }
+    }
+}
+
+priv fn Table.take_over(mut t: Table) -> Change needs { std.sys.Fs, std.tasks.Tasks } fails { artery.core.Error } {
+    let path = log_path(t.dir, t.log_number)
+    let same_log = match (try same_file(t.log, path)) { .Ok(same) => same, .Err(_) => false }
+    let segments = t.rows_at()
+    let (schema, published, end, next, tail) = (t.schema.clone(), t.published, t.log_end, t.next_seq, t.tail)
+    let change = t.reopen()?
+    if !same_log || path != log_path(t.dir, t.log_number) || published != t.published || schema != t.schema { return move change }
+    if end > t.log_end || next > t.next_seq || segments != t.rows_at() { return move change }
+    if tail is .Some((at, sum)) {
+        let head = std.bytes.Bytes.new()
+        read_from(t.log, at + 16, mut head, path)?
+        if head.len() < 8 || std.bytes.load_u64_le(head, 0) != sum { return move change }
+    }
+    if next == t.next_seq { return .None }
+    let bytes = std.bytes.Bytes.new()
+    read_from(t.log, end, mut bytes, path)?
+    bytes.truncate(t.log_end - end)
+    .Logged(LogReader { log: move bytes, at: 0, version: t.log_version, schema: t.schema.clone(), scanned: true })
+}
+
+priv fn Table.rows_at(t: Table) -> Vec<(u32, Vec<u64>)> {
+    [(s.id, match s.deleted { .Some(d) => d.words().to_vec(), .None => [] }) for s in t.segments()]
+}
+
+priv fn Table.reopen(mut t: Table) -> Change needs { std.sys.Fs, std.tasks.Tasks } fails { artery.core.Error } {
+    if std.os.target() is .Wasm {
+        t.become(open_reader(t.dir, t.options)?)
+        return .Published
+    }
+    let fresh = if CAN_BRANCH && t.branch is .Some(name) {
+        open_reader_branch(t.dir, t.options, name)?
+    } else {
+        open_reader(t.dir, t.options)?
+    }
+    t.become(move fresh)
+    .Published
+}

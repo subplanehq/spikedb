@@ -74,13 +74,15 @@ priv struct ColumnPlace { file: u32, kind: artery.core.ColumnType, data: (u64, u
 
 /// Opens the columns of the segment `head` was read from; `file` is its bytes.
 pub fn SegmentColumns.open(head: artery.format.Segment, file: [u8]) -> SegmentColumns from { file } fails { artery.core.Error } {
-    let places = find_columns(head, file)?
+    let (_, places) = find_columns(head, file)?
     let columns: Vec<StoredColumn> = Vec.with_capacity(places.len())
     for i in 0..places.len() { columns.push(open_column(head.docs, places[i], i, file)?) }
     SegmentColumns { docs: head.docs, columns }
 }
 
-priv fn find_columns(head: artery.format.Segment, file: [u8]) -> Vec<ColumnPlace> fails { artery.core.Error } {
+priv fn find_columns(head: artery.format.Segment, file: [u8]) -> (artery.core.Schema, Vec<ColumnPlace>) fails { artery.core.Error } {
+    let .Some(schema_section) = head.find(.Schema, 0) else { fail corrupt("segment has no schema section") }
+    schema_section.verify(file)?
     let schema = decode_schema(head.bytes(file, .Schema, 0)?)?
     let out: Vec<ColumnPlace> = Vec.with_capacity(schema.fields.len())
     for i in 0..schema.fields.len() {
@@ -89,22 +91,34 @@ priv fn find_columns(head: artery.format.Segment, file: [u8]) -> Vec<ColumnPlace
         let valid = if head.find(.ColumnValid, i.to_u32()) is .None { (0u64, 0u64) } else { place(head, .ColumnValid, i.to_u32())? }
         out.push(ColumnPlace { file: 0, kind, data, valid })
     }
-    out
+    (schema, out)
 }
 
 priv fn place(head: artery.format.Segment, kind: artery.format.SectionKind, field: u32) -> (u64, u64) fails { artery.core.Error } {
-    let .Some(s) = head.find(kind, field) else { fail .NotFound { what: "$kind section for field $field" } }
+    let .Some(s) = head.find(kind, field) else { fail corrupt("segment has no $kind section for field $field") }
     (s.offset, s.offset + s.len)
 }
 
 priv fn open_column(docs: u32, p: ColumnPlace, i: u64, file: [u8]) -> StoredColumn from { file } fails { artery.core.Error } {
+    if p.data.0 > p.data.1 || p.data.1 > file.len() || p.valid.0 > p.valid.1 || p.valid.1 > file.len() {
+        fail corrupt("column $i lies outside its file")
+    }
     let (data, valid) = (file[p.data.0..p.data.1], file[p.valid.0..p.valid.1])
     let sized = match p.kind {
         .Vector { .. } => true
         .Str | .Bytes => {
             let ends = docs.to_u64() * 4
-            data.len() >= ends
-                && (if docs == 0 { 0 } else { std.bytes.load_u32_le(data, ends - 4).to_u64() }) == data.len() - ends
+            if data.len() < ends { false } else {
+                let text_len = data.len() - ends
+                let ok = true
+                let prev: u64 = 0
+                for d in 0..docs.to_u64() {
+                    let end = std.bytes.load_u32_le(data, d * 4).to_u64()
+                    if end < prev || end > text_len { ok = false; break }
+                    prev = end
+                }
+                ok && prev == text_len
+            }
         }
         _ => data_len(p.kind, docs) == .Some(data.len())
     }
@@ -114,13 +128,23 @@ priv fn open_column(docs: u32, p: ColumnPlace, i: u64, file: [u8]) -> StoredColu
 }
 
 priv fn find_layout(m: Mapped, schema: artery.core.Schema) -> Vec<ColumnPlace> fails { artery.core.Error } {
-    let own = find_columns(m.head, m.bytes())?
-    if m.places.is_empty() { return own }
+    let (own_schema, own) = find_columns(m.head, m.bytes())?
+    if m.places.is_empty() {
+        if own_schema.fields.len() != schema.fields.len() { fail corrupt("segment schema does not match the manifest") }
+        for i in 0..schema.fields.len() {
+            if !same_layout(own[i].kind, schema.fields[i].kind) { fail corrupt("segment schema does not match the manifest") }
+        }
+        return own
+    }
     let files: Vec<Vec<ColumnPlace>> = [move own]
-    for x in m.extras.view_linear() { files.push(find_columns(x.head, x.map.view_of())?) }
+    for x in m.extras.view_linear() {
+        let (_, cols) = find_columns(x.head, x.map.view_of())?
+        files.push(move cols)
+    }
     let out: Vec<ColumnPlace> = Vec.with_capacity(m.places.len())
     for i in 0..m.places.len() {
         let (which, field) = (m.places[i].file, m.places[i].field.to_u64())
+        if which.to_u64() >= files.len() { fail corrupt("column $i is not where the manifest places it") }
         let columns = files[which.to_u64()]
         if field >= columns.len() || !same_layout(columns[field].kind, schema.fields[i].kind) { fail corrupt("column $i is not where the manifest places it") }
         out.push(ColumnPlace { file: which, ..columns[field] })

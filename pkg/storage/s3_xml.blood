@@ -1,0 +1,157 @@
+namespace artery.storage
+
+
+priv fn xml_invalid(detail: str) -> artery.core.Error {
+    .Invalid { what: "invalid XML in S3 response: $detail" }
+}
+
+/// Parse one `ListObjectsV2` page from XML.
+pub fn parse_list_page(body: [u8]) -> ListPage fails { artery.core.Error } {
+    let s = xml.Scanner.new()
+    s.push(body)
+    s.finish()
+    let entries: Vec<ListEntry> = []
+    let key: str = ""
+    let etag: str = ""
+    let last_modified: str = ""
+    let size: u64 = 0
+    let cap: str = ""
+    let capture: u64 = 0
+    let in_contents = false
+    let is_truncated = false
+    let next_token: str = ""
+    loop {
+        let step: xml.Step = try { s.next()? } catch { _ => fail xml_invalid("bad token") }
+        match step {
+            .Eof => break,
+            .NeedMore => (),
+            .Token { token } => {
+                let buf: [u8] = s.buffer()
+                match token.kind {
+                    .StartTag => {
+                        if token.named(buf, "Contents") {
+                            in_contents = true
+                            key = ""
+                            etag = ""
+                            last_modified = ""
+                            size = 0
+                            capture = 0
+                        } else if in_contents && token.named(buf, "Key") {
+                            capture = 1; cap = ""
+                        } else if in_contents && token.named(buf, "ETag") {
+                            capture = 2; cap = ""
+                        } else if in_contents && token.named(buf, "Size") {
+                            capture = 3; cap = ""
+                        } else if in_contents && token.named(buf, "LastModified") {
+                            capture = 4; cap = ""
+                        } else if !in_contents && token.named(buf, "IsTruncated") {
+                            capture = 5; cap = ""
+                        } else if !in_contents && token.named(buf, "NextContinuationToken") {
+                            capture = 6; cap = ""
+                        }
+                    },
+                    .EmptyTag => {
+                        if !in_contents && token.named(buf, "IsTruncated") { is_truncated = false }
+                    },
+                    .EndTag => {
+                        if token.named(buf, "Contents") && in_contents {
+                            entries.push(ListEntry {
+                                key: key.clone(),
+                                etag: etag.clone(),
+                                size,
+                                last_modified: last_modified.clone(),
+                            })
+                            in_contents = false
+                            capture = 0
+                        } else if capture == 1 && token.named(buf, "Key") {
+                            key = cap.clone(); capture = 0
+                        } else if capture == 2 && token.named(buf, "ETag") {
+                            etag = cap.clone(); capture = 0
+                        } else if capture == 3 && token.named(buf, "Size") {
+                            size = try { std.num.parse_u64(cap.trim())? } catch {
+                                std.Malformed { .. } | std.Overflow { .. } => fail xml_invalid("Size is not a number"),
+                            }
+                            capture = 0
+                        } else if capture == 4 && token.named(buf, "LastModified") {
+                            last_modified = cap.clone(); capture = 0
+                        } else if capture == 5 && token.named(buf, "IsTruncated") {
+                            is_truncated = cap.trim() == "true"
+                            capture = 0
+                        } else if capture == 6 && token.named(buf, "NextContinuationToken") {
+                            next_token = cap.clone(); capture = 0
+                        }
+                    },
+                    .Text => {
+                        if capture != 0 {
+                            let decoded: str = xml.decode(token.content(buf))
+                            cap.push(decoded)
+                        }
+                    },
+                    _ => (),
+                }
+            },
+        }
+    }
+    ListPage { entries, is_truncated, next_token }
+}
+
+/// First text content of `<wanted>` in an XML document, entity-decoded; `.None` when absent or
+/// when the document is malformed.
+pub fn xml_first_text(body: [u8], wanted: str) -> Option<str> {
+    let s = xml.Scanner.new()
+    s.push(body)
+    s.finish()
+    let capture = false
+    let cap: str = ""
+    loop {
+        let step: xml.Step = try { s.next()? } catch {
+            xml.Error.Malformed { .. }
+                | xml.Error.Truncated { .. }
+                | xml.Error.TooLarge { .. }
+                | xml.Error.TooManyAttributes { .. }
+                | xml.Error.WrongState { .. } => return .None,
+        }
+        match step {
+            .Eof => break,
+            .NeedMore => (),
+            .Token { token } => {
+                let buf: [u8] = s.buffer()
+                match token.kind {
+                    .StartTag => {
+                        if token.named(buf, wanted) { capture = true; cap = "" }
+                    },
+                    .EndTag => {
+                        if capture && token.named(buf, wanted) { return .Some(cap.clone()) }
+                    },
+                    .Text => {
+                        if capture {
+                            let decoded: str = xml.decode(token.content(buf))
+                            cap.push(decoded)
+                        }
+                    },
+                    _ => (),
+                }
+            },
+        }
+    }
+    if capture { .Some(cap) } else { .None }
+}
+
+/// Parse `<UploadId>` from `InitiateMultipartUploadResult`.
+pub fn parse_upload_id(body: [u8]) -> str fails { artery.core.Error } {
+    let .Some(id) = xml_first_text(body, "UploadId") else { fail xml_invalid("missing UploadId") }
+    if id.is_empty() { fail xml_invalid("empty UploadId") }
+    id
+}
+
+/// Parse `<ETag>` from `CompleteMultipartUploadResult`, if present.
+pub fn parse_complete_etag(body: [u8]) -> Option<str> {
+    xml_first_text(body, "ETag")
+}
+
+/// Parse `<Code>` and `<Message>` from an S3 error body.
+pub fn parse_error_response(body: [u8]) -> Option<(str, str)> {
+    let .Some(code) = xml_first_text(body, "Code") else { return .None }
+    let message: str = xml_first_text(body, "Message") ?? ""
+    .Some((code, message))
+}

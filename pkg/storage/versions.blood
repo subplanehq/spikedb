@@ -46,7 +46,12 @@ priv fn read_line(mut r: std.bytes.Reader) -> Line fails { artery.core.Error } {
     let runs = need_bytes(mut r, std.bytes.load_u32_le(head, 24).to_u64() * 40, "manifest")?
     for i in 0..runs.len() / 40 {
         let n = [std.bytes.load_u64_le(runs, i * 40 + j * 8) for j in 0..5u64]
-        l.old.push(OldVersions { manifest: n[0], log: n[1], first: n[2], last: n[3], time: n[4] })
+        let o = OldVersions { manifest: n[0], log: n[1], first: n[2], last: n[3], time: n[4] }
+        if o.first == 0 || o.first > o.last { fail corrupt("manifest has an invalid old version run") }
+        if !l.old.is_empty() && o.first <= l.old[l.old.len() - 1].last {
+            fail corrupt("manifest old versions overlap or are out of order")
+        }
+        l.old.push(o)
     }
     let kept = need_bytes(mut r, need_u32(mut r, "manifest")?.to_u64() * 4, "manifest")?
     for i in 0..kept.len() / 4 { l.kept.push(std.bytes.load_u32_le(kept, i * 4)) }
@@ -88,6 +93,7 @@ priv fn next_line(t: Table, m: Manifest, ops: u64, turn: Turn) -> (Line, bool) n
             }
         }
     }
+    artery.core.sort_by(mut kept) { a, b => a.first.cmp(b.first) }
     let cut = kept != next.old || (!listed && !own.is_empty())
     if !cut {
         for id in own { if !next.kept.contains(id) { next.kept.push(id) } }
@@ -133,7 +139,10 @@ priv fn remove_forgotten(dir: str, old: Line, m: Manifest, live: Vec<str>) -> u6
     }
     for o in old.old {
         let keep_log = if CAN_BRANCH { has(live, "wal-${o.log}.log") } else { o.log == m.log || m.line.old.any { x => x.log == o.log } }
-        if !keep_log { bytes += discard_counted(log_path(dir, o.log)) }
+        if !keep_log {
+            bytes += discard_counted(log_path(dir, o.log))
+            bytes += discard_counted(seal_path(dir, o.log))
+        }
         let keep_manifest = if CAN_BRANCH { has(live, "MANIFEST-${o.manifest}") } else { m.line.old.any { x => x.manifest == o.manifest } }
         if !keep_manifest { bytes += discard_counted(manifest_path(dir, o.manifest)) }
     }
@@ -255,17 +264,19 @@ pub fn Table.restore(mut t: Table, v: u64) needs { std.sys.Fs, StoreOps } fails 
     let r = LogReader { log: move bytes, at: LOG_HEADER, version: cut.version, schema: m.schema.clone(), scanned: true }
     let ops: Vec<Op> = []
     while r.next()? is .Some(op) { ops.push(move op) }
+    let min_manifest = next_counter(t.manifest, "manifest")?
+    let min_log = next_counter(t.log_number, "log")?
     let next = if !(std.os.target() is .Wasm) && t.remote != 0 {
         let r = match remote_copy(t) { .Some(r) => r, .None => fail .Invalid { what: "not remote" } }
-        let got = StoreOps.allocate(r, t.manifest + 1, t.log_number + 1, t.next_segment.to_u64(), true, 0)?
+        let got = StoreOps.allocate(r, min_manifest, min_log, t.next_segment.to_u64(), true, 0)?
         Manifest { number: got.manifest, log: got.log, published: t.last_seq(), next_segment: std.num.max(std.num.max(t.next_segment, got.next_segment), m.next_segment), first_new_segment: got.seg_start, line: Line {}, ..m.clone() }
     } else if CAN_BRANCH {
         let got = if exists("${t.dir}/COUNTERS")? {
-            allocate_counted(t.dir, t.manifest + 1, t.log_number + 1, t.next_segment.to_u64(), true, 0)?
+            allocate_counted(t.dir, min_manifest, min_log, t.next_segment.to_u64(), true, 0)?
         } else { legacy_numbers(t, true, 0)? }
         Manifest { number: got.manifest, log: got.log, published: t.last_seq(), next_segment: std.num.max(std.num.max(t.next_segment, got.next_segment), m.next_segment), first_new_segment: got.seg_start, line: Line {}, ..m.clone() }
     } else {
-        Manifest { number: t.manifest + 1, log: t.log_number + 1, published: t.last_seq(), next_segment: t.next_segment, line: Line {}, ..m.clone() }
+        Manifest { number: min_manifest, log: min_log, published: t.last_seq(), next_segment: t.next_segment, line: Line {}, ..m.clone() }
     }
     let _ = commit(mut t, next, [], ops, [], Turn { counts: true })?
 }
@@ -280,9 +291,9 @@ pub fn Table.set_tag(mut t: Table, name: str, v: Option<u64>, move_it: bool) nee
     if at is .Some(_) && !move_it && v is .Some(_) { fail .Exists { what: "a version named '$name'" } }
     if at is .None { check_tag(name)? }
     let tags = [x.clone() for x in t.line.tags if x.0 < name]
-    if v is .Some(v) {
-        if !has_version(t, v) { fail gone(v) }
-        tags.push((name.clone(), v))
+    if v is .Some(version) {
+        if !has_version(t, version) { fail gone(version) }
+        tags.push((name.clone(), version))
     }
     for x in t.line.tags { if x.0 > name { tags.push(x.clone()) } }
     let m = plan(t, [], [], [], t.published, t.schema, false, 0)?

@@ -60,8 +60,16 @@ priv fn write_new(path: str, bytes: [u8]) needs { std.sys.Fs } fails { artery.co
     sync_file(fd, path)?
 }
 
+priv fn mark_head(dir: str) needs { std.sys.Fs } fails { artery.core.Error } {
+    write_new(mark_path(dir), [])?
+    sync_dir(dir)?
+}
+
 priv fn discard_file(path: str) needs { std.sys.Fs } {
-    let _ = try std.sys.Fs.remove(path)
+    match (try std.sys.Fs.remove(path)) {
+        .Ok(_) => ()
+        .Err(_) => ()
+    }
 }
 
 priv fn map_file(path: str) -> std.ReadMap needs { std.sys.Fs } fails { artery.core.Error } {
@@ -94,7 +102,12 @@ priv fn make_dirs(dir: str) needs { std.sys.Fs } fails { artery.core.Error } {
     for parent in missing { sync_dir(parent)? }
     let database = parent_dir(dir)
     for parent in [database.clone(), parent_dir(database)] {
-        if !missing.contains(parent) { let _ = try sync_dir(parent) }
+        if !missing.contains(parent) {
+            match (try sync_dir(parent)) {
+                .Ok(_) => ()
+                .Err(_) => ()
+            }
+        }
     }
 }
 
@@ -183,6 +196,9 @@ priv fn remove_table(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
 }
 
 priv fn release_lock(move lock: std.os.Fd) needs { std.sys.Fs } {
-    let _ = try std.sys.Fs.lock(lock, .Unlock)
+    match (try std.sys.Fs.lock(lock, .Unlock)) {
+        .Ok(_) => ()
+        .Err(_) => ()
+    }
     std.sys.Fs.close_quiet(move lock)
 }

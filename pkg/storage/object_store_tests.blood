@@ -22,18 +22,21 @@ priv struct MemState {
     fail_next_cas: bool
     drop_put_contains: str
     drop_put_pending: bool
+    drop_delete_contains: str
+    drop_delete_pending: bool
     requests: Vec<str>
     earlier: Vec<MemObject>
     until_get: str
 }
 
 priv fn MemState.new(cap: http.BodyMintCap) -> MemState {
-    MemState { cap, objects: [], slots: [], fail_next_cas: false, drop_put_contains: "", drop_put_pending: false, requests: [], earlier: [], until_get: "" }
+    MemState { cap, objects: [], slots: [], fail_next_cas: false, drop_put_contains: "", drop_put_pending: false, drop_delete_contains: "", drop_delete_pending: false, requests: [], earlier: [], until_get: "" }
 }
 
 pub service MemS3Ctrl {
     fn fail_next_cas();
     fn drop_next_put(part: str);
+    fn fail_next_delete(part: str);
     fn clear_faults();
     fn add_object(key: str, bytes: Vec<u8>);
     fn has_object(key: str) -> bool;
@@ -170,6 +173,10 @@ priv fn mem_handle(mut st: MemState, req: http.ClientRequest) -> MemAnswer {
     }
     let found = mem_find(st, key)
     if is_delete {
+        if st.drop_delete_pending && key.contains(st.drop_delete_contains) {
+            st.drop_delete_pending = false
+            return MemAnswer.Reply { status: 500, etag: "", body: [] }
+        }
         if found is .Some(i) {
             st.objects[i].key = ""
             st.objects[i].body = []
@@ -305,10 +312,17 @@ priv layer MemS3(): http.Client, MemS3Ctrl {
             st.drop_put_pending = true
         })
     }
+    fn fail_next_delete(part: str) {
+        std.sync.Shared.with_mutex<MemState, ()>(store, |mut st: MemState| {
+            st.drop_delete_contains = part.clone()
+            st.drop_delete_pending = true
+        })
+    }
     fn clear_faults() {
         std.sync.Shared.with_mutex<MemState, ()>(store, |mut st: MemState| {
             st.fail_next_cas = false
             st.drop_put_pending = false
+            st.drop_delete_pending = false
         })
     }
     fn add_object(key: str, bytes: Vec<u8>) {
@@ -576,5 +590,40 @@ test "S3 a table opens though an add replaces what is being read" {
             let reader = artery.storage.open_table_remote("s3://testbucket/db", there, name, .{ read_only: true })?
             assert mem_ids(move reader)? == [1]
         }
+    }
+}
+
+
+test "S3 list tables respects prefix boundaries and rejects invalid names" {
+    provide { std.sys.Host, MemS3, artery.storage.StoreOps.Live, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("artery-s3-prefix")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let opts = mem_options(dir)
+        artery.storage.create_table_remote("s3://testbucket/db", opts, "t", mem_schema(), [], .{})?.close()?
+        MemS3Ctrl.add_object("db2.artery/CURRENT", std.bytes.Bytes.from_vec(std.bytes.of_str("MANIFEST-1")).into_vec())
+        MemS3Ctrl.add_object("db2.artery/MANIFEST-1", std.bytes.Bytes.from_vec(std.bytes.of_str("bad")).into_vec())
+        assert artery.storage.list_tables_remote("s3://testbucket/db", opts)? == ["t"]
+        let bad = try { artery.storage.create_table_remote("s3://testbucket/db", opts, "../escape", mem_schema(), [], .{})? }
+        match bad {
+            .Ok(t) => { artery.storage.Table.abandon(move t); assert false }
+            .Err(e) => assert e is .Invalid { .. }
+        }
+    }
+}
+
+test "S3 dropping a table always releases its remote lock when a delete fails" {
+    provide { std.sys.Host, MemS3, artery.storage.StoreOps.Live, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("artery-s3-droplock")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let opts = mem_options(dir)
+        artery.storage.create_table_remote("s3://testbucket/db", opts, "t", mem_schema(), [], .{})?.close()?
+        MemS3Ctrl.fail_next_delete("CURRENT")
+        let failed = try { artery.storage.drop_table_remote("s3://testbucket/db", opts, "t", true)? }
+        assert failed is .Err(.Io { .. })
+        assert !MemS3Ctrl.has_object("db/t.artery/LOCK")
+        assert MemS3Ctrl.has_object("db/t.artery/CURRENT")
+        artery.storage.drop_table_remote("s3://testbucket/db", opts, "t", true)?
+        assert !MemS3Ctrl.has_object("db/t.artery/CURRENT")
+        assert !MemS3Ctrl.has_object("db/t.artery/LOCK")
     }
 }

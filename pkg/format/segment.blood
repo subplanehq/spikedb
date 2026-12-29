@@ -100,12 +100,20 @@ pub struct SectionSpec { pub kind: SectionKind, pub field: u32, pub len: u64 }
 @derive(Eq, Show)
 pub struct Segment { pub version: u32, pub docs: u32, pub file_len: u64, pub sections: Vec<Section> }
 
-pub fn align_up(n: u64, to: u64) -> u64 { (n + to - 1) / to * to }
+pub fn align_up(n: u64, to: u64) -> u64 {
+    if to == 0 { return n }
+    let rem = n % to
+    if rem == 0 { return n }
+    let add = to - rem
+    if n > std.u64.MAX - add { return n }
+    n + add
+}
 
 /// Lays out a segment before its bytes exist, so large sections can be streamed: write each at its
 /// `offset`, set its `checksum`, and write `encode_head()` at 0 last. If a vector column is turned, set
 /// `version` to `SEGMENT_VERSION` too.
 pub fn Segment.plan(docs: u32, specs: [SectionSpec]) -> Segment {
+    assert specs.len() <= MAX_SECTIONS.to_u64()
     let at = HEADER + specs.len() * ENTRY
     let sections: Vec<Section> = Vec.with_capacity(specs.len())
     for spec in specs {
@@ -118,6 +126,7 @@ pub fn Segment.plan(docs: u32, specs: [SectionSpec]) -> Segment {
 
 /// The header and section table: the first bytes of the file.
 pub fn Segment.encode_head(s: Segment) -> std.bytes.Bytes {
+    assert s.sections.len() <= MAX_SECTIONS.to_u64()
     let out = std.bytes.Bytes.with_capacity(HEADER + s.sections.len() * ENTRY)
     out.push_bytes(SEGMENT_MAGIC)
     out.push_u32_le(s.version)
@@ -180,6 +189,13 @@ pub fn Segment.open(file: [u8]) -> Segment fails { artery.core.Error } {
             })
         }
     }
+    if version < 3 {
+        for section in sections {
+            if section.kind is .Vectors && section.len >= 64 && std.bytes.load_u32_le(file, section.offset + 20) != 0 {
+                fail .Corrupt { what: "turned vectors in a segment older than version 3", at: section.offset + 20 }
+            }
+        }
+    }
     Segment { version, docs: std.bytes.load_u32_le(file, 16), file_len, sections }
 }
 
@@ -195,16 +211,33 @@ pub fn Segment.bytes(s: Segment, file: [u8], kind: SectionKind, field: u32) -> [
     let .Some(section) = s.find(kind, field) else {
         fail .NotFound { what: "$kind section for field $field" }
     }
+    if section.offset > file.len() || section.len > file.len() - section.offset {
+        fail .Corrupt { what: "$kind section is outside the file", at: section.offset }
+    }
     file[section.offset..section.offset + section.len]
 }
 
 /// Checks every section's checksum. Reads the whole file.
 pub fn Segment.verify(s: Segment, file: [u8]) fails { artery.core.Error } {
-    for section in s.sections { section.verify(file)? }
+    for section in s.sections {
+        section.verify(file)?
+        if section.kind is .Vectors {
+            let bytes = s.bytes(file, .Vectors, section.field)?
+            if bytes.len() >= artery.format.VECTOR_HEADER_BYTES {
+                let turned = std.bytes.load_u32_le(bytes, 20)
+                if turned == 1 && s.version < 3 {
+                    fail .Corrupt { what: "turned vectors in a segment older than version 3", at: section.offset + 20 }
+                }
+            }
+        }
+    }
 }
 
 /// Checks one section's checksum. `file` is the one it was opened from.
 pub fn Section.verify(s: Section, file: [u8]) fails { artery.core.Error } {
+    if s.offset > file.len() || s.len > file.len() - s.offset {
+        fail .Corrupt { what: "${s.kind} section is outside the file", at: s.offset }
+    }
     if std.hash.xxh64(file[s.offset..s.offset + s.len], 0) != s.checksum {
         fail .Corrupt { what: "${s.kind} section checksum", at: s.offset }
     }

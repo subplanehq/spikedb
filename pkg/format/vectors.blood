@@ -43,6 +43,11 @@ priv fn has_turned(section: [u8]) -> bool { section.len() >= VECTOR_HEADER_BYTES
 
 /// Decodes the header and checks that `section` holds exactly `docs` rows.
 pub fn VectorHeader.open(section: [u8], docs: u32) -> VectorHeader fails { artery.core.Error } {
+    VectorHeader.open_versioned(SEGMENT_VERSION, section, docs)?
+}
+
+/// Like [[VectorHeader.open]], for a segment of `version`, rejecting turned rows before version 3.
+pub fn VectorHeader.open_versioned(version: u32, section: [u8], docs: u32) -> VectorHeader fails { artery.core.Error } {
     if section.len() < VECTOR_HEADER_BYTES { fail .Corrupt { what: "vector section shorter than its header", at: 0 } }
     let .Some(encoding) = artery.core.Encoding.from_tag(std.bytes.load_u32_le(section, 0)) else {
         fail .Corrupt { what: "unknown vector encoding", at: 0 }
@@ -60,5 +65,6 @@ pub fn VectorHeader.open(section: [u8], docs: u32) -> VectorHeader fails { arter
     let filter = std.bytes.load_u32_le(section, 16)
     let turned = std.bytes.load_u32_le(section, 20)
     if turned > 1 || (turned == 1 && !(encoding is .I8)) { fail .Corrupt { what: "vectors turned in an unknown way", at: 20 } }
+    if turned == 1 && version < 3 { fail .Corrupt { what: "turned vectors in a segment older than version 3", at: 20 } }
     VectorHeader { encoding, metric, dim, stride, turned: turned == 1, filter_field: if filter == 0 { .None } else { .Some(filter - 1) } }
 }

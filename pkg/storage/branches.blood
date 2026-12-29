@@ -67,25 +67,31 @@ priv fn ensure_counters(dir: str) needs { std.sys.Fs } fails { artery.core.Error
         let name = entry.name
         if name.starts_with("MANIFEST-") {
             let n = artery.core.parse_u64(name["MANIFEST-".len()..]) ?? 0
-            if n + 1 > c.next_manifest { c.next_manifest = n + 1 }
+            let next = next_counter(n, "manifest")?
+            if next > c.next_manifest { c.next_manifest = next }
         } else if name.starts_with("wal-") && name.ends_with(".log") {
             let n = artery.core.parse_u64(name[4..name.len() - 4]) ?? 0
-            if n + 1 > c.next_log { c.next_log = n + 1 }
+            let next = next_counter(n, "log")?
+            if next > c.next_log { c.next_log = next }
         } else if name.starts_with("seg-") && name.ends_with(".art") {
             let n = artery.core.parse_u64(name[4..name.len() - 4]) ?? 0
-            if n + 1 > c.next_segment { c.next_segment = n + 1 }
+            let next = next_counter(n, "segment")?
+            if next > c.next_segment { c.next_segment = next }
         }
     }
     if exists(current_path(dir))? {
         let m = read_manifest(dir)?
-        if m.number + 1 > c.next_manifest { c.next_manifest = m.number + 1 }
-        if m.log + 1 > c.next_log { c.next_log = m.log + 1 }
+        let next_manifest = next_counter(m.number, "manifest")?
+        let next_log = next_counter(m.log, "log")?
+        if next_manifest > c.next_manifest { c.next_manifest = next_manifest }
+        if next_log > c.next_log { c.next_log = next_log }
         if m.next_segment.to_u64() > c.next_segment { c.next_segment = m.next_segment.to_u64() }
     }
     if CAN_BRANCH {
         for name in list_branch_names(dir)? {
             let head = read_branch_head(dir, name)?
-            if head.manifest + 1 > c.next_manifest { c.next_manifest = head.manifest + 1 }
+            let next_manifest = next_counter(head.manifest, "manifest")?
+            if next_manifest > c.next_manifest { c.next_manifest = next_manifest }
             if head.manifest_size == 0 { continue }
             let m = manifest_numbered(dir, head.manifest)?
             if m.next_segment.to_u64() > c.next_segment { c.next_segment = m.next_segment.to_u64() }
@@ -99,28 +105,28 @@ priv fn allocate_counted(dir: str, min_manifest: u64, min_log: u64, min_segment:
     let manifest = std.num.max(c.next_manifest, min_manifest)
     let log = if new_log { std.num.max(c.next_log, min_log) } else { c.next_log }
     let start = std.num.max(c.next_segment, min_segment)
-    if start + reserve.to_u64() > LOG_SEGMENT.to_u64() { fail .Invalid { what: "out of segment ids" } }
+    let end = segment_end(start, reserve)?
     let next = Counters {
-        next_manifest: manifest + 1
-        next_log: if new_log { log + 1 } else { c.next_log }
-        next_segment: start + reserve.to_u64()
+        next_manifest: next_counter(manifest, "manifest")?
+        next_log: if new_log { next_counter(log, "log")? } else { c.next_log }
+        next_segment: end
     }
     write_counters(dir, next)?
     Numbers { manifest, log, seg_start: start.to_u32(), next_segment: next.next_segment.to_u32() }
 }
 
-priv fn check_branch_name(name: str) fails { artery.core.Error } {
+priv fn valid_branch_name(name: str) -> bool {
     let ok = !name.is_empty() && name.len() <= 200 && !name.starts_with(".") && !name.ends_with(".lock") && !name.contains("..")
     for b in std.bytes.of_str(name) {
         let letter = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
         if !letter && b != '_' && b != '-' && b != '.' { ok = false }
     }
-    if ok {
-        let low: Vec<u8> = [if b >= 'A' && b <= 'Z' { b | 32 } else { b } for b in std.bytes.of_str(name)]
-        let text = std.text.from_utf8(low) catch { _ => fail .Invalid { what: "a branch name is not UTF-8" } }
-        if text == "main" || is_device_name(text) { ok = false }
-    }
-    if !ok { fail .Invalid { what: "'$name' is not a branch name: use letters, digits, '_', '-' and '.' (not main or a device name)" } }
+    if ok && ((name.len == 4 && starts_like_device(name, "main")) || is_device_name(name)) { ok = false }
+    ok
+}
+
+priv fn check_branch_name(name: str) fails { artery.core.Error } {
+    if !valid_branch_name(name) { fail .Invalid { what: "'$name' is not a branch name: use letters, digits, '_', '-' and '.' (not main or a device name)" } }
 }
 
 priv fn is_device_name(name: str) -> bool {
@@ -365,11 +371,13 @@ pub fn Table.create_branch(
             new_log.push_bytes(frame)
         }
     }
+    let min_manifest = next_counter(live_m.number, "manifest")?
+    let min_log = next_counter(live_m.log, "log")?
     let got = if CAN_REMOTE && remote_r is .Some(r) {
-        StoreOps.allocate(r, live_m.number + 1, live_m.log + 1, live_m.next_segment.to_u64(), true, 0)?
+        StoreOps.allocate(r, min_manifest, min_log, live_m.next_segment.to_u64(), true, 0)?
     } else {
         ensure_counters(t.dir)?
-        allocate_counted(t.dir, live_m.number + 1, live_m.log + 1, live_m.next_segment.to_u64(), true, 0)?
+        allocate_counted(t.dir, min_manifest, min_log, live_m.next_segment.to_u64(), true, 0)?
     }
     let m = Manifest {
         number: got.manifest
@@ -416,7 +424,7 @@ pub fn Table.create_branch(
             }
         }
     }
-    std.sys.Fs.close_quiet(open_file(mark_path(t.dir), .Truncate)?)
+    mark_head(t.dir)?
     let committed = try { replace_file(ref_path, head_bytes)? }
     match committed {
         .Ok(_) => {
@@ -496,7 +504,7 @@ pub struct RemoteTableRef {
 
 /// Information about a branch of a table in an S3 database.
 pub fn branch_info_remote(where: RemoteTableRef, name: str) -> BranchInfo
-    needs { std.sys.Fs, StoreOps } fails { artery.core.Error } {
+    needs { StoreOps } fails { artery.core.Error } {
     if !CAN_BRANCH { fail .Unsupported { what: "branches" } }
     check_branch_name(name)?
     let r = StoreOps.open_remote(where.database_uri, where.options_json, where.table_name)?
@@ -535,6 +543,7 @@ pub fn Table.branch_info_named(t: Table, name: str) -> BranchInfo
 /// Opens an old version of `branch` (or main when `.None`) from the same database as `t`.
 pub fn Table.open_related_version(t: Table, branch: Option<str>, v: u64) -> Table
     needs { std.sys.Fs, StoreOps, std.tasks.Tasks } fails { artery.core.Error } {
+    match branch { .Some(name) => check_branch_name(name)?, .None => () }
     if CAN_REMOTE && t.remote != 0 {
         let r = match remote_copy(t) { .Some(r) => r, .None => fail .NotFound { what: "version $v" } }
         return open_remote_head(r, branch, .{ read_only: true }, .Some(v), .None, false)?
@@ -548,6 +557,7 @@ pub fn Table.open_related_version(t: Table, branch: Option<str>, v: u64) -> Tabl
 /// Opens the live head of `branch` (or main when `.None`) read-only from the same database as `t`.
 pub fn Table.open_related_head(t: Table, branch: Option<str>) -> Table
     needs { std.sys.Fs, StoreOps, std.tasks.Tasks } fails { artery.core.Error } {
+    match branch { .Some(name) => check_branch_name(name)?, .None => () }
     if CAN_REMOTE && t.remote != 0 {
         let r = match remote_copy(t) { .Some(r) => r, .None => fail .NotFound { what: "table" } }
         return open_remote_head(r, branch, .{ read_only: true }, .None, .None, false)?
@@ -576,6 +586,7 @@ priv fn open_branch_files(dir: str, options: Options, move lock: Option<std.os.F
     let scan = recover_log(log, m, log_path(dir, m.log), seal_path(dir, m.log), !repair, mut bytes)?
     bytes.truncate(scan.end)
     if version is .Some(v) { scan = cut_at(mut bytes, scan, m.line, v)? }
+    if m.line.head < m.published || m.line.head > scan.last { fail corrupt("manifest and log disagree on the last operation") }
     if m.line.unread { sync_dir(dir)? } else if repair {
         let live = live_files_all(dir)?
         sweep(dir, live, false, CAN_SHARE && options.shared && is_marked(log))?
