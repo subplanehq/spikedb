@@ -280,9 +280,6 @@ priv fn fit_from(move c: artery.core.Column, from: artery.core.Field, field: art
     }
     let artery.core.Column { data, valid } = move c
     if field.kind is .F64 && data is .I64(ints) { data = .F64([x.to_f64() for x in ints]) }
-    if field.meaning is .Some(.Float { bits }) && data is .F64(v) {
-        data = .F64([if bits == 32 { x.to_f32().to_f64() } else { artery.kernel.widen_f16(artery.kernel.narrow_f16(x.to_f32())).to_f64() } for x in v])
-    }
     if field.meaning is .Some(.Int { bits, signed }) && data is .I64(v) {
         let least = if signed { -(1i64 << (bits - 1).to_i64()) } else { 0i64 }
         let most = if signed { (1i64 << (bits - 1).to_i64()) - 1 } else { (1i64 << bits.to_i64()) - 1 }
@@ -291,7 +288,29 @@ priv fn fit_from(move c: artery.core.Column, from: artery.core.Field, field: art
             if there && (v[row] < least || v[row] > most) { fail .Invalid { what: "${v[row]} does not fit in '${field.name}', which is ${describe(field)}" } }
         }
     }
-    artery.core.Column { data: move data, valid: move valid }
+    narrow_floats(artery.core.Column { data, valid: move valid }, field)?
+}
+
+priv fn narrow_floats(move c: artery.core.Column, field: artery.core.Field) -> artery.core.Column fails { artery.core.Error } {
+    let bits = match field.meaning { .Some(.Float { bits }) => bits, _ => return c }
+    let artery.core.Column { data, valid } = move c
+    let out = match data {
+        .F64(v) => {
+            let made: Vec<f64> = Vec.with_capacity(v.len())
+            for row in 0..v.len() {
+                let x = v[row]
+                let y: f64 = if bits == 32 { x.to_f32().to_f64() } else { artery.kernel.widen_f16(artery.kernel.narrow_f16(x.to_f32())).to_f64() }
+                let there = match valid { .Some(mask) => mask.contains(row.to_u32()), .None => true }
+                if there && x.abs() <= std.f64.MAX && y.abs() > std.f64.MAX {
+                    fail .Invalid { what: "'${field.name}' has a value too large for ${describe(field)}" }
+                }
+                made.push(y)
+            }
+            artery.core.ColumnData.F64(made)
+        }
+        other => other
+    }
+    artery.core.Column { data: move out, valid: move valid }
 }
 
 @inline(never) priv fn fit_uint64(move c: artery.core.Column, from: artery.core.Field, field: artery.core.Field) -> artery.core.Column fails { artery.core.Error } {
@@ -300,16 +319,13 @@ priv fn fit_from(move c: artery.core.Column, from: artery.core.Field, field: art
         let from_u64 = is_uint64(from)
         data = .F64([if from_u64 { x.cast_unsigned().to_f64() } else { x.to_f64() } for x in ints])
     }
-    if field.meaning is .Some(.Float { bits }) && data is .F64(v) {
-        data = .F64([if bits == 32 { x.to_f32().to_f64() } else { artery.kernel.widen_f16(artery.kernel.narrow_f16(x.to_f32())).to_f64() } for x in v])
-    }
     if field.kind is .I64 && data is .I64(v) {
         for row in 0..v.len() {
             let there = match valid { .Some(bits) => bits.contains(row.to_u32()), .None => true }
             if there { check_int_fit(v[row], from, field, field.name)? }
         }
     }
-    artery.core.Column { data: move data, valid: move valid }
+    narrow_floats(artery.core.Column { data, valid: move valid }, field)?
 }
 
 priv fn null_column(kind: artery.core.ColumnType, rows: u32) -> artery.core.Column {

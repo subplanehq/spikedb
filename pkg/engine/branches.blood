@@ -408,7 +408,12 @@ pub fn Table.cherry_pick_branch(mut t: Table, from_branch: str, dry_run: bool) -
         }
     }
     let gone: Vec<artery.core.RowId> = [main_ids[i.to_u64()] for i in gone_indices]
-    let added = a.added
+    let raw = a.added
+    let added = if raw.rows > 0 {
+        let normalized = conform(raw, t.store.schema())?
+        check_values(t, normalized)?
+        normalized
+    } else { raw }
     if !gone.is_empty() || added.rows > 0 {
         let batches: Vec<artery.core.Batch> = if added.rows > 0 { [added] } else { [] }
         write_change(mut t, move gone, move batches)?

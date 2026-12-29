@@ -312,3 +312,13 @@ test "text rules keep their tags" {
     assert artery.core.TextRules { language: .Turkish }.tag() == 0x0028_001c | (17 << 7)
     assert artery.core.Language.named("turkish") == .Some(.Turkish) && artery.core.Language.named("Turkish") is .None
 }
+
+test "fixed values need a size, and empty lists of them do not trap" {
+    let one = artery.core.Field { name: "item", kind: .Bytes, meaning: .Some(.Fixed { size: 0 }) }
+    assert (try artery.core.Schema { fields: [one] }.validate()) is .Err(.Invalid { .. })
+    let two = artery.core.Field { name: "item", kind: .Bytes, meaning: .Some(.Fixed { size: 0 }) }
+    assert (try artery.core.Schema { fields: [list_of(two, 0)] }.validate()) is .Err(.Invalid { .. })
+    let three = artery.core.Field { name: "item", kind: .Bytes, meaning: .Some(.Fixed { size: 0 }) }
+    assert is_cell(list_of(three, 0), b"\0\0\0\0\0")
+    assert is_cell(list_of(artery.core.Field { name: "item", kind: .Bytes, meaning: .Some(.Fixed { size: 3 }) }, 0), b"\x01\0\0\0\0abc")
+}

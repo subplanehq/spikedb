@@ -320,16 +320,27 @@ priv fn push_nulls(mut r: Rows, f: u64, n: u32) {
 priv fn write_change(mut t: Table, move gone: Vec<artery.core.RowId>, move batches: Vec<artery.core.Batch>) needs { std.sys.Fs, artery.storage.StoreOps, std.tasks.Tasks } fails { artery.core.Error } {
     let any_gone = !gone.is_empty()
     if !any_gone && batches.is_empty() { return }
-    t.stale = true
-    if any_gone { mark_deleted(t.store, t.logged.rows.len, gone, mut t.live, mut t.logged.gone)? }
-    let ops: Vec<artery.storage.Op> = []
-    for rows in move batches {
-        check_room(t.logged.rows, rows)?
-        t.logged.push(rows)?
-        ops.push(if ops.is_empty() && any_gone { .Change { gone: std.mem.replace(mut gone, []), rows: move rows } } else { .Insert(move rows) })
+    let mark = t.logged.snapshot()
+    let was_stale = t.stale
+    let undo = save_live(t.store, gone, t.live)
+    let stored = try {
+        t.stale = true
+        if any_gone { mark_deleted(t.store, t.logged.rows.len, gone, mut t.live, mut t.logged.gone)? }
+        let ops: Vec<artery.storage.Op> = []
+        for rows in move batches {
+            check_room(t.logged.rows, rows)?
+            t.logged.push(rows)?
+            ops.push(if ops.is_empty() && any_gone { .Change { gone: std.mem.replace(mut gone, []), rows: move rows } } else { .Insert(move rows) })
+        }
+        if ops.is_empty() { ops.push(.Delete(move gone)) }
+        if ops.len() == 1 { let _ = t.store.append(ops[0])? } else { let _ = t.store.append_all(ops)? }
     }
-    if ops.is_empty() { ops.push(.Delete(move gone)) }
-    let _ = if ops.len() == 1 { t.store.append(ops[0])? } else { t.store.append_all(ops)? }
+    if stored is .Err(e) {
+        undo_live(mut t.live, undo)
+        t.logged.rollback(mark)
+        t.stale = was_stale
+        fail e.clone()
+    }
     t.stale = false
     if any_gone { tidy_if_worn(mut t) }
 }
@@ -405,10 +416,10 @@ priv fn find_matches(t: Table, how: Merge, source: artery.core.Batch, keys: [Mer
         let doomed_here: Option<artery.core.DocBits> = if !how.delete { .Some(artery.core.DocBits.none(docs)) } else { doomed[i].clone() }
         if i < segments.len() {
             let columns = segments[i].columns()?
-            if SINGLE { match_rows(AnyColumns.Stored { columns }, id, among, doomed_here, how.update, source, keys, index, mut out)?
-            } else { match_rows(columns, id, among, doomed_here, how.update, source, keys, index, mut out)? }
-        } else if SINGLE { match_rows(in_memory(t.logged.rows), id, among, doomed_here, how.update, source, keys, index, mut out)?
-        } else { match_rows(t.logged.rows, id, among, doomed_here, how.update, source, keys, index, mut out)? }
+            if SINGLE { match_rows(AnyColumns.Stored { columns }, id, among, doomed_here, how.update, source, keys, index, mut out)
+            } else { match_rows(columns, id, among, doomed_here, how.update, source, keys, index, mut out) }
+        } else if SINGLE { match_rows(in_memory(t.logged.rows), id, among, doomed_here, how.update, source, keys, index, mut out)
+        } else { match_rows(t.logged.rows, id, among, doomed_here, how.update, source, keys, index, mut out) }
     }
     out
 }
@@ -429,7 +440,7 @@ priv fn lookup_of(source: artery.core.Batch, key: MergeKey) -> Option<artery.fil
 priv fn match_rows<C: artery.core.Columns>(
     c: C, segment: u32, among: Option<artery.core.DocBits>, doomed: Option<artery.core.DocBits>, update: bool,
     source: artery.core.Batch, keys: [MergeKey], index: KeyIndex, mut out: Matches,
-) fails { artery.core.Error } {
+) {
     let fields = [k.field for k in keys]
     let kinds = [k.kind for k in keys]
     let mask = index.heads.len() - 1

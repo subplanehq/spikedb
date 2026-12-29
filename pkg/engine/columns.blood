@@ -108,8 +108,15 @@ pub fn Table.alter_columns(mut t: Table, changes: [ColumnChange]) needs { std.sy
     let _ = begin_write(mut t)?
     let done = try {
         let (schema, from) = kept_columns(t)
+        for i in 0..changes.len() {
+            for j in 0..i {
+                if changes[i].path == changes[j].path {
+                    fail .Invalid { what: "'${changes[i].path}' is changed twice" }
+                }
+            }
+        }
         for change in changes {
-            let f = field_named(t.store.schema(), change.path)?
+            let f = field_named(schema, change.path)?
             if change.to is .Some(to) { from[f] = retype(t, f, mut schema.fields[f], to)? }
             if change.nullable is .Some(nullable) {
                 if !nullable && has_nulls(t, f)? { fail .Invalid { what: "'${change.path}' has nulls, so it has to stay nullable" } }
@@ -165,38 +172,54 @@ priv fn has_nulls(t: Table, f: u64) -> bool fails { artery.core.Error } {
 }
 
 priv fn retype(t: Table, f: u64, mut field: artery.core.Field, to: artery.core.Field) -> Source fails { artery.core.Error } {
-    let (from, source) = (field.clone(), Source.Column(f.to_u32()))
-    if from.kind == to.kind && from.meaning == to.meaning { return source }
-    if from.kind is .Vector { dim, encoding, metric } && to.kind is .Vector { dim: new_dim, encoding: new, .. } {
+    let original = t.store.schema().fields[f].clone()
+    if field.kind == to.kind && field.meaning == to.meaning { return source_between(original, field, f) }
+    if field.kind is .Vector { dim, encoding, metric } && to.kind is .Vector { dim: new_dim, encoding: new, metric: new_metric } {
         if dim == new_dim && (encoding is .U8) == (new is .U8) {
-            let .Vector { encoding: now, metric: by, .. } = t.schema.fields[f].kind else { return source }
-            let _ = metric
-            field.kind = .Vector { dim, encoding: new, metric: by }
-            return if now == new { source } else { .Encoded(f.to_u32()) }
+            if metric != new_metric { fail .Invalid { what: "'${field.name}' cannot change its metric" } }
+            field.kind = .Vector { dim, encoding: new, metric }
+            return source_between(original, field, f)
         }
     }
-    if tick(from) is .Some(old) && tick(to) is .Some(new) && same_clock(from, to) {
+    if tick(field) is .Some(_) && tick(to) is .Some(_) && same_clock(field, to) {
         field.meaning = to.meaning.clone()
-        return if old == new { source } else { .Rescaled { field: f.to_u32(), from: old, to: new } }
+        return source_between(original, field, f)
     }
-    if from.meaning is .Some(.Decimal { bits: b1, scale: s1, .. }) && to.meaning is .Some(.Decimal { bits: b2, precision: p2, scale: s2 }) {
+    if field.meaning is .Some(.Decimal { .. }) && to.meaning is .Some(.Decimal { bits: b2, precision: p2, .. }) {
         let max_p: u32 = if b2 == 128 { 38 } else { 76 }
-        if p2 == 0 || p2 > max_p { fail .Invalid { what: "'${from.name}' cannot become ${describe(to)}: invalid precision" } }
+        if p2 == 0 || p2 > max_p { fail .Invalid { what: "'${field.name}' cannot become ${describe(to)}: invalid precision" } }
         field.meaning = to.meaning.clone()
-        return .DecimalRescaled { field: f.to_u32(), from_bits: b1, from_scale: s1 }
+        return source_between(original, field, f)
     }
-    if from.meaning is .Some(.List { size: s1, items: a }) && to.meaning is .Some(.List { size: s2, items: b }) {
+    if field.meaning is .Some(.List { size: s1, items: a }) && to.meaning is .Some(.List { size: s2, items: b }) {
+        if a.len() == 1 && b.len() == 1 && a[0].nullable != b[0].nullable {
+            fail .Invalid { what: "'${field.name}' cannot change whether its items are nullable" }
+        }
         if s1 == s2 && a.len() == 1 && b.len() == 1 && is_number(a[0]) && is_number(b[0]) && a[0].kind == b[0].kind {
-            if a[0].meaning == b[0].meaning { return source }
-            let target_item = artery.core.Field { name: a[0].name.clone(), kind: b[0].kind, nullable: a[0].nullable, meaning: b[0].meaning.clone() }
-            field.meaning = .Some(.List { size: s1, items: [target_item] })
-            return .ListWidened { field: f.to_u32(), from_item: a[0].clone() }
+            if a[0].meaning != b[0].meaning {
+                let target_item = artery.core.Field { name: a[0].name.clone(), kind: b[0].kind, nullable: b[0].nullable, meaning: b[0].meaning.clone() }
+                field.meaning = .Some(.List { size: s1, items: [target_item] })
+            }
+            return source_between(original, field, f)
         }
     }
-    let same = is_number(from) && is_number(to) && ((from.kind is .I64 && to.kind is .I64) || (from.kind is .F64 && to.kind is .F64))
-    if !same { fail .Invalid { what: "'${from.name}' is ${describe(from)}, which cannot become ${describe(to)}" } }
+    let same = is_number(field) && is_number(to) && ((field.kind is .I64 && to.kind is .I64) || (field.kind is .F64 && to.kind is .F64))
+    if !same { fail .Invalid { what: "'${field.name}' is ${describe(field)}, which cannot become ${describe(to)}" } }
     field.meaning = to.meaning.clone()
-    if to.meaning is .None && !is_uint64(from) { source } else { .Fitted(f.to_u32()) }
+    source_between(original, field, f)
+}
+
+priv fn source_between(original: artery.core.Field, final: artery.core.Field, f: u64) -> Source {
+    if original.kind == final.kind && original.meaning == final.meaning { return .Column(f.to_u32()) }
+    if original.kind is .Vector { .. } && final.kind is .Vector { .. } { return .Encoded(f.to_u32()) }
+    if tick(original) is .Some(old) && tick(final) is .Some(new) && old != new { return .Rescaled { field: f.to_u32(), from: old, to: new } }
+    if original.meaning is .Some(.Decimal { bits: ob, scale: os, .. }) && final.meaning is .Some(.Decimal { .. }) {
+        return .DecimalRescaled { field: f.to_u32(), from_bits: ob, from_scale: os }
+    }
+    if original.meaning is .Some(.List { size: os, items: oi }) && final.meaning is .Some(.List { size: fs, items: fi }) && oi.len() == 1 && fi.len() == 1 {
+        return if os == fs && oi[0].meaning == fi[0].meaning { .Column(f.to_u32()) } else { .ListWidened { field: f.to_u32(), from_item: oi[0].clone() } }
+    }
+    if final.meaning is .None && !is_uint64(original) { .Column(f.to_u32()) } else { .Fitted(f.to_u32()) }
 }
 
 priv fn tick(f: artery.core.Field) -> Option<i64> {
@@ -225,6 +248,8 @@ priv fn rescale(move c: artery.core.Column, name: str, from: i64, to: i64) -> ar
     let .I64(old) = c.data else { return c }
     let v = old.clone()
     for i in 0..v.len() {
+        let there = match c.valid { .Some(bits) => bits.contains(i.to_u32()), .None => true }
+        if !there { continue }
         if to > from {
             let steps = to / from
             if v[i] % steps != 0 { fail .Invalid { what: "'$name' has a time that is no whole number of the new unit" } }
@@ -259,7 +284,7 @@ priv fn reshape(mut t: Table, move schema: artery.core.Schema, from: [Source]) n
     let deleted = deleted_rows(t, dead)
     t.stale = true
     t.store.change_columns(artery.storage.NewColumns { schema, from: kept, add }, ops, drop, deleted)?
-    let _ = try reload(mut t, ops)
+    reload(mut t, ops)?
 }
 
 priv fn logged_rows(t: Table, schema: artery.core.Schema, from: [Source]) -> Vec<artery.storage.Op> fails { artery.core.Error } {
@@ -290,7 +315,7 @@ priv fn logged_rows(t: Table, schema: artery.core.Schema, from: [Source]) -> Vec
         .Value(v) => if SINGLE { v.eval(in_memory(t.logged.rows), docs)? } else { v.eval(t.logged.rows, docs)? }
         .Nulls => null_column(field.kind, docs.len().to_u32())
         .Column(f) | .Encoded(f) => logged_column(t, f, docs)?
-        .Fitted(f) => fit_type(logged_column(t, f, docs)?, t.store.schema().fields[f.to_u64()], field)?
+        .Fitted(f) => fit_from(logged_column(t, f, docs)?, t.store.schema().fields[f.to_u64()], field)?
         .Rescaled { field: f, from: old, to } => rescale(logged_column(t, f, docs)?, field.name, old, to)?
         .DecimalRescaled { field: f, from_bits, from_scale } => rescale_decimal_col(logged_column(t, f, docs)?, field.name, from_bits, from_scale, field.meaning)?
         .ListWidened { field: f, from_item } => widen_list_col(logged_column(t, f, docs)?, field.name, from_item, field.meaning)?
@@ -304,17 +329,6 @@ priv fn logged_column(t: Table, f: u32, docs: [u32]) -> artery.core.Column fails
     rows.len = docs.len().to_u32()
     let batch = into_batch(move rows)
     taken(mut batch.columns[0])
-}
-
-priv fn fit_type(move c: artery.core.Column, from: artery.core.Field, field: artery.core.Field) -> artery.core.Column fails { artery.core.Error } {
-    let before: Vec<f64> = match c.data { .F64(v) => v.clone(), _ => [] }
-    let out = fit_from(move c, from, field)?
-    if out.data is .F64(after) {
-        for i in 0..after.len() {
-            if after[i].abs() > std.f64.MAX && before[i].abs() <= std.f64.MAX { fail .Invalid { what: "'${field.name}' has a value too large for ${describe(field)}" } }
-        }
-    }
-    out
 }
 
 priv fn rescale_decimal_col(move c: artery.core.Column, name: str, from_bits: u32, from_scale: i32, to_meaning: Option<artery.core.Meaning>) -> artery.core.Column fails { artery.core.Error } {
@@ -435,7 +449,7 @@ priv fn made_column(t: Table, i: u64, field: artery.core.Field, from: Source, do
                 .Rescaled { from: old, to: new, .. } => rescale(move c, field.name, old, new)?
                 .DecimalRescaled { from_bits, from_scale, .. } => rescale_decimal_col(move c, field.name, from_bits, from_scale, field.meaning)?
                 .ListWidened { from_item, .. } => widen_list_col(move c, field.name, from_item, field.meaning)?
-                _ => fit_type(move c, t.store.schema().fields[f.to_u64()], field)?
+                _ => fit_from(move c, t.store.schema().fields[f.to_u64()], field)?
             }
         }
         .Nulls => null_column(field.kind, docs.len().to_u32())

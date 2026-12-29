@@ -19,12 +19,16 @@ priv fn is_plain(words: artery.core.Words) -> bool { words is .Match { all, fuzz
         artery.core.need_extras()?
         return add_rare_fields(schema, words, column, mut out)?
     }
-    if words is .Match { column: own, .. } { for f in text_fields(schema, if own is .Some(_) { own.clone() } else { column.clone() })? { if !out.contains(f) { out.push(f) } } }
+    if words is .Match { boost, column: own, .. } {
+        if !(boost >= 0.0 && boost <= std.f32.MAX) { fail .Invalid { what: "a boost must be 0 or more" } }
+        for f in text_fields(schema, if own is .Some(_) { own.clone() } else { column.clone() })? { if !out.contains(f) { out.push(f) } }
+    }
 }
 
 @inline(never) priv fn add_rare_fields(schema: artery.core.Schema, words: artery.core.Words, column: Option<str>, mut out: Vec<u64>) fails { artery.core.Error } {
     match words {
-        .Match { column: own, .. } => {
+        .Match { boost, column: own, .. } => {
+            if !(boost >= 0.0 && boost <= std.f32.MAX) { fail .Invalid { what: "a boost must be 0 or more" } }
             for f in text_fields(schema, if own is .Some(_) { own.clone() } else { column.clone() })? { if !out.contains(f) { out.push(f) } }
         }
         .Phrase { column: own, .. } => {

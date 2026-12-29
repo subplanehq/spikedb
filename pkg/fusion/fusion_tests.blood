@@ -89,3 +89,36 @@ test "fuse_all preserves raw distance and text score for RRF and linear fusion" 
     assert merged.len() == 2 && merged[0].distance == .Some(1.0) && merged[0].text_score == .Some(7.0)
     assert artery.fusion.fuse_all(dup, dup_t, .Rrf { k: 1.0 }, 0)?.is_empty()
 }
+
+test "linear fusion scores non-finite lists from their better and worse sides" {
+    let none: Vec<(artery.core.RowId, f32)> = []
+    let inf = 1.0f32 / 0.0
+    let worst = [(row(1), inf), (row(2), inf)]
+    let worst_hits = artery.fusion.fuse(worst, none, .Linear { weight: 1.0 }, 9)?
+    for hit in worst_hits { assert hit.score == 0.0 }
+    let best = [(row(1), -inf), (row(2), -inf)]
+    let best_hits = artery.fusion.fuse(best, none, .Linear { weight: 1.0 }, 9)?
+    assert best_hits.len() == 2
+    for hit in best_hits { assert hit.score == 1.0 }
+    let low_text = [(row(1), -inf), (row(2), -inf)]
+    let low_hits = artery.fusion.fuse(none, low_text, .Linear { weight: 0.0 }, 9)?
+    for hit in low_hits { assert hit.score == 0.0 }
+    let high_text = [(row(1), inf), (row(2), inf)]
+    let high_hits = artery.fusion.fuse(none, high_text, .Linear { weight: 0.0 }, 9)?
+    assert high_hits.len() == 2
+    for hit in high_hits { assert hit.score == 1.0 }
+    let even = artery.fusion.fuse_all(worst, low_text, .Linear { weight: 0.5 }, 9)?
+    for hit in even { assert hit.score == 0.0 }
+}
+
+test "RRF ranks skip duplicate rows in each list" {
+    let dup = [(row(1), 0.1f32), (row(1), 0.2), (row(2), 0.3)]
+    let hits = artery.fusion.fuse(dup, [], .Rrf { k: 1.0 }, 9)?
+    assert hits.len() == 2
+    assert hits[0].row == row(1) && hits[0].score == 0.5
+    assert hits[1].row == row(2) && hits[1].score == 1.0 / 3.0
+    let both = artery.fusion.fuse_all(dup, dup, .Rrf { k: 1.0 }, 9)?
+    assert both.len() == 2
+    assert both[0].row == row(1) && both[0].score == 1.0
+    assert both[1].row == row(2) && both[1].score == (2.0f64 / 3.0).to_f32()
+}

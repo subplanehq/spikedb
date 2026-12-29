@@ -69,6 +69,56 @@ impl artery.core.Columns for Span {
     l.texts[field].push(TextRun { from, docs: end - from, index })
 }
 
+
+@derive(Copy) priv struct ColumnMark { bools: u64, ints: u64, floats: u64, ends: u64, bytes: u64, values: u64, missing: u64 }
+
+priv struct RowsMark { len: u32, columns: Vec<ColumnMark> }
+
+priv struct LoggedMark { rows: RowsMark, vectors: Vec<(u64, u64)>, gone: u64 }
+
+fn Logged.snapshot(l: Logged) -> LoggedMark {
+    let columns: Vec<ColumnMark> = []
+    for c in l.rows.columns {
+        columns.push(ColumnMark {
+            bools: c.bools.len()
+            ints: c.ints.len()
+            floats: c.floats.len()
+            ends: c.ends.len()
+            bytes: c.bytes.len()
+            values: c.values.len()
+            missing: c.missing.len()
+        })
+    }
+    let vectors: Vec<(u64, u64)> = []
+    for v in l.vectors { vectors.push((v.rows.rows.len(), v.rows.side.len())) }
+    LoggedMark { rows: RowsMark { len: l.rows.len, columns }, vectors, gone: l.gone.len() }
+}
+
+fn Logged.rollback(mut l: Logged, mark: LoggedMark) {
+    let old_len = mark.rows.len
+    l.rows.len = old_len
+    for i in 0..l.rows.columns.len() {
+        let m = mark.rows.columns[i]
+        l.rows.columns[i].bools.truncate(m.bools)
+        l.rows.columns[i].ints.truncate(m.ints)
+        l.rows.columns[i].floats.truncate(m.floats)
+        l.rows.columns[i].ends.truncate(m.ends)
+        l.rows.columns[i].bytes.truncate(m.bytes)
+        l.rows.columns[i].values.truncate(m.values)
+        l.rows.columns[i].missing.truncate(m.missing)
+        let rem = old_len % 64
+        let word = (old_len / 64).to_u64()
+        if rem != 0 && word < l.rows.columns[i].missing.len() {
+            l.rows.columns[i].missing[word] &= (1u64 << rem) - 1
+        }
+    }
+    for i in 0..l.vectors.len() {
+        l.vectors[i].rows.rows.truncate(mark.vectors[i].0)
+        l.vectors[i].rows.side.truncate(mark.vectors[i].1)
+    }
+    l.gone.truncate(mark.gone)
+}
+
 priv fn bits_in(bits: artery.core.DocBits, from: u32, docs: u32) -> artery.core.DocBits {
     let words = bits.words()
     let (at, shift) = ((from / 64).to_u64(), from % 64)
