@@ -81,6 +81,35 @@ test "rows of any length are rounded, and those that cannot be stored are refuse
     }
 }
 
+priv fn correlated(mut rng: std.rand.Rng, rows: u64, dim: u64) -> Vec<f32> {
+    let out: Vec<f32> = []
+    for _ in 0..rows {
+        let common = rng.normal_f32()
+        out.push(common + rng.normal_f32() * 0.05)
+        out.push(common + rng.normal_f32() * 0.05)
+        out.push(common + rng.normal_f32() * 0.05)
+        for _ in 3..dim { out.push(rng.normal_f32() * 0.01) }
+    }
+    out
+}
+
+test "the triangular solve cancels errors between correlated coordinates" {
+    let (rng, dim, rows): (std.rand.Rng, u64, u64) = (std.rand.seeded(17), 64, 800)
+    let values = correlated(mut rng, rows, dim)
+    let floats = artery.vector.encode(values, dim.to_u32(), .F32, .L2)?
+    let v = artery.vector.Vectors.open(floats.rows, floats.side, rows.to_u32())?
+    let .Some(by) = artery.vector.Rounding.new(v, [d for d in 0..rows.to_u32()]) else {
+        assert false
+        return
+    }
+    let some = values[0..200 * dim]
+    let plain = artery.vector.encode(some, dim.to_u32(), .I8, .Cosine)?
+    let better = artery.vector.Encoded.new(dim.to_u32(), .I8, .Cosine)?
+    for r in 0..200u64 { better.push_rounded(some[r * dim..(r + 1) * dim], by)? }
+    let queries = correlated(mut rng, 80, dim)
+    assert harm(better, some, queries, dim)? * 2.0 < harm(plain, some, queries, dim)?
+}
+
 test "columns that gain nothing are rounded plainly" {
     let zeros = artery.vector.encode(Vec.filled(640, 0.0f32), 64, .F32, .L2)?
     let v = artery.vector.Vectors.open(zeros.rows, zeros.side, 10)?

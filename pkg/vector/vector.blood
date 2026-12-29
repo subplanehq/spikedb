@@ -17,6 +17,7 @@ priv struct Side { scale: f32, norm2: f32 }
 /// An empty column.
 pub fn Encoded.new(dim: u32, encoding: artery.core.Encoding, metric: artery.core.Metric) -> Encoded fails { artery.core.Error } {
     if dim == 0 || dim > artery.core.MAX_DIM { fail .Invalid { what: "vector dimension $dim" } }
+    artery.core.check_metric(encoding, metric)?
     let header = artery.format.VectorHeader.new(encoding, metric, dim)
     header.turned = encoding is .I8 && dim >= TURN_FROM
     let rows = std.bytes.Bytes.new()
@@ -119,7 +120,7 @@ priv fn i8_scale(values: [f32]) -> f32 fails { artery.core.Error } {
     let top = artery.kernel.largest(values)
     if !top.is_finite() { fail not_a_number() }
     let scale = top / 127.0
-    if scale > 0.0 { scale } else { 1.0 }
+    if scale > 0.0 { scale } else if top > 0.0 { std.f32.from_bits(1) } else { 1.0 }
 }
 
 priv fn turn_into(values: [f32], mut out: Vec<f32>) -> f32 fails { artery.core.Error } {
@@ -146,6 +147,7 @@ pub struct Vectors { pub header: artery.format.VectorHeader, priv docs: u32, pri
 
 pub fn Vectors.open(rows: [u8], side: [u8], docs: u32) -> Vectors fails { artery.core.Error } {
     let header = artery.format.VectorHeader.open(rows, docs)?
+    artery.core.check_metric(header.encoding, header.metric)?
     if side.len() != docs.to_u64() * SIDE_BYTES { fail .Corrupt { what: "vector side data does not hold $docs rows", at: 0 } }
     Vectors { header, docs, rows, side }
 }
@@ -254,6 +256,7 @@ pub struct QueryScorer {
     priv metric: artery.core.Metric
     priv query: Vec<f32>
     priv lift: f32
+    priv raw: Vec<u8>
     priv code: Vec<u8>
     priv wide: Vec<i16>
     priv side: Side
@@ -308,7 +311,12 @@ pub fn Vectors.query(v: Vectors, query: [f32], metric: artery.core.Metric) -> Qu
             code = [x.to_u8() for x in query]
         }
     }
-    QueryScorer { vectors: v, metric, query: floats, lift, code, wide, side }
+    let raw: Vec<u8> = []
+    if !(v.header.encoding is .Bit | .U8) {
+        raw = Vec.filled(floats.len() * 4, 0)
+        artery.kernel.store_f32(floats, mut raw)
+    }
+    QueryScorer { vectors: v, metric, query: floats, lift, raw, code, wide, side }
 }
 
 /// The query as [[turn]] leaves it, if preparing it took that.
@@ -410,9 +418,7 @@ priv fn QueryScorer.far(s: QueryScorer, row: [u8], side: Side) -> f32 {
     let b = row[0..v.header.encoding.row_bytes(v.header.dim)]
     match v.header.encoding {
         .F32 | .F16 | .I8 => {
-            let a: Vec<u8> = Vec.filled(s.query.len() * 4, 0)
-            artery.kernel.store_f32(s.query, mut a)
-            v.far(s.metric, .F32, a, Side { scale: 1.0 / s.lift, norm2: s.side.norm2 }, b, side)
+            v.far(s.metric, .F32, s.raw, Side { scale: 1.0 / s.lift, norm2: s.side.norm2 }, b, side)
         }
         .Bit | .U8 => v.far(s.metric, v.header.encoding, s.code, s.side, b, side)
     }
@@ -563,7 +569,12 @@ impl artery.core.Points for Vectors {
 
     fn dist_from(s: Self, a: u32, docs: [u32], mut out: [f32]) {
         let batch = s.batch()
-        let wide: Vec<i16> = if s.header.encoding is .I8 { [x.to_i8().to_i16() for x in s.packed(a)] } else { [] }
+        let wide: Vec<i16> = []
+        let use_wide = s.header.encoding is .I8 && !artery.kernel.HAS_BYTE_DOT && docs.len() > 4
+        if use_wide {
+            wide.reserve(s.header.dim.to_u64())
+            for x in s.packed(a) { wide.push(x.to_i8().to_i16()) }
+        }
         let own = s.side_of(a)
         let at: u64 = 0
         while at < docs.len() {
@@ -572,7 +583,8 @@ impl artery.core.Points for Vectors {
             for i in at..end {
                 out[i] = if s.header.encoding is .I8 {
                     let side = s.side_of(docs[i])
-                    let dot = artery.kernel.dot_i8_wide(wide, s.row(docs[i])).to_f32() * (own.scale * side.scale)
+                    let row = s.row(docs[i])
+                    let dot = (if use_wide { artery.kernel.dot_i8_wide(wide, row) } else { artery.kernel.dot_i8(s.packed(a), row) }).to_f32() * (own.scale * side.scale)
                     let dist = from_dot(s.header.metric, dot, own, side)
                     if settled(s.header.metric, dist, own, side) { dist } else { s.dist_between(a, docs[i]) }
                 } else {

@@ -188,17 +188,17 @@ priv fn Builder.over(move docs: Vec<u32>, all: u32, options: BuildOptions) -> Bu
     let layers: Vec<Layer> = [Layer.new(n, row_width(options.m, 0), move docs, [])]
     if options.layout is .Hnsw {
         for at in 1..=MAX_UPPER {
-            let (docs, down): (Vec<u32>, Vec<u32>) = ([], [])
+            let (next_docs, next_down): (Vec<u32>, Vec<u32>) = ([], [])
             let below = layers[(at - 1).to_u64()]
             for slot in 0..below.count {
                 let doc = below.doc(slot)
                 if upper_layers(options.seed, doc, options.m) >= at {
-                    docs.push(doc)
-                    down.push(slot)
+                    next_docs.push(doc)
+                    next_down.push(slot)
                 }
             }
-            if docs.is_empty() { break }
-            layers.push(Layer.new(docs.len().to_u32(), row_width(options.m, at), move docs, move down))
+            if next_docs.is_empty() { break }
+            layers.push(Layer.new(next_docs.len().to_u32(), row_width(options.m, at), move next_docs, move next_down))
         }
     }
     Builder { options, layers, entry: 0 }

@@ -42,18 +42,29 @@ pub fn Rounding.new(v: Vectors, docs: [u32]) -> Option<Rounding> {
     let shares = std.bytes.Bytes.new()
     shares.resize(n * n * 4, 0)
     let sizes: Vec<f32> = []
+    let line: Vec<f32> = []
     for j in 0..n {
-        let line = products[j * n..j * n + j + 1].to_vec()
+        line.clear()
+        for i in 0..j + 1 { line.push(products[j * n + i]) }
         line[j] += floor
         for i in 0..j { line[i] = (line[i] - artery.kernel.dot_f32(line[0..i], shares.view_of()[i * n * 4..(i * n + i) * 4])) / sizes[i] }
         let left = line[j] - artery.kernel.norm2(line[0..j])
         sizes.push(std.num.max(left, floor * 0.5).sqrt())
         artery.kernel.store_f32(line[0..j], mut shares.slice_mut(j * n * 4, (j * n + j) * 4))
     }
-    for j in 0..n {
-        for i in 0..j {
-            let at = (j * n + i) * 4
-            shares.put_u32_le(at, (std.f32.from_bits(std.bytes.load_u32_le(shares, at)) / sizes[i]).to_bits())
+    for back in 1..n {
+        let j = n - back
+        line.clear()
+        for i in 0..j { line.push(std.f32.from_bits(std.bytes.load_u32_le(shares, (j * n + i) * 4))) }
+        for iback in 0..j {
+            let i = j - 1 - iback
+            let sum = line[i]
+            for m in i + 1..j {
+                let lmi = std.f32.from_bits(std.bytes.load_u32_le(shares, (m * n + i) * 4))
+                sum -= lmi * line[m]
+            }
+            line[i] = sum / sizes[i]
+            shares.put_u32_le((j * n + i) * 4, line[i].to_bits())
         }
     }
     .Some(Rounding { dim: n, shares })
@@ -73,6 +84,7 @@ priv fn Rounding.store(r: Rounding, xs: [f32], scale: f32, mut out: [u8]) {
 /// [[Encoded.push]], but an `I8` row that is turned is rounded as `by` says. Traps unless `by` is for
 /// vectors of this length.
 pub fn Encoded.push_rounded(mut e: Encoded, values: [f32], by: Rounding) fails { artery.core.Error } {
+    assert e.header.dim.to_u64() == by.dim
     e.push(values)?
     if !e.header.turned { return }
     let steps = i8_scale(e.spare)?
