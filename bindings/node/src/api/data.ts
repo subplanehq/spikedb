@@ -68,10 +68,25 @@ export function noRows(schema: SchemaLike): Rows {
   return { fields: fieldsOf(schema), batches: [] };
 }
 
-const ARROW = {
-  dictionary: -1, null: 1, int: 2, float: 3, binary: 4, text: 5, bool: 6, decimal: 7, date: 8, time: 9, timestamp: 10,
-  list: 12, struct: 13, fixedBinary: 15, fixedList: 16, map: 17, duration: 18, longBinary: 19, longText: 20,
-};
+const DICTIONARY = -1;
+const NULL = 1;
+const INT = 2;
+const FLOAT = 3;
+const BINARY = 4;
+const TEXT = 5;
+const BOOL = 6;
+const DECIMAL = 7;
+const DATE = 8;
+const TIME = 9;
+const TIMESTAMP = 10;
+const LIST = 12;
+const STRUCT = 13;
+const FIXED_BINARY = 15;
+const FIXED_LIST = 16;
+const MAP = 17;
+const DURATION = 18;
+const LONG_BINARY = 19;
+const LONG_TEXT = 20;
 
 interface ArrowType {
   typeId: number;
@@ -106,29 +121,29 @@ function fieldOf(f: ArrowField, path: string, inList: boolean): ColumnField {
 
 function kindOf(name: string, type: ArrowType, metadata: Map<string, string>, inList: boolean): Kind {
   switch (type.typeId) {
-    case ARROW.dictionary: return kindOf(name, type.dictionary!, metadata, inList);
-    case ARROW.null: return { type: "null" };
-    case ARROW.bool: return { type: "bool" };
-    case ARROW.text:
-    case ARROW.longText: return { type: "text" };
-    case ARROW.binary:
-    case ARROW.longBinary: return { type: "bytes" };
-    case ARROW.float: return { type: "float", bits: [16, 32, 64][type.precision!]! };
-    case ARROW.int: return { type: "int", bits: type.bitWidth!, signed: type.isSigned! };
-    case ARROW.date: return { type: "date", bits: type.unit === 0 ? 32 : 64 };
-    case ARROW.time: return { type: "time", unit: type.unit as Unit };
-    case ARROW.timestamp: return { type: "timestamp", unit: type.unit as Unit, zone: type.timezone ?? "" };
-    case ARROW.duration: return { type: "duration", unit: type.unit as Unit };
-    case ARROW.decimal: return { type: "decimal", bits: type.bitWidth ?? 128, precision: type.precision!, scale: type.scale! };
-    case ARROW.fixedBinary: return { type: "fixed", size: type.byteWidth! };
-    case ARROW.struct: return { type: "struct", fields: type.children!.map((f) => fieldOf(f, `${name}.${f.name}`, inList)) };
-    case ARROW.list: return { type: "list", size: 0, item: fieldOf(type.children![0]!, name, true) };
-    case ARROW.map: return { type: "list", size: 0, sorted: !!type.keysSorted, item: fieldOf(type.children![0]!, name, true) };
-    case ARROW.fixedList: {
+    case DICTIONARY: return kindOf(name, type.dictionary!, metadata, inList);
+    case NULL: return { type: "null" };
+    case BOOL: return { type: "bool" };
+    case TEXT:
+    case LONG_TEXT: return { type: "text" };
+    case BINARY:
+    case LONG_BINARY: return { type: "bytes" };
+    case FLOAT: return { type: "float", bits: [16, 32, 64][type.precision!]! };
+    case INT: return { type: "int", bits: type.bitWidth!, signed: type.isSigned! };
+    case DATE: return { type: "date", bits: type.unit === 0 ? 32 : 64 };
+    case TIME: return { type: "time", unit: type.unit as Unit };
+    case TIMESTAMP: return { type: "timestamp", unit: type.unit as Unit, zone: type.timezone ?? "" };
+    case DURATION: return { type: "duration", unit: type.unit as Unit };
+    case DECIMAL: return { type: "decimal", bits: type.bitWidth ?? 128, precision: type.precision!, scale: type.scale! };
+    case FIXED_BINARY: return { type: "fixed", size: type.byteWidth! };
+    case STRUCT: return { type: "struct", fields: type.children!.map((f) => fieldOf(f, `${name}.${f.name}`, inList)) };
+    case LIST: return { type: "list", size: 0, item: fieldOf(type.children![0]!, name, true) };
+    case MAP: return { type: "list", size: 0, sorted: !!type.keysSorted, item: fieldOf(type.children![0]!, name, true) };
+    case FIXED_LIST: {
       const item = type.children![0]!;
-      const ofBytes = item.type.typeId === ARROW.int && item.type.bitWidth === 8 && item.type.isSigned === false;
+      const ofBytes = item.type.typeId === INT && item.type.bitWidth === 8 && item.type.isSigned === false;
       if (!inList && ofBytes) return { type: "vector", dim: type.listSize!, bytes: true };
-      if (inList || item.type.typeId !== ARROW.float) return { type: "list", size: type.listSize!, item: fieldOf(item, name, true) };
+      if (inList || item.type.typeId !== FLOAT) return { type: "list", size: type.listSize!, item: fieldOf(item, name, true) };
       if (item.type.precision === 0 && !metadata.has("artery.encoding")) metadata.set("artery.encoding", "f16");
       return { type: "vector", dim: type.listSize!, bytes: false };
     }
@@ -245,13 +260,14 @@ function fromArrow(table: ArrowTable, fields: ColumnField[]): Rows {
   return { fields, batches: table.numRows === 0 ? [] : [{ rows: table.numRows, columns }] };
 }
 
-function fill({ name, kind }: ColumnField, rows: number, get: (row: number) => unknown, path = name): Column {
+function fill({ name, kind, nullable }: ColumnField, rows: number, get: (row: number) => unknown, path = name): Column {
   const valid = new Uint8Array((rows + 7) >> 3);
   let nulls = 0;
   const each = (put: (value: unknown, row: number) => boolean): void => {
     for (let row = 0; row < rows; row++) {
       const value = get(row);
       if (value === null || value === undefined) {
+        if (nullable === false) throw new ArteryError("Invalid", `Column '${path}' is not nullable`);
         nulls++;
         continue;
       }

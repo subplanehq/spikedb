@@ -172,16 +172,23 @@ export class Query implements AsyncIterable<RecordBatch> {
     if (!v && !t) throw new ArteryError("Invalid", "rerank");
     if (v && !t && !this.rq) throw new ArteryError("Invalid", "queryString");
     if (!(v && t ? r.rerankHybrid : v ? r.rerankVector : r.rerankFts)) throw new ArteryError("Unsupported", "reranker");
+    const filter = typeof this.params.filter === "string" ? this.params.filter : null;
+    const postfilter = filter !== null && this.params.postfilter === true;
     const leg = (uv: boolean, ut: boolean) => {
       const q = new Query(this.source, this);
-      Object.assign(q, {
-        rr: undefined,
-        rowId: true,
-        skipped: 0,
-        wanted: v && t ? Math.max(k, Number(this.params.ef) || 64) : k,
-        vector: uv ? q.vector : null,
-      });
-      Object.assign(q.params, { text: ut ? q.params.text : undefined, fusion: undefined, return_score: undefined });
+      q.rr = undefined;
+      q.rowId = true;
+      q.skipped = 0;
+      q.wanted = v && t ? Math.max(k, Number(this.params.ef) || 64) : k;
+      q.vector = uv ? q.vector : null;
+      if (this.columns && !this.plain) q.params.compute = Object.fromEntries([...this.columns].filter(([name]) => !COMPUTED.includes(name)));
+      q.columns = null;
+      q.plain = true;
+      if (!ut) q.params.text = undefined;
+      q.params.fusion = undefined;
+      q.params.return_score = undefined;
+      delete q.params.postfilter;
+      if (postfilter) delete q.params.filter;
       return q.toArray();
     };
     const qs = this.rq ?? (typeof this.params.text === "string" ? this.params.text : JSON.stringify(this.params.text));
@@ -189,7 +196,16 @@ export class Query implements AsyncIterable<RecordBatch> {
       ? await r.rerankHybrid!(qs, await leg(true, false), await leg(false, true))
       : v ? await r.rerankVector!(qs, await leg(true, false))
         : await r.rerankFts!(qs, await leg(false, true));
-    return out.slice(this.skipped, this.skipped + limit);
+    let rows = (out as Record<string, unknown>[]).slice(0, k);
+    if (postfilter && filter !== null && rows.length > 0) {
+      if (!rows.every((row) => row && typeof row === "object" && Object.hasOwn(row, "_rowid"))) {
+        throw new ArteryError("Invalid", "postfilter needs _rowid");
+      }
+      const allowed = await this.allowedRowIds(filter);
+      rows = rows.filter((row) => allowed.has(row._rowid));
+    }
+    rows = rows.slice(this.skipped, this.skipped + limit);
+    return this.project(rows);
   }
 
   async toArrow(): Promise<ArrowTable> {
@@ -215,8 +231,8 @@ export class Query implements AsyncIterable<RecordBatch> {
     const query = {
       ...this.params,
       limit: want,
-      select: this.plain ? names : [],
-      compute: this.plain ? undefined : Object.fromEntries(names!.map((name) => [name, this.columns!.get(name)])),
+      select: this.columns === null ? undefined : this.plain ? names : [],
+      compute: this.columns && !this.plain ? Object.fromEntries(names!.map((name) => [name, this.columns!.get(name)])) : this.params.compute,
     };
     const vector = await this.vector;
     for (;;) {
@@ -249,6 +265,32 @@ export class Query implements AsyncIterable<RecordBatch> {
       if (!picks.some((pick) => pick.from === from)) picks.push({ from, name });
     }
     return picks;
+  }
+
+  private async allowedRowIds(filter: string): Promise<Set<unknown>> {
+    const rows = decode(await this.source.search(JSON.stringify({ filter, limit: MAX_LIMIT, select: [] }), null));
+    const from = rows.fields.findIndex((field) => field.name === "_rowid");
+    return new Set(from < 0 ? [] : toObjects(rows, [{ from, name: "_rowid" }]).map((row) => row._rowid));
+  }
+
+  private project(rows: Record<string, unknown>[]): Record<string, unknown>[] {
+    if (!this.columns) {
+      return this.rowId ? rows : rows.map((row) => {
+        if (!row || typeof row !== "object") return row;
+        const copy = { ...row };
+        delete copy._rowid;
+        return copy;
+      });
+    }
+    const names = [...this.columns.keys()];
+    const wanted = new Set([...names, ...COMPUTED.filter((name) => name !== "_rowid" || this.rowId)]);
+    return rows.map((row) => {
+      if (!row || typeof row !== "object") throw new ArteryError("Invalid", "Bad result");
+      for (const name of names) if (!Object.hasOwn(row, name)) throw new ArteryError("NotFound", `No column '${name}'`);
+      const copy = { ...row };
+      for (const name of Object.keys(copy)) if (!wanted.has(name)) delete copy[name];
+      return copy;
+    });
   }
 }
 

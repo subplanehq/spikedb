@@ -10,11 +10,11 @@ const KINDS: ErrorKind[] = [
 
 /** Every failure this package raises itself or passes on from the engine. */
 export class ArteryError extends Error {
-  readonly kind: ErrorKind;
+  declare readonly kind: ErrorKind;
   constructor(kind: ErrorKind, message: string) {
     super(message);
     this.name = "ArteryError";
-    this.kind = kind;
+    Object.defineProperty(this, "kind", { value: kind, enumerable: true });
   }
 }
 

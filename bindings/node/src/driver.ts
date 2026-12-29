@@ -106,7 +106,7 @@ export class NativeDriver implements Driver, HistoryDriver {
   resolve(uri: string): string {
     if (uri.startsWith("file://")) return fileURLToPath(uri);
     if (uri.startsWith("s3://")) return uri;
-    if (/^[a-z][a-z0-9+.-]+:\/\//i.test(uri)) {
+    if (/^[a-z][a-z0-9+.-]*:\/\//i.test(uri)) {
       throw new ArteryError("Unsupported", `ArteryDB opens local paths, file:// and s3://, not ${uri}`);
     }
     return resolve(uri);

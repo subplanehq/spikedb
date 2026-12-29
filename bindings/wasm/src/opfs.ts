@@ -19,13 +19,18 @@ const READY = 16;
 class PoolFile implements Blob {
   path: string | null = null;
   change = 0;
+  readonly usable: boolean;
   private slot = 1;
 
   constructor(readonly handle: SyncHandle) {
+    let found = handle.getSize() === 0;
     for (const slot of [0, 1]) {
-      const found = this.readSlot(slot);
-      if (found && found.change > this.change) Object.assign(this, found, { slot });
+      const data = this.readSlot(slot);
+      if (!data) continue;
+      found = true;
+      if (data.change > this.change) Object.assign(this, data, { slot });
     }
+    this.usable = found;
   }
 
   assign(path: string | null, change: number): void {
@@ -40,7 +45,7 @@ class PoolFile implements Blob {
     view.setUint32(4, checksum(slot), true);
     const next = 1 - this.slot;
     writeAll(this.handle, slot, next * SLOT);
-    this.handle.flush();
+    this.handle["flush"]();
     this.slot = next;
     this.path = path;
     this.change = change;
@@ -48,7 +53,7 @@ class PoolFile implements Blob {
 
   private readSlot(slot: number): { path: string | null; change: number } | null {
     const bytes = new Uint8Array(SLOT);
-    if (this.handle.read(bytes, { at: slot * SLOT }) < FIXED) return null;
+    if (this.handle["read"](bytes, { at: slot * SLOT }) < FIXED) return null;
     const view = new DataView(bytes.buffer);
     const length = view.getUint32(16, true);
     if (view.getUint32(0, true) !== MAGIC || length > SLOT - FIXED) return null;
@@ -63,16 +68,16 @@ class PoolFile implements Blob {
     return Math.max(this.handle.getSize() - DATA, 0);
   }
   read(at: number, into: Uint8Array): number {
-    return at >= this.size() ? 0 : this.handle.read(into, { at: at + DATA });
+    return at >= this.size() ? 0 : this.handle["read"](into, { at: at + DATA });
   }
   write(at: number, bytes: Uint8Array): void {
     writeAll(this.handle, bytes, at + DATA);
   }
   truncate(size: number): void {
-    this.handle.truncate(size + DATA);
+    this.handle["truncate"](size + DATA);
   }
   flush(): void {
-    this.handle.flush();
+    this.handle["flush"]();
   }
 }
 
@@ -99,6 +104,9 @@ export class BrowserStorage implements Store {
   private constructor(private readonly dir: FileSystemDirectoryHandle) {}
 
   static async open(name = "arterydb"): Promise<BrowserStorage> {
+    if (typeof name !== "string" || !/^[^\\/]+$/.test(name) || name === "." || name.includes("..")) {
+      throw new ArteryError("Invalid", "Bad storage name");
+    }
     const supported = typeof FileSystemFileHandle !== "undefined" && "createSyncAccessHandle" in FileSystemFileHandle.prototype;
     if (!supported) {
       throw new ArteryError("Unsupported", "Browsers let only a dedicated worker keep a database: open it in one");
@@ -120,10 +128,15 @@ export class BrowserStorage implements Store {
     for await (const name of (this.dir as unknown as { keys(): AsyncIterable<string> }).keys()) names.push(name);
     const found: PoolFile[] = [];
     for (const name of names) {
+      const id = +name;
+      if (!/^\d+$/.test(name) || !Number.isSafeInteger(id)) continue;
+      this.count = Math.max(this.count, id + 1);
       const file = await this.openOne(name);
+      if (!file.usable) {
+        file.handle.close();
+        continue;
+      }
       found.push(file);
-      this.free.push(file);
-      this.count = Math.max(this.count, Number(name) + 1);
     }
     this.free.length = 0;
     for (const file of found.sort((a, b) => b.change - a.change)) {

@@ -122,6 +122,22 @@ const unindexed = (k: Kind): boolean =>
     ? k.sorted !== undefined || /float|list|vector/.test(k.item.kind.type) || unindexed(k.item.kind)
     : k.type === "int" ? k.bits === 64 && !k.signed : /bytes|fixed|decimal|null|struct/.test(k.type);
 
+interface ArrowShape {
+  typeId?: number;
+  precision?: number;
+  bitWidth?: number;
+  isSigned?: boolean;
+  children?: { type?: ArrowShape }[] | null;
+}
+
+function vectorEncoding(type: DataType): string | null {
+  const shape = type as unknown as ArrowShape;
+  const item = shape.children?.[0]?.type;
+  if (shape.typeId !== 16 || !item) return null;
+  return item.typeId === 3 ? (item.precision === 0 ? "f16" : item.precision === 1 ? "f32" : null)
+    : item.typeId === 2 && item.bitWidth === 8 && !item.isSigned ? "u8" : null;
+}
+
 export class Table implements AsyncDisposable {
   private isClosed = false;
   private old: Shared | null = null;
@@ -165,6 +181,7 @@ export class Table implements AsyncDisposable {
     const { handle } = this.live();
     const mode = options?.mode ?? "append";
     if (!["append", "overwrite"].includes(mode)) throw new ArteryError("Invalid", `mode: ${mode}`);
+    if (mode === "overwrite" && !this.overwrite) throw new ArteryError("Invalid", "overwrite is not supported on a branch");
     if (mode === "overwrite" && this.old) throw new ArteryError("Invalid", "checked out");
     return this.withFields((fields) => {
       const go = async (ready: Data) => {
@@ -250,13 +267,16 @@ export class Table implements AsyncDisposable {
   }
 
   async alterColumns(alterations: ColumnAlteration[]): Promise<WriteResult> {
+    const current = new Map((await this.reload()).fields.map((field) => [field.name, field]));
     const types: { name: string; type: DataType; nullable: boolean; metadata: Map<string, string> }[] = [];
     const alter = alterations.map(({ path, rename, nullable, dataType }, i) => {
       if (!dataType) return { path, rename, nullable };
       if (typeof dataType !== "object") throw new ArteryError("Unsupported", "Need Arrow type");
-      const [items] = (dataType.children ?? []) as { type: { typeId: number; precision?: number } }[];
-      const half = items?.type.typeId === 3 && items.type.precision === 0;
-      types.push({ name: String(i), type: dataType, nullable: true, metadata: new Map(half ? [["artery.encoding", "f16"]] : []) });
+      const previous = current.get(path);
+      const encoding = vectorEncoding(dataType);
+      const metadata = new Map([...(previous?.metadata ?? [])].filter(([key]) => key.startsWith("artery.")));
+      if (encoding !== null) metadata.set("artery.encoding", encoding);
+      types.push({ name: String(i), type: dataType, nullable: true, metadata });
       return { path, rename, nullable, type: String(i) };
     });
     return this.changeColumns({ alter }, types.length > 0 ? ({ fields: types } as unknown as Schema) : undefined);
@@ -361,6 +381,8 @@ export class Table implements AsyncDisposable {
       const text = options?.config?.text;
       if (text) await this.driver.createIndex(handle, JSON.stringify({ column, text }));
       else await this.driver.optimize(handle);
+    } else {
+      await this.driver.optimize(handle);
     }
   }
 

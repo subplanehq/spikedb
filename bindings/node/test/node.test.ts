@@ -8,6 +8,7 @@ import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 import { Worker } from "node:worker_threads";
 import * as arterydb from "arterydb";
+import { connectWith } from "../dist/api/connection.js";
 import { suite } from "./suite.ts";
 
 const root = mkdtempSync(join(tmpdir(), "arterydb-"));
@@ -365,6 +366,10 @@ test("branches fork copy-on-write, diff and cherry-pick", async () => {
 
   const dev = await branches.create("dev");
   assert.equal(dev.currentBranch(), "dev");
+  await assert.rejects(dev.add([{ id: 4, text: "row 4", vector: [4, 1] }], { mode: "overwrite" }), {
+    kind: "Invalid",
+    message: "overwrite is not supported on a branch",
+  });
   await dev.add([{ id: 4, text: "row 4", vector: [4, 1] }]);
   await dev.delete("id = 2");
   await dev.optimize();
@@ -431,6 +436,41 @@ test("branches fork copy-on-write, diff and cherry-pick", async () => {
   assert.deepEqual(await ids(fromVersion), [1]);
   await assert.rejects(b2.create("bad", { fromTag: "first", fromRef: "main" } as never), { kind: "Invalid" });
   await assert.rejects(b2.create("main"), { kind: "Invalid" });
+});
+
+test("rejects single-letter URI schemes as unsupported", async () => {
+  await assert.rejects(arterydb.connect("a://bucket/path"), { kind: "Unsupported" });
+});
+
+test("connectWith disconnects the database handle when setup fails", async () => {
+  let disconnected: bigint[] = [];
+  const driver = {
+    resolve: (uri: string) => uri,
+    connect: async () => 42n,
+    setVerifyOnOpen: async () => {
+      throw new Error("verify failed");
+    },
+    disconnect: async (db: bigint) => {
+      disconnected.push(db);
+    },
+  } as never;
+  await assert.rejects(connectWith(driver, "db", undefined, undefined, { verifyOnOpen: true }), /verify failed/);
+  assert.deepEqual(disconnected, [42n]);
+  disconnected = [];
+  await assert.rejects(connectWith(driver, "db", async () => {
+    throw new Error("setup failed");
+  }), /setup failed/);
+  assert.deepEqual(disconnected, [42n]);
+  const failing = {
+    resolve: (uri: string) => uri,
+    connect: async () => 7n,
+    disconnect: async () => {
+      throw new Error("disconnect failed");
+    },
+  } as never;
+  await assert.rejects(connectWith(failing, "db", async () => {
+    throw new Error("setup failed");
+  }), /setup failed/);
 });
 
 test("verifyOnOpen catches a damaged segment while default open skips sections", async () => {
