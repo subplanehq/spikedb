@@ -41,6 +41,16 @@ test("counts versions but keeps only the newest", async () => {
   assert.equal(await table.countRows(), 1);
 });
 
+test("rejects single-letter URI schemes as unsupported", async () => {
+  await assert.rejects(arterydb.connect("a://bucket/path"), { kind: "Unsupported" });
+});
+
+test("the gzipped engine and bundle stay under the budget", async () => {
+  const index = await readFile(new URL("../dist/index.js", import.meta.url));
+  const total = gzipSync(wasm, { level: 9 }).length + gzipSync(index, { level: 9 }).length;
+  assert.ok(total < 150_000, `${total}`);
+});
+
 test("says that it has only English stems and stop words", async () => {
   const table = await (await arterydb.connect("languages")).createTable("t", [{ text: "les élèves" }]);
   await assert.rejects(table.createIndex("text", { config: arterydb.Index.fts({ language: "French" }) }), /English/);

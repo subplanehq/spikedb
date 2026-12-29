@@ -181,7 +181,7 @@ export class Engine implements Driver {
       throw new ArteryError("Unsupported", "S3 storage is not supported on WebAssembly");
     }
     if (uri.startsWith("file://")) return normal(uri.slice(7));
-    if (/^[a-z][a-z0-9+.-]+:\/\//i.test(uri)) {
+    if (/^[a-z][a-z0-9+.-]*:\/\//i.test(uri)) {
       throw new ArteryError("Unsupported", `ArteryDB opens a directory in its own storage, not ${uri}`);
     }
     return normal(uri);

@@ -34,8 +34,13 @@ export async function connectWith(
 ): Promise<Connection> {
   const path = driver.resolve(uri);
   const db = await driver.connect(path, options.storageOptions);
-  if (options.verifyOnOpen) await driver.setVerifyOnOpen?.(db, true);
-  await setUp?.(db);
+  try {
+    if (options.verifyOnOpen) await driver.setVerifyOnOpen?.(db, true);
+    await setUp?.(db);
+  } catch (err) {
+    await driver.disconnect(db).catch(() => {});
+    throw err;
+  }
   return new Connection(driver, path, db, embed);
 }
 
@@ -71,8 +76,11 @@ export class Connection implements AsyncDisposable {
   }
 
   async tableNames(options: TableNamesOptions = {}): Promise<string[]> {
-    const names = (await this.driver.tableNames(this.live())).sort();
     const { startAfter, limit } = options;
+    if (limit !== undefined && (!Number.isSafeInteger(limit) || limit < 0)) {
+      throw new ArteryError("Invalid", "limit");
+    }
+    const names = (await this.driver.tableNames(this.live())).sort();
     const after = startAfter === undefined ? names : names.filter((name) => name > startAfter);
     return after.slice(0, limit);
   }
@@ -137,7 +145,7 @@ export class Connection implements AsyncDisposable {
 
   private async replaceNow(db: bigint, name: string, arrow: Uint8Array): Promise<Table> {
     const made = await this.driver.replaceTable(db, name, arrow).catch(async (error) => {
-      if (error?.kind !== "Locked") throw error;
+      if (error?.["kind"] !== "Locked") throw error;
       await this.closeShared(name);
       return this.driver.replaceTable(db, name, arrow);
     });
