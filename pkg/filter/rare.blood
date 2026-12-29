@@ -1,7 +1,9 @@
 /// The less common functions.
 namespace artery.filter
 
-const SMALL: bool = std.os.target() is .Wasm
+priv const SMALL: bool = std.os.target() is .Wasm
+priv const MOST_EDIT_LEN: u64 = 1_000_000
+priv const MOST_EDIT_WORK: u64 = 16_000_000
 
 priv const RARE: [Rule; 46] = [
     Rule { name: "bit_length", f: .BitLength, takes: "t", gives: 'i' }
@@ -153,9 +155,24 @@ priv fn rare_text(f: Func, args: [Block], i: u64, mut out: Block, mut patterns: 
         .Ascii => out.ints.push(if text.len() == 0 { 0 } else { char_code(text, 0).to_i64() })
         .PadStart | .PadEnd => {
             let (n, chars) = (at_least_0(args[1].int(i)), count_chars(text))
-            if n > MOST_TEXT { fail too_long() }
+            if n > MOST_VALUE { fail too_long() }
             let space: Vec<u8> = [' ']
             let fill = if args.len() > 2 { args[2].text(i) } else { space.view_of() }
+            let bytes: u64 = if n <= chars {
+                char_at(text, n)
+            } else if fill.len() == 0 {
+                text.len()
+            } else {
+                let missing = n - chars
+                let round = count_chars(fill)
+                if round == 0 { fail failed("padding text is not valid UTF-8") }
+                let repeats = missing / round
+                if repeats > MOST_VALUE / fill.len() { fail too_long() }
+                let added = repeats * fill.len() + char_at(fill, missing % round)
+                if text.len() > MOST_VALUE || added > MOST_VALUE - text.len() { fail too_long() }
+                text.len() + added
+            }
+            if bytes > MOST_VALUE { fail too_long() }
             if f is .PadEnd { push_chars(mut out.bytes, text, 0, n) }
             if fill.len() > 0 && n > chars {
                 let round = count_chars(fill)
@@ -166,7 +183,7 @@ priv fn rare_text(f: Func, args: [Block], i: u64, mut out: Block, mut patterns: 
         }
         .Repeat => {
             let n = at_least_0(args[1].int(i))
-            if text.len() > 0 && n > MOST_TEXT / text.len() { fail too_long() }
+            if text.len() > 0 && n > MOST_VALUE / text.len() { fail too_long() }
             for _ in 0..(if text.len() == 0 { 0 } else { n }) { append(mut out.bytes, text) }
         }
         .Reverse => {
@@ -206,17 +223,23 @@ priv fn rare_text(f: Func, args: [Block], i: u64, mut out: Block, mut patterns: 
                 append(mut out.bytes, if n > 0 { text[0..parts[few - 1].1] } else { text[parts[parts.len() - few].0..text.len()] })
             }
         }
-        .Levenshtein => out.ints.push(levenshtein(text, args[1].text(i)).to_i64())
+        .Levenshtein => out.ints.push(levenshtein(text, args[1].text(i))?.to_i64())
         .RegexpLike => out.ints.push(if patterns.matches(text, args[1].text(i), flags(args, 2, i))? { 1 } else { 0 })
         .RegexpReplace => patterns.replace(text, args[1].text(i), args[2].text(i), flags(args, 3, i), mut out.bytes)?
         .RegexpCount | .RegexpInstr => {
+            if !std.bytes.is_valid_utf8(text) { fail failed("regexp_count and regexp_instr need UTF-8 text") }
             let start = if args.len() > 2 { args[2].int(i) } else { 1 }
             let nth = if f is .RegexpInstr && args.len() > 3 { args[3].int(i) } else { 1 }
             if start < 1 || nth < 1 { fail failed("regexp_count and regexp_instr count from 1") }
             let more = flags(args, if f is .RegexpInstr { 4 } else { 3 }, i)
             let skipped = char_at(text, start.to_u64() - 1)
             let found = patterns.find_all(text[skipped..text.len()], args[1].text(i), more)?
-            out.ints.push(if f is .RegexpCount { found.len().to_i64() } else if size(nth) > found.len() { 0 } else { count_chars(text[0..skipped + found[size(nth) - 1]]).to_i64() + 1 })
+            let at: i64 = if f is .RegexpCount || size(nth) > found.len() { 0 } else {
+                let stop = skipped + found[size(nth) - 1]
+                if stop > text.len() { fail failed("regular expression match is out of range") }
+                count_chars(text[0..stop]).to_i64() + 1
+            }
+            out.ints.push(if f is .RegexpCount { found.len().to_i64() } else { at })
         }
         _ => {
             assert false
@@ -228,8 +251,12 @@ priv fn rare_text(f: Func, args: [Block], i: u64, mut out: Block, mut patterns: 
 
 priv fn flags(args: [Block], at: u64, i: u64) -> Vec<u8> { if args.len() > at && args[at].has(i) { args[at].text(i).to_vec() } else { [] } }
 
-priv fn levenshtein(a: [u8], b: [u8]) -> u64 {
-    let row = [n for n in 0..count_chars(b) + 1]
+priv fn levenshtein(a: [u8], b: [u8]) -> u64 fails { artery.core.Error } {
+    if !std.bytes.is_valid_utf8(a) || !std.bytes.is_valid_utf8(b) { fail failed("levenshtein needs UTF-8 text") }
+    let (ca, cb) = (count_chars(a), count_chars(b))
+    let work = std.num.max(cb, 1)
+    if ca > MOST_EDIT_LEN || cb > MOST_EDIT_LEN || ca > MOST_EDIT_WORK / work { fail failed("levenshtein input is too large") }
+    let row = [n for n in 0..cb + 1]
     let (i, line) = (0u64, 0u64)
     while i < a.len() {
         let end = next_char(a, i)

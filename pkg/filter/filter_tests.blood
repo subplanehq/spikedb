@@ -224,7 +224,8 @@ test "values come out as LanceDB gives them" {
         }
     }
     let failing = ["id / 0", "id % 0", "abs(-9223372036854775807 - id)", "cast('x' || id as int)", "cast(1e30 * id as int)", "factorial(id + 20)"
-        "repeat(tag, 9223372036854775807)", "chr(id - 2)", "cast(id * 1000 as tinyint)"]
+        "repeat(tag, 9223372036854775807)", "repeat(tag, 40000000)", "lpad(tag, 40000000, 'é')", "rpad(tag, 40000000, 'é')"
+        "chr(id - 2)", "cast(id * 1000 as tinyint)"]
     for text in failing {
         let v = artery.filter.parse_value(text, b.schema)?
         assert (try v.eval(b, [0])) is .Err(.Invalid { .. })
@@ -523,6 +524,16 @@ test "deep nesting is refused and long chains are not" {
     for _ in 0..100_000u64 { nots.push("not ") }
     nots.push("live")
     assert (try artery.filter.parse(nots, s)) is .Err(.Parse { .. })
+    let subs = ""
+    for _ in 0..100_000u64 { subs.push("id[") }
+    subs.push("id")
+    for _ in 0..100_000u64 { subs.push("]") }
+    assert (try artery.filter.parse(subs, s)) is .Err(.Parse { .. })
+    let ins = ""
+    for _ in 0..100_000u64 { ins.push("id in (") }
+    ins.push("id")
+    for _ in 0..100_000u64 { ins.push(")") }
+    assert (try artery.filter.parse(ins, s)) is .Err(.Parse { .. })
     let chain = "id = 0"
     for i in 1..5_000u64 { chain.push(" or id = $i") }
     assert rows(sample(), chain)?.len() == 6
@@ -1053,4 +1064,77 @@ test "float NOT IN with mixed i64, f64, and u64 literals does not trap" {
     }
     assert rows(b, "f NOT IN (9007199254740993, 1e3, 1.5, 9223372036854775808)")? == []
     assert rows(b, "f NOT IN (9007199254740993, 1e3, 9223372036854775808)")? == [0u32]
+}
+
+test "lazy branches are not evaluated when a value is already known" {
+    let b = sample()
+    let all: Vec<u32> = [0u32, 1, 2, 3, 4, 5, 6, 7]
+    assert rows(b, "coalesce(1, 1 / 0) = 1")? == all
+    assert rows(b, "nvl2(true, 1, 1 / 0) = 1")? == all
+    assert rows(b, "not (false and 1 / 0 = 0)")? == all
+    assert rows(b, "true or 1 / 0 = 0")? == all
+    let docs = [3u32, 0]
+    let c = artery.filter.parse_value("coalesce(1, 1 / 0)", b.schema)?.eval(b, docs)?
+    assert c.data is .I64(xs) && xs == [1i64, 1].to_vec()
+    let n = artery.filter.parse_value("nvl2(true, 1, 1 / 0)", b.schema)?.eval(b, docs)?
+    assert n.data is .I64(xs) && xs == [1i64, 1].to_vec()
+    let a = artery.filter.parse_value("not (false and 1 / 0 = 0)", b.schema)?.eval(b, docs)?
+    assert a.data is .Bool(xs) && xs == [true, true].to_vec()
+    let o = artery.filter.parse_value("true or 1 / 0 = 0", b.schema)?.eval(b, docs)?
+    assert o.data is .Bool(xs) && xs == [true, true].to_vec()
+    assert (try artery.filter.parse_value("nullif(1, 1 / 0)", b.schema)?.eval(b, [0u32])) is .Err(.Invalid { .. })
+}
+
+test "decimal casts reject bad scales and huge literals" {
+    let b = extra_batch()
+    assert (try artery.filter.parse("d = CAST('1.50' AS DECIMAL(10, 11))", b.schema)) is .Err(.Parse { .. })
+    assert (try artery.filter.parse("d = CAST('1.50' AS DECIMAL(10, -1))", b.schema)) is .Err(.Parse { .. })
+    let big = ""
+    for _ in 0..100_000u64 { big.push("9") }
+    let v = artery.filter.parse_value("CAST('$big' AS DECIMAL(38, 2))", b.schema)?
+    assert (try v.eval(b, [0u32])) is .Err(.Invalid { .. })
+    if (try artery.filter.parse_value("[$big.0]", b.schema)) is .Ok(lit) {
+        assert (try lit.eval(b, [0u32])) is .Ok(_) | .Err(.Parse { .. } | .Invalid { .. })
+    }
+    let zeros = ""
+    for _ in 0..100_000u64 { zeros.push("0") }
+    let z = artery.filter.parse_value("CAST('$zeros' AS DECIMAL(38, 2))", b.schema)?
+    assert (try z.eval(b, [0u32])) is .Err(.Invalid { .. })
+}
+
+test "malformed text and oversized edits do not trap text functions" {
+    let malformed = artery.core.Batch {
+        schema: artery.core.Schema { fields: [field("s", .Str)] }
+        rows: 1
+        columns: [bytes_column([[0x80u8, 0x80].to_vec()], .None)]
+    }
+    let lev = artery.filter.parse_value("levenshtein(s, 'a')", malformed.schema)?
+    assert (try lev.eval(malformed, [0u32])) is .Err(.Invalid { .. })
+    let reg = artery.filter.parse_value("regexp_instr(s, 'a')", malformed.schema)?
+    assert (try reg.eval(malformed, [0u32])) is .Err(.Invalid { .. })
+    let long = ""
+    for _ in 0..5000u64 { long.push("a") }
+    let cell: Vec<u8> = []
+    cell.push_str(long)
+    let big = artery.core.Batch {
+        schema: artery.core.Schema { fields: [field("s", .Str)] }
+        rows: 1
+        columns: [bytes_column([move cell], .None)]
+    }
+    let edit = artery.filter.parse_value("levenshtein(s, s)", big.schema)?
+    assert (try edit.eval(big, [0u32])) is .Err(.Invalid { .. })
+}
+
+test "a list whose item count is far beyond its bytes is refused" {
+    let item = artery.core.Field { name: "item", kind: .I64, nullable: true }
+    let cell: Vec<u8> = [0xffu8, 0xff, 0xff, 0xff, 0]
+    let b = artery.core.Batch {
+        schema: artery.core.Schema {
+            fields: [artery.core.Field { name: "l", kind: .Bytes, nullable: true, meaning: .Some(.List { size: 0, items: [item] }) }]
+        }
+        rows: 1
+        columns: [bytes_column([cell], .None)]
+    }
+    let v = artery.filter.parse_value("array_length(l)", b.schema)?
+    assert (try v.eval(b, [0u32])) is .Err(.Corrupt { .. })
 }

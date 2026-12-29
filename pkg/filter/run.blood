@@ -13,6 +13,7 @@ struct Block {
 }
 
 priv const MOST_TEXT: u64 = 0x7fff_ffff
+priv const MOST_VALUE: u64 = 64 * 1024 * 1024
 
 @inline fn Block.at(b: Block, i: u64) -> u64 { if b.one { 0 } else { i } }
 @inline fn Block.has(b: Block, i: u64) -> bool { b.valid.is_empty() || b.valid[b.at(i)] }
@@ -110,6 +111,9 @@ priv fn run<C: artery.core.Columns>(v: Value, columns: C, docs: [u32], mut patte
             b
         }
         .Call { f, args } => {
+            if f is .And | .Or | .Coalesce | .Nvl2 | .NullIf {
+                return run_lazy(f, args, v.holds, columns, docs, mut patterns)?
+            }
             if f is .ArrayHas && args[0].node is .Column(field) && args[1].node is .Const(.Some(value)) {
                 if scan_has(columns, args[0], field, value, docs)? is .Some(found) { return found }
             }

@@ -299,7 +299,10 @@ priv fn is_extra_kind(k: Kind) -> bool { k is .U64 | .Decimal | .Bytes | .Map }
             cast_to(move left, to, false)?
         }
         .Sign(.OpenList) => {
-            let item = item_at(move left, p.expression(0)?, at)?
+            p.enter(at)?
+            let index = p.expression(0)?
+            p.depth -= 1
+            let item = item_at(move left, move index, at)?
             if !p.eat_sign(.CloseList) { fail p.unexpected("']'") }
             item
         }
@@ -325,7 +328,9 @@ priv fn Parser.predicate(mut p: Parser, move left: Value) -> Value fails { arter
     let at = left.at
     let out = if p.eat_word("IN") {
         if !p.eat_sign(.Open) { fail p.unexpected("'('") }
+        p.enter(p.at())?
         let items = p.list(.Close)?
+        p.depth -= 1
         if items.is_empty() {
             p.pos -= 1
             fail p.unexpected("a value")
@@ -339,9 +344,11 @@ priv fn Parser.predicate(mut p: Parser, move left: Value) -> Value fails { arter
             within(move left, move items, p.names)?
         }
     } else if p.eat_word("BETWEEN") {
+        p.enter(p.at())?
         let lo = p.expression(COMPARE)?
         if !p.eat_word("AND") { fail p.unexpected("AND") }
         let hi = p.expression(COMPARE)?
+        p.depth -= 1
         if is_extra_kind(left.holds) || is_extra_kind(lo.holds) || is_extra_kind(hi.holds) {
             artery.core.need_extras()?
             between_extra(p, move left, move lo, move hi)?
@@ -354,7 +361,9 @@ priv fn Parser.predicate(mut p: Parser, move left: Value) -> Value fails { arter
         if !fold && !p.eat_word("LIKE") { fail p.unexpected("IN, BETWEEN or LIKE") }
         plain(left)?
         if !(left.holds is .Str | .Null) { fail bad("LIKE needs text, and this is ${describe(left)}", at) }
+        p.enter(p.at())?
         let pattern = p.expression(LIKE)?
+        p.depth -= 1
         plain(pattern)?
         call(.Like { fold }, [widen(move left, .Str)?, widen(move pattern, .Str)?], .Bool, at)?
     }
@@ -566,6 +575,7 @@ priv fn Parser.target(mut p: Parser) -> Target fails { artery.core.Error } {
                 if !p.eat_sign(.Close) { fail p.unexpected("')'") }
             }
             if precision == 0 || precision > 76 { fail bad("decimal precision must be from 1 to 76", at) }
+            if scale < 0 || scale > precision.to_i32() { fail bad("decimal scale must be from 0 to $precision", at) }
             let bits: u32 = if precision <= 38 { 128 } else { 256 }
             return .Decimal { bits, precision, scale }
         }

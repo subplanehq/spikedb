@@ -157,7 +157,7 @@ fn Row.split(mut row: Row, text: [u8], rules: artery.core.TextRules, data: [u8])
         .Spaces | .Whole => row.split_spaces(text, rules, most)
         .Grams { min, max, prefix } => { return row.split_grams(text, rules.lower_case, (min.to_u64(), max.to_u64()), prefix, most) }
         .Code { rules: code } => row.split_code(text, code, rules.lower_case, most)
-        .Icu { split } => { if !(std.os.target() is .Wasm) { row.split_icu(text, split, rules.lower_case, most, data) } }
+        .Icu { split } => { if !(std.os.target() is .Wasm) { row.split_icu(text, IcuFlags { split, lower_case: rules.lower_case }, most, data) } }
     }
     true
 }
@@ -271,7 +271,7 @@ fn Row.split_spaces(mut row: Row, text: [u8], rules: artery.core.TextRules, most
 }
 
 priv fn Row.split_grams(mut row: Row, text: [u8], lower_case: bool, sizes: (u64, u64), prefix: bool, most: u64) -> bool {
-    let starts: Vec<u32> = Vec.with_capacity(text.len() + 1)
+    let starts: Vec<u32> = Vec.with_capacity(std.num.min(text.len() + 1, 4096))
     let at: u64 = 0
     while at < text.len() {
         let .Ok(d) = (try std.bytes.decode_utf8_at(text, at)) else { break }

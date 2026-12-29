@@ -326,7 +326,8 @@ priv fn Index.route(x: Index, bin: u32) -> Route {
 priv fn Index.flip_before(x: Index, r: Route, mut words: Vec<u64>) fails { artery.core.Error } {
     if r.cut > x.cuts {
         let all = words.view_of_mut()
-        flip_run(mut all, 0, x.docs.to_u64())
+        let done = flip_run(mut all, 0, x.docs.to_u64())
+        if !done { fail .Corrupt { what: "column index bitmap", at: entry_at(0) } }
         x.flip(0, mut words)?
     } else if r.cut > 0 {
         x.flip(x.bins + r.cut, mut words)?
@@ -472,7 +473,7 @@ priv enum Body {
 }
 
 @derive(Copy)
-priv struct Containers { set: [u8], count: u64, runs: bool, flags: u64, keys: u64, next: u64, at: u64 }
+priv struct Containers { set: [u8], count: u64, flags: u64, keys: u64, next: u64, at: u64, runs: bool, last: u16 }
 
 priv fn Containers.open(set: [u8]) -> Option<Containers> {
     if set.len() < 4 { return .None }
@@ -488,98 +489,165 @@ priv fn Containers.open(set: [u8]) -> Option<Containers> {
     if count > bitmap.MAX_CONTAINERS { return .None }
     let at = keys + count * 4 + (if !runs || count >= bitmap.NO_OFFSET_THRESHOLD { count * 4 } else { 0 })
     if at > set.len() { return .None }
-    .Some(Containers { set, count, runs, flags, keys, next: 0, at })
+    .Some(Containers { set, count, flags, keys, next: 0, at, runs, last: 0 })
 }
 
-priv fn Containers.step(mut c: Containers) -> Option<(u64, Body)> {
+priv fn Containers.step(mut c: Containers) -> Option<(u64, u64, Body)> {
     let i = c.next
+    if i >= c.count { return .None }
     let key = std.bytes.load_u16_le(c.set, c.keys + i * 4).to_u64()
-    let len = std.bytes.load_u16_le(c.set, c.keys + i * 4 + 2).to_u64() + 1
+    if c.next > 0 && key <= c.last.to_u64() { return .None }
+    c.last = key.to_u16()
+    let card = std.bytes.load_u16_le(c.set, c.keys + i * 4 + 2).to_u64() + 1
     let is_runs = c.runs && (c.set[c.flags + i / 8] >> (i % 8).to_u8()) & 1 == 1
-    if is_runs {
+    let size = if is_runs {
         if c.at + 2 > c.set.len() { return .None }
-        len = std.bytes.load_u16_le(c.set, c.at).to_u64() * 4
+        let runs = std.bytes.load_u16_le(c.set, c.at).to_u64()
         c.at += 2
+        runs * 4
+    } else if card <= bitmap.ARRAY_MAX_LEN {
+        card * 2
+    } else {
+        bitmap.BITSET_BYTES
     }
-    let size = if is_runs { len } else if len <= bitmap.ARRAY_MAX_LEN { len * 2 } else { bitmap.BITSET_BYTES }
-    if c.at + size > c.set.len() { return .None }
+    if c.at > c.set.len() || size > c.set.len() - c.at { return .None }
     let body = c.set[c.at..c.at + size]
     c.at += size
     c.next = i + 1
-    .Some((key, if is_runs { .Runs(body) } else if len <= bitmap.ARRAY_MAX_LEN { .Array(body) } else { .Bits(body) }))
+    .Some((key, card, if is_runs { .Runs(body) } else if card <= bitmap.ARRAY_MAX_LEN { .Array(body) } else { .Bits(body) }))
 }
 
-priv fn flip_roaring(set: [u8], mut words: Vec<u64>) -> bool {
+fn flip_roaring(set: [u8], mut words: Vec<u64>) -> bool {
     let .Some(c) = Containers.open(set) else { return false }
     while c.next < c.count {
-        let .Some((key, body)) = c.step() else { return false }
-        let first = key * bitmap.BITSET_WORDS
-        if first >= words.len() { return false }
-        let window = words.slice_mut(first, first + bitmap.BITSET_WORDS)
-        match body {
-            .Array(lows) => flip_array(lows, mut window)
-            .Bits(bits) => flip_bitset(bits, mut window)
-            .Runs(runs) => for r in 0..runs.len() / 4 {
-                let start = std.bytes.load_u16_le(runs, r * 4).to_u64()
-                let end = start + std.bytes.load_u16_le(runs, r * 4 + 2).to_u64() + 1
-                if end > 65_536 { return false }
-                flip_run(mut window, start, end)
-            }
+        let .Some((key, card, body)) = c.step() else { return false }
+        let first = key.checked_mul(bitmap.BITSET_WORDS) ?? { return false }
+        let stop = first.checked_add(bitmap.BITSET_WORDS) ?? { return false }
+        if stop > words.len() { return false }
+        let window = words.slice_mut(first, stop)
+        let ok = match body {
+            .Array(lows) => flip_array(lows, card, mut window)
+            .Bits(bits) => flip_bitset(bits, card, mut window)
+            .Runs(runs) => flip_runs(runs, card, mut window)
         }
+        if !ok { return false }
     }
     c.at == set.len()
 }
 
-priv fn list_roaring(set: [u8], docs: u32, mut out: Vec<u32>) -> bool {
+fn list_roaring(set: [u8], docs: u32, mut out: Vec<u32>) -> bool {
     let .Some(c) = Containers.open(set) else { return false }
-    let from = out.len()
     while c.next < c.count {
-        let .Some((key, body)) = c.step() else { return false }
-        let base = (key << 16).to_u32()
+        let .Some((key, card, body)) = c.step() else { return false }
+        let base = key.checked_mul(65_536) ?? { return false }
+        if base >= docs.to_u64() { return false }
         match body {
-            .Array(lows) => for i in 0..lows.len() / 2 { out.push(base + std.bytes.load_u16_le(lows, i * 2).to_u32()) }
-            .Bits(bits) => for w in 0..bitmap.BITSET_WORDS {
-                let left = std.bytes.load_u64_le(bits, w * 8)
-                while left != 0 {
-                    out.push(base + (w * 64 + left.trailing_zeros()).to_u32())
-                    left &= left - 1
+            .Array(lows) => {
+                if lows.len() % 2 != 0 || lows.len() / 2 != card { return false }
+                let prev: i64 = -1
+                for i in 0..card {
+                    let low = std.bytes.load_u16_le(lows, i * 2).to_u64()
+                    if low.to_i64() <= prev { return false }
+                    let doc = base + low
+                    if doc >= docs.to_u64() { return false }
+                    out.push(doc.to_u32())
+                    prev = low.to_i64()
                 }
             }
-            .Runs(runs) => for r in 0..runs.len() / 4 {
-                let start = std.bytes.load_u16_le(runs, r * 4).to_u32()
-                let more = std.bytes.load_u16_le(runs, r * 4 + 2).to_u32()
-                if start + more > 65_535 { return false }
-                for low in start..=start + more { out.push(base + low) }
+            .Bits(bits) => {
+                if bits.len() != bitmap.BITSET_BYTES { return false }
+                let count: u64 = 0
+                for w in 0..bitmap.BITSET_WORDS {
+                    let left = std.bytes.load_u64_le(bits, w * 8)
+                    while left != 0 {
+                        let low = w * 64 + left.trailing_zeros()
+                        let doc = base + low
+                        if doc >= docs.to_u64() || count >= card { return false }
+                        out.push(doc.to_u32())
+                        count += 1
+                        left &= left - 1
+                    }
+                }
+                if count != card { return false }
+            }
+            .Runs(runs) => {
+                if runs.len() % 4 != 0 { return false }
+                let count: u64 = 0
+                let prev_end: i64 = -1
+                for r in 0..runs.len() / 4 {
+                    let start = std.bytes.load_u16_le(runs, r * 4).to_u64()
+                    let more = std.bytes.load_u16_le(runs, r * 4 + 2).to_u64()
+                    let end = start + more + 1
+                    if end > 65_536 || start.to_i64() < prev_end { return false }
+                    prev_end = end.to_i64()
+                    count += end - start
+                    if count > card { return false }
+                    for low in start..end {
+                        let doc = base + low
+                        if doc >= docs.to_u64() { return false }
+                        out.push(doc.to_u32())
+                    }
+                }
+                if count != card { return false }
             }
         }
     }
-    for doc in out.view_of()[from..] { if doc >= docs { return false } }
     c.at == set.len()
 }
 
-priv fn flip_array(lows: [u8], mut words: [u64]) {
-    assert words.len() == bitmap.BITSET_WORDS
-    for i in 0..lows.len() / 2 {
+priv fn flip_array(lows: [u8], card: u64, mut words: [u64]) -> bool {
+    if words.len() != bitmap.BITSET_WORDS || lows.len() % 2 != 0 || lows.len() / 2 != card { return false }
+    let prev: i64 = -1
+    for i in 0..card {
         let low = std.bytes.load_u16_le(lows, i * 2).to_u64()
-        words[low / 64] ^= 1u64 << (low % 64)
+        if low.to_i64() <= prev { return false }
+        let at = low / 64
+        if at >= words.len() { return false }
+        words[at] ^= 1u64 << (low % 64)
+        prev = low.to_i64()
     }
+    true
 }
 
-priv fn flip_bitset(bits: [u8], mut words: [u64]) {
-    assert words.len() == bitmap.BITSET_WORDS && bits.len() == bitmap.BITSET_BYTES
-    for w in 0..bitmap.BITSET_WORDS { words[w] ^= std.bytes.load_u64_le(bits, w * 8) }
+priv fn flip_bitset(bits: [u8], card: u64, mut words: [u64]) -> bool {
+    if words.len() != bitmap.BITSET_WORDS || bits.len() != bitmap.BITSET_BYTES { return false }
+    let count: u64 = 0
+    for w in 0..bitmap.BITSET_WORDS {
+        let x = std.bytes.load_u64_le(bits, w * 8)
+        count += x.popcount()
+        words[w] ^= x
+    }
+    count == card
 }
 
-priv fn flip_run(mut words: [u64], from: u64, to: u64) {
-    if from >= to { return }
+priv fn flip_runs(runs: [u8], card: u64, mut words: [u64]) -> bool {
+    if words.len() != bitmap.BITSET_WORDS || runs.len() % 4 != 0 { return false }
+    let count: u64 = 0
+    let prev_end: i64 = -1
+    for r in 0..runs.len() / 4 {
+        let start = std.bytes.load_u16_le(runs, r * 4).to_u64()
+        let more = std.bytes.load_u16_le(runs, r * 4 + 2).to_u64()
+        let end = start + more + 1
+        if end > 65_536 || start.to_i64() < prev_end { return false }
+        prev_end = end.to_i64()
+        count += end - start
+        if count > card || !flip_run(mut words, start, end) { return false }
+    }
+    count == card
+}
+
+priv fn flip_run(mut words: [u64], from: u64, to: u64) -> bool {
+    if from >= to || to > words.len() * 64 { return false }
     let (a, b) = (from / 64, (to - 1) / 64)
+    if a >= words.len() || b >= words.len() { return false }
     let head = ~0u64 << (from % 64)
     let tail = ~0u64 >> (63 - (to - 1) % 64)
     if a == b {
         words[a] ^= head & tail
-        return
+        return true
     }
     words[a] ^= head
     for w in a + 1..b { words[w] = ~words[w] }
     words[b] ^= tail
+    true
 }

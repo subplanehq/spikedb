@@ -48,11 +48,16 @@ priv fn load_list<C: artery.core.Columns>(columns: C, v: Value, field: u32, docs
     let out = load(columns, .Other, field, docs)
     let .Some(.List { size, items }) = v.meaning else { return out }
     let kind = item_of(v).0
+    let width = artery.core.cell_width(items[0])
     let inside = Block {}
     for i in 0..docs.len() {
         if out.has(i) {
-            let r = artery.core.CellReader.new(columns.bytes_at(field, docs[i]))
+            let cell = columns.bytes_at(field, docs[i])
+            let r = artery.core.CellReader.new(cell)
             let (n, optional) = r.list(size)?
+            let per: u64 = if optional { 1 } else { match width { .Some(w) if w > 0 => w, .Some(_) => { if n > 0 { fail .Corrupt { what: "a list is damaged", at: 0 } }; 1 }, .None => 1 } }
+            if n > cell.len() / per { fail .Corrupt { what: "a list is damaged", at: 0 } }
+            if n > MOST_TEXT || inside.values(kind) > MOST_TEXT - n { fail too_long() }
             for _ in 0..n {
                 if optional && !r.flag()? {
                     inside.push_null(kind)
@@ -66,9 +71,9 @@ priv fn load_list<C: artery.core.Columns>(columns: C, v: Value, field: u32, docs
                     append(mut inside.bytes, raw)
                     inside.end_text()?
                 } else {
-                    let raw = r.take(artery.core.cell_width(items[0]) ?? 0)?
+                    let raw = r.take(width ?? 0)?
                     if is_float(kind) {
-                        inside.floats.push(fraction(raw))
+                        inside.floats.push(fraction(raw)?)
                         inside.keep()
                         continue
                     }
@@ -94,8 +99,10 @@ priv fn whole_number(raw: [u8], item: artery.core.Field) -> i64 {
     (bits << empty).cast_signed() >> empty.to_i64()
 }
 
-priv fn fraction(raw: [u8]) -> f64 {
-    if raw.len() == 4 { std.f32.from_bits(std.bytes.load_u32_le(raw, 0)).to_f64() } else { std.f64.from_bits(std.bytes.load_u64_le(raw, 0)) }
+priv fn fraction(raw: [u8]) -> f64 fails { artery.core.Error } {
+    if raw.len() == 4 { return std.f32.from_bits(std.bytes.load_u32_le(raw, 0)).to_f64() }
+    if raw.len() == 8 { return std.f64.from_bits(std.bytes.load_u64_le(raw, 0)) }
+    fail .Corrupt { what: "a float cell is damaged", at: 0 }
 }
 
 priv fn scan_has<C: artery.core.Columns>(columns: C, list: Value, field: u32, value: Literal, docs: [u32]) -> Option<Block> fails { artery.core.Error } {
@@ -127,7 +134,7 @@ priv fn scan_has<C: artery.core.Columns>(columns: C, list: Value, field: u32, va
             for _ in 0..n {
                 if optional && !r.flag()? { continue }
                 let item = if width == 0 { r.text()? } else { r.take(width)? }
-                if if fractions { fraction(item) == number } else { item == wanted.view_of() } {
+                if if fractions { fraction(item)? == number } else { item == wanted.view_of() } {
                     found = true
                     break
                 }
@@ -174,8 +181,8 @@ priv fn put(mut out: Vec<u8>, n: u64, width: u64) { for b in 0..width { out.push
 
 priv fn make_list(move args: Vec<Value>, at: u64) -> Value fails { artery.core.Error } {
     for arg in args { plain(arg)? }
-    let (args, kind, meaning) = alike(move args)?
-    let v = call(.MakeList, move args, .List, at)?
+    let (list_args, kind, meaning) = alike(move args)?
+    let v = call(.MakeList, move list_args, .List, at)?
     v.meaning = .Some(list_type(kind, meaning))
     v
 }
