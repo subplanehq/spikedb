@@ -76,9 +76,8 @@ static struct {
 static bool loaded = false;
 
 struct bytes {
-  const uint8_t *data;
+  uint8_t *data;
   size_t len;
-  napi_ref ref;
 };
 
 struct call {
@@ -95,6 +94,7 @@ struct call {
 };
 
 #define STATUS_TRAP 1000
+#define MAX_THREADS 256
 
 static bool returns_bytes(enum op op) {
   return op == OP_TABLE_NAMES || op == OP_SCHEMA || op == OP_SEARCH || op == OP_SEARCH_VECTOR ||
@@ -208,8 +208,9 @@ static void execute(struct call *c) {
 }
 
 static void release(napi_env env, struct call *c) {
-  if (env && c->a.ref) napi_delete_reference(env, c->a.ref);
-  if (env && c->b.ref) napi_delete_reference(env, c->b.ref);
+  (void)env;
+  free(c->a.data);
+  free(c->b.data);
   free(c->result);
   free(c->error);
   free(c);
@@ -305,8 +306,28 @@ struct pool {
   struct call *first, *last;
   bool stopping;
   napi_threadsafe_function done;
+  napi_env env;
   uint32_t open;
 };
+
+static void deliver(struct pool *pool, struct call *c) {
+  napi_status status = napi_call_threadsafe_function(pool->done, c, napi_tsfn_nonblocking);
+  if (status == napi_queue_full) status = napi_call_threadsafe_function(pool->done, c, napi_tsfn_blocking);
+  if (status == napi_ok) return;
+  c->status = STATUS_TRAP;
+  free(c->error);
+  c->error = strdup("could not deliver the result");
+  release(NULL, c);
+  lock(&pool->lock);
+  bool last = false;
+  if (pool->open > 0) {
+    pool->open--;
+    last = pool->open == 0;
+  }
+  napi_env env = pool->env;
+  unlock(&pool->lock);
+  if (last && status != napi_closing && env) napi_unref_threadsafe_function(env, pool->done);
+}
 
 static THREAD_RESULT work(void *data) {
   struct worker *me = data;
@@ -327,7 +348,7 @@ static THREAD_RESULT work(void *data) {
       pool->idle = me;
     }
     unlock(&pool->lock);
-    if (napi_call_threadsafe_function(pool->done, c, napi_tsfn_nonblocking) != napi_ok) release(NULL, c);
+    deliver(pool, c);
     lock(&pool->lock);
   }
   unlock(&pool->lock);
@@ -384,10 +405,17 @@ static void settle(napi_env env, napi_value unused, void *context, void *data) {
   struct pool *pool = context;
   if (!env) {
     release(NULL, data);
+    lock(&pool->lock);
+    if (pool->open > 0) pool->open--;
+    unlock(&pool->lock);
     return;
   }
   complete(env, data);
-  if (--pool->open == 0) napi_unref_threadsafe_function(env, pool->done);
+  lock(&pool->lock);
+  if (pool->open > 0) pool->open--;
+  bool last = pool->open == 0;
+  unlock(&pool->lock);
+  if (last) napi_unref_threadsafe_function(env, pool->done);
 }
 
 static void stop(void *data) {
@@ -397,6 +425,7 @@ static void stop(void *data) {
   while (pool->first) {
     struct call *c = pool->first;
     pool->first = c->next;
+    if (pool->open > 0) pool->open--;
     release(NULL, c);
   }
   for (struct worker *w = pool->all; w; w = w->next) signal_send(&w->wake);
@@ -423,7 +452,8 @@ static struct pool *new_pool(napi_env env, uint32_t most) {
   struct pool *pool = calloc(1, sizeof *pool);
   if (!pool) return NULL;
   lock_init(&pool->lock);
-  pool->most = most;
+  pool->most = most > MAX_THREADS ? MAX_THREADS : most;
+  pool->env = env;
   napi_value name;
   if (napi_create_string_utf8(env, "arterydb", NAPI_AUTO_LENGTH, &name) != napi_ok ||
       napi_create_threadsafe_function(env, NULL, NULL, name, 0, 1, pool, free_pool, pool, settle, &pool->done) != napi_ok) {
@@ -451,9 +481,12 @@ static bool take_bytes(napi_env env, napi_value value, struct bytes *out) {
   if (napi_get_typedarray_info(env, value, &kind, &len, &data, NULL, NULL) != napi_ok) return false;
   if (kind != napi_uint8_array) return false;
   if (len == 0) return true;
-  out->data = data;
+  uint8_t *copy = malloc(len);
+  if (!copy) return false;
+  memcpy(copy, data, len);
+  out->data = copy;
   out->len = len;
-  return napi_create_reference(env, value, 1, &out->ref) == napi_ok;
+  return true;
 }
 
 static napi_value run(napi_env env, napi_callback_info info) {
@@ -487,7 +520,10 @@ static napi_value run(napi_env env, napi_callback_info info) {
     complete(env, c);
     return promise;
   }
-  if (pool->open++ == 0) napi_ref_threadsafe_function(env, pool->done);
+  lock(&pool->lock);
+  bool first = pool->open++ == 0;
+  unlock(&pool->lock);
+  if (first) napi_ref_threadsafe_function(env, pool->done);
   return promise;
 }
 
@@ -529,7 +565,7 @@ static napi_value load(napi_env env, napi_callback_info info) {
   napi_value argv[2], version;
   napi_get_cb_info(env, info, &argc, argv, NULL, NULL);
   if (argc != 2 || napi_get_value_string_utf8(env, argv[0], NULL, 0, &len) != napi_ok ||
-      napi_get_value_uint32(env, argv[1], &threads) != napi_ok || threads == 0) {
+      napi_get_value_uint32(env, argv[1], &threads) != napi_ok || threads == 0 || threads > MAX_THREADS) {
     return fail(env, "load takes a path and a number of threads");
   }
   if (!loaded) {

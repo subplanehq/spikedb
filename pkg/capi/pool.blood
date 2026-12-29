@@ -51,12 +51,13 @@ priv fn this_process() -> u32 { if ONE_THREAD { 0 } else { std.os.current_pid() 
 
 priv fn is_other(process: u32) -> bool { !ONE_THREAD && process != this_process() }
 
-priv fn new_pool(db: artery.engine.Database, name: str, branch: Option<str>, version: Option<u64>, tidies: bool, move t: artery.engine.Table) -> u64 needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, Shim, artery.storage.StoreOps } fails { artery.core.Error } {
+priv fn new_pool(db: artery.engine.Database, name: str, branch: Option<str>, version: Option<u64>, tidies: bool, move t: artery.engine.Table) -> u64 needs { std.sys.Fs, std.tasks.Tasks, Shim, artery.storage.StoreOps } fails { artery.core.Error } {
     let idle: Vec<artery.engine.Table> = Vec.new_linear()
     let most = if !artery.storage.CAN_SHARE { 1 } else { std.num.max(std.tasks.Tasks.width(), 2) }
     idle.reserve(most + 2)
     let may_tidy = tidies && !ONE_THREAD && artery.storage.CAN_SHARE
     let worn = may_tidy && t.wants_optimize(TIDY_ROWS)
+    let opened_version = t.version()
     idle.push_linear(move t)
     let lanes = std.sync.Shared.new(Lanes {
         db: db.clone()
@@ -72,6 +73,7 @@ priv fn new_pool(db: artery.engine.Database, name: str, branch: Option<str>, ver
     })
     match move std.hot.try_box_new_shared_with_key(Pool { process: this_process(), idle, tidying: false, asked: false, cleans: false, tidy_rows: TIDY_ROWS, closing: false, shared: lanes }, TABLE) {
         .Ok(h) => {
+            if !ONE_THREAD { Shim.note_version(opened_version) }
             if worn { ask_to_tidy(h, false) }
             h
         }
@@ -100,7 +102,12 @@ priv fn claim<T: std.Storable + ?Discard>(h: u64, key: std.hot.BoxKey<T>) -> (st
         match move std.hot.try_box_lease(h, key) {
             .Claimed(held) => return move held
             .Invalid => fail BadHandle {}
-            .Busy => { if !ONE_THREAD && tried >= CLAIM_SPINS { let _ = try std.tasks.sleep(std.time.nanos(50_000)) } }
+            .Busy => if !ONE_THREAD && tried >= CLAIM_SPINS {
+                match move (try std.tasks.sleep(std.time.nanos(50_000))) {
+                    .Ok(_) => ()
+                    .Err(_) => ()
+                }
+            }
         }
     }
     fail BadHandle {}
@@ -160,7 +167,12 @@ priv fn with_table(h: u64, lane: Lane, move call: TableCall) -> u64 needs { std.
     let done = try { if !ONE_THREAD && call is .Tidy { tidy_up(h, lanes, mut t)? } else { run_on(mut t, move call)? } }
     let worn = !ONE_THREAD && lane is .Write && std.sync.Shared.with(lanes, { l => l.tidies }) && done is .Ok(_) && is_worn(t, tidy_rows)
     if !ONE_THREAD && done is .Ok(_) { Shim.note_version(t.version()) }
-    if done is .Err(.Poisoned) { let _ = try t.close() } else { give_back(h, move t) }
+    if done is .Err(.Poisoned) {
+        match move (try t.close()) {
+            .Ok(_) => ()
+            .Err(_) => ()
+        }
+    } else { give_back(h, move t) }
     if worn { ask_to_tidy(h, true) }
     done?
 }
@@ -346,7 +358,14 @@ priv fn give_back(h: u64, move t: artery.engine.Table) needs {std.sys.Fs, std.ta
             let now = t.generation()
             p.idle.push_linear(move t)
             std.hot.box_restore(move lease, move p)
-            if !ONE_THREAD { while take_older(h, now) is .Some(old) { let _ = try old.close() } }
+            if !ONE_THREAD {
+                while take_older(h, now) is .Some(old) {
+                    match move (try old.close()) {
+                        .Ok(_) => ()
+                        .Err(_) => ()
+                    }
+                }
+            }
         }
         .Err(_) => t.abandon()
     }

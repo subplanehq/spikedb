@@ -75,6 +75,7 @@ priv fn open_at(path: str, how: std.sys.OpenHow) -> std.os.Fd needs { Host } fai
 priv fn size_of(raw: i32) -> u64 needs { Host } fails { std.sys.IoError } {
     let n = Host.size(raw)
     if n < 0.0 { let _ = check(n.to_i32(), "")? }
+    if !(n >= 0.0 && n.is_finite()) { fail std.sys.io_of(std.os.EIO, "") }
     n.to_u64()
 }
 
@@ -82,7 +83,9 @@ priv fn fill(raw: i32, at: u64, mut into: [u8]) -> u64 needs { Host } fails { st
     let done: u64 = 0
     while done < into.len {
         let end = std.num.min(done + CHUNK, into.len)
+        let want = end - done
         let got = check(Host.read(raw, (at + done).to_f64(), mut into[done..end]), "")?.to_u64()
+        if got > want { fail std.sys.io_of(std.os.EIO, "") }
         if got == 0 { break }
         done += got
     }
@@ -95,6 +98,7 @@ priv fn put(raw: i32, at: Option<u64>, bytes: [u8]) needs { Host } fails { std.s
         let end = std.num.min(done + CHUNK, bytes.len)
         let from = match at { .Some(base) => (base + done).to_f64(), .None => CURSOR }
         let put = check(Host.write(raw, from, bytes[done..end]), "")?.to_u64()
+        if put > end - done { fail std.sys.io_of(std.os.EIO, "") }
         if put == 0 { fail std.sys.io_of(std.os.EIO, "") }
         done += put
     }
@@ -138,10 +142,13 @@ priv fn entries(dir: str) -> Vec<std.sys.DirEntry> needs { Host } fails { std.sy
     let start: u64 = 0
     for i in 0..raw.len() {
         if raw[i] != 0 { continue }
+        if !(i > start + 1) { fail std.sys.io(.Invalid, dir) }
+        if raw[start] != 100 && raw[start] != 102 { fail std.sys.io(.Invalid, dir) }
         let name = try { std.bytes.to_str(raw.view_of()[start + 1..i])? } catch { std.Malformed { .. } => fail std.sys.io(.Invalid, dir) }
         out.push(std.sys.DirEntry { name, kind: if raw[start] == 100 { .Dir } else { .File } })
         start = i + 1
     }
+    if start != raw.len() { fail std.sys.io(.Invalid, dir) }
     artery.core.sort_by(mut out, { (a: std.sys.DirEntry, b: std.sys.DirEntry) -> Ordering => a.name.cmp(b.name) })
     out
 }
@@ -297,6 +304,16 @@ priv fn read_next(raw: i32, max: u64, mut into: std.bytes.Bytes) -> u64 needs { 
     let start = into.len()
     into.resize(start + max, 0)
     let code = Host.read(raw, CURSOR, mut into.slice_mut(start, start + max))
-    into.truncate(start + std.num.max(code, 0).to_u64())
-    check(code, "")?.to_u64()
+    if code < 0 {
+        into.truncate(start)
+        let _ = check(code, "")?
+        return 0
+    }
+    let got = code.to_u64()
+    if got > max {
+        into.truncate(start)
+        fail std.sys.io_of(std.os.EIO, "")
+    }
+    into.truncate(start + got)
+    got
 }

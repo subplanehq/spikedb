@@ -19,7 +19,8 @@ priv struct Array {
 @derive(Copy)
 priv enum ArrayKind { Null, Bits, Fixed, Text, Struct, List }
 
-priv const MAX_VALUES: u64 = 0xffff_ffff
+priv const MAX_VALUES: u64 = 4_194_304
+priv const MAX_ROWS: u64 = 1_048_576
 
 @inline(never) priv fn read_array(meta: [u8], mut c: Cursor, body: [u8], layout: Layout, len: u64, bitmap: [u8]) -> Array fails { artery.core.Error } {
     let valid = bitmap.to_vec()
@@ -41,11 +42,11 @@ priv const MAX_VALUES: u64 = 0xffff_ffff
         .List { width, item } => {
             let offsets = read_offsets(meta, mut c, body, width, len)?
             let inside = read_inside(meta, mut c, body, item.view_of()[0], .None)?
-            if offsets[len] > inside.len { fail damaged() }
+            if offsets[len] > inside.len || offsets[len] > MAX_VALUES { fail damaged() }
             Array { len, kind: .List, valid, offsets, inside: [move inside] }
         }
         .FixedList { size, item } => {
-            if len * size > MAX_VALUES { fail damaged() }
+            if size == 0 || len > MAX_VALUES / size { fail damaged() }
             Array { len, kind: .List, valid, size, inside: [read_inside(meta, mut c, body, item.view_of()[0], .Some(len * size))?] }
         }
     }
@@ -71,6 +72,7 @@ priv fn next_span(meta: [u8], mut c: Cursor, body: [u8], least: u64) -> Span fai
 }
 
 priv fn read_offsets(meta: [u8], mut c: Cursor, body: [u8], width: u64, len: u64) -> Vec<u64> fails { artery.core.Error } {
+    if len > MAX_VALUES { fail damaged() }
     let span = next_span(meta, mut c, body, if len == 0 { 0 } else { (len + 1) * width })?
     if len == 0 { return [0] }
     let out: Vec<u64> = []

@@ -39,7 +39,7 @@ test "rows survive a trip through Arrow" {
     assert artery.core.Columns.bytes_at(got, 3, 2) == b"you"[..]
     let .Vector { values, .. } = got.columns[4].data else { fail artery.core.Error.Poisoned }
     assert values == [1.0, 2.0, 0.0, 0.0, 5.0, 6.0]
-    assert read_arrow(schema_stream(sent.schema))?.schema == sent.schema
+    assert read_arrow(schema_stream(sent.schema)?)?.schema == sent.schema
 }
 
 test "bad Arrow bytes are refused, never trapped on" {
@@ -376,7 +376,7 @@ test "UInt64 and Map<Utf8, Int64> survive Arrow IPC round-trip without trapping 
             assert artery.core.Columns.bytes_at(got, 2, row) == artery.core.Columns.bytes_at(sent, 2, row)
         }
     }
-    assert read_arrow(schema_stream(sent.schema))?.schema == sent.schema
+    assert read_arrow(schema_stream(sent.schema)?)?.schema == sent.schema
     for at in 0..good.len() {
         let bad = good.view_of().to_vec()
         bad[at] ^= 0x55
@@ -384,5 +384,50 @@ test "UInt64 and Map<Utf8, Int64> survive Arrow IPC round-trip without trapping 
             if (try b.validate()) is .Ok(_) { let _ = try batch_stream(b) }
         }
     }
+}
+
+
+test "Arrow batches reject zero fields with rows, bad decimals and huge zero-buffer rows" {
+    let empty = artery.core.Batch { schema: artery.core.Schema { fields: [] }, rows: 5, columns: [] }
+    assert (try read_arrow(batch_stream(empty)?)) is .Err(.Invalid { .. })
+    let zero_binary = artery.core.Schema {
+        fields: [artery.core.Field { name: "b", kind: .Bytes, meaning: .Some(.Fixed { size: 0 }) }]
+    }
+    assert (try read_arrow(schema_stream(zero_binary)?)) is .Err(.Invalid { .. })
+    for (bits, precision, scale) in [(128u32, 0u32, 0i32), (128, 39, 2), (256, 77, 2), (128, 10, 11), (256, 76, -77)] {
+        let bad = artery.core.Schema {
+            fields: [artery.core.Field { name: "d", kind: .Bytes, meaning: .Some(.Decimal { bits, precision, scale }) }]
+        }
+        assert (try read_arrow(schema_stream(bad)?)) is .Err(.Invalid { .. })
+    }
+    let good = artery.core.Schema {
+        fields: [
+            artery.core.Field { name: "d", kind: .Bytes, meaning: .Some(.Decimal { bits: 128, precision: 38, scale: -38 }) }
+            artery.core.Field { name: "w", kind: .Bytes, meaning: .Some(.Decimal { bits: 256, precision: 76, scale: 76 }) }
+        ]
+    }
+    assert (try read_arrow(schema_stream(good)?)) is .Ok(_)
+    let huge = artery.core.Batch {
+        schema: artery.core.Schema {
+            fields: [artery.core.Field { name: "n", kind: .Bool, nullable: true, meaning: .Some(.Null) }]
+        }
+        rows: (MAX_ROWS + 1).to_u32()
+        columns: [artery.core.Column { data: .Bool([]) }]
+    }
+    assert (try read_arrow(batch_stream(huge)?)) is .Err(.Invalid { .. })
+}
+
+test "option parsing rejects unknown null keys, duplicates, bad uints, and escapes versions" {
+    assert (try read_query(std.bytes.of_str(r#"{"limt": null}"#), .None)) is .Err(.Invalid { .. })
+    assert (try read_query(std.bytes.of_str(r#"{"limit": 1, "limit": 2}"#), .None)) is .Err(.Invalid { .. })
+    assert (try read_query(std.bytes.of_str(r#"{"limit": null, "text": null}"#), .None)) is .Ok(_)
+    assert (try read_merge_options(std.bytes.of_str(r#"{"bogus": null}"#))) is .Err(.Invalid { .. })
+    assert (try read_merge_options(std.bytes.of_str(r#"{"update": null}"#))) is .Ok(_)
+    assert (try read_index_options(std.bytes.of_str(r#"{"column": "t", "text": {"bogus": null}}"#))) is .Err(.Invalid { .. })
+    assert (try read_index_options(std.bytes.of_str(r#"{"column": "t", "text": {"lower_case": null}}"#))) is .Ok(_)
+    assert (try read_branch_checkout(std.bytes.of_str(r#"{"name": "b", "version": 01}"#))) is .Err(.Invalid { .. })
+    assert (try read_tag_options(std.bytes.of_str(r#"{"tag": "v", "version": 4294967296}"#))) is .Ok(_)
+    let out = json_of_versions([(1, 2)], [("a\"b\\c", 1)])
+    assert out.view_of() == std.bytes.of_str(r#"{"versions":[[1,2]],"tags":{"a\"b\\c":1}}"#)
 }
 

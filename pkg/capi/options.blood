@@ -2,9 +2,14 @@
 /// misspelt option cannot be silently ignored.
 namespace artery.capi
 
-priv struct Json { src: [u8], at: u64, what: str }
+priv struct Json { src: [u8], at: u64, what: str, null_value: bool = false, keys: Vec<str> = [], marks: Vec<u64> = [] }
 
 priv fn Json.new(src: [u8], what: str) -> Json from { src } { Json { src, at: 0, what: what.clone() } }
+
+priv fn known(key: str, names: [str]) -> bool {
+    for name in names { if key == name { return true } }
+    false
+}
 
 priv fn Json.expected(j: Json, what: str) -> artery.core.Error {
     .Invalid { what: "the ${j.what} is not the JSON it should be: expected $what at byte ${j.at}" }
@@ -37,14 +42,34 @@ priv fn Json.more(mut j: Json, mut first: bool, open: u8, close: u8) -> bool fai
 }
 
 priv fn Json.key(mut j: Json, mut first: bool) -> Option<str> fails { artery.core.Error } {
-    while j.more(mut first, '{', '}')? {
-        let key = j.text()?
-        if !j.eat(':') { fail j.expected("a colon") }
-        if j.peek() != 'n' { return .Some(key) }
+    let opening = first
+    if !j.more(mut first, '{', '}')? {
+        if !opening && !j.marks.is_empty() {
+            let m = j.marks.len() - 1
+            let mark = j.marks[m]
+            j.marks.truncate(m)
+            j.keys.truncate(mark)
+        }
+        return .None
+    }
+    if opening {
+        let at = j.keys.len()
+        j.marks.push(at)
+    }
+    let key = j.text()?
+    if !j.eat(':') { fail j.expected("a colon") }
+    let mark = if j.marks.is_empty() { 0 } else { j.marks[j.marks.len() - 1] }
+    for i in mark..j.keys.len() {
+        if j.keys[i] == key { fail .Invalid { what: "the ${j.what} has the field '$key' more than once" } }
+    }
+    j.keys.push(key.clone())
+    j.null_value = false
+    if j.peek() == 'n' {
         if !std.bytes.starts_with(j.src[j.at..], std.bytes.of_str("null")) { fail j.expected("a value") }
         j.at += 4
+        j.null_value = true
     }
-    .None
+    .Some(key)
 }
 
 priv fn Json.end(mut j: Json) fails { artery.core.Error } {
@@ -142,7 +167,10 @@ priv fn Json.number(mut j: Json) -> f64 fails { artery.core.Error } {
     }
     if !good { fail j.expected("a number") }
     let text = std.text.from_utf8_slice(j.src[from..j.at]) catch { _ => fail j.expected("a number") }
-    artery.core.parse_f64(text) ?? 0.0
+    match artery.core.parse_f64(text) {
+        .Some(x) => x
+        .None => fail j.expected("a number")
+    }
 }
 
 priv fn Json.whole(mut j: Json) -> u32 fails { artery.core.Error } {
@@ -186,6 +214,8 @@ priv const MAX_WORDS_DEPTH: u32 = 32
     let kinds: u32 = 63
     let first = true
     while j.key(mut first)? is .Some(key) {
+        if j.null_value && !known(key, ["match", "boost", "fuzziness", "prefix_length", "max_expansions", "operator", "column", "phrase", "slop", "best_of", "positive", "negative", "negative_boost", "must", "should", "must_not", "combined", "columns", "boosts"]) { fail unknown(j, key) }
+        if j.null_value { continue }
         let of: u32 = 1
         if key == "match" { j.text_to(mut match_text)?
         } else if key == "boost" { boost = j.number()?.to_f32()
@@ -264,7 +294,10 @@ priv fn Json.texts(mut j: Json) -> Vec<str> fails { artery.core.Error } {
 priv fn Json.expressions(mut j: Json) -> Vec<artery.core.Expression> fails { artery.core.Error } {
     let out: Vec<artery.core.Expression> = []
     let first = true
-    while j.key(mut first)? is .Some(name) { out.push(artery.core.Expression { name, sql: j.text()? }) }
+    while j.key(mut first)? is .Some(name) {
+        if j.null_value { continue }
+        out.push(artery.core.Expression { name, sql: j.text()? })
+    }
     out
 }
 
@@ -273,7 +306,11 @@ priv fn json_of_versions(versions: [(u64, u64)], tags: [(str, u64)]) -> std.byte
     out.push_str("{\"versions\":[")
     for i in 0..versions.len() { out.push_str("${if i == 0 { "" } else { "," }}[${versions[i].0},${versions[i].1}]") }
     out.push_str("],\"tags\":{")
-    for i in 0..tags.len() { out.push_str("${if i == 0 { "" } else { "," }}\"${tags[i].0}\":${tags[i].1}") }
+    for i in 0..tags.len() {
+        out.push_str(if i == 0 { "" } else { "," })
+        push_json_str(mut out, tags[i].0)
+        out.push_str(":${tags[i].1}")
+    }
     out.push_str("}}")
     out
 }
@@ -283,8 +320,10 @@ priv fn read_tag_options(json: [u8]) -> TableCall fails { artery.core.Error } {
     let j = Json.new(json, "tag options")
     let first = true
     while j.key(mut first)? is .Some(key) {
+        if j.null_value && !known(key, ["tag", "version", "move"]) { fail unknown(j, key) }
+        if j.null_value { continue }
         if key == "tag" { name = j.text()?
-        } else if key == "version" { version = .Some(j.whole()?.to_u64())
+        } else if key == "version" { version = .Some(j.uint()?)
         } else if key == "move" { move_it = j.flag()?
         } else { fail unknown(j, key) }
     }
@@ -349,6 +388,8 @@ priv fn read_query(json: [u8], move vector: Option<Vec<f32>>) -> artery.core.Que
     let j = Json.new(json, "query")
     let first = true
     while j.key(mut first)? is .Some(key) {
+        if j.null_value && !known(key, ["vector", "vector_column", "text", "text_column", "filter", "limit", "ef", "metric", "fusion", "select", "compute", "postfilter", "return_score", "order_by"]) { fail unknown(j, key) }
+        if j.null_value { continue }
         if key == "vector" {
             if q.vector is .Some(_) { fail .Invalid { what: "the query has two vectors" } }
             q.vector = .Some(j.numbers()?)
@@ -394,6 +435,8 @@ priv fn read_query(json: [u8], move vector: Option<Vec<f32>>) -> artery.core.Que
                 let nulls_first = false
                 let obj = true
                 while j.key(mut obj)? is .Some(k) {
+                    if j.null_value && !known(k, ["column", "ascending", "nulls_first"]) { fail unknown(j, k) }
+                    if j.null_value { continue }
                     if k == "column" { j.text_to(mut col)?
                     } else if k == "ascending" { ascending = j.flag()?
                     } else if k == "nulls_first" { nulls_first = j.flag()?
@@ -413,6 +456,8 @@ priv fn read_query(json: [u8], move vector: Option<Vec<f32>>) -> artery.core.Que
     let j = Json.new(json, "update options")
     let first = true
     while j.key(mut first)? is .Some(key) {
+        if j.null_value && !known(key, ["where", "set"]) { fail unknown(j, key) }
+        if j.null_value { continue }
         if key == "where" { j.text_to(mut filter)? } else if key == "set" { sets = j.expressions()? } else { fail unknown(j, key) }
     }
     j.end()?
@@ -424,6 +469,8 @@ priv fn read_column_options(json: [u8], types: artery.core.Schema) -> ColumnsCal
     let j = Json.new(json, "column options")
     let first = true
     while j.key(mut first)? is .Some(key) {
+        if j.null_value && !known(key, ["add", "drop", "alter"]) { fail unknown(j, key) }
+        if j.null_value { continue }
         if out is .Some(_) { fail .Invalid { what: "columns can be added, dropped or altered in one call, not several of these" } }
         if key == "add" { out = .Some(.Add(j.expressions()?))
         } else if key == "drop" { out = .Some(.Drop(j.texts()?))
@@ -442,6 +489,8 @@ priv fn read_column_change(mut j: Json, types: artery.core.Schema) -> artery.eng
     let c = artery.engine.ColumnChange { path: "" }
     let first = true
     while j.key(mut first)? is .Some(key) {
+        if j.null_value && !known(key, ["path", "rename", "nullable", "type"]) { fail unknown(j, key) }
+        if j.null_value { continue }
         if key == "path" { c.path = j.text()?
         } else if key == "rename" { j.text_to(mut c.rename)?
         } else if key == "nullable" { c.nullable = .Some(j.flag()?)
@@ -462,6 +511,8 @@ priv fn unless_empty(move text: Option<str>) -> Option<str> { if text is .Some(t
     let j = Json.new(json, "merge options")
     let first = true
     while j.key(mut first)? is .Some(key) {
+        if j.null_value && !known(key, ["on", "update", "insert", "delete", "update_where", "delete_where"]) { fail unknown(j, key) }
+        if j.null_value { continue }
         if key == "on" { m.on = j.texts()?
         } else if key == "update" { m.update = j.flag()?
         } else if key == "insert" { m.insert = j.flag()?
@@ -484,6 +535,8 @@ priv fn unknown(j: Json, key: str) -> artery.core.Error { .Invalid { what: "unkn
     let out: Option<artery.core.Fusion> = .None
     let first = true
     while j.key(mut first)? is .Some(name) {
+        if j.null_value && !known(name, ["rrf", "linear"]) { fail unknown(j, name) }
+        if j.null_value { continue }
         if out is .Some(_) { fail .Invalid { what: "fusion must be rrf or linear, not both" } }
         if name == "rrf" {
             let k = read_only(mut j, "k", 60.0)?
@@ -503,6 +556,7 @@ priv fn read_only(mut j: Json, key: str, fallback: f64) -> f64 fails { artery.co
     let first = true
     while j.key(mut first)? is .Some(k) {
         if k != key { fail unknown(j, k) }
+        if j.null_value { continue }
         out = j.number()?
     }
     out
@@ -522,6 +576,8 @@ priv struct IndexOptions {
     let j = Json.new(json, "index options")
     let first = true
     while j.key(mut first)? is .Some(key) {
+        if j.null_value && !known(key, ["column", "metric", "encoding", "filter_column", "text"]) { fail unknown(j, key) }
+        if j.null_value { continue }
         if key == "column" { j.text_to(mut o.column)?
         } else if key == "metric" { o.metric = .Some(metric_named(j.text()?)?)
         } else if key == "encoding" { o.encoding = .Some(encoding_named(j.text()?)?)
@@ -544,6 +600,10 @@ priv const FLAGS: [str; 10] = [
     "positions",
 ]
 
+priv fn text_key(key: str) -> bool {
+    known(key, ["words", "language", "max_len", "stop_words", "min_gram", "max_gram"]) || known(key, FLAGS)
+}
+
 priv fn read_text_rules(mut j: Json) -> artery.core.TextRules fails { artery.core.Error } {
     let r = artery.core.TextRules {}
     let words = "letters"
@@ -553,6 +613,8 @@ priv fn read_text_rules(mut j: Json) -> artery.core.TextRules fails { artery.cor
     let (grams, names) = (false, false)
     let first = true
     while j.key(mut first)? is .Some(key) {
+        if j.null_value && !text_key(key) { fail unknown(j, key) }
+        if j.null_value { continue }
         if key == "words" { words = j.text()?
         } else if key == "language" {
             let name = j.text()?
@@ -599,7 +661,7 @@ priv fn Json.uint(mut j: Json) -> u64 fails { artery.core.Error } {
     let _ = j.peek()
     let from = j.at
     let digits = j.digits()
-    if digits == 0 || digits > 19 { fail j.expected("a whole number") }
+    if digits == 0 || digits > 19 || (digits > 1 && j.src[from] == '0') { fail j.expected("a whole number") }
     let .Some(n) = artery.core.parse_u64(j.src[from..j.at]) else { fail j.expected("a whole number") }
     n
 }
@@ -614,6 +676,8 @@ priv fn read_branch_create(json: [u8]) -> BranchCreate fails { artery.core.Error
     let j = Json.new(json, "branch options")
     let first = true
     while j.key(mut first)? is .Some(key) {
+        if j.null_value && !known(key, ["name", "from_ref", "from_version", "from_tag"]) { fail unknown(j, key) }
+        if j.null_value { continue }
         if key == "name" { name = .Some(j.text()?)
         } else if key == "from_ref" { from_ref = .Some(j.text()?)
         } else if key == "from_version" { from_version = .Some(j.uint()?)
@@ -633,6 +697,8 @@ priv fn read_branch_checkout(json: [u8]) -> BranchCheckout fails { artery.core.E
     let j = Json.new(json, "checkout options")
     let first = true
     while j.key(mut first)? is .Some(key) {
+        if j.null_value && !known(key, ["name", "version"]) { fail unknown(j, key) }
+        if j.null_value { continue }
         if key == "name" { name = .Some(j.text()?)
         } else if key == "version" { version = .Some(j.uint()?)
         } else { fail unknown(j, key) }
@@ -650,6 +716,8 @@ priv fn read_branch_pick(json: [u8], allow_dry_run: bool) -> BranchPick fails { 
     let j = Json.new(json, "branch options")
     let first = true
     while j.key(mut first)? is .Some(key) {
+        if j.null_value && key != "branch" && !(key == "dry_run" && allow_dry_run) { fail unknown(j, key) }
+        if j.null_value { continue }
         if key == "branch" { branch = .Some(j.text()?)
         } else if key == "dry_run" && allow_dry_run { dry_run = j.flag()?
         } else { fail unknown(j, key) }

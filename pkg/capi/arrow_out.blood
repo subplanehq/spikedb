@@ -5,16 +5,16 @@ priv const VERSION: u16 = 4
 
 priv fn is_score(name: str) -> bool { name == "_distance" || name == "_score" || name == "_relevance_score" }
 
-priv fn schema_stream(s: artery.core.Schema) -> std.bytes.Bytes {
+priv fn schema_stream(s: artery.core.Schema) -> std.bytes.Bytes fails { artery.core.Error } {
     let out = std.bytes.Bytes.new()
-    put_schema(mut out, s)
+    put_schema(mut out, s)?
     put_end(mut out)
     out
 }
 
 priv fn batch_stream(b: artery.core.Batch) -> std.bytes.Bytes fails { artery.core.Error } {
     let out = std.bytes.Bytes.new()
-    put_schema(mut out, b.schema)
+    put_schema(mut out, b.schema)?
     put_batch(mut out, b)?
     put_end(mut out)
     out
@@ -39,16 +39,18 @@ priv fn put_message(mut out: std.bytes.Bytes, kind: u64) -> Message {
     Message { start, header: slots[2], body_length: slots[3] }
 }
 
-priv fn end_metadata(mut out: std.bytes.Bytes, m: Message) {
+priv fn end_metadata(mut out: std.bytes.Bytes, m: Message) fails { artery.core.Error } {
     pad(mut out, 8)
-    out.put_u32_le(m.start - 4, (out.len() - m.start).to_u32())
+    let len = out.len() - m.start
+    if len > std.u32.MAX.to_u64() { fail .Invalid { what: "Arrow metadata is larger than 4 GB" } }
+    out.put_u32_le(m.start - 4, len.to_u32())
 }
 
-priv fn put_schema(mut out: std.bytes.Bytes, s: artery.core.Schema) {
+priv fn put_schema(mut out: std.bytes.Bytes, s: artery.core.Schema) fails { artery.core.Error } {
     let m = put_message(mut out, SCHEMA)
     let slots = put_table(mut out, m.header, [2, 4])
     put_fields(mut out, slots[1], s.fields, 0, s.fields.len(), 0)
-    end_metadata(mut out, m)
+    end_metadata(mut out, m)?
 }
 
 priv fn put_fields(mut out: std.bytes.Bytes, slot: u64, fields: [artery.core.Field], i: u64, end: u64, skip: u64) {
@@ -200,7 +202,7 @@ priv fn put_batch(mut out: std.bytes.Bytes, b: artery.core.Batch) fails { artery
         at += 16
     }
     let next = put_vector(mut out, slots[2], buffers, 16)
-    end_metadata(mut out, m)
+    end_metadata(mut out, m)?
     let body = Body { start: out.len(), next }
     let list: u64 = 0
     for i in 0..b.columns.len() {
@@ -231,7 +233,7 @@ priv fn put_column(mut out: std.bytes.Bytes, mut b: Body, f: artery.core.Field, 
             out.reserve(v.len() * width)
             match width {
                 8 => for x in v { out.push_u64_le(x.to_u64()) }
-                4 => for x in v { out.push_u32_le((x.to_u64() & 0xffff_ffff).to_u32()) }
+                4 => for x in v { out.push_u32_le((x.to_u64() & 0xffff_ffffu64).to_u32()) }
                 2 => for x in v { out.push_u16_le((x.to_u64() & 0xffff).to_u16()) }
                 _ => for x in v { out.push_byte((x.to_u64() & 0xff).to_u8()) }
             }
@@ -254,7 +256,11 @@ priv fn put_column(mut out: std.bytes.Bytes, mut b: Body, f: artery.core.Field, 
                 }
                 while i < n {
                     let bits = v[i].to_bits()
-                    for k in 0..8u64 { dst[i * 8 + k] = (bits >> (k * 8).to_u32()).to_u8() }
+                    let shift: u32 = 0
+                    for k in 0..8u64 {
+                        dst[i * 8 + k] = (bits >> shift).to_u8()
+                        shift += 8
+                    }
                     i += 1
                 }
             }
