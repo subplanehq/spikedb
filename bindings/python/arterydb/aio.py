@@ -70,7 +70,8 @@ class AsyncConnection:
         await asyncio.to_thread(self._db.drop_table, name, ignore_missing)
 
     def close(self) -> None:
-        """Does nothing: open tables are closed when the last user lets go of them."""
+        """Closes the database handle. Calling it again does nothing."""
+        self._db.close()
 
     async def drop_all_tables(self) -> None:
         await asyncio.to_thread(self._db.drop_all_tables)
@@ -209,7 +210,9 @@ class AsyncTable:
         """Takes what `Table.search` takes."""
         if query_type == "hybrid":
             if query is None:
-                self._table.search(None, vector_column_name, query_type, fts_columns, operator=operator)
+                await asyncio.to_thread(
+                    self._table.search, None, vector_column_name, query_type, fts_columns, operator=operator
+                )
                 found = self.query()
                 if vector_column_name is not None:
                     found.column(vector_column_name)
@@ -227,7 +230,9 @@ class AsyncTable:
             if isinstance(query, FullTextQuery):
                 column = vector_column_name if vector_column_name is not None else "vector"
                 raise ValueError(f"Column '{column}' has no registered embedding function.")
-            self._table.search(query, vector_column_name, query_type, fts_columns, operator=operator)
+            await asyncio.to_thread(
+                self._table.search, query, vector_column_name, query_type, fts_columns, operator=operator
+            )
             raise ValueError("Hybrid search requires a text query")
         if isinstance(query, str):
             qb = await asyncio.to_thread(
@@ -240,13 +245,15 @@ class AsyncTable:
                     found.column(qb._options["vector_column"])
                 return found
             return found.nearest_to_text(query, fts_columns, operator=operator)
-        self._table.search(query, vector_column_name, query_type, fts_columns, operator=operator)
+        prepared = await asyncio.to_thread(
+            self._table.search, query, vector_column_name, query_type, fts_columns, operator=operator
+        )
         found = self.query()
         if query is None:
             return found
         if isinstance(query, FullTextQuery):
             return found.nearest_to_text(query, fts_columns, operator=operator)
-        found.nearest_to(query)
+        found.nearest_to(prepared._vector if prepared._vector is not None else query)
         return found if vector_column_name is None else found.column(vector_column_name)
 
     def __repr__(self) -> str:

@@ -6,6 +6,7 @@ staging directory, checked, and renamed into place, so an interrupted run leaves
 """
 
 import argparse
+import contextlib
 import shutil
 import sys
 import tempfile
@@ -149,9 +150,15 @@ def migrate_table(
     name = source.name.removesuffix(_SUFFIX)
     remote = isinstance(destination, str) and ("://" in destination)
     if remote:
-        db = connect(destination, storage_options=storage_options)
-        if name in db.table_names():
-            raise MigrationError(f"{destination}/{name}.artery exists already")
+        db = None
+        try:
+            db = connect(destination, storage_options=storage_options)
+            if name in db.table_names():
+                raise MigrationError(f"{destination}/{name}.artery exists already")
+        finally:
+            if db is not None:
+                with contextlib.suppress(Exception):
+                    db.close()
     else:
         destination = Path(destination)
         target = destination / f"{name}.artery"
@@ -161,10 +168,10 @@ def migrate_table(
     schema, skipped = _plan(dataset, encoding, skip_unsupported)
     total = dataset.count_rows()
     if remote:
-        staging = None
-        db = connect(destination, storage_options=storage_options)
-        table = db.create_table(name, schema=schema)
+        db = table = None
         try:
+            db = connect(destination, storage_options=storage_options)
+            table = db.create_table(name, schema=schema)
             for column, settings in _text_settings(dataset).items():
                 if column in schema.names:
                     table.create_fts_index(column, **settings)
@@ -177,18 +184,25 @@ def migrate_table(
             if done:
                 table.optimize()
             _verify(dataset, table, total)
-            table.close()
             return Migrated(name, total, destination, skipped)
         except BaseException:
-            with __import__("contextlib").suppress(Exception):
-                table.close()
-            with __import__("contextlib").suppress(Exception):
-                db.drop_table(name)
+            if table is not None and db is not None:
+                with contextlib.suppress(Exception):
+                    db.drop_table(name)
             raise
+        finally:
+            if table is not None:
+                with contextlib.suppress(Exception):
+                    table.close()
+            if db is not None:
+                with contextlib.suppress(Exception):
+                    db.close()
     destination.mkdir(parents=True, exist_ok=True)
     staging = Path(tempfile.mkdtemp(prefix=".arterydb-migrate-", dir=destination))
+    db = table = None
     try:
-        table = connect(staging).create_table(name, schema=schema)
+        db = connect(staging)
+        table = db.create_table(name, schema=schema)
         for column, settings in _text_settings(dataset).items():
             if column in schema.names:
                 table.create_fts_index(column, **settings)
@@ -202,8 +216,17 @@ def migrate_table(
             table.optimize()
         _verify(dataset, table, total)
         table.close()
+        table = None
+        db.close()
+        db = None
         (staging / target.name).rename(target)
     finally:
+        if table is not None:
+            with contextlib.suppress(Exception):
+                table.close()
+        if db is not None:
+            with contextlib.suppress(Exception):
+                db.close()
         shutil.rmtree(staging, ignore_errors=True)
     return Migrated(name, total, target, skipped)
 

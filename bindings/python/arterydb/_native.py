@@ -185,6 +185,8 @@ def take_result(result: int) -> bytes:
         size = _SIZE(0)
         address = lib.artery_result_data(result, ctypes.byref(size))
         _check_trap(lib, "artery_result_data")
+        if not address and size.value:
+            raise ArteryError("artery_result_data returned no data for a non-empty result")
         return ctypes.string_at(address, size.value) if address else b""
     finally:
         lib.artery_result_free(result)
@@ -234,6 +236,7 @@ def _read(lib: ctypes.CDLL, result: int, row_id: bool) -> pa.Table:
     go of Python's lock a dozen times, which with several threads takes longer still."""
     try:
         start = lib.artery_result_data(result, ctypes.byref(_SIZE()))
+        _check_trap(lib, "artery_result_data")
         if not start:
             _check(lib, "artery_result_data", BAD_HANDLE)
         raw = ctypes.string_at(start, 8 + int.from_bytes(ctypes.string_at(start + 4, 4), "little"))
@@ -245,6 +248,7 @@ def _read(lib: ctypes.CDLL, result: int, row_id: bool) -> pa.Table:
         rows = _ArrowArray()
         at = ctypes.addressof(rows)
         _check(lib, "artery_result_array", lib.artery_result_array(result, layout.places, len(layout.places), at))
+        _check_trap(lib, "artery_result_array")
         batch = pa.RecordBatch._import_from_c(at, layout.schema)
     finally:
         lib.artery_result_free(result)
