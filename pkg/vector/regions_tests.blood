@@ -77,6 +77,25 @@ test "damaged regions are refused or pick something, and never trap" {
     }
 }
 
+test "too few sampled documents or rows beyond the regions do not pick parts" {
+    let (dim, n): (u64, u64) = (192, 100)
+    let rows = around_centers(6, dim, n)
+    let e = artery.vector.encode(rows, dim.to_u32(), .F32, .Cosine)?
+    let v = artery.vector.Vectors.open(e.rows, e.side, n.to_u32())?
+    let codes = artery.vector.Codes.open(artery.vector.encode_codes(v), dim.to_u32(), n.to_u32())?
+    let maker = artery.vector.RegionMaker.new(codes)
+    let all = maker.rows(0, n.to_u32())
+    let regions = artery.vector.Regions.open(maker.finish([move all]), n.to_u32())?
+    let scorer = codes.with_regions(regions).query(rows.view_of()[0..dim])?
+    let (out, sizes): (Vec<u32>, [u64; 4]) = ([], [0; 4])
+    for count in [1u64, 4, 7, 8, 15] {
+        let docs: Vec<u32> = [d for d in 0..count.to_u32()]
+        assert !scorer.likely(docs, 85, mut out, mut sizes)
+    }
+    assert !scorer.likely([0u32, n.to_u32()], 85, mut out, mut sizes)
+    assert !scorer.likely([n.to_u32()], 85, mut out, mut sizes)
+}
+
 test "only large columns with heads have regions" {
     assert artery.vector.regions_help(100_000, .I8, 768) && artery.vector.regions_help(100_000, .F32, 256)
     assert !artery.vector.regions_help(10_000, .I8, 768) && !artery.vector.regions_help(100_000, .F32, 128) && !artery.vector.regions_help(100_000, .I8, 256)

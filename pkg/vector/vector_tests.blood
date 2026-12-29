@@ -256,6 +256,27 @@ test "the smallest vectors survive int8" {
     let e = artery.vector.encode([tiny, -tiny, tiny * 200.0, 0.0], 2, .I8, .L2)?
     let v = artery.vector.Vectors.open(e.rows, e.side, 2)?
     assert v.query([1.0f32, 0.0], .Cosine)?.dist(0).is_finite()
+    assert std.f32.from_bits(std.bytes.load_u32_le(e.side, 0)) == tiny
+    let row: Vec<f32> = []
+    v.decode(0, mut row)
+    assert row[0] == tiny && row[1] == -tiny
+}
+
+test "vector columns refuse metrics that do not match their encoding" {
+    for encoding in [artery.core.Encoding.F32, .F16, .I8, .Bit] {
+        assert (try artery.vector.Encoded.new(2, encoding, .Hamming)) is .Err(.Invalid { .. })
+    }
+    for metric in [artery.core.Metric.L2, .Cosine, .Dot] {
+        assert (try artery.vector.Encoded.new(2, .U8, metric)) is .Err(.Invalid { .. })
+    }
+    let good = artery.vector.encode([1.0f32, 2.0, 3.0, 4.0], 2, .F32, .L2)?
+    let bad_metric = good.rows.clone()
+    bad_metric.put_u32_le(4, artery.core.Metric.Hamming.tag())
+    assert (try artery.vector.Vectors.open(bad_metric, good.side, 2)) is .Err(.Invalid { .. })
+    let bytes = artery.vector.encode([1.0f32, 2.0], 2, .U8, .Hamming)?
+    let bad_encoding = bytes.rows.clone()
+    bad_encoding.put_u32_le(4, artery.core.Metric.L2.tag())
+    assert (try artery.vector.Vectors.open(bad_encoding, bytes.side, 1)) is .Err(.Invalid { .. })
 }
 
 test "damaged rows and side data never trap" (seed: u64) {

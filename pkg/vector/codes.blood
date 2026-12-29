@@ -323,7 +323,6 @@ priv const CODES_VERSION: u32 = 1
 
 /// A column's codes, borrowed from its `TurnedCodes` section, or the `VectorCodes` of an earlier build.
 /// Opening copies nothing.
-@derive(Copy)
 pub struct Codes {
     pub metric: artery.core.Metric
     priv dim: u32
@@ -372,7 +371,7 @@ pub struct CodeScorer {
     priv low: f32
     priv middle: f32
     priv shift: f32
-    priv head: Vec<i16>
+    priv head: [i16; 32]
     priv head_unit: f32
     priv point: std.bytes.Bytes
 }
@@ -409,7 +408,7 @@ pub fn Codes.query_row(c: Codes, v: Vectors, doc: u32) -> CodeScorer {
 priv fn Codes.prepare(c: Codes, move xs: Vec<f32>) -> CodeScorer {
     let toward_v = std.simd.f32x8.splat(0.0)
     let pos: u64 = 0
-    while !(std.os.target() is .Wasm) && pos + 8 <= xs.len() {
+    while pos + 8 <= xs.len() {
         let mean_v = std.simd.f32x8.load(c.start, 64 + pos * 4)
         let x_v = std.simd.f32x8.load_slice(xs, pos)
         toward_v = toward_v + x_v * mean_v
@@ -425,7 +424,7 @@ priv fn Codes.prepare(c: Codes, move xs: Vec<f32>) -> CodeScorer {
     }
     let shift = match c.metric { .L2 => artery.kernel.norm2(xs), .Dot | .Cosine | .Hamming => 1.0 - toward }
 
-    let adds: Vec<f32> = []
+    let adds: [f32; 32] = [0.0; 32]
     let point = std.bytes.Bytes.new()
     let top: f32 = 0.0
     for head in 0..c.heads.to_u64() {
@@ -434,15 +433,19 @@ priv fn Codes.prepare(c: Codes, move xs: Vec<f32>) -> CodeScorer {
         if !(std.os.target() is .Wasm) && c.regions is .Some(_) { point.push_u32_le(along.to_bits()) }
         shift -= 7.5 * add
         top = if add.abs() > top { add.abs() } else { top }
-        adds.push(add)
+        adds[head] = add
     }
     let head_unit = if top.is_finite() { top / 32_767.0 } else { 0.0 }
-    let head = [if head_unit > 0.0 && x.abs() <= top { (x / head_unit).round().to_i32().to_i16() } else { 0 } for x in adds]
+    let head: [i16; 32] = [0; 32]
+    for i in 0..c.heads.to_u64() {
+        let x = adds[i]
+        head[i] = if head_unit > 0.0 && x.abs() <= top { (x / head_unit).round().to_i32().to_i16() } else { 0 }
+    }
 
     let sum: f32 = 0.0
     let (low, high) = (std.f32.INFINITY, -std.f32.INFINITY)
     let i: u64 = 0
-    if !(std.os.target() is .Wasm) && xs.len() >= 8 {
+    if xs.len() >= 8 {
         let sum_v = std.simd.f32x8.splat(0.0)
         let low_v = std.simd.f32x8.load_slice(xs, 0)
         let high_v = low_v
@@ -556,6 +559,7 @@ impl artery.core.Scorer for CodeScorer {
     fn likely(s: Self, docs: [u32], share: u64, mut out: Vec<u32>, mut sizes: [u64; 4]) -> bool {
         if std.os.target() is .Wasm { return false }
         let .Some(regions) = s.codes.regions else { return false }
+        if regions.docs != s.codes.docs { return false }
         docs.is_empty() || regions.pick(s.point, s.codes.metric is .Dot, docs, share, mut out, mut sizes)
     }
 }
