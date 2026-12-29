@@ -19,6 +19,7 @@ pub struct Index {
 /// Checks the headers only, so opening costs the same however large the index is.
 pub fn Index.open(terms: [u8], postings: [u8], norms: [u8], docs: u32) -> Index fails { artery.core.Error } {
     check_terms(terms)?
+    if postings.len() < POSTINGS_PAD { fail .Corrupt { what: "text postings shorter than their padding", at: 0 } }
     if norms.len() != NORMS_HEADER + docs.to_u64() { fail .Corrupt { what: "text norms do not hold $docs rows", at: 0 } }
     let layout = std.bytes.load_u32_le(norms, 8)
     if layout > WITH_PLACES { fail .Version { found: layout, supported: WITH_PLACES } }
@@ -53,7 +54,10 @@ pub fn Index.doc_count(index: Index) -> u32 { index.docs }
 pub fn Index.total_tokens(index: Index) -> u64 { std.bytes.load_u64_le(index.norms, 0) }
 
 /// Approximate token length of `doc` from the stored norm byte (exact below 32).
-pub fn Index.doc_len(index: Index, doc: u32) -> f32 { norm_len(index.norms[NORMS_HEADER + doc.to_u64()]) }
+pub fn Index.doc_len(index: Index, doc: u32) -> f32 {
+    if doc >= index.docs { return 0.0 }
+    norm_len(index.norms[NORMS_HEADER + doc.to_u64()])
+}
 
 /// Number of documents in this segment containing `term`.
 pub fn Index.term_df(index: Index, term: str) -> u32 fails { artery.core.Error } {

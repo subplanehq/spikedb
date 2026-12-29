@@ -338,6 +338,41 @@ test "damaged sections fail or answer, but never trap" (seed: u64) {
     }
 }
 
+test "short postings are refused and out-of-range lengths are safe" {
+    let rows = ["a b", "a"]
+    let e = artery.text.build(column(rows, false), 0, artery.core.TextRules.plain(), [])?
+    let short = e.postings.view_of()[0..4]
+    assert (try artery.text.Index.open(e.terms, short, e.norms, 2)) is .Err(.Corrupt { .. })
+    let index = artery.text.Index.open(e.terms, e.postings, e.norms, 2)?
+    assert index.doc_len(0) == 2.0 && index.doc_len(1) == 1.0
+    assert index.doc_len(2) == 0.0 && index.doc_len(99) == 0.0
+}
+
+test "dense terms with counts above 255 score exactly" {
+    let rows: Vec<str> = []
+    let n = 300u64
+    for i in 0..n {
+        let row = ""
+        if i == 7 {
+            for _ in 0..500u64 { row.push("hot ") }
+        } else {
+            row.push("hot ")
+            for _ in 0..(i % 5) + 1 { row.push("other ") }
+        }
+        rows.push(row)
+    }
+    let e = artery.text.build(column(rows, false), 0, artery.core.TextRules.plain(), [])?
+    let index = artery.text.Index.open(e.terms, e.postings, e.norms, n.to_u32())?
+    let terms = ["hot"]
+    let docs = artery.core.AllDocs { n: n.to_u32() }
+    for bm25 in [artery.text.Bm25 {}, artery.text.Bm25 { k1: 900.0, b: 0.0 }] {
+        let stats = stats_of(index, terms)?
+        for k in [1u32, 10, 300] {
+            assert index.search(terms, stats, bm25, docs, k)? == flat(rows, terms, stats, bm25, docs, k)?
+        }
+    }
+}
+
 test "forms of a word are counted as one, and stop words not at all" {
     let rows = ["the refund of refunds", "Café", "cafes and the cafe", "of the", "refunding a café"]
     let rules = artery.core.TextRules {}

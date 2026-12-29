@@ -46,12 +46,19 @@ pub fn Value.field(v: Value, name: str) -> artery.core.Field {
     artery.core.Field { name: name.clone(), kind, nullable: v.nullable, meaning }
 }
 
-/// The values of column `field` as they are.
-pub fn Value.of_column(schema: artery.core.Schema, field: u32) -> Value {
-    let f = schema.fields[field.to_u64()]
-    let holds = kind_of(f)
-    let meaning: Option<artery.core.Meaning> = if holds is .Time | .List | .Map | .Decimal | .Bytes | .U64 | .Other { f.meaning.clone() } else { .None }
-    Value { node: .Column(field), holds, nullable: f.nullable, at: 0, depth: 0, meaning }
+/// A value that reads a column directly.
+pub trait ColumnValue {
+    /// The values of column `field` as they are.
+    fn of_column(schema: artery.core.Schema, field: u32) -> Value
+}
+
+impl ColumnValue for Value {
+    fn of_column(schema: artery.core.Schema, field: u32) -> Value {
+        let f = schema.fields[field.to_u64()]
+        let holds = kind_of(f)
+        let meaning: Option<artery.core.Meaning> = if holds is .Time | .List | .Map | .Decimal | .Bytes | .U64 | .Other { f.meaning.clone() } else { .None }
+        Value { node: .Column(field), holds, nullable: f.nullable, at: 0, depth: 0, meaning }
+    }
 }
 
 priv fn kind_of(f: artery.core.Field) -> Kind {
@@ -557,13 +564,13 @@ priv fn flip(op: Compare) -> Compare {
 
 priv fn compare(op: Compare, move a: Value, move b: Value, names: [str]) -> Value fails { artery.core.Error } {
     comparable(a, b, names)?
-    let (a, b) = in_step(move a, move b)?
-    if is_const(a) && !is_const(b) { return compare(flip(op), move b, move a, names)? }
-    let at = a.at
-    if a.holds is .I64 && b.node is .Const(.Some(.F64(x))) {
-        if to_kind(.F64(x), .I64) is .Some(whole) { return call(.Is(op), [move a, constant(.Some(whole), b.at)], .Bool, at)? }
+    let (left, right) = in_step(move a, move b)?
+    if is_const(left) && !is_const(right) { return compare(flip(op), move right, move left, names)? }
+    let at = left.at
+    if left.holds is .I64 && right.node is .Const(.Some(.F64(x))) {
+        if to_kind(.F64(x), .I64) is .Some(whole) { return call(.Is(op), [move left, constant(.Some(whole), right.at)], .Bool, at)? }
         if op is .Eq | .Ne {
-            let none = call(.In, [move a], .Bool, at)?
+            let none = call(.In, [move left], .Bool, at)?
             return if op is .Eq { none } else { negate(move none)? }
         }
         let below = op is .Lt | .Le
@@ -576,10 +583,10 @@ priv fn compare(op: Compare, move a: Value, move b: Value, names: [str]) -> Valu
         } else {
             (.Ge, x.ceil().to_i64())
         }
-        return call(.Is(rounded), [move a, constant(.Some(.I64(n)), b.at)], .Bool, at)?
+        return call(.Is(rounded), [move left, constant(.Some(.I64(n)), right.at)], .Bool, at)?
     }
-    let kind = common_of(a, b) ?? .Null
-    call(.Is(op), [widen(move a, kind)?, widen(move b, kind)?], .Bool, at)?
+    let kind = common_of(left, right) ?? .Null
+    call(.Is(op), [widen(move left, kind)?, widen(move right, kind)?], .Bool, at)?
 }
 
 priv fn literal_order(a: Literal, b: Literal) -> std.Ordering {
@@ -625,14 +632,14 @@ priv fn distinct(move a: Value, move b: Value, names: [str]) -> Value fails { ar
     if is_const(a) && !is_const(b) { return distinct(move b, move a, names)? }
     if b.node is .Const(.None) { return negate(is_null(move a)?)? }
     comparable(a, b, names)?
-    let (a, b) = in_step(move a, move b)?
-    let at = a.at
-    if a.holds is .I64 && b.node is .Const(.Some(value)) {
+    let (left, right) = in_step(move a, move b)?
+    let at = left.at
+    if left.holds is .I64 && right.node is .Const(.Some(value)) {
         let .Some(whole) = to_kind(value, .I64) else { return constant(.Some(.Bool(true)), at) }
-        return call(.Distinct, [move a, constant(.Some(whole), b.at)], .Bool, at)?
+        return call(.Distinct, [move left, constant(.Some(whole), right.at)], .Bool, at)?
     }
-    let kind = common_of(a, b) ?? .Null
-    call(.Distinct, [widen(move a, kind)?, widen(move b, kind)?], .Bool, at)?
+    let kind = common_of(left, right) ?? .Null
+    call(.Distinct, [widen(move left, kind)?, widen(move right, kind)?], .Bool, at)?
 }
 
 priv fn to_expr(v: Value) -> Expr {

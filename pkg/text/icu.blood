@@ -213,7 +213,9 @@ fn is_any_stop_word(word: [u8], data: [u8]) -> bool {
     false
 }
 
-fn Row.split_icu(mut row: Row, text: [u8], split: bool, lower_case: bool, most: u64, data: [u8]) {
+@derive(Copy) struct IcuFlags { split: bool, lower_case: bool }
+
+fn Row.split_icu(mut row: Row, text: [u8], flags: IcuFlags, most: u64, data: [u8]) {
     let ends: Vec<u32> = []
     icu_breaks(text, data, mut ends)
     let at: u64 = 0
@@ -225,12 +227,12 @@ fn Row.split_icu(mut row: Row, text: [u8], split: bool, lower_case: bool, most: 
             at = next
             let letter = run_of(c).letter(c)
             if letter is .Letter { .. } { any = true }
-            if split && letter is .Break {
+            if flags.split && letter is .Break {
                 if any { row.cut(mut from, most) } else { from = row.text.len() }
                 any = false
                 continue
             }
-            let _ = row.text.push_scalar(match letter { .Letter { folded } if lower_case => folded, _ => c })
+            let _ = row.text.push_scalar(match letter { .Letter { folded } if flags.lower_case => folded, _ => c })
         }
         if any { row.cut(mut from, most) } else { from = row.text.len() }
     }
