@@ -180,34 +180,44 @@ def embed_data(data: Any, schema: pa.Schema) -> Any:
         has_vec = vec_col in table.column_names
         if has_vec and table.column(vec_col).null_count < table.num_rows:
             continue
-        sources = table.column(src_col).to_pylist()
-        vectors = conf.function.compute_source_embeddings(sources)
+        values = table.column(src_col).to_pylist()
+        sources = [(index, value) for index, value in enumerate(values) if value is not None]
+        vectors = (
+            conf.function.compute_source_embeddings([value for _, value in sources])
+            if sources
+            else []
+        )
+        if len(vectors) != len(sources):
+            raise InvalidInputError(
+                f"embedding function for '{vec_col}' returned {len(vectors)} vectors for {len(sources)} inputs"
+            )
         dim = (
             schema.field(vec_col).type.list_size
             if vec_col in schema.names and pa.types.is_fixed_size_list(schema.field(vec_col).type)
             else conf.function.ndims()
         )
-        rows = [
-            None if v is None else (v.tolist() if hasattr(v, "tolist") else list(v))
-            for v in vectors
-        ]
+        rows = [None] * len(values)
+        for (index, _), vector in zip(sources, vectors):
+            rows[index] = None if vector is None else (vector.tolist() if hasattr(vector, "tolist") else list(vector))
         arr = pa.array(rows, type=pa.list_(pa.float32(), dim))
         if has_vec:
             table = table.set_column(table.column_names.index(vec_col), vec_col, arr)
         else:
             table = table.append_column(vec_col, arr)
         changed = True
-    if changed and schema.metadata and _embedding_raw(table.schema) is None:
-        meta = dict(table.schema.metadata or {})
-        meta[EMBEDDING_SCHEMA_KEY] = raw
-        table = table.replace_schema_metadata(meta)
+    if changed:
+        meta = dict(schema.metadata or {})
+        meta.update(table.schema.metadata or {})
+        if _embedding_raw(table.schema) is None:
+            meta[EMBEDDING_SCHEMA_KEY] = raw
+        table = table.replace_schema_metadata(meta or None)
     return table
 
 
 def stored_schema(schema: pa.Schema) -> pa.Schema:
-    """`schema` in stored types, keeping nullability and per-field metadata."""
+    """`schema` in stored types, keeping nullability, per-field metadata and table metadata."""
     persisted = embed_metadata(schema)
-    return pa.schema([_stored_field(field) for field in persisted])
+    return pa.schema([_stored_field(field) for field in persisted], metadata=persisted.metadata)
 
 
 def to_table(
@@ -347,7 +357,7 @@ def _infer(table: pa.Table) -> pa.Table:
         field = _stored_field(field)
         fields.append(field)
         columns.append(_convert(column, field))
-    inferred = pa.schema(fields, metadata=table.schema.metadata if _embedding_raw(table.schema) is not None else None)
+    inferred = pa.schema(fields, metadata=table.schema.metadata)
     return pa.table(columns, schema=embed_metadata(inferred))
 
 
@@ -410,14 +420,13 @@ def altered(schema: pa.Schema, path: str, field: pa.Field) -> pa.Field:
     half = pa.types.is_fixed_size_list(field.type) and pa.types.is_float16(field.type.value_type)
     stored = _stored_field(field)
     if is_vector(stored.type):
-        existing = {
-            k: v for k, v in (schema.field(path).metadata or {}).items() if k.startswith(b"artery.")
-        } if path in schema.names else {}
+        meta = dict(schema.field(path).metadata or {}) if path in schema.names else {}
+        meta.update(field.metadata or {})
         if half:
-            existing[b"artery.encoding"] = b"f16"
-            return stored.with_metadata(existing)
-        if path in schema.names and schema.field(path).type == stored.type:
-            return stored.with_metadata(existing)
+            meta[b"artery.encoding"] = b"f16"
+        elif pa.types.is_fixed_size_list(stored.type) and pa.types.is_float32(stored.type.value_type):
+            meta[b"artery.encoding"] = b"f32"
+        return stored.with_metadata(meta or None)
     return stored
 
 

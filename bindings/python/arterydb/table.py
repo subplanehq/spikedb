@@ -40,6 +40,10 @@ class Table:
     def _shared(self) -> _handles.SharedTable:
         return self._old or self._latest
 
+    def _release_old(self) -> None:
+        if self._old is not None:
+            self._old.close()
+
     @property
     def name(self) -> str:
         return self._latest.name
@@ -83,6 +87,7 @@ class Table:
                 raise InvalidInputError("table cannot be modified when a specific version is checked out")
             if self.current_branch() is not None:
                 raise InvalidInputError("overwrite is not supported on a branch")
+            self._release_old()
             return AddResult(self._db.create_table(self.name, rows, mode="overwrite").version)
         buffer, arguments = _native.rows(rows)
         with self._shared.use() as table:
@@ -273,10 +278,13 @@ class Table:
 
         This is about this `Table` alone. `checkout_latest` goes back to the present.
         """
-        self._old = self._latest.at(self._resolve(version))
+        target = self._latest.at(self._resolve(version))
+        self._release_old()
+        self._old = target
 
     def checkout_latest(self) -> None:
         """Shows the newest version again, and each one after it."""
+        self._release_old()
         self._old = None
 
     def restore(self, version: int | str | None = None) -> None:
@@ -289,6 +297,7 @@ class Table:
             number = self._resolve(version)
         with self._latest.use() as table:
             _native.call("artery_table_restore", table, number)
+        self._release_old()
         self._old = None
 
     def _resolve(self, version: int | str) -> int:
@@ -559,9 +568,10 @@ class Table:
 
     def close(self) -> None:
         """Closes the table for every user in this process. Using it again reopens it."""
-        if self._old:
-            self._old.close()
-        self._latest.close()
+        try:
+            self._release_old()
+        finally:
+            self._latest.close()
 
     def search(
         self,

@@ -64,6 +64,8 @@ class DBConnection:
 
     def table_names(self, page_token: str | None = None, limit: int | None = None) -> list[str]:
         """Table names, sorted: all of them, or the first `limit` after `page_token`."""
+        if limit is not None and limit < 0:
+            raise ValueError(f"limit must not be negative, not {limit}")
         result = _native.call_out("artery_table_names", self._db.raw)
         names = json.loads(_native.take_result(result))
         if page_token is not None:
@@ -127,6 +129,10 @@ class DBConnection:
     def drop_all_tables(self) -> None:
         for name in self.table_names():
             self.drop_table(name)
+
+    def close(self) -> None:
+        """Closes the database handle. Calling it again does nothing."""
+        self._db.close()
 
     def __getitem__(self, name: str) -> Table:
         return self.open_table(name)

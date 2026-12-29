@@ -41,23 +41,42 @@ class Database:
         self._process = os.getpid()
         if self._storage_options is not None or self.path.startswith(("s3://", "file://")):
             options = json.dumps(self._storage_options or {})
-            self._raw = _native.call_out(
+            raw = _native.call_out(
                 "artery_connect_with", *_native.text(self.path), *_native.text(options)
             )
         else:
-            self._raw = _native.call_out("artery_connect", *_native.text(self.path))
-        if not self._auto_optimize:
-            _native.call("artery_set_auto_optimize", self._raw, 0)
-        if self._verify_on_open:
-            _native.call("artery_set_verify_on_open", self._raw, 1)
-        self.close = weakref.finalize(self, _native.call, "artery_disconnect", self._raw)
+            raw = _native.call_out("artery_connect", *_native.text(self.path))
+        self._raw = raw
+        self._finalizer = weakref.finalize(self, _native.call, "artery_disconnect", raw)
+        try:
+            if not self._auto_optimize:
+                _native.call("artery_set_auto_optimize", raw, 0)
+            if self._verify_on_open:
+                _native.call("artery_set_verify_on_open", raw, 1)
+        except BaseException:
+            self._raw = 0
+            with contextlib.suppress(Exception):
+                self._finalizer()
+            raise
+
+    def close(self) -> None:
+        """Disconnects the database. Calling it again does nothing."""
+        finalizer = getattr(self, "_finalizer", None)
+        if finalizer is not None and finalizer.alive:
+            try:
+                if self._process == os.getpid():
+                    finalizer()
+                else:
+                    finalizer.detach()
+            finally:
+                self._raw = 0
 
     @property
     def raw(self) -> int:
         if self._process != os.getpid():
             with _registry:
                 if self._process != os.getpid():
-                    self.close.detach()
+                    self._finalizer.detach()
                     self._connect()
         return self._raw
 
