@@ -7,6 +7,10 @@ priv fn allowed_rows(t: Table, filter: Option<str>) -> Vec<Option<artery.core.Do
         .Some(text) => .Some(artery.filter.parse(text, t.schema)?)
         .None => .None
     }
+    allowed_rows_of(t, expr)?
+}
+
+priv fn allowed_rows_of(t: Table, expr: Option<artery.filter.Expr>) -> Vec<Option<artery.core.DocBits>> fails { artery.core.Error } {
     let segments = t.store.segments()
     let out: Vec<Option<artery.core.DocBits>> = []
     for i in 0..segments.len() {
@@ -58,13 +62,6 @@ priv fn matching_rows(t: Table, filter: Option<str>) -> Vec<artery.core.RowId> f
         let segment = source_id(t, i)
         for doc in live_docs(allowed[i], source_docs(t, i)) { out.push(artery.core.RowId { segment, doc }) }
     }
-    out
-}
-
-priv fn fixed_fields(t: Table, filter: Option<str>) -> Vec<u32> fails { artery.core.Error } {
-    let .Some(text) = filter else { return [] }
-    let out: Vec<u32> = []
-    add_fixed(artery.filter.parse(text, t.schema)?, mut out)
     out
 }
 
@@ -140,7 +137,7 @@ priv fn order_fields(schema: artery.core.Schema, plan: Plan) -> Vec<artery.core.
     fields
 }
 
-priv fn check_order(terms: [artery.core.OrderTerm], schema: artery.core.Schema, plan: Plan) fails { artery.core.Error } {
+@inline(never) priv fn check_order(terms: [artery.core.OrderTerm], schema: artery.core.Schema, plan: Plan) fails { artery.core.Error } {
     if terms.is_empty() { return }
     let full = artery.core.Schema { fields: order_fields(schema, plan) }
     for term in terms {
@@ -176,13 +173,16 @@ pub fn Table.search(mut t: Table, query: artery.core.Query) -> artery.core.Batch
     let ordered = !query.order_by.is_empty()
     if post || all_scores || ordered { artery.core.need_extras()? }
     if ordered { check_order(query.order_by, t.schema, plan)? }
-    if query.filter is .Some(text) { let _ = artery.filter.parse(text, t.schema)? }
+    let parsed: Option<artery.filter.Expr> = match query.filter {
+        .Some(text) => .Some(artery.filter.parse(text, t.schema)?)
+        .None => .None
+    }
     let field: u64 = 0
     let fixed: Vec<u32> = []
     if query.vector is .Some(v) {
         field = vector_field(t.schema, query.vector_column)?
         check_vector_query(t.schema.fields[field], v, query.metric)?
-        if !post && t.filter_fields[field] is .Some(_) { fixed = fixed_fields(t, query.filter)? }
+        if !post && t.filter_fields[field] is .Some(_) { if parsed is .Some(e) { add_fixed(e, mut fixed) } }
     }
     let columns: Vec<u64> = []
     if query.text is .Some(words) {
@@ -192,8 +192,8 @@ pub fn Table.search(mut t: Table, query: artery.core.Query) -> artery.core.Batch
     if query.limit == 0 {
         return if all_scores { gather_all_scores(t, plan, [])? } else { gather(t, plan, [])? }
     }
-    let allowed = allowed_rows(t, query.filter)?
-    let live_only: Vec<Option<artery.core.DocBits>> = if post { allowed_rows(t, .None)? } else { [] }
+    let allowed = allowed_rows_of(t, parsed)?
+    let live_only: Vec<Option<artery.core.DocBits>> = if post { allowed_rows_of(t, .None)? } else { [] }
     let search_allowed: view Vec<Option<artery.core.DocBits>> = if post { live_only } else { allowed }
     let k = if hybrid { std.num.max(query.limit, query.ef) } else { query.limit }
     if query.text is .Some(_) {
@@ -278,13 +278,9 @@ priv fn search_vectors(
     ef: u32,
     cold: bool,
 ) -> Vec<(artery.core.RowId, f32)> needs { std.sys.Fs, std.tasks.Tasks } fails { artery.core.Error } {
-    let .Vector { dim, encoding, metric: indexed } = t.schema.fields[field].kind else { return [] }
-    if query.len() != dim.to_u64() { fail .Dimension { want: dim, got: query.len().to_u32() } }
-    for x in query {
-        if !(x.abs() <= std.f32.MAX) { fail .Invalid { what: "the query vector has ${if x.is_nan() { "NaN" } else { "an infinite value" }} in it" } }
-    }
+    let .Vector { dim, metric: indexed, .. } = t.schema.fields[field].kind else { return [] }
+    check_vector_query(t.schema.fields[field], query, metric)?
     let by = metric.unwrap_or(indexed)
-    artery.core.check_metric(encoding, by)?
     let f = field.to_u32()
     let best: artery.core.TopK<artery.core.Scored> = artery.core.TopK.new(k.to_u64())
     let segments = t.store.segments()

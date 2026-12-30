@@ -108,42 +108,28 @@ priv fn read_field(meta: [u8], f: u64, parent: str, in_list: bool, mut to: Vec<a
     let tag = number(meta, f, 2, 1)?
     let (start, n) = vector_in(meta, f, 5, 4)?
     if tag == STRUCT {
-        let inside: Vec<Layout> = []
-        for i in 0..n { inside.push(read_field(meta, follow(meta, start + i * 4)?, "$name.", in_list, mut to, depth + 1, mut left)?) }
-        if nullable && !in_list { for i in at + 1..to.len() { to[i].nullable = true } }
-        to[at].meaning = .Some(.Struct { fields: (to.len() - at - 1).to_u32() })
-        return .Struct { inside }
+        artery.core.need_extras()?
+        return read_nested_field(meta, tag, 0, start, n, at, name, nullable, in_list, mut to, depth, mut left)?
     }
     let kind = subtable(meta, f, 3)?
-    if tag == LIST || tag == LARGE_LIST || tag == FIXED_SIZE_LIST {
+    if tag == FIXED_SIZE_LIST && !in_list {
         if n != 1 { fail damaged() }
         let item = follow(meta, start)?
-        let size = if tag == FIXED_SIZE_LIST { number(meta, kind, 0, 4)? } else { 0 }
-        if tag == FIXED_SIZE_LIST && !in_list {
-            let of = number(meta, item, 2, 1)?
-            let single = of == FLOAT && number(meta, subtable(meta, item, 3)?, 0, 2)? == SINGLE
-            let bytes = of == INT && number(meta, subtable(meta, item, 3)?, 0, 4)? == 8 && number(meta, subtable(meta, item, 3)?, 1, 1)? == 0
-            if single || bytes {
-                if size == 0 || size > artery.core.MAX_DIM.to_u64() {
-                    fail .Invalid { what: "'$name' has ${size.to_u32().to_i32()} dimensions" }
-                }
-                to[at].kind = read_vector_type(meta, f, size.to_u32(), bytes)?
-                return .Vector { dim: size, bytes }
+        let size = number(meta, kind, 0, 4)?
+        let of = number(meta, item, 2, 1)?
+        let single = of == FLOAT && number(meta, subtable(meta, item, 3)?, 0, 2)? == SINGLE
+        let bytes = of == INT && number(meta, subtable(meta, item, 3)?, 0, 4)? == 8 && number(meta, subtable(meta, item, 3)?, 1, 1)? == 0
+        if single || bytes {
+            if size == 0 || size > artery.core.MAX_DIM.to_u64() {
+                fail .Invalid { what: "'$name' has ${size.to_u32().to_i32()} dimensions" }
             }
+            to[at].kind = read_vector_type(meta, f, size.to_u32(), bytes)?
+            return .Vector { dim: size, bytes }
         }
-        if tag == FIXED_SIZE_LIST && (size == 0 || size > std.i32.MAX.to_u64()) { fail .Unsupported { what: "lists of length ${size.to_u32().to_i32()} in '$name'" } }
-        artery.core.need_extras()?
-        let items: Vec<artery.core.Field> = []
-        let inside = Box.new(read_field(meta, item, "", true, mut items, depth + 1, mut left)?)
-        to[at].kind = .Bytes
-        to[at].meaning = .Some(.List { size: size.to_u32(), items })
-        if size != 0 { return .FixedList { size, item: move inside } }
-        return .List { width: if tag == LIST { 4 } else { 8 }, item: move inside }
     }
-    if tag == MAP {
-        if n != 1 { fail damaged() }
+    if tag == LIST || tag == LARGE_LIST || tag == FIXED_SIZE_LIST || tag == MAP {
         artery.core.need_extras()?
-        return read_map_field(meta, kind, start, at, mut to, depth, mut left)?
+        return read_nested_field(meta, tag, kind, start, n, at, name, nullable, in_list, mut to, depth, mut left)?
     }
     let (layout, kind, meaning) = read_type(meta, tag, kind, name)?
     to[at].kind = kind
@@ -151,22 +137,42 @@ priv fn read_field(meta: [u8], f: u64, parent: str, in_list: bool, mut to: Vec<a
     layout
 }
 
-@inline(never) priv fn read_map_field(meta: [u8], kind: u64, start: u64, at: u64, mut to: Vec<artery.core.Field>, depth: u32, mut left: u32) -> Layout fails { artery.core.Error } {
-    let sorted = number(meta, kind, 0, 1)? != 0
+@inline(never) priv fn read_nested_field(
+    meta: [u8], tag: u64, kind: u64, start: u64, n: u64, at: u64, name: str, nullable: bool, in_list: bool,
+    mut to: Vec<artery.core.Field>, depth: u32, mut left: u32,
+) -> Layout fails { artery.core.Error } {
+    if tag == STRUCT {
+        let inside: Vec<Layout> = []
+        for i in 0..n { inside.push(read_field(meta, follow(meta, start + i * 4)?, "$name.", in_list, mut to, depth + 1, mut left)?) }
+        if nullable && !in_list { for i in at + 1..to.len() { to[i].nullable = true } }
+        to[at].meaning = .Some(.Struct { fields: (to.len() - at - 1).to_u32() })
+        return .Struct { inside }
+    }
+    if n != 1 { fail damaged() }
     let item = follow(meta, start)?
+    if tag == MAP {
+        let sorted = number(meta, kind, 0, 1)? != 0
+        let items: Vec<artery.core.Field> = []
+        let inside = Box.new(read_field(meta, item, "", true, mut items, depth + 1, mut left)?)
+        if items.len() < 3 || !(items[0].meaning is .Some(.Struct { .. })) || artery.core.field_span(items, 0) != items.len() { fail damaged() }
+        let key_end = 1 + artery.core.field_span(items, 1)
+        if key_end >= items.len() || key_end + artery.core.field_span(items, key_end) != items.len() { fail damaged() }
+        to[at].kind = .Bytes
+        to[at].meaning = .Some(.Map { sorted, items })
+        return .List { width: 4, item: move inside }
+    }
+    let size = if tag == FIXED_SIZE_LIST { number(meta, kind, 0, 4)? } else { 0 }
+    if tag == FIXED_SIZE_LIST && (size == 0 || size > std.i32.MAX.to_u64()) { fail .Unsupported { what: "lists of length ${size.to_u32().to_i32()} in '$name'" } }
     let items: Vec<artery.core.Field> = []
     let inside = Box.new(read_field(meta, item, "", true, mut items, depth + 1, mut left)?)
-    if items.len() < 3 || !(items[0].meaning is .Some(.Struct { .. })) || artery.core.field_span(items, 0) != items.len() { fail damaged() }
-    let key_end = 1 + artery.core.field_span(items, 1)
-    if key_end >= items.len() || key_end + artery.core.field_span(items, key_end) != items.len() { fail damaged() }
     to[at].kind = .Bytes
-    to[at].meaning = .Some(.Map { sorted, items })
-    .List { width: 4, item: move inside }
+    to[at].meaning = .Some(.List { size: size.to_u32(), items })
+    if size != 0 { return .FixedList { size, item: move inside } }
+    .List { width: if tag == LIST { 4 } else { 8 }, item: move inside }
 }
 
 priv fn read_type(meta: [u8], tag: u64, kind: u64, name: str) -> (Layout, artery.core.ColumnType, Option<artery.core.Meaning>) fails { artery.core.Error } {
     if tag == BOOL { return (.Bits, .Bool, .None) }
-    if tag == NULL { return (.Null, .Bool, .Some(.Null)) }
     if tag == UTF8 { return (.Text { width: 4 }, .Str, .None) }
     if tag == LARGE_UTF8 { return (.Text { width: 8 }, .Str, .None) }
     if tag == BINARY { return (.Text { width: 4 }, .Bytes, .None) }
@@ -191,6 +197,7 @@ priv fn read_type(meta: [u8], tag: u64, kind: u64, name: str) -> (Layout, artery
 }
 
 @inline(never) priv fn read_rare_type(meta: [u8], tag: u64, kind: u64, name: str) -> (Layout, artery.core.ColumnType, Option<artery.core.Meaning>) fails { artery.core.Error } {
+    if tag == NULL { return (.Null, .Bool, .Some(.Null)) }
     if tag == DATE {
         let bits = if read_unit(meta, kind, 0, 1)? is .Second { 32u32 } else { 64u32 }
         return (.Int { width: bits.to_u64() / 8, signed: true }, .I64, .Some(.Date { bits }))
@@ -375,6 +382,17 @@ priv fn read_column(meta: [u8], mut c: Cursor, body: [u8], fields: [artery.core.
     let i = at
     at += 1
     let name = fields[i].name
+    if layout is .Null | .Struct { .. } {
+        artery.core.need_extras()?
+        return read_rare_column(meta, mut c, body, fields, layout, rows, base, outer, mut sinks, i, mut at)?
+    }
+    let own = next_valid(meta, mut c, body, rows)?
+    let joined = if outer.is_empty() { [] } else { both(outer, own) }
+    let valid = if joined.is_empty() { own } else { joined.view_of() }
+    read_values(meta, mut c, body, name, layout, rows, base, valid, mut sinks[i])?
+}
+
+@inline(never) priv fn read_rare_column(meta: [u8], mut c: Cursor, body: [u8], fields: [artery.core.Field], layout: Layout, rows: u64, base: u64, outer: [u8], mut sinks: Vec<Sink>, i: u64, mut at: u64) fails { artery.core.Error } {
     if layout is .Null {
         let (got, _) = next_pair(meta, mut c.node, c.nodes_end)?
         if got != rows { fail damaged() }
@@ -393,9 +411,7 @@ priv fn read_column(meta: [u8], mut c: Cursor, body: [u8], fields: [artery.core.
             if !has(valid, row) { sinks[i].nulls.push((base + row).to_u32()) }
         }
         for one in inside { read_column(meta, mut c, body, fields, one, rows, base, valid, mut sinks, mut at)? }
-        return
     }
-    read_values(meta, mut c, body, name, layout, rows, base, valid, mut sinks[i])?
 }
 
 priv fn read_values(meta: [u8], mut c: Cursor, body: [u8], name: str, layout: Layout, rows: u64, base: u64, valid: [u8], mut to: Sink) fails { artery.core.Error } {
@@ -431,20 +447,9 @@ priv fn read_values(meta: [u8], mut c: Cursor, body: [u8], name: str, layout: La
             if rows == 0 { return }
             read_text(part(offsets, 0, (rows + 1) * width)?, data, width, valid, name, mut to)?
         }
-        .Fixed { width } => {
-            if width == 0 { fail damaged() }
-            let data = part(next_buffer(meta, mut c, body)?, 0, rows * width)?
-            for i in 0..rows {
-                if has(valid, i) { to.bytes.push_bytes(data[i * width..(i + 1) * width]) }
-                end_value(mut to, name)?
-            }
-        }
-        .List { .. } | .FixedList { .. } => {
-            let list = read_array(meta, mut c, body, layout, rows, valid)?
-            for i in 0..rows {
-                if has(valid, i) { put_cell(mut to.bytes, body, list, i) }
-                end_value(mut to, name)?
-            }
+        .Fixed { .. } | .List { .. } | .FixedList { .. } => {
+            artery.core.need_extras()?
+            read_rare_values(meta, mut c, body, name, layout, rows, valid, mut to)?
         }
         .Null | .Struct { .. } => ()
         .Vector { dim, bytes } => {
@@ -462,6 +467,27 @@ priv fn read_values(meta: [u8], mut c: Cursor, body: [u8], name: str, layout: La
             }
             if to.values.is_empty() { to.values = move values } else { to.values.append_copy(values) }
         }
+    }
+}
+
+@inline(never) priv fn read_rare_values(meta: [u8], mut c: Cursor, body: [u8], name: str, layout: Layout, rows: u64, valid: [u8], mut to: Sink) fails { artery.core.Error } {
+    match layout {
+        .Fixed { width } => {
+            if width == 0 { fail damaged() }
+            let data = part(next_buffer(meta, mut c, body)?, 0, rows * width)?
+            for i in 0..rows {
+                if has(valid, i) { to.bytes.push_bytes(data[i * width..(i + 1) * width]) }
+                end_value(mut to, name)?
+            }
+        }
+        .List { .. } | .FixedList { .. } => {
+            let list = read_array(meta, mut c, body, layout, rows, valid)?
+            for i in 0..rows {
+                if has(valid, i) { put_cell(mut to.bytes, body, list, i) }
+                end_value(mut to, name)?
+            }
+        }
+        _ => ()
     }
 }
 

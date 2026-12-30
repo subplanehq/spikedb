@@ -18,13 +18,7 @@ ROOTS = (
 )
 EXTENSIONS = (".blood", ".py", ".ts", ".c")
 
-LEGACY_MAX_LINES: dict[str, int] = {
-    "pkg/capi/capi.blood": 937,
-    "pkg/engine/engine.blood": 1010,
-    "pkg/storage/s3.blood": 1393,
-    "pkg/storage/storage.blood": 1772,
-    "pkg/text/search.blood": 1127,
-}
+LEGACY_MAX_LINES: dict[str, int] = {}
 
 
 def is_production(rel: str) -> bool:

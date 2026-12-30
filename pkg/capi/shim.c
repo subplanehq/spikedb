@@ -414,7 +414,7 @@ HIDDEN void artery_shim_take_turn(void) {
     step_out();
 }
 
-extern void *malloc(size_t);
+extern void *malloc(size_t), *calloc(size_t, size_t);
 extern void free(void *);
 extern void *memcpy(void *, const void *, size_t);
 
@@ -610,7 +610,7 @@ static int columns_valid(const uint8_t *columns, size_t columns_len, uint64_t wi
     if (count == 0) return 1;
     if (!columns) return 0;
     size_t bytes = (size_t)((wide + 7u) / 8u);
-    uint8_t *seen = malloc(bytes);
+    uint8_t *seen = calloc(bytes, 1);
     if (!seen) return 0;
     int ok = 1;
     for (size_t i = 0; i < count; i++) {

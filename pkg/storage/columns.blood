@@ -108,17 +108,8 @@ priv fn open_column(docs: u32, p: ColumnPlace, i: u64, file: [u8]) -> StoredColu
         .Vector { .. } => true
         .Str | .Bytes => {
             let ends = docs.to_u64() * 4
-            if data.len() < ends { false } else {
-                let text_len = data.len() - ends
-                let ok = true
-                let prev: u64 = 0
-                for d in 0..docs.to_u64() {
-                    let end = std.bytes.load_u32_le(data, d * 4).to_u64()
-                    if end < prev || end > text_len { ok = false; break }
-                    prev = end
-                }
-                ok && prev == text_len
-            }
+            data.len() >= ends
+                && (if docs == 0 { 0 } else { std.bytes.load_u32_le(data, ends - 4).to_u64() }) == data.len() - ends
         }
         _ => data_len(p.kind, docs) == .Some(data.len())
     }

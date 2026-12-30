@@ -49,11 +49,11 @@ priv fn end_metadata(mut out: std.bytes.Bytes, m: Message) fails { artery.core.E
 priv fn put_schema(mut out: std.bytes.Bytes, s: artery.core.Schema) fails { artery.core.Error } {
     let m = put_message(mut out, SCHEMA)
     let slots = put_table(mut out, m.header, [2, 4])
-    put_fields(mut out, slots[1], s.fields, 0, s.fields.len(), 0)
+    put_fields(mut out, slots[1], s.fields, 0, s.fields.len(), 0)?
     end_metadata(mut out, m)?
 }
 
-priv fn put_fields(mut out: std.bytes.Bytes, slot: u64, fields: [artery.core.Field], i: u64, end: u64, skip: u64) {
+priv fn put_fields(mut out: std.bytes.Bytes, slot: u64, fields: [artery.core.Field], i: u64, end: u64, skip: u64) fails { artery.core.Error } {
     let starts: Vec<u64> = []
     let at = i
     while at < end {
@@ -61,27 +61,19 @@ priv fn put_fields(mut out: std.bytes.Bytes, slot: u64, fields: [artery.core.Fie
         at += artery.core.field_span(fields, at)
     }
     let refs = put_vector(mut out, slot, starts.len(), 4)
-    for k in 0..starts.len() { put_field(mut out, refs + k * 4, fields, starts[k], skip) }
+    for k in 0..starts.len() { put_field(mut out, refs + k * 4, fields, starts[k], skip)? }
 }
 
-priv fn put_field(mut out: std.bytes.Bytes, from: u64, fields: [artery.core.Field], i: u64, skip: u64) {
+priv fn put_field(mut out: std.bytes.Bytes, from: u64, fields: [artery.core.Field], i: u64, skip: u64) fails { artery.core.Error } {
     let f = fields[i]
+    if f.meaning is .Some(m) && !(m is .Int { .. } | .Float { .. }) {
+        artery.core.need_extras()?
+        return put_rare_field(mut out, from, fields, i, skip)?
+    }
     let (tag, sizes): (u64, Vec<u64>) = match f.meaning {
-        .Some(meaning) => match meaning {
-            .Null => (NULL, [])
-            .Int { .. } => (INT, [4, 1])
-            .Float { .. } => (FLOAT, [2])
-            .Date { .. } => (DATE, [2])
-            .Time { .. } => (TIME, [2, 4])
-            .Timestamp { zone, .. } => (TIMESTAMP, [2, if zone.is_empty() { 0 } else { 4 }])
-            .Duration { .. } => (DURATION, [2])
-            .Decimal { .. } => (DECIMAL, [4, 4, 4])
-            .Fixed { .. } => (FIXED_SIZE_BINARY, [4])
-            .Struct { .. } => (STRUCT, [])
-            .List { size, .. } => if size == 0 { (LIST, []) } else { (FIXED_SIZE_LIST, [4]) }
-            .Map { .. } => (MAP, [1])
-        }
-        .None => match f.kind {
+        .Some(.Int { .. }) => (INT, [4, 1])
+        .Some(.Float { .. }) => (FLOAT, [2])
+        _ => match f.kind {
             .Bool => (BOOL, [])
             .Str => (UTF8, [])
             .Bytes => (BINARY, [])
@@ -102,26 +94,7 @@ priv fn put_field(mut out: std.bytes.Bytes, from: u64, fields: [artery.core.Fiel
             out.set(kind[1], if signed { 1 } else { 0 })
         }
         .Some(.Float { bits }) => out.put_u16_le(kind[0], (if bits == 16 { HALF } else { SINGLE }).to_u16())
-        .Some(.Date { bits }) => out.put_u16_le(kind[0], if bits == 32 { 0 } else { 1 })
-        .Some(.Time { unit }) => {
-            out.put_u16_le(kind[0], unit.tag().to_u16())
-            out.put_u32_le(kind[1], if unit is .Second | .Milli { 32 } else { 64 })
-        }
-        .Some(.Timestamp { unit, zone }) => {
-            out.put_u16_le(kind[0], unit.tag().to_u16())
-            if !zone.is_empty() { put_string(mut out, kind[1], zone) }
-        }
-        .Some(.Duration { unit }) => out.put_u16_le(kind[0], unit.tag().to_u16())
-        .Some(.Decimal { bits, precision, scale }) => {
-            out.put_u32_le(kind[0], precision)
-            out.put_u32_le(kind[1], scale.cast_unsigned())
-            out.put_u32_le(kind[2], bits)
-        }
-        .Some(.Fixed { size }) => out.put_u32_le(kind[0], size)
-        .Some(.List { size, .. }) => if size != 0 { out.put_u32_le(kind[0], size) }
-        .Some(.Map { sorted, .. }) => out.set(kind[0], if sorted { 1 } else { 0 })
-        .Some(.Null | .Struct { .. }) => ()
-        .None => match f.kind {
+        _ => match f.kind {
             .I64 => {
                 out.put_u32_le(kind[0], 64)
                 out.set(kind[1], if f.name == "_rowid" { 0 } else { 1 })
@@ -131,19 +104,13 @@ priv fn put_field(mut out: std.bytes.Bytes, from: u64, fields: [artery.core.Fiel
             .Bool | .Str | .Bytes => ()
         }
     }
-    match f.meaning {
-        .Some(.Struct { .. }) => put_fields(mut out, slots[5], fields, i + 1, i + artery.core.field_span(fields, i), f.name.len() + 1)
-        .Some(.List { items, .. } | .Map { items, .. }) => put_fields(mut out, slots[5], items, 0, items.len(), 0)
-        _ => {
-            if f.kind is .Vector { .. } {
-                let item = if f.kind is .Vector { encoding: .U8, .. } { artery.core.Field { name: "item", kind: .I64, nullable: true, meaning: .Some(.Int { bits: 8, signed: false }) } } else {
-                    artery.core.Field { name: "item", kind: .F64, nullable: true, meaning: .Some(.Float { bits: 32 }) }
-                }
-                put_fields(mut out, slots[5], [item], 0, 1, 0)
-            } else {
-                let _ = put_vector(mut out, slots[5], 0, 4)
-            }
+    if f.kind is .Vector { .. } {
+        let item = if f.kind is .Vector { encoding: .U8, .. } { artery.core.Field { name: "item", kind: .I64, nullable: true, meaning: .Some(.Int { bits: 8, signed: false }) } } else {
+            artery.core.Field { name: "item", kind: .F64, nullable: true, meaning: .Some(.Float { bits: 32 }) }
         }
+        put_fields(mut out, slots[5], [item], 0, 1, 0)?
+    } else {
+        let _ = put_vector(mut out, slots[5], 0, 4)
     }
     if noted == 0 { return }
     let entries = put_vector(mut out, slots[6], noted, 4)
@@ -152,6 +119,62 @@ priv fn put_field(mut out: std.bytes.Bytes, from: u64, fields: [artery.core.Fiel
         put_entry(mut out, entries + 4, METRIC_KEY, metric_name(metric))
         entries += 8
     }
+    for note in f.notes {
+        put_entry(mut out, entries, note.0, note.1)
+        entries += 4
+    }
+}
+
+@inline(never) priv fn put_rare_field(mut out: std.bytes.Bytes, from: u64, fields: [artery.core.Field], i: u64, skip: u64) fails { artery.core.Error } {
+    let f = fields[i]
+    let .Some(meaning) = f.meaning else { assert false; return }
+    let (tag, sizes): (u64, Vec<u64>) = match meaning {
+        .Null => (NULL, [])
+        .Date { .. } => (DATE, [2])
+        .Time { .. } => (TIME, [2, 4])
+        .Timestamp { zone, .. } => (TIMESTAMP, [2, if zone.is_empty() { 0 } else { 4 }])
+        .Duration { .. } => (DURATION, [2])
+        .Decimal { .. } => (DECIMAL, [4, 4, 4])
+        .Fixed { .. } => (FIXED_SIZE_BINARY, [4])
+        .Struct { .. } => (STRUCT, [])
+        .List { size, .. } => if size == 0 { (LIST, []) } else { (FIXED_SIZE_LIST, [4]) }
+        .Map { .. } => (MAP, [1])
+        .Int { .. } | .Float { .. } => { assert false; (NULL, []) }
+    }
+    let noted = f.notes.len()
+    let slots = put_table(mut out, from, [4, 1, 1, 4, 0, 4, if noted == 0 { 0 } else { 4 }])
+    put_string(mut out, slots[0], f.name[skip..])
+    out.set(slots[1], if f.nullable { 1 } else { 0 })
+    out.set(slots[2], tag.to_u8())
+    let kind = put_table(mut out, slots[3], sizes)
+    match meaning {
+        .Date { bits } => out.put_u16_le(kind[0], if bits == 32 { 0 } else { 1 })
+        .Time { unit } => {
+            out.put_u16_le(kind[0], unit.tag().to_u16())
+            out.put_u32_le(kind[1], if unit is .Second | .Milli { 32 } else { 64 })
+        }
+        .Timestamp { unit, zone } => {
+            out.put_u16_le(kind[0], unit.tag().to_u16())
+            if !zone.is_empty() { put_string(mut out, kind[1], zone) }
+        }
+        .Duration { unit } => out.put_u16_le(kind[0], unit.tag().to_u16())
+        .Decimal { bits, precision, scale } => {
+            out.put_u32_le(kind[0], precision)
+            out.put_u32_le(kind[1], scale.cast_unsigned())
+            out.put_u32_le(kind[2], bits)
+        }
+        .Fixed { size } => out.put_u32_le(kind[0], size)
+        .List { size, .. } => if size != 0 { out.put_u32_le(kind[0], size) }
+        .Map { sorted, .. } => out.set(kind[0], if sorted { 1 } else { 0 })
+        .Null | .Struct { .. } | .Int { .. } | .Float { .. } => ()
+    }
+    match meaning {
+        .Struct { .. } => put_fields(mut out, slots[5], fields, i + 1, i + artery.core.field_span(fields, i), f.name.len() + 1)?
+        .List { items, .. } | .Map { items, .. } => put_fields(mut out, slots[5], items, 0, items.len(), 0)?
+        _ => { let _ = put_vector(mut out, slots[5], 0, 4) }
+    }
+    if noted == 0 { return }
+    let entries = put_vector(mut out, slots[6], noted, 4)
     for note in f.notes {
         put_entry(mut out, entries, note.0, note.1)
         entries += 4
@@ -255,12 +278,7 @@ priv fn put_column(mut out: std.bytes.Bytes, mut b: Body, f: artery.core.Field, 
                     i += 4
                 }
                 while i < n {
-                    let bits = v[i].to_bits()
-                    let shift: u32 = 0
-                    for k in 0..8u64 {
-                        dst[i * 8 + k] = (bits >> shift).to_u8()
-                        shift += 8
-                    }
+                    std.bytes.store_u64_le_slice(mut dst, i * 8, v[i].to_bits())
                     i += 1
                 }
             }

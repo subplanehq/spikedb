@@ -654,7 +654,7 @@ export function suite({
       new Field("tags", new ArrowList(new Field("item", new Utf8(), true)), true),
       new Field("raw", new Binary(), true),
       new Field("fix", new FixedSizeBinary(4), true),
-      new Field("dec", new Decimal(10, 2, 128), true),
+      new Field("dec", new Decimal(2, 10, 128), true),
       new Field("nil", new Null(), true),
       new Field("meta", new Struct([new Field("a", new Int32(), true)]), true),
       new Field("floats", new ArrowList(new Field("item", new Float32(), true)), true),

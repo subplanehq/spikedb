@@ -320,26 +320,23 @@ priv fn push_nulls(mut r: Rows, f: u64, n: u32) {
 priv fn write_change(mut t: Table, move gone: Vec<artery.core.RowId>, move batches: Vec<artery.core.Batch>) needs { std.sys.Fs, artery.storage.StoreOps, std.tasks.Tasks } fails { artery.core.Error } {
     let any_gone = !gone.is_empty()
     if !any_gone && batches.is_empty() { return }
-    let mark = t.logged.snapshot()
-    let was_stale = t.stale
-    let undo = save_live(t.store, gone, t.live)
-    let stored = try {
-        t.stale = true
-        if any_gone { mark_deleted(t.store, t.logged.rows.len, gone, mut t.live, mut t.logged.gone)? }
-        let ops: Vec<artery.storage.Op> = []
-        for rows in move batches {
-            check_room(t.logged.rows, rows)?
-            t.logged.push(rows)?
-            ops.push(if ops.is_empty() && any_gone { .Change { gone: std.mem.replace(mut gone, []), rows: move rows } } else { .Insert(move rows) })
-        }
-        if ops.is_empty() { ops.push(.Delete(move gone)) }
-        if ops.len() == 1 { let _ = t.store.append(ops[0])? } else { let _ = t.store.append_all(ops)? }
+    check_rooms(t.logged.rows, batches)?
+    let ops: Vec<artery.storage.Op> = []
+    for rows in move batches {
+        ops.push(if ops.is_empty() && any_gone { .Change { gone: std.mem.replace(mut gone, []), rows: move rows } } else { .Insert(move rows) })
     }
-    if stored is .Err(e) {
-        undo_live(mut t.live, undo)
-        t.logged.rollback(mark)
-        t.stale = was_stale
-        fail e.clone()
+    if ops.is_empty() { ops.push(.Delete(move gone)) }
+    if ops.len() == 1 { let _ = t.store.append(ops[0])? } else { let _ = t.store.append_all(ops)? }
+    t.stale = true
+    for op in move ops {
+        match move op {
+            .Insert(rows) => t.logged.push(rows)?
+            .Delete(ids) => mark_deleted(t.store, t.logged.rows.len, ids, mut t.live, mut t.logged.gone)?
+            .Change { gone: ids, rows } => {
+                mark_deleted(t.store, t.logged.rows.len, ids, mut t.live, mut t.logged.gone)?
+                t.logged.push(rows)?
+            }
+        }
     }
     t.stale = false
     if any_gone { tidy_if_worn(mut t) }

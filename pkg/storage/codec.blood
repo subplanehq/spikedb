@@ -4,17 +4,17 @@ namespace artery.storage
 
 priv fn corrupt(what: str) -> artery.core.Error { .Corrupt { what: what.clone(), at: 0 } }
 
-priv fn need_u32(mut r: std.bytes.Reader, what: str) -> u32 fails { artery.core.Error } {
+@inline(never) priv fn need_u32(mut r: std.bytes.Reader, what: str) -> u32 fails { artery.core.Error } {
     let .Some(x) = r.u32_le() else { fail corrupt("$what is cut short") }
     x
 }
 
-priv fn need_u64(mut r: std.bytes.Reader, what: str) -> u64 fails { artery.core.Error } {
+@inline(never) priv fn need_u64(mut r: std.bytes.Reader, what: str) -> u64 fails { artery.core.Error } {
     let .Some(x) = r.u64_le() else { fail corrupt("$what is cut short") }
     x
 }
 
-priv fn need_bytes(mut r: std.bytes.Reader, len: u64, what: str) -> [u8] from { r } fails { artery.core.Error } {
+@inline(never) priv fn need_bytes(mut r: std.bytes.Reader, len: u64, what: str) -> [u8] from { r } fails { artery.core.Error } {
     let .Some(x) = r.take(len) else { fail corrupt("$what is cut short") }
     x
 }
@@ -110,29 +110,32 @@ priv fn need_unit(mut r: std.bytes.Reader) -> artery.core.TimeUnit fails { arter
 }
 
 priv fn read_meaning(mut r: std.bytes.Reader, depth: u32) -> Option<artery.core.Meaning> fails { artery.core.Error } {
-    match need_u32(mut r, "schema")? {
+    let tag = need_u32(mut r, "schema")?
+    match tag {
         0 => .None
         1 => .Some(.Int { bits: need_u32(mut r, "schema")?, signed: need_u32(mut r, "schema")? != 0 })
         2 => .Some(.Float { bits: need_u32(mut r, "schema")? })
-        3 => .Some(.Date { bits: need_u32(mut r, "schema")? })
-        4 => .Some(.Time { unit: need_unit(mut r)? })
-        5 => .Some(.Timestamp { unit: need_unit(mut r)?, zone: need_name(mut r)? })
-        6 => .Some(.Duration { unit: need_unit(mut r)? })
-        7 => .Some(.Decimal { bits: need_u32(mut r, "schema")?, precision: need_u32(mut r, "schema")?, scale: need_u32(mut r, "schema")?.cast_signed() })
-        8 => .Some(.Fixed { size: need_u32(mut r, "schema")? })
-        9 => .Some(.Struct { fields: need_u32(mut r, "schema")? })
-        10 => .Some(.List { size: need_u32(mut r, "schema")?, items: read_fields(mut r, depth + 1)? })
-        11 => .Some(.Null)
-        12 => {
+        _ => {
             artery.core.need_extras()?
-            .Some(read_map_meaning(mut r, depth)?)
+            .Some(read_rare_meaning(mut r, tag, depth)?)
         }
-        _ => fail corrupt("unknown kind of column")
     }
 }
 
-@inline(never) priv fn read_map_meaning(mut r: std.bytes.Reader, depth: u32) -> artery.core.Meaning fails { artery.core.Error } {
-    .Map { sorted: need_u32(mut r, "schema")? != 0, items: read_fields(mut r, depth + 1)? }
+@inline(never) priv fn read_rare_meaning(mut r: std.bytes.Reader, tag: u32, depth: u32) -> artery.core.Meaning fails { artery.core.Error } {
+    match tag {
+        3 => .Date { bits: need_u32(mut r, "schema")? }
+        4 => .Time { unit: need_unit(mut r)? }
+        5 => .Timestamp { unit: need_unit(mut r)?, zone: need_name(mut r)? }
+        6 => .Duration { unit: need_unit(mut r)? }
+        7 => .Decimal { bits: need_u32(mut r, "schema")?, precision: need_u32(mut r, "schema")?, scale: need_u32(mut r, "schema")?.cast_signed() }
+        8 => .Fixed { size: need_u32(mut r, "schema")? }
+        9 => .Struct { fields: need_u32(mut r, "schema")? }
+        10 => .List { size: need_u32(mut r, "schema")?, items: read_fields(mut r, depth + 1)? }
+        11 => .Null
+        12 => .Map { sorted: need_u32(mut r, "schema")? != 0, items: read_fields(mut r, depth + 1)? }
+        _ => fail corrupt("unknown kind of column")
+    }
 }
 
 priv fn decode_schema(bytes: [u8]) -> artery.core.Schema fails { artery.core.Error } {

@@ -107,6 +107,7 @@ pub fn Table.drop_columns(mut t: Table, names: [str]) needs { std.sys.Fs, std.ta
 pub fn Table.alter_columns(mut t: Table, changes: [ColumnChange]) needs { std.sys.Fs, std.tasks.Tasks, artery.storage.StoreOps } fails { artery.core.Error } {
     let _ = begin_write(mut t)?
     let done = try {
+        let original = t.store.schema().to_owned()
         let (schema, from) = kept_columns(t)
         for i in 0..changes.len() {
             for j in 0..i {
@@ -116,7 +117,10 @@ pub fn Table.alter_columns(mut t: Table, changes: [ColumnChange]) needs { std.sy
             }
         }
         for change in changes {
-            let f = field_named(schema, change.path)?
+            let f = match original.index_of(change.path) {
+                .Some(i) if schema.fields[i.to_u64()].name == change.path => i.to_u64()
+                _ => field_named(schema, change.path)?
+            }
             if change.to is .Some(to) { from[f] = retype(t, f, mut schema.fields[f], to)? }
             if change.nullable is .Some(nullable) {
                 if !nullable && has_nulls(t, f)? { fail .Invalid { what: "'${change.path}' has nulls, so it has to stay nullable" } }

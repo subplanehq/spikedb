@@ -46,7 +46,7 @@ test "old versions keep their log seals until forgotten" { provide { std.sys.Env
     }
  } } }}
 
-test "a damaged schema section or out-of-order text offsets is corrupt" { provide { std.sys.Env.Empty, artery.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } { provide { std.sys.Clock.Live } {
+test "a damaged schema section is corrupt and out-of-order text offsets never trap" { provide { std.sys.Env.Empty, artery.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } { provide { std.sys.Clock.Live } {
     let damaged = segment(0, 5)?.into_vec()
     let head = artery.format.Segment.open(damaged)?
     let .Some(schema) = head.find(.Schema, 0) else { fail std.NotFound {} }
@@ -56,7 +56,9 @@ test "a damaged schema section or out-of-order text offsets is corrupt" { provid
     let h = artery.format.Segment.open(file)?
     let .Some(col) = h.find(.ColumnData, 1) else { fail std.NotFound {} }
     file.put_u32_le(col.offset + 4, 0)
-    assert (try artery.storage.SegmentColumns.open(h, file)) is .Err(.Corrupt { .. })
+    let cols = artery.storage.SegmentColumns.open(h, file)?
+    assert artery.core.Columns.bytes_at(cols, 1, 1).is_empty()
+    assert (try h.verify(file)) is .Err(.Corrupt { .. })
     let good = segment(0, 5)?
     assert artery.storage.SegmentColumns.open(artery.format.Segment.open(good)?, good)?.len() == 5
  } } }}

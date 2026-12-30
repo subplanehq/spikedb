@@ -38,6 +38,24 @@ priv fn check_room(r: Rows, b: artery.core.Batch) fails { artery.core.Error } {
     }
 }
 
+priv fn check_rooms(r: Rows, batches: [artery.core.Batch]) fails { artery.core.Error } {
+    let limit = std.u32.MAX.to_u64() - 1
+    let total = r.len.to_u64()
+    for b in batches {
+        total += b.rows.to_u64()
+        if total > limit { fail too_big() }
+    }
+    for i in 0..r.columns.len() {
+        let bytes = r.columns[i].bytes.len()
+        for b in batches {
+            if i < b.columns.len() && b.columns[i].data is .Str { bytes: more, .. } {
+                bytes += more.len()
+                if bytes > limit { fail too_big() }
+            }
+        }
+    }
+}
+
 priv fn too_big() -> artery.core.Error {
     .Invalid { what: "more than 4 billion rows or 4 GB of text in one column between calls to optimize" }
 }

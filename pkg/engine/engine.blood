@@ -406,36 +406,6 @@ priv fn mark_deleted(
     }
 }
 
-priv struct SavedSlot { at: u64, was: Option<artery.core.DocBits> }
-
-priv struct LiveUndo { slots: Vec<SavedSlot> }
-
-priv fn save_live(store: artery.storage.Table, ids: [artery.core.RowId], live: [Option<artery.core.DocBits>]) -> LiveUndo {
-    let slots: Vec<SavedSlot> = []
-    let segments = store.segments()
-    for id in ids {
-        if id.segment == artery.storage.LOG_SEGMENT { continue }
-        let at: u64 = 0
-        while at < segments.len() && segments[at].id != id.segment { at += 1 }
-        if at == segments.len() { continue }
-        let seen = false
-        for j in 0..slots.len() { if slots[j].at == at { seen = true } }
-        if seen { continue }
-        let was: Option<artery.core.DocBits> = match live[at] {
-            .Some(bits) => .Some(bits.clone())
-            .None => .None
-        }
-        slots.push(SavedSlot { at, was })
-    }
-    LiveUndo { slots }
-}
-
-priv fn undo_live(mut live: Vec<Option<artery.core.DocBits>>, undo: LiveUndo) {
-    for i in 0..undo.slots.len() {
-        live[undo.slots[i].at] = undo.slots[i].was.clone()
-    }
-}
-
 /// The table's columns. A vector column's encoding and metric are those of its index.
 pub fn Table.schema(t: Table) -> view artery.core.Schema { t.schema }
 
@@ -464,18 +434,10 @@ pub fn Table.add(mut t: Table, move rows: artery.core.Batch) needs { std.sys.Fs,
             check_texts(batch, artery.text.MAX_TEXT)?
             check_vectors(batch, t.schema)?
             check_room(t.logged.rows, batch)?
-            let mark = t.logged.snapshot()
-            let was_stale = t.stale
+            let op = artery.storage.Op.Insert(move batch)
+            let _ = t.store.append(op)?
             t.stale = true
-            let stored = try {
-                t.logged.push(batch)?
-                let _ = t.store.append(.Insert(move batch))?
-            }
-            if stored is .Err(e) {
-                t.logged.rollback(mark)
-                t.stale = was_stale
-                fail e.clone()
-            }
+            if move op is .Insert(added) { t.logged.push(added)? } else { assert false }
             t.stale = false
         }
     }
@@ -525,29 +487,37 @@ pub fn Table.delete(mut t: Table, filter: str) -> u64 needs { std.sys.Fs, std.ta
         let n = ids.len()
         if n > 0 {
             if t.logged.gone.len() + n >= TIDY_MIN_ROWS { artery.core.need_extras()? }
-            let mark = t.logged.snapshot()
-            let was_stale = t.stale
-            let undo = save_live(t.store, ids, t.live)
-            t.stale = true
-            let changed = try {
-                mark_deleted(t.store, t.logged.rows.len, ids, mut t.live, mut t.logged.gone)?
-                if !(n >= TIDY_MIN_ROWS && t.frees_space() && !t.store.is_building() && tidy_now(mut t, true)?) {
-                    let _ = t.store.append(.Delete(move ids))?
-                    t.stale = false
-                    tidy_if_worn(mut t)
-                }
-            }
-            if changed is .Err(e) {
-                undo_live(mut t.live, undo)
-                t.logged.rollback(mark)
-                t.stale = was_stale
-                fail e.clone()
+            if n >= TIDY_MIN_ROWS && !t.store.is_building() {
+                delete_and_tidy(mut t, move ids)?
+            } else {
+                let op = artery.storage.Op.Delete(move ids)
+                let _ = t.store.append(op)?
+                t.stale = true
+                if move op is .Delete(gone) { mark_deleted(t.store, t.logged.rows.len, gone, mut t.live, mut t.logged.gone)? } else { assert false }
+                t.stale = false
+                tidy_if_worn(mut t)
             }
         }
         n
     }
     t.store.end()
     done?
+}
+
+@inline(never) priv fn delete_and_tidy(mut t: Table, move ids: Vec<artery.core.RowId>) needs { std.sys.Fs, std.tasks.Tasks, artery.storage.StoreOps } fails { artery.core.Error } {
+    t.stale = true
+    let changed = try {
+        mark_deleted(t.store, t.logged.rows.len, ids, mut t.live, mut t.logged.gone)?
+        if !(t.frees_space() && tidy_now(mut t, true)?) {
+            let _ = t.store.append(.Delete(move ids))?
+            t.stale = false
+            tidy_if_worn(mut t)
+        }
+    }
+    if changed is .Err(e) {
+        match (try reload(mut t, [])) { .Ok(_) => (), .Err(_) => () }
+        fail e.clone()
+    }
 }
 
 /// Reads the whole table and checks every checksum, which opening and searching do not. Fails `Corrupt`
