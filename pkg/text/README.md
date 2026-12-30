@@ -1,4 +1,4 @@
-# artery.text
+# spike.text
 
 Pure tokenizer, BM25 inverted index and block-max search over text columns.
 It does no I/O, and it includes the Snowball stemmers under the BSD license.

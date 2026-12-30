@@ -5,7 +5,7 @@
 /// column's mean, and three numbers that make the estimate unbiased, after RaBitQ (Gao and Long,
 /// 2024). An estimate ranks well enough to choose which rows to score exactly, and no better: always
 /// rescore what a search over codes finds.
-namespace artery.vector
+namespace spike.vector
 
 @derive(Copy)
 priv struct CodeSide {
@@ -41,28 +41,28 @@ priv fn code_stride(dim: u32, bits: u32, heads: u32) -> u64 {
 
 /// Whether a column should have codes: when they add at most a tenth to its rows, or a sixth to `I8` rows,
 /// whose graph is most of what a search waits for.
-pub fn codes_help(encoding: artery.core.Encoding, dim: u32) -> bool {
+pub fn codes_help(encoding: spike.core.Encoding, dim: u32) -> bool {
     let most: u64 = if encoding is .I8 { 6 } else { 10 }
-    !(encoding is .Bit | .U8) && code_stride(dim, code_bits(dim), code_heads(dim)) * most <= artery.format.row_stride(encoding, dim)
+    !(encoding is .Bit | .U8) && code_stride(dim, code_bits(dim), code_heads(dim)) * most <= spike.format.row_stride(encoding, dim)
 }
 
 priv fn code_step(bits: u32) -> f32 {
     match bits { 1 => 1.0, 2 => 0.996, 3 => 0.586, _ => 0.335 }
 }
 
-priv fn unit(metric: artery.core.Metric, mut xs: [f32]) {
+priv fn unit(metric: spike.core.Metric, mut xs: [f32]) {
     if !(metric is .Cosine) { return }
-    let norm2 = artery.kernel.norm2(xs)
+    let norm2 = spike.kernel.norm2(xs)
     if !(norm2 >= LEAST_NORM2 && norm2 <= std.f32.MAX) {
-        let top = artery.kernel.largest(xs)
+        let top = spike.kernel.largest(xs)
         if top > 0.0 && top.is_finite() { for x in mut xs { x /= top } }
-        norm2 = artery.kernel.norm2(xs)
+        norm2 = spike.kernel.norm2(xs)
     }
     let size = norm2.sqrt()
     if size > 0.0 && size.is_finite() { for x in mut xs { x /= size } }
 }
 
-priv fn turned_row(v: Vectors, doc: u32, metric: artery.core.Metric, mut out: Vec<f32>) {
+priv fn turned_row(v: Vectors, doc: u32, metric: spike.core.Metric, mut out: Vec<f32>) {
     out.clear()
     if v.header.turned {
         v.decode_turned(doc, mut out)
@@ -98,13 +98,13 @@ pub fn CodeMaker.new(v: Vectors) -> CodeMaker {
     let ask = std.num.min(v.docs, SAMPLE_ROWS)
     for i in 0..ask {
         turned_row(v, (i.to_u64() * v.docs.to_u64() / ask.to_u64()).to_u32(), h.metric, mut row)
-        if !artery.kernel.norm2(row).is_finite() { continue }
+        if !spike.kernel.norm2(row).is_finite() { continue }
         sample.resize((rows + 1) * n * 4, 0)
-        artery.kernel.store_f32(row, mut sample.slice_mut(rows * n * 4, (rows + 1) * n * 4))
+        spike.kernel.store_f32(row, mut sample.slice_mut(rows * n * 4, (rows + 1) * n * 4))
         rows += 1
     }
     let each = 1.0 / std.num.max(rows, 1).to_f32()
-    for r in 0..rows { artery.kernel.add_f32(mut mean, each, sample.view_of()[r * n * 4..(r + 1) * n * 4]) }
+    for r in 0..rows { spike.kernel.add_f32(mut mean, each, sample.view_of()[r * n * 4..(r + 1) * n * 4]) }
     for r in 0..rows {
         let part = sample.slice_mut(r * n * 4, (r + 1) * n * 4)
         let i: u64 = 0
@@ -131,7 +131,7 @@ pub fn CodeMaker.new(v: Vectors) -> CodeMaker {
         for axis in 0..heads.to_u64() {
             let sum: f32 = 0.0
             for r in 0..rows {
-                let x = artery.kernel.dot_f32_rows(axes.view_of()[axis * n * 4..(axis + 1) * n * 4], sample.view_of()[r * n * 4..(r + 1) * n * 4])
+                let x = spike.kernel.dot_f32_rows(axes.view_of()[axis * n * 4..(axis + 1) * n * 4], sample.view_of()[r * n * 4..(r + 1) * n * 4])
                 sum += x * x
             }
             start.push_u32_le((code_step(4) * (sum * each).sqrt()).to_bits())
@@ -139,7 +139,7 @@ pub fn CodeMaker.new(v: Vectors) -> CodeMaker {
         start.push_bytes(axes)
     }
     start.resize(codes_start(h.dim, heads), 0)
-    CodeMaker { vectors: v, bits, heads, start, mean2: artery.kernel.norm2(mean), mean }
+    CodeMaker { vectors: v, bits, heads, start, mean2: spike.kernel.norm2(mean), mean }
 }
 
 priv fn strongest(sample: [u8], n: u64, count: u64) -> std.bytes.Bytes {
@@ -157,8 +157,8 @@ priv fn strongest(sample: [u8], n: u64, count: u64) -> std.bytes.Bytes {
         for r in 0..rows {
             let row = sample[r * n * 4..(r + 1) * n * 4]
             for axis in 0..count {
-                let along = artery.kernel.dot_f32_rows(axes.view_of()[axis * n * 4..(axis + 1) * n * 4], row)
-                artery.kernel.add_f32(mut next[axis], along, row)
+                let along = spike.kernel.dot_f32_rows(axes.view_of()[axis * n * 4..(axis + 1) * n * 4], row)
+                spike.kernel.add_f32(mut next[axis], along, row)
             }
         }
         straighten(mut next, mut axes)
@@ -168,7 +168,7 @@ priv fn strongest(sample: [u8], n: u64, count: u64) -> std.bytes.Bytes {
 }
 
 priv fn share(mut from: Vec<Vec<f32>>, mut axes: std.bytes.Bytes) {
-    for xs in from { if artery.kernel.norm2(xs) < 0.5 { return } }
+    for xs in from { if spike.kernel.norm2(xs) < 0.5 { return } }
     let half = from.len() / 2
     while half > 0 {
         for axis in 0..from.len() {
@@ -187,18 +187,18 @@ priv fn share(mut from: Vec<Vec<f32>>, mut axes: std.bytes.Bytes) {
 priv fn straighten(mut from: Vec<Vec<f32>>, mut axes: std.bytes.Bytes) {
     for axis in 0..from.len() {
         let width = from[axis].len() * 4
-        let before = artery.kernel.norm2(from[axis])
+        let before = spike.kernel.norm2(from[axis])
         for _ in 0..2u32 {
             for other in 0..axis {
                 let row = axes.view_of()[other * width..(other + 1) * width]
-                let along = artery.kernel.dot_f32(from[axis], row)
-                artery.kernel.add_f32(mut from[axis], -along, row)
+                let along = spike.kernel.dot_f32(from[axis], row)
+                spike.kernel.add_f32(mut from[axis], -along, row)
             }
         }
-        let size2 = artery.kernel.norm2(from[axis])
+        let size2 = spike.kernel.norm2(from[axis])
         let scale = if size2 > before * 1.0e-9 && size2.is_finite() { 1.0 / size2.sqrt() } else { 0.0 }
         for x in mut from[axis] { x *= scale }
-        artery.kernel.store_f32(from[axis], mut axes.slice_mut(axis * width, (axis + 1) * width))
+        spike.kernel.store_f32(from[axis], mut axes.slice_mut(axis * width, (axis + 1) * width))
     }
 }
 
@@ -228,7 +228,7 @@ pub fn CodeMaker.rows(m: CodeMaker, from: u32, to: u32) -> std.bytes.Bytes {
             row[i] -= m.mean[i]
             i += 1
         }
-        let size2 = artery.kernel.norm2(row)
+        let size2 = spike.kernel.norm2(row)
         let at = (doc - from).to_u64() * stride
         let lost: f32 = 0.0
         for head in 0..m.heads.to_u64() {
@@ -261,8 +261,8 @@ priv fn take_head(bytes: [u8], dim: u32, heads: u32, head: u64, mut xs: [f32]) -
     let n = dim.to_u64()
     let at = 64 + (n + heads.to_u64() + head * n) * 4
     let axis = bytes[at..at + n * 4]
-    let along = artery.kernel.dot_f32(xs, axis)
-    artery.kernel.add_f32(mut xs, -along, axis)
+    let along = spike.kernel.dot_f32(xs, axis)
+    spike.kernel.add_f32(mut xs, -along, axis)
     along
 }
 
@@ -285,7 +285,7 @@ pub fn encode_codes(v: Vectors) -> std.bytes.Bytes {
 @inline(always)
 priv fn levels(xs: simd<f32, 8>, low: f32, per: f32, add: f32, top: f32) -> simd<i32, 8> {
     let at = (xs - std.simd.f32x8.splat(low)) * std.simd.f32x8.splat(per) + std.simd.f32x8.splat(add)
-    artery.kernel.cut(std.simd.f32x8.min(std.simd.f32x8.max(at, std.simd.f32x8.splat(0.0)), std.simd.f32x8.splat(top)))
+    spike.kernel.cut(std.simd.f32x8.min(std.simd.f32x8.max(at, std.simd.f32x8.splat(0.0)), std.simd.f32x8.splat(top)))
 }
 
 @inline(always)
@@ -294,7 +294,7 @@ priv fn plane_byte(level: simd<i32, 8>, b: u32) -> u32 {
 }
 
 priv fn write_planes(xs: [f32], bits: u32, mut planes: [u8]) -> CodeSide {
-    let size2 = artery.kernel.norm2(xs)
+    let size2 = spike.kernel.norm2(xs)
     let step = code_step(bits) * (size2 / xs.len().to_f32()).sqrt()
     let per = if step > 0.0 { 1.0 / step } else { 0.0 }
     let count = 1u32 << bits
@@ -304,7 +304,7 @@ priv fn write_planes(xs: [f32], bits: u32, mut planes: [u8]) -> CodeSide {
     let along = std.simd.f32x8.splat(0.0)
     let i: u64 = 0
     while i < xs.len() {
-        let x = artery.kernel.eight_of(xs, i, 0.0)
+        let x = spike.kernel.eight_of(xs, i, 0.0)
         let level = levels(x, 0.0, per, half, (count - 1).to_f32())
         along = along + x * (level.to_f32() + std.simd.f32x8.splat(0.5 - half))
         let real = 0xffu32 >> (8 - std.num.min(xs.len() - i, 8)).to_u32()
@@ -324,7 +324,7 @@ priv const CODES_VERSION: u32 = 1
 /// A column's codes, borrowed from its `TurnedCodes` section, or the `VectorCodes` of an earlier build.
 /// Opening copies nothing.
 pub struct Codes {
-    pub metric: artery.core.Metric
+    pub metric: spike.core.Metric
     priv dim: u32
     priv bits: u32
     priv heads: u32
@@ -338,14 +338,14 @@ pub struct Codes {
 
 /// Fails `Corrupt` unless `bytes` hold the codes of `docs` vectors of `dim` elements, and `Version` if they
 /// are of a later layout.
-pub fn Codes.open(bytes: [u8], dim: u32, docs: u32) -> Codes fails { artery.core.Error } {
+pub fn Codes.open(bytes: [u8], dim: u32, docs: u32) -> Codes fails { spike.core.Error } {
     if bytes.len() < 64 { fail .Corrupt { what: "vector codes cut short", at: 0 } }
     let bits = std.bytes.load_u32_le(bytes, 0)
     let stride = std.bytes.load_u32_le(bytes, 12).to_u64()
     let version = std.bytes.load_u32_le(bytes, 16)
     let heads = std.bytes.load_u32_le(bytes, 20)
     if version > CODES_VERSION { fail .Version { found: version, supported: CODES_VERSION } }
-    let .Some(metric) = artery.core.Metric.from_tag(std.bytes.load_u32_le(bytes, 4)) else {
+    let .Some(metric) = spike.core.Metric.from_tag(std.bytes.load_u32_le(bytes, 4)) else {
         fail .Corrupt { what: "vector codes for an unknown metric", at: 4 }
     }
     if std.bytes.load_u32_le(bytes, 8) != dim { fail .Corrupt { what: "vector codes of another dimension", at: 8 } }
@@ -377,7 +377,7 @@ pub struct CodeScorer {
 }
 
 /// Prepares `query` to be scored. NaN and infinities give meaningless distances but do no harm.
-pub fn Codes.query(c: Codes, query: [f32]) -> CodeScorer fails { artery.core.Error } {
+pub fn Codes.query(c: Codes, query: [f32]) -> CodeScorer fails { spike.core.Error } {
     if query.len() != c.dim.to_u64() { fail .Dimension { want: c.dim, got: query.len().to_u32() } }
     let xs = query.to_vec()
     unit(c.metric, mut xs)
@@ -386,7 +386,7 @@ pub fn Codes.query(c: Codes, query: [f32]) -> CodeScorer fails { artery.core.Err
 }
 
 /// `query` for a query that [[turn]] has been applied to already.
-pub fn Codes.query_turned(c: Codes, move xs: Vec<f32>) -> CodeScorer fails { artery.core.Error } {
+pub fn Codes.query_turned(c: Codes, move xs: Vec<f32>) -> CodeScorer fails { spike.core.Error } {
     if xs.len() != c.dim.to_u64() { fail .Dimension { want: c.dim, got: xs.len().to_u32() } }
     if !c.turned { unturn(mut xs) }
     unit(c.metric, mut xs)
@@ -422,7 +422,7 @@ priv fn Codes.prepare(c: Codes, move xs: Vec<f32>) -> CodeScorer {
         xs[pos] -= mean
         pos += 1
     }
-    let shift = match c.metric { .L2 => artery.kernel.norm2(xs), .Dot | .Cosine | .Hamming => 1.0 - toward }
+    let shift = match c.metric { .L2 => spike.kernel.norm2(xs), .Dot | .Cosine | .Hamming => 1.0 - toward }
 
     let adds: [f32; 32] = [0.0; 32]
     let point = std.bytes.Bytes.new()
@@ -469,11 +469,11 @@ priv fn Codes.prepare(c: Codes, move xs: Vec<f32>) -> CodeScorer {
     }
     let step = (high - low) / 15.0
     let per = if step > 0.0 { 1.0 / step } else { 0.0 }
-    let planes: Vec<u8> = Vec.filled((c.dim.to_u64() + 255) / 256 * artery.kernel.BIT_BLOCK, 0)
+    let planes: Vec<u8> = Vec.filled((c.dim.to_u64() + 255) / 256 * spike.kernel.BIT_BLOCK, 0)
     i = 0
     while i < xs.len() {
-        let level = levels(artery.kernel.eight_of(xs, i, low), low, per, 0.5, 15.0)
-        let at = i / 256 * artery.kernel.BIT_BLOCK + i % 256 / 8
+        let level = levels(spike.kernel.eight_of(xs, i, low), low, per, 0.5, 15.0)
+        let at = i / 256 * spike.kernel.BIT_BLOCK + i % 256 / 8
         for b in 0..4u32 { planes[at + b.to_u64() * 32] = plane_byte(level, b).to_u8() }
         i += 8
     }
@@ -523,11 +523,11 @@ priv fn CodeScorer.estimate(s: CodeScorer, doc: u32) -> f32 {
     let c = s.codes
     let row = c.row(doc)
     let plane = plane_bytes(c.dim)
-    let dot = artery.kernel.dot_bits(s.planes, row[0..plane])
+    let dot = spike.kernel.dot_bits(s.planes, row[0..plane])
     if c.bits > 1 {
         for b in 1..c.bits {
             let at = b.to_u64() * plane
-            dot += artery.kernel.dot_bits(s.planes, row[at..at + plane]) << b
+            dot += spike.kernel.dot_bits(s.planes, row[at..at + plane]) << b
         }
     }
     let at = plane * c.bits.to_u64()
@@ -536,10 +536,10 @@ priv fn CodeScorer.estimate(s: CodeScorer, doc: u32) -> f32 {
     let total = std.f32.from_bits(std.bytes.load_u32_le(row, at + 8))
     let rest = s.shift + base + gain * (s.step * dot.to_f32() + s.low * total - s.middle)
     if c.heads == 0 { return rest }
-    rest + s.head_unit * artery.kernel.dot_nibbles(s.head, row[at + CODE_SIDE_BYTES..at + CODE_SIDE_BYTES + HEAD_BYTES]).to_f32()
+    rest + s.head_unit * spike.kernel.dot_nibbles(s.head, row[at + CODE_SIDE_BYTES..at + CODE_SIDE_BYTES + HEAD_BYTES]).to_f32()
 }
 
-impl artery.core.Scorer for CodeScorer {
+impl spike.core.Scorer for CodeScorer {
     fn len(s: Self) -> u32 { s.codes.docs }
 
     fn dist(s: Self, doc: u32) -> f32 { s.estimate(doc) }

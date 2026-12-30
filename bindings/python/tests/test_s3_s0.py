@@ -16,16 +16,16 @@ from urllib.parse import quote
 import pyarrow as pa
 import pytest
 
-import arterydb
-from arterydb import migrate
+import spikedb
+from spikedb import migrate
 
 lancedb = pytest.importorskip("lancedb")
 boto3 = pytest.importorskip("boto3")
 
 S0_BIN = Path.home() / ".local" / "bin" / "s0"
-ACCESS = "artery"
-SECRET = "artery-secret"
-BUCKET = "artery-s3-tests"
+ACCESS = "spike"
+SECRET = "spike-secret"
+BUCKET = "spike-s3-tests"
 
 
 def free_port() -> int:
@@ -133,7 +133,7 @@ def test_s3_parity_with_lancedb(s0, tmp_path):
     uri = f"s3://{BUCKET}/parity-{time.time_ns()}"
     a_opts, l_opts = options(s0, tmp_path / "a-cache"), options(s0, tmp_path / "l-cache")
     data = rows()
-    a_db = arterydb.connect(uri, storage_options=a_opts)
+    a_db = spikedb.connect(uri, storage_options=a_opts)
     l_db = lancedb.connect(uri, storage_options=l_opts)
     a = a_db.create_table("docs", data)
     l = l_db.create_table("docs", data)
@@ -173,7 +173,7 @@ def test_s3_parity_with_lancedb(s0, tmp_path):
     a.tags.create("kept", 1)
     assert a.tags.list().get("kept")
     assert a.list_versions()[0]["version"] == 1
-    reopened = arterydb.connect(uri, storage_options=a_opts).open_table("docs")
+    reopened = spikedb.connect(uri, storage_options=a_opts).open_table("docs")
     assert ids(reopened) == ids(l)
 
     dev = reopened.branches.create("dev")
@@ -185,7 +185,7 @@ def test_s3_parity_with_lancedb(s0, tmp_path):
 
 
 def _add_worker(uri: str, opts: dict[str, str], worker: int, batches: int, batch: int) -> None:
-    db = arterydb.connect(uri, storage_options=opts)
+    db = spikedb.connect(uri, storage_options=opts)
     table = db.open_table("conc")
     for b in range(batches):
         table.add([
@@ -201,7 +201,7 @@ def _add_worker(uri: str, opts: dict[str, str], worker: int, batches: int, batch
 def test_s3_multiprocess_writers_lose_no_rows(s0, tmp_path):
     uri = f"s3://{BUCKET}/conc-{time.time_ns()}"
     opts = options(s0, tmp_path / "cache")
-    arterydb.connect(uri, storage_options=opts).create_table(
+    spikedb.connect(uri, storage_options=opts).create_table(
         "conc", [{"id": -1, "text": "seed", "vector": [0.0, 0.0, 0.0, 1.0]}]
     )
     workers, batches, batch = 4, 4, 8
@@ -215,7 +215,7 @@ def test_s3_multiprocess_writers_lose_no_rows(s0, tmp_path):
     for p in procs:
         p.join(90)
     assert [p.exitcode for p in procs] == [0] * workers, [p.exitcode for p in procs]
-    table = arterydb.connect(uri, storage_options=opts).open_table("conc")
+    table = spikedb.connect(uri, storage_options=opts).open_table("conc")
     found = set(ids(table))
     expected = {-1} | {
         w * 100_000 + b * batch + i
@@ -230,7 +230,7 @@ def test_s3_multiprocess_writers_lose_no_rows(s0, tmp_path):
 def test_s3_kill_and_restart_recovery(s0, tmp_path):
     uri = f"s3://{BUCKET}/restart-{time.time_ns()}"
     opts = options(s0, tmp_path / "cache")
-    db = arterydb.connect(uri, storage_options=opts)
+    db = spikedb.connect(uri, storage_options=opts)
     table = db.create_table("t", rows(40))
     table.optimize()
     table.add([{"id": 1000, "text": "before kill", "category": "even", "vector": [1000.0, 1.0, 1.0]}])
@@ -240,7 +240,7 @@ def test_s3_kill_and_restart_recovery(s0, tmp_path):
     s0.stop(hard=True)
     s0.start()
 
-    again = arterydb.connect(uri, storage_options=opts).open_table("t")
+    again = spikedb.connect(uri, storage_options=opts).open_table("t")
     assert ids(again) == before
     assert again.search([1000.0, 1.0, 1.0]).limit(1).to_list()[0]["id"] == 1000
     again.add([{"id": 1001, "text": "after restart", "category": "even", "vector": [1001.0, 1.0, 1.0]}])
@@ -255,20 +255,20 @@ def test_s3_warm_cache_search_is_faster_and_equal(s0, tmp_path):
         {"id": i, "text": "lorem ipsum dolor sit amet " * 12, "vector": [float(i % 31), 1.0, 2.0]}
         for i in range(3000)
     ]
-    table = arterydb.connect(uri, storage_options=setup).create_table("t", big)
+    table = spikedb.connect(uri, storage_options=setup).create_table("t", big)
     table.optimize()
     expected = [r["id"] for r in table.search().where("id >= 10").limit(5).to_list()]
     table.close()
 
     cache = tmp_path / "cold-cache"
     t0 = time.perf_counter()
-    cold_db = arterydb.connect(uri, storage_options=options(s0, cache))
+    cold_db = spikedb.connect(uri, storage_options=options(s0, cache))
     cold_tbl = cold_db.open_table("t")
     cold_res = [r["id"] for r in cold_tbl.search().where("id >= 10").limit(5).to_list()]
     cold_time = time.perf_counter() - t0
     cold_tbl.close()
 
-    warm_db = arterydb.connect(uri, storage_options=options(s0, cache))
+    warm_db = spikedb.connect(uri, storage_options=options(s0, cache))
     warm_tbl = warm_db.open_table("t")
     assert [r["id"] for r in warm_tbl.search().where("id >= 10").limit(5).to_list()] == cold_res == expected
     times = []
@@ -287,12 +287,12 @@ def test_file_uri_round_trip(tmp_path):
     path = tmp_path / "with space"
     path.mkdir()
     uri = "file://" + quote(str(path))
-    db = arterydb.connect(uri)
+    db = spikedb.connect(uri)
     table = db.create_table("t", [{"id": 1, "text": "hello", "vector": [1.0, 2.0]}])
     table.add([{"id": 2, "text": "world", "vector": [3.0, 4.0]}])
     assert table.count_rows() == 2
     table.close()
-    again = arterydb.connect(path).open_table("t")
+    again = spikedb.connect(path).open_table("t")
     assert sorted(r["id"] for r in again.to_arrow().to_pylist()) == [1, 2]
 
 
@@ -306,7 +306,7 @@ def test_migrate_to_s3(s0, tmp_path):
     for key, value in options(s0, cache).items():
         args += ["--storage-option", f"{key}={value}"]
     assert migrate.main(args) == 0
-    table = arterydb.connect(dest, storage_options=options(s0, cache)).open_table("docs")
+    table = spikedb.connect(dest, storage_options=options(s0, cache)).open_table("docs")
     assert table.count_rows() == len(data)
     assert sorted(r["id"] for r in table.to_arrow().to_pylist()) == sorted(r["id"] for r in data)
     nearest = table.search([7.0, 7.0, 1.0]).limit(1).to_list()[0]

@@ -1,6 +1,6 @@
-namespace artery.engine
+namespace spike.engine
 
-priv fn same_columns<A: artery.core.Columns, B: artery.core.Columns>(a: A, b: B, kinds: [artery.core.ColumnType]) {
+priv fn same_columns<A: spike.core.Columns, B: spike.core.Columns>(a: A, b: B, kinds: [spike.core.ColumnType]) {
     assert a.len() == b.len()
     for f in 0..kinds.len().to_u32() {
         for doc in 0..a.len() {
@@ -33,18 +33,18 @@ priv fn same_columns<A: artery.core.Columns, B: artery.core.Columns>(a: A, b: B,
     }
 }
 
-test "the columns that stand for all others read as they do" { provide { artery.storage.StoreOps.Off } { provide { std.sys.Clock.Live, std.sys.Env.Empty, http.Client.Stub(http.ClientStubConfig.empty()) } {
-    let kinds: Vec<artery.core.ColumnType> = [.Bool, .I64, .F64, .Str]
-    let holes = artery.core.DocBits.all(130)
+test "the columns that stand for all others read as they do" { provide { spike.storage.StoreOps.Off } { provide { std.sys.Clock.Live, std.sys.Env.Empty, http.Client.Stub(http.ClientStubConfig.empty()) } {
+    let kinds: Vec<spike.core.ColumnType> = [.Bool, .I64, .F64, .Str]
+    let holes = spike.core.DocBits.all(130)
     for doc in [0u32, 64, 129] { holes.remove(doc) }
-    let given = artery.core.Batch {
-        schema: artery.core.Schema { fields: [artery.core.Field { name: "c$i", kind: kinds[i] } for i in 0..4u64] }
+    let given = spike.core.Batch {
+        schema: spike.core.Schema { fields: [spike.core.Field { name: "c$i", kind: kinds[i] } for i in 0..4u64] }
         rows: 130
         columns: [
-            artery.core.Column { data: .Bool([i % 3 == 0 for i in 0..130u64]) },
-            artery.core.Column { data: .I64([i * 7 - 400 for i in 0..130i64]), valid: .Some(move holes) },
-            artery.core.Column { data: .F64([i.to_f64() / 3.0 for i in 0..130i64]) },
-            artery.core.Column { data: .Str { ends: [(i + 1) * 2 for i in 0..130u32], bytes: [(i % 251).to_u8() for i in 0..260u64] } },
+            spike.core.Column { data: .Bool([i % 3 == 0 for i in 0..130u64]) },
+            spike.core.Column { data: .I64([i * 7 - 400 for i in 0..130i64]), valid: .Some(move holes) },
+            spike.core.Column { data: .F64([i.to_f64() / 3.0 for i in 0..130i64]) },
+            spike.core.Column { data: .Str { ends: [(i + 1) * 2 for i in 0..130u32], bytes: [(i % 251).to_u8() for i in 0..260u64] } },
         ]
     }
     same_columns(AnyColumns.Given { batch: given }, given, kinds)
@@ -55,13 +55,13 @@ test "the columns that stand for all others read as they do" { provide { artery.
     same_columns(AnyColumns.Logged { span }, span, kinds)
  } }}
 
-test "the scorer that stands for all others scores as they do" { provide { artery.storage.StoreOps.Off } { provide { std.sys.Clock.Live, std.sys.Env.Empty, http.Client.Stub(http.ClientStubConfig.empty()) } {
+test "the scorer that stands for all others scores as they do" { provide { spike.storage.StoreOps.Off } { provide { std.sys.Clock.Live, std.sys.Env.Empty, http.Client.Stub(http.ClientStubConfig.empty()) } {
     let rng = std.rand.seeded(3)
-    let data = artery.vector.Encoded.new(96, .I8, .Cosine)?
+    let data = spike.vector.Encoded.new(96, .I8, .Cosine)?
     for _ in 0..40u64 { data.push([rng.unit_f32() - 0.5 for _ in 0..96u64])? }
-    let vectors = artery.vector.Vectors.open(data.rows, data.side, 40)?
-    let bytes = artery.vector.encode_codes(vectors)
-    let codes = artery.vector.Codes.open(bytes, 96, 40)?
+    let vectors = spike.vector.Vectors.open(data.rows, data.side, 40)?
+    let bytes = spike.vector.encode_codes(vectors)
+    let codes = spike.vector.Codes.open(bytes, 96, 40)?
     let query = [rng.unit_f32() - 0.5 for _ in 0..96u64]
     let docs: Vec<u32> = [i * 7 % 40 for i in 0..40u32]
     let (got, want): (Vec<f32>, Vec<f32>) = (Vec.filled(40, 0.0), Vec.filled(40, 0.0))

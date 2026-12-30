@@ -1,8 +1,8 @@
-/// Arrow IPC to [[artery.core.Batch]].
-namespace artery.capi
+/// Arrow IPC to [[spike.core.Batch]].
+namespace spike.capi
 
-priv const ENCODING_KEY: str = "artery.encoding"
-priv const METRIC_KEY: str = "artery.metric"
+priv const ENCODING_KEY: str = "spike.encoding"
+priv const METRIC_KEY: str = "spike.metric"
 
 priv const SCHEMA: u64 = 1
 priv const RECORD_BATCH: u64 = 3
@@ -44,8 +44,8 @@ priv enum Layout {
 
 priv const MAX_FIELDS: u32 = 1_000_000
 
-priv fn read_arrow(bytes: [u8]) -> artery.core.Batch fails { artery.core.Error } {
-    let fields: Vec<artery.core.Field> = []
+priv fn read_arrow(bytes: [u8]) -> spike.core.Batch fails { spike.core.Error } {
+    let fields: Vec<spike.core.Field> = []
     let layouts: Vec<Layout> = []
     let sinks: Vec<Sink> = []
     let rows: u64 = 0
@@ -86,29 +86,29 @@ priv fn read_arrow(bytes: [u8]) -> artery.core.Batch fails { artery.core.Error }
     if !started { fail .Invalid { what: "Arrow data without a schema" } }
     if fields.is_empty() && rows > 0 { fail .Invalid { what: "Arrow data has rows but no fields" } }
     let n = rows.to_u32()
-    let columns: Vec<artery.core.Column> = []
+    let columns: Vec<spike.core.Column> = []
     let i: u64 = 0
     for sink in move sinks {
         columns.push(finish_sink(move sink, fields[i].kind, n))
         i += 1
     }
-    artery.core.Batch { schema: artery.core.Schema { fields }, rows: n, columns }
+    spike.core.Batch { schema: spike.core.Schema { fields }, rows: n, columns }
 }
 
-priv fn read_field(meta: [u8], f: u64, parent: str, in_list: bool, mut to: Vec<artery.core.Field>, depth: u32, mut left: u32) -> Layout fails { artery.core.Error } {
+priv fn read_field(meta: [u8], f: u64, parent: str, in_list: bool, mut to: Vec<spike.core.Field>, depth: u32, mut left: u32) -> Layout fails { spike.core.Error } {
     if left == 0 { fail damaged() }
     left -= 1
-    if depth > artery.core.MAX_NESTING { fail .Unsupported { what: "columns nested more than ${artery.core.MAX_NESTING} deep" } }
+    if depth > spike.core.MAX_NESTING { fail .Unsupported { what: "columns nested more than ${spike.core.MAX_NESTING} deep" } }
     let name = "$parent${text(string_in(meta, f, 0)?, "name of a column")?}"
     let nullable = number(meta, f, 1, 1)? != 0
     if slot_at(meta, f, 4)? is .Some(_) { fail .Unsupported { what: "dictionary-encoded column '$name'" } }
     let notes = read_notes(meta, f)?
     let at = to.len()
-    to.push(artery.core.Field { name: name.clone(), kind: .Bool, nullable, notes })
+    to.push(spike.core.Field { name: name.clone(), kind: .Bool, nullable, notes })
     let tag = number(meta, f, 2, 1)?
     let (start, n) = vector_in(meta, f, 5, 4)?
     if tag == STRUCT {
-        artery.core.need_extras()?
+        spike.core.need_extras()?
         return read_nested_field(meta, tag, 0, start, n, at, name, nullable, in_list, mut to, depth, mut left)?
     }
     let kind = subtable(meta, f, 3)?
@@ -120,7 +120,7 @@ priv fn read_field(meta: [u8], f: u64, parent: str, in_list: bool, mut to: Vec<a
         let single = of == FLOAT && number(meta, subtable(meta, item, 3)?, 0, 2)? == SINGLE
         let bytes = of == INT && number(meta, subtable(meta, item, 3)?, 0, 4)? == 8 && number(meta, subtable(meta, item, 3)?, 1, 1)? == 0
         if single || bytes {
-            if size == 0 || size > artery.core.MAX_DIM.to_u64() {
+            if size == 0 || size > spike.core.MAX_DIM.to_u64() {
                 fail .Invalid { what: "'$name' has ${size.to_u32().to_i32()} dimensions" }
             }
             to[at].kind = read_vector_type(meta, f, size.to_u32(), bytes)?
@@ -128,7 +128,7 @@ priv fn read_field(meta: [u8], f: u64, parent: str, in_list: bool, mut to: Vec<a
         }
     }
     if tag == LIST || tag == LARGE_LIST || tag == FIXED_SIZE_LIST || tag == MAP {
-        artery.core.need_extras()?
+        spike.core.need_extras()?
         return read_nested_field(meta, tag, kind, start, n, at, name, nullable, in_list, mut to, depth, mut left)?
     }
     let (layout, kind, meaning) = read_type(meta, tag, kind, name)?
@@ -139,8 +139,8 @@ priv fn read_field(meta: [u8], f: u64, parent: str, in_list: bool, mut to: Vec<a
 
 @inline(never) priv fn read_nested_field(
     meta: [u8], tag: u64, kind: u64, start: u64, n: u64, at: u64, name: str, nullable: bool, in_list: bool,
-    mut to: Vec<artery.core.Field>, depth: u32, mut left: u32,
-) -> Layout fails { artery.core.Error } {
+    mut to: Vec<spike.core.Field>, depth: u32, mut left: u32,
+) -> Layout fails { spike.core.Error } {
     if tag == STRUCT {
         let inside: Vec<Layout> = []
         for i in 0..n { inside.push(read_field(meta, follow(meta, start + i * 4)?, "$name.", in_list, mut to, depth + 1, mut left)?) }
@@ -152,18 +152,18 @@ priv fn read_field(meta: [u8], f: u64, parent: str, in_list: bool, mut to: Vec<a
     let item = follow(meta, start)?
     if tag == MAP {
         let sorted = number(meta, kind, 0, 1)? != 0
-        let items: Vec<artery.core.Field> = []
+        let items: Vec<spike.core.Field> = []
         let inside = Box.new(read_field(meta, item, "", true, mut items, depth + 1, mut left)?)
-        if items.len() < 3 || !(items[0].meaning is .Some(.Struct { .. })) || artery.core.field_span(items, 0) != items.len() { fail damaged() }
-        let key_end = 1 + artery.core.field_span(items, 1)
-        if key_end >= items.len() || key_end + artery.core.field_span(items, key_end) != items.len() { fail damaged() }
+        if items.len() < 3 || !(items[0].meaning is .Some(.Struct { .. })) || spike.core.field_span(items, 0) != items.len() { fail damaged() }
+        let key_end = 1 + spike.core.field_span(items, 1)
+        if key_end >= items.len() || key_end + spike.core.field_span(items, key_end) != items.len() { fail damaged() }
         to[at].kind = .Bytes
         to[at].meaning = .Some(.Map { sorted, items })
         return .List { width: 4, item: move inside }
     }
     let size = if tag == FIXED_SIZE_LIST { number(meta, kind, 0, 4)? } else { 0 }
     if tag == FIXED_SIZE_LIST && (size == 0 || size > std.i32.MAX.to_u64()) { fail .Unsupported { what: "lists of length ${size.to_u32().to_i32()} in '$name'" } }
-    let items: Vec<artery.core.Field> = []
+    let items: Vec<spike.core.Field> = []
     let inside = Box.new(read_field(meta, item, "", true, mut items, depth + 1, mut left)?)
     to[at].kind = .Bytes
     to[at].meaning = .Some(.List { size: size.to_u32(), items })
@@ -171,7 +171,7 @@ priv fn read_field(meta: [u8], f: u64, parent: str, in_list: bool, mut to: Vec<a
     .List { width: if tag == LIST { 4 } else { 8 }, item: move inside }
 }
 
-priv fn read_type(meta: [u8], tag: u64, kind: u64, name: str) -> (Layout, artery.core.ColumnType, Option<artery.core.Meaning>) fails { artery.core.Error } {
+priv fn read_type(meta: [u8], tag: u64, kind: u64, name: str) -> (Layout, spike.core.ColumnType, Option<spike.core.Meaning>) fails { spike.core.Error } {
     if tag == BOOL { return (.Bits, .Bool, .None) }
     if tag == UTF8 { return (.Text { width: 4 }, .Str, .None) }
     if tag == LARGE_UTF8 { return (.Text { width: 8 }, .Str, .None) }
@@ -180,7 +180,7 @@ priv fn read_type(meta: [u8], tag: u64, kind: u64, name: str) -> (Layout, artery
     if tag == INT {
         let bits = number(meta, kind, 0, 4)?
         let signed = number(meta, kind, 1, 1)? != 0
-        if bits == 64 && !signed { artery.core.need_extras()? }
+        if bits == 64 && !signed { spike.core.need_extras()? }
         if bits != 8 && bits != 16 && bits != 32 && bits != 64 { fail damaged() }
         return (.Int { width: bits / 8, signed }, .I64, if bits == 64 && signed { .None } else { .Some(.Int { bits: bits.to_u32(), signed }) })
     }
@@ -192,11 +192,11 @@ priv fn read_type(meta: [u8], tag: u64, kind: u64, name: str) -> (Layout, artery
             _ => fail damaged()
         }
     }
-    artery.core.need_extras()?
+    spike.core.need_extras()?
     read_rare_type(meta, tag, kind, name)?
 }
 
-@inline(never) priv fn read_rare_type(meta: [u8], tag: u64, kind: u64, name: str) -> (Layout, artery.core.ColumnType, Option<artery.core.Meaning>) fails { artery.core.Error } {
+@inline(never) priv fn read_rare_type(meta: [u8], tag: u64, kind: u64, name: str) -> (Layout, spike.core.ColumnType, Option<spike.core.Meaning>) fails { spike.core.Error } {
     if tag == NULL { return (.Null, .Bool, .Some(.Null)) }
     if tag == DATE {
         let bits = if read_unit(meta, kind, 0, 1)? is .Second { 32u32 } else { 64u32 }
@@ -222,7 +222,7 @@ priv fn read_type(meta: [u8], tag: u64, kind: u64, name: str) -> (Layout, artery
         if scale.to_i64() < -precision.to_i64() || scale.to_i64() > precision.to_i64() {
             fail .Invalid { what: "'$name' has decimal scale $scale outside -$precision to $precision" }
         }
-        let meaning: artery.core.Meaning = .Decimal { bits, precision, scale }
+        let meaning: spike.core.Meaning = .Decimal { bits, precision, scale }
         return (.Fixed { width: bits.to_u64() / 8 }, .Bytes, .Some(move meaning))
     }
     if tag == FIXED_SIZE_BINARY {
@@ -233,13 +233,13 @@ priv fn read_type(meta: [u8], tag: u64, kind: u64, name: str) -> (Layout, artery
     fail .Unsupported { what: "Arrow type ${type_name(tag)} in column '$name'" }
 }
 
-priv fn read_unit(meta: [u8], kind: u64, slot: u64, absent: u32) -> artery.core.TimeUnit fails { artery.core.Error } {
+priv fn read_unit(meta: [u8], kind: u64, slot: u64, absent: u32) -> spike.core.TimeUnit fails { spike.core.Error } {
     let tag = if slot_at(meta, kind, slot)? is .Some(_) { number(meta, kind, slot, 2)?.to_u32() } else { absent }
-    let .Some(unit) = artery.core.TimeUnit.from_tag(tag) else { fail damaged() }
+    let .Some(unit) = spike.core.TimeUnit.from_tag(tag) else { fail damaged() }
     unit
 }
 
-priv fn read_notes(meta: [u8], f: u64) -> Vec<(str, str)> fails { artery.core.Error } {
+priv fn read_notes(meta: [u8], f: u64) -> Vec<(str, str)> fails { spike.core.Error } {
     let out: Vec<(str, str)> = []
     let (start, n) = vector_in(meta, f, 6, 4)?
     for i in 0..n {
@@ -263,9 +263,9 @@ priv fn type_name(tag: u64) -> str {
     }
 }
 
-priv fn read_vector_type(meta: [u8], f: u64, dim: u32, bytes: bool) -> artery.core.ColumnType fails { artery.core.Error } {
-    let encoding: artery.core.Encoding = if bytes { .U8 } else { .F32 }
-    let metric: artery.core.Metric = if bytes { .Hamming } else { .L2 }
+priv fn read_vector_type(meta: [u8], f: u64, dim: u32, bytes: bool) -> spike.core.ColumnType fails { spike.core.Error } {
+    let encoding: spike.core.Encoding = if bytes { .U8 } else { .F32 }
+    let metric: spike.core.Metric = if bytes { .Hamming } else { .L2 }
     let (start, n) = vector_in(meta, f, 6, 4)?
     for i in 0..n {
         let entry = follow(meta, start + i * 4)?
@@ -274,11 +274,11 @@ priv fn read_vector_type(meta: [u8], f: u64, dim: u32, bytes: bool) -> artery.co
         if key == std.bytes.of_str(METRIC_KEY) { metric = metric_named(text(string_in(meta, entry, 1)?, "metric")?)? }
     }
     if (encoding is .U8) != bytes { fail .Invalid { what: "the encoding u8 is for vectors of bytes, and those have no other" } }
-    artery.core.check_metric(encoding, metric)?
+    spike.core.check_metric(encoding, metric)?
     .Vector { dim, encoding, metric }
 }
 
-priv fn encoding_named(name: str) -> artery.core.Encoding fails { artery.core.Error } {
+priv fn encoding_named(name: str) -> spike.core.Encoding fails { spike.core.Error } {
     if name == "f32" { return .F32 }
     if name == "f16" { return .F16 }
     if name == "i8" { return .I8 }
@@ -287,11 +287,11 @@ priv fn encoding_named(name: str) -> artery.core.Encoding fails { artery.core.Er
     fail .Invalid { what: "'$name' is not an encoding: use f32, f16, i8 or bit" }
 }
 
-priv fn encoding_name(e: artery.core.Encoding) -> str {
+priv fn encoding_name(e: spike.core.Encoding) -> str {
     match e { .F32 => "f32", .F16 => "f16", .I8 => "i8", .Bit => "bit", .U8 => "u8" }
 }
 
-priv fn metric_named(name: str) -> artery.core.Metric fails { artery.core.Error } {
+priv fn metric_named(name: str) -> spike.core.Metric fails { spike.core.Error } {
     if name == "l2" { return .L2 }
     if name == "cosine" { return .Cosine }
     if name == "dot" { return .Dot }
@@ -299,7 +299,7 @@ priv fn metric_named(name: str) -> artery.core.Metric fails { artery.core.Error 
     fail .Invalid { what: "'$name' is not a metric: use l2, cosine, dot or hamming" }
 }
 
-priv fn metric_name(m: artery.core.Metric) -> str {
+priv fn metric_name(m: spike.core.Metric) -> str {
     match m { .L2 => "l2", .Cosine => "cosine", .Dot => "dot", .Hamming => "hamming" }
 }
 
@@ -313,40 +313,40 @@ priv struct Sink {
     nulls: Vec<u32> = []
 }
 
-priv fn finish_sink(move s: Sink, kind: artery.core.ColumnType, rows: u32) -> artery.core.Column {
+priv fn finish_sink(move s: Sink, kind: spike.core.ColumnType, rows: u32) -> spike.core.Column {
     let Sink { bools, ints, floats, ends, bytes, values, nulls } = move s
-    let data: artery.core.ColumnData = match kind {
+    let data: spike.core.ColumnData = match kind {
         .Bool => .Bool(move bools)
         .I64 => .I64(move ints)
         .F64 => .F64(move floats)
         .Str | .Bytes => .Str { ends: move ends, bytes: move bytes }
         .Vector { dim, .. } => .Vector { dim, values: move values }
     }
-    let valid: Option<artery.core.DocBits> = .None
+    let valid: Option<spike.core.DocBits> = .None
     if !nulls.is_empty() {
-        let bits = artery.core.DocBits.all(rows)
+        let bits = spike.core.DocBits.all(rows)
         for row in nulls { bits.remove(row) }
         valid = .Some(move bits)
     }
-    artery.core.Column { data: move data, valid: move valid }
+    spike.core.Column { data: move data, valid: move valid }
 }
 
 @derive(Copy)
 priv struct Cursor { node: u64, nodes_end: u64, buffer: u64, buffers_end: u64 }
 
-priv fn next_pair(meta: [u8], mut at: u64, end: u64) -> (u64, u64) fails { artery.core.Error } {
+priv fn next_pair(meta: [u8], mut at: u64, end: u64) -> (u64, u64) fails { spike.core.Error } {
     if at == end { fail damaged() }
     let pair = part(meta, at, 16)?
     at += 16
     (std.bytes.load_u64_le(pair, 0), std.bytes.load_u64_le(pair, 8))
 }
 
-priv fn next_buffer(meta: [u8], mut c: Cursor, body: [u8]) -> [u8] fails { artery.core.Error } {
+priv fn next_buffer(meta: [u8], mut c: Cursor, body: [u8]) -> [u8] fails { spike.core.Error } {
     let (at, len) = next_pair(meta, mut c.buffer, c.buffers_end)?
     part(body, at, len)?
 }
 
-priv fn read_rows(meta: [u8], header: u64, stream: [u8], body: [u8], fields: [artery.core.Field], layouts: [Layout], mut sinks: Vec<Sink>, base: u64) -> u64 fails { artery.core.Error } {
+priv fn read_rows(meta: [u8], header: u64, stream: [u8], body: [u8], fields: [spike.core.Field], layouts: [Layout], mut sinks: Vec<Sink>, base: u64) -> u64 fails { spike.core.Error } {
     if slot_at(meta, header, 3)? is .Some(_) { fail .Unsupported { what: "compressed Arrow data" } }
     let rows = number(meta, header, 0, 8)?
     if rows >= std.u32.MAX.to_u64() - base { fail .Invalid { what: "more than 4 billion rows in one call" } }
@@ -359,7 +359,7 @@ priv fn read_rows(meta: [u8], header: u64, stream: [u8], body: [u8], fields: [ar
     rows
 }
 
-priv fn next_valid(meta: [u8], mut c: Cursor, body: [u8], len: u64) -> [u8] fails { artery.core.Error } {
+priv fn next_valid(meta: [u8], mut c: Cursor, body: [u8], len: u64) -> [u8] fails { spike.core.Error } {
     let (got, nulls) = next_pair(meta, mut c.node, c.nodes_end)?
     if got != len { fail damaged() }
     let bits = next_buffer(meta, mut c, body)?
@@ -375,12 +375,12 @@ priv fn both(outer: [u8], inner: [u8]) -> Vec<u8> {
     [outer[i] & inner[i] for i in 0..outer.len()]
 }
 
-priv fn read_column(meta: [u8], mut c: Cursor, body: [u8], fields: [artery.core.Field], layout: Layout, rows: u64, base: u64, outer: [u8], mut sinks: Vec<Sink>, mut at: u64) fails { artery.core.Error } {
+priv fn read_column(meta: [u8], mut c: Cursor, body: [u8], fields: [spike.core.Field], layout: Layout, rows: u64, base: u64, outer: [u8], mut sinks: Vec<Sink>, mut at: u64) fails { spike.core.Error } {
     let i = at
     at += 1
     let name = fields[i].name
     if layout is .Null | .Struct { .. } {
-        artery.core.need_extras()?
+        spike.core.need_extras()?
         return read_rare_column(meta, mut c, body, fields, layout, rows, base, outer, mut sinks, i, mut at)?
     }
     let own = next_valid(meta, mut c, body, rows)?
@@ -389,7 +389,7 @@ priv fn read_column(meta: [u8], mut c: Cursor, body: [u8], fields: [artery.core.
     read_values(meta, mut c, body, name, layout, rows, base, valid, mut sinks[i])?
 }
 
-@inline(never) priv fn read_rare_column(meta: [u8], mut c: Cursor, body: [u8], fields: [artery.core.Field], layout: Layout, rows: u64, base: u64, outer: [u8], mut sinks: Vec<Sink>, i: u64, mut at: u64) fails { artery.core.Error } {
+@inline(never) priv fn read_rare_column(meta: [u8], mut c: Cursor, body: [u8], fields: [spike.core.Field], layout: Layout, rows: u64, base: u64, outer: [u8], mut sinks: Vec<Sink>, i: u64, mut at: u64) fails { spike.core.Error } {
     if layout is .Null {
         let (got, _) = next_pair(meta, mut c.node, c.nodes_end)?
         if got != rows { fail damaged() }
@@ -411,7 +411,7 @@ priv fn read_column(meta: [u8], mut c: Cursor, body: [u8], fields: [artery.core.
     }
 }
 
-priv fn read_values(meta: [u8], mut c: Cursor, body: [u8], name: str, layout: Layout, rows: u64, base: u64, valid: [u8], mut to: Sink) fails { artery.core.Error } {
+priv fn read_values(meta: [u8], mut c: Cursor, body: [u8], name: str, layout: Layout, rows: u64, base: u64, valid: [u8], mut to: Sink) fails { spike.core.Error } {
     if !valid.is_empty() {
         for i in 0..rows {
             if !bit_at(valid, i) { to.nulls.push((base + i).to_u32()) }
@@ -432,7 +432,7 @@ priv fn read_values(meta: [u8], mut c: Cursor, body: [u8], name: str, layout: La
             to.floats.reserve(rows)
             for i in 0..rows {
                 to.floats.push(match width {
-                    2 => artery.kernel.f16_at(data, i).to_f64()
+                    2 => spike.kernel.f16_at(data, i).to_f64()
                     4 => f32_at(data, i * 4).to_f64()
                     _ => std.f64.from_bits(std.bytes.load_u64_le(data, i * 8))
                 })
@@ -445,7 +445,7 @@ priv fn read_values(meta: [u8], mut c: Cursor, body: [u8], name: str, layout: La
             read_text(part(offsets, 0, (rows + 1) * width)?, data, width, valid, name, mut to)?
         }
         .Fixed { .. } | .List { .. } | .FixedList { .. } => {
-            artery.core.need_extras()?
+            spike.core.need_extras()?
             read_rare_values(meta, mut c, body, name, layout, rows, valid, mut to)?
         }
         .Null | .Struct { .. } => ()
@@ -467,7 +467,7 @@ priv fn read_values(meta: [u8], mut c: Cursor, body: [u8], name: str, layout: La
     }
 }
 
-@inline(never) priv fn read_rare_values(meta: [u8], mut c: Cursor, body: [u8], name: str, layout: Layout, rows: u64, valid: [u8], mut to: Sink) fails { artery.core.Error } {
+@inline(never) priv fn read_rare_values(meta: [u8], mut c: Cursor, body: [u8], name: str, layout: Layout, rows: u64, valid: [u8], mut to: Sink) fails { spike.core.Error } {
     match layout {
         .Fixed { width } => {
             let data = part(next_buffer(meta, mut c, body)?, 0, rows * width)?
@@ -516,7 +516,7 @@ priv fn int_at(data: [u8], at: u64, width: u64, signed: bool) -> i64 {
     if signed { (raw << unused).cast_signed() >> unused.to_i64() } else { raw.cast_signed() }
 }
 
-priv fn read_text(offsets: [u8], data: [u8], width: u64, valid: [u8], name: str, mut to: Sink) fails { artery.core.Error } {
+priv fn read_text(offsets: [u8], data: [u8], width: u64, valid: [u8], name: str, mut to: Sink) fails { spike.core.Error } {
     let rows = offsets.len() / width - 1
     to.ends.reserve(rows)
     let from = int_at(offsets, 0, width, false).to_u64()
@@ -530,7 +530,7 @@ priv fn read_text(offsets: [u8], data: [u8], width: u64, valid: [u8], name: str,
     }
 }
 
-priv fn end_value(mut to: Sink, name: str) fails { artery.core.Error } {
+priv fn end_value(mut to: Sink, name: str) fails { spike.core.Error } {
     if to.bytes.len() > std.u32.MAX.to_u64() { fail .Invalid { what: "more than 4 GB of text in '$name'" } }
     to.ends.push(to.bytes.len().to_u32())
 }

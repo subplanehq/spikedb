@@ -1,21 +1,21 @@
 /// The part of FlatBuffers that Arrow's messages need. Reads check every offset, because the bytes
 /// come from the caller.
-namespace artery.capi
+namespace spike.capi
 
-priv fn damaged() -> artery.core.Error { .Invalid { what: "Arrow data is damaged or cut short" } }
+priv fn damaged() -> spike.core.Error { .Invalid { what: "Arrow data is damaged or cut short" } }
 
-priv fn part(bytes: [u8], at: u64, len: u64) -> [u8] fails { artery.core.Error } {
+priv fn part(bytes: [u8], at: u64, len: u64) -> [u8] fails { spike.core.Error } {
     if at > bytes.len() || len > bytes.len() - at { fail damaged() }
     bytes[at..at + len]
 }
 
-priv fn u16_in(bytes: [u8], at: u64) -> u64 fails { artery.core.Error } { std.bytes.load_u16_le(part(bytes, at, 2)?, 0).to_u64() }
+priv fn u16_in(bytes: [u8], at: u64) -> u64 fails { spike.core.Error } { std.bytes.load_u16_le(part(bytes, at, 2)?, 0).to_u64() }
 
-priv fn u32_in(bytes: [u8], at: u64) -> u64 fails { artery.core.Error } { std.bytes.load_u32_le(part(bytes, at, 4)?, 0).to_u64() }
+priv fn u32_in(bytes: [u8], at: u64) -> u64 fails { spike.core.Error } { std.bytes.load_u32_le(part(bytes, at, 4)?, 0).to_u64() }
 
-priv fn follow(bytes: [u8], at: u64) -> u64 fails { artery.core.Error } { at + u32_in(bytes, at)? }
+priv fn follow(bytes: [u8], at: u64) -> u64 fails { spike.core.Error } { at + u32_in(bytes, at)? }
 
-priv fn slot_at(bytes: [u8], table: u64, slot: u64) -> Option<u64> fails { artery.core.Error } {
+priv fn slot_at(bytes: [u8], table: u64, slot: u64) -> Option<u64> fails { spike.core.Error } {
     let back = std.bytes.load_i32_le(part(bytes, table, 4)?, 0).to_i64()
     let vtable = table.to_i64() - back
     if vtable < 0 { fail damaged() }
@@ -25,7 +25,7 @@ priv fn slot_at(bytes: [u8], table: u64, slot: u64) -> Option<u64> fails { arter
     if offset == 0 { .None } else { .Some(table + offset) }
 }
 
-priv fn number(bytes: [u8], table: u64, slot: u64, width: u64) -> u64 fails { artery.core.Error } {
+priv fn number(bytes: [u8], table: u64, slot: u64, width: u64) -> u64 fails { spike.core.Error } {
     let .Some(at) = slot_at(bytes, table, slot)? else { return 0 }
     let value: u64 = 0
     let shift: u64 = 0
@@ -36,12 +36,12 @@ priv fn number(bytes: [u8], table: u64, slot: u64, width: u64) -> u64 fails { ar
     value
 }
 
-priv fn subtable(bytes: [u8], table: u64, slot: u64) -> u64 fails { artery.core.Error } {
+priv fn subtable(bytes: [u8], table: u64, slot: u64) -> u64 fails { spike.core.Error } {
     let .Some(at) = slot_at(bytes, table, slot)? else { fail damaged() }
     follow(bytes, at)?
 }
 
-priv fn vector_in(bytes: [u8], table: u64, slot: u64, width: u64) -> (u64, u64) fails { artery.core.Error } {
+priv fn vector_in(bytes: [u8], table: u64, slot: u64, width: u64) -> (u64, u64) fails { spike.core.Error } {
     let .Some(at) = slot_at(bytes, table, slot)? else { return (0, 0) }
     let start = follow(bytes, at)?
     let n = u32_in(bytes, start)?
@@ -49,7 +49,7 @@ priv fn vector_in(bytes: [u8], table: u64, slot: u64, width: u64) -> (u64, u64) 
     (start + 4, n)
 }
 
-priv fn string_in(bytes: [u8], table: u64, slot: u64) -> [u8] fails { artery.core.Error } {
+priv fn string_in(bytes: [u8], table: u64, slot: u64) -> [u8] fails { spike.core.Error } {
     let (start, n) = vector_in(bytes, table, slot, 1)?
     part(bytes, start, n)?
 }

@@ -6,7 +6,7 @@ import importlib
 import pyarrow as pa
 import pytest
 
-import arterydb
+import spikedb
 
 ROWS = [
     {"id": 0, "text": "red fish", "vector": [0.0, 1.0], "tag": "b"},
@@ -17,7 +17,7 @@ ROWS = [
 ]
 
 
-@pytest.fixture(params=["lancedb", "arterydb"])
+@pytest.fixture(params=["lancedb", "spikedb"])
 def module(request):
     if request.param == "lancedb":
         pytest.importorskip("lancedb")
@@ -37,8 +37,8 @@ def pair(tmp_path):
     lancedb = pytest.importorskip("lancedb")
     lt = lancedb.connect(tmp_path / "l").create_table("t", data=ROWS)
     lt.create_index("text", config=lancedb.index.FTS())
-    at = arterydb.connect(tmp_path / "a").create_table("t", data=ROWS)
-    at.create_index("text", config=importlib.import_module("arterydb.index").FTS())
+    at = spikedb.connect(tmp_path / "a").create_table("t", data=ROWS)
+    at.create_index("text", config=importlib.import_module("spikedb.index").FTS())
     return lt, at
 
 
@@ -81,7 +81,7 @@ def test_postfilter_hybrid_zero_and_partial(pair):
     assert _ids(a_flip) == _ids(a_part)
 
     l_rrf = importlib.import_module("lancedb.rerankers").RRFReranker(return_score="all")
-    a_rrf = importlib.import_module("arterydb.rerankers").RRFReranker(return_score="all")
+    a_rrf = importlib.import_module("spikedb.rerankers").RRFReranker(return_score="all")
     a_all = (
         at.search(query_type="hybrid")
         .vector([0.0, 1.0])
@@ -110,7 +110,7 @@ def test_fast_search_bypass_vector_index_and_to_df(module, table):
     df = table.search([1.0, 1.0]).bypass_vector_index().limit(2).to_df()
     assert list(df["id"]) == [1, 0]
     fast = _ids(table.search([1.0, 1.0]).fast_search().limit(2).to_arrow())
-    assert fast == ([1, 0] if module.__name__ == "arterydb" else [])
+    assert fast == ([1, 0] if module.__name__ == "spikedb" else [])
 
 
 def test_async_postfilter_hybrid_and_noops(module, tmp_path):
@@ -125,7 +125,7 @@ def test_async_postfilter_hybrid_and_noops(module, tmp_path):
 
         assert _ids(await table.query().nearest_to([1.0, 1.0]).bypass_vector_index().limit(2).to_arrow()) == [1, 0]
         fast = _ids(await table.query().nearest_to([1.0, 1.0]).fast_search().limit(2).to_arrow())
-        assert fast == ([1, 0] if module.__name__ == "arterydb" else [])
+        assert fast == ([1, 0] if module.__name__ == "spikedb" else [])
 
         hybrid = await table.search(query_type="hybrid")
         assert hybrid is not None
@@ -134,7 +134,7 @@ def test_async_postfilter_hybrid_and_noops(module, tmp_path):
         with pytest.raises(ValueError, match="Hybrid search requires a text query"):
             await table.search([1.0, 1.0], query_type="hybrid")
 
-        if module.__name__ == "arterydb":
+        if module.__name__ == "spikedb":
             q = await table.search(query_type="hybrid")
             rows = await q.vector([2.5, 1.0]).text("red").limit(2).rerank().to_list()
             assert [r["id"] for r in rows] == [2, 0]
@@ -143,7 +143,7 @@ def test_async_postfilter_hybrid_and_noops(module, tmp_path):
                 .vector([2.5, 1.0])
                 .text("red")
                 .limit(3)
-                .rerank(importlib.import_module("arterydb.rerankers").RRFReranker(return_score="all"))
+                .rerank(importlib.import_module("spikedb.rerankers").RRFReranker(return_score="all"))
                 .to_arrow()
             )
             assert set(all_rows.column_names) >= {"id", "_rowid", "_distance", "_score", "_relevance_score"}
@@ -154,7 +154,7 @@ def test_async_postfilter_hybrid_and_noops(module, tmp_path):
 def test_rrf_and_linear_return_score_all_query_parity(pair):
     lt, at = pair
     l_rerankers = importlib.import_module("lancedb.rerankers")
-    a_rerankers = importlib.import_module("arterydb.rerankers")
+    a_rerankers = importlib.import_module("spikedb.rerankers")
 
     l_rrf = (
         lt.search(query_type="hybrid")
@@ -246,7 +246,7 @@ def test_rrf_and_linear_return_score_all_query_parity(pair):
 
 def test_rerankers_direct_rerank_hybrid_parity():
     l_rerankers = importlib.import_module("lancedb.rerankers")
-    a_rerankers = importlib.import_module("arterydb.rerankers")
+    a_rerankers = importlib.import_module("spikedb.rerankers")
     assert not hasattr(a_rerankers.Reranker, "normalize_scores")
 
     vt = pa.table({"id": [0, 1], "_rowid": pa.array([0, 1], pa.uint64()), "_distance": pa.array([0.0, 2.0], pa.float32())})
@@ -291,7 +291,7 @@ def test_rerankers_direct_rerank_hybrid_parity():
 def test_custom_reranker_and_lancedb_reranker_interop(pair):
     lt, at = pair
     l_rerankers = importlib.import_module("lancedb.rerankers")
-    a_rerankers = importlib.import_module("arterydb.rerankers")
+    a_rerankers = importlib.import_module("spikedb.rerankers")
 
     def make_custom(base, return_score="relevance"):
         class Custom(base):

@@ -1,7 +1,7 @@
 import type { DataType, Field, Schema, Table as ArrowTable } from "apache-arrow";
 import { type Data, moreRows, noRows, someRows, toArrow } from "./data.js";
 import type { Driver } from "./driver.js";
-import { ArteryError } from "./errors.js";
+import { SpikeError } from "./errors.js";
 import { FullTextQuery } from "./fulltext.js";
 import type { IndexOptions } from "./indices.js";
 import { type ColumnField, decode, encode, type Kind } from "./ipc.js";
@@ -180,15 +180,15 @@ export class Table implements AsyncDisposable {
   async add(data: Data, options?: { mode?: "append" | "overwrite" }): Promise<WriteResult & { numRows: number }> {
     const { handle } = this.live();
     const mode = options?.mode ?? "append";
-    if (!["append", "overwrite"].includes(mode)) throw new ArteryError("Invalid", `mode: ${mode}`);
-    if (mode === "overwrite" && !this.overwrite) throw new ArteryError("Invalid", "overwrite is not supported on a branch");
-    if (mode === "overwrite" && this.old) throw new ArteryError("Invalid", "checked out");
+    if (!["append", "overwrite"].includes(mode)) throw new SpikeError("Invalid", `mode: ${mode}`);
+    if (mode === "overwrite" && !this.overwrite) throw new SpikeError("Invalid", "overwrite is not supported on a branch");
+    if (mode === "overwrite" && this.old) throw new SpikeError("Invalid", "checked out");
     return this.withFields((fields) => {
       const go = async (ready: Data) => {
         const rows = moreRows(ready, fields);
         const numRows = rows.batches.reduce((n, b) => n + b.rows, 0);
         if (mode === "append") {
-          if (!numRows) throw new ArteryError("Invalid", "No rows");
+          if (!numRows) throw new SpikeError("Invalid", "No rows");
           return { version: await this.driver.add(handle, encode(rows)), numRows };
         }
         const next = await this.overwrite!(encode(rows));
@@ -227,7 +227,7 @@ export class Table implements AsyncDisposable {
 
   async delete(predicate: string): Promise<WriteResult & { numDeletedRows: number }> {
     const { handle } = this.live();
-    if (typeof predicate !== "string" || predicate.trim() === "") throw new ArteryError("Invalid", "Empty filter");
+    if (typeof predicate !== "string" || predicate.trim() === "") throw new SpikeError("Invalid", "Empty filter");
     const { deleted, version } = await this.driver.delete(handle, predicate);
     return { version, numDeletedRows: deleted };
   }
@@ -236,13 +236,13 @@ export class Table implements AsyncDisposable {
   update(valuesSql: Map<string, string> | Record<string, string>, options?: { where?: string }): Promise<UpdateResult>;
   async update(first: UpdateOptions | Map<string, string> | Record<string, string>, second?: { where?: string }): Promise<UpdateResult> {
     const { handle } = this.live();
-    if (typeof first !== "object" || first === null) throw new ArteryError("Invalid", "Bad update");
+    if (typeof first !== "object" || first === null) throw new SpikeError("Invalid", "Bad update");
     const named = !(first instanceof Map) && [first.values, first.valuesSql].some((v) => typeof v === "object");
     const { values, valuesSql, where } = (named ? first : { valuesSql: first, ...second }) as { [key: string]: unknown };
-    if (values && valuesSql) throw new ArteryError("Invalid", "values or valuesSql");
+    if (values && valuesSql) throw new SpikeError("Invalid", "values or valuesSql");
     const given = values ?? valuesSql;
     const sets = given instanceof Map ? Object.fromEntries(given) : { ...(given as object) };
-    if (Object.keys(sets).length === 0) throw new ArteryError("Invalid", "Empty update");
+    if (Object.keys(sets).length === 0) throw new SpikeError("Invalid", "Empty update");
     const { updated, version } = values
       ? await this.withFields((fields) => this.driver.update(handle, JSON.stringify({ where }), encode(someRows([sets], fields))))
       : await this.driver.update(handle, JSON.stringify({ where, set: sets }), new Uint8Array(0));
@@ -260,9 +260,9 @@ export class Table implements AsyncDisposable {
     const given = Array.isArray(columns) ? columns : "fields" in columns ? columns.fields : [columns];
     const sql = given.filter((c): c is AddColumnsSql => "valueSql" in c);
     if (sql.length === 0) return this.changeColumns("", { fields: given } as Schema);
-    if (sql.length < given.length) throw new ArteryError("Invalid", "Mixed columns");
+    if (sql.length < given.length) throw new SpikeError("Invalid", "Mixed columns");
     const add = Object.fromEntries(sql.map((c) => [c.name, c.valueSql]));
-    if (Object.keys(add).length < sql.length) throw new ArteryError("Invalid", "Duplicate column");
+    if (Object.keys(add).length < sql.length) throw new SpikeError("Invalid", "Duplicate column");
     return this.changeColumns({ add });
   }
 
@@ -271,11 +271,11 @@ export class Table implements AsyncDisposable {
     const types: { name: string; type: DataType; nullable: boolean; metadata: Map<string, string> }[] = [];
     const alter = alterations.map(({ path, rename, nullable, dataType }, i) => {
       if (!dataType) return { path, rename, nullable };
-      if (typeof dataType !== "object") throw new ArteryError("Unsupported", "Need Arrow type");
+      if (typeof dataType !== "object") throw new SpikeError("Unsupported", "Need Arrow type");
       const previous = current.get(path);
       const encoding = vectorEncoding(dataType);
-      const metadata = new Map([...(previous?.metadata ?? [])].filter(([key]) => key.startsWith("artery.")));
-      if (encoding !== null) metadata.set("artery.encoding", encoding);
+      const metadata = new Map([...(previous?.metadata ?? [])].filter(([key]) => key.startsWith("spike.")));
+      if (encoding !== null) metadata.set("spike.encoding", encoding);
       types.push({ name: String(i), type: dataType, nullable: true, metadata });
       return { path, rename, nullable, type: String(i) };
     });
@@ -303,7 +303,7 @@ export class Table implements AsyncDisposable {
   }
 
   async branches(): Promise<Branches> {
-    throw new ArteryError("Unsupported", "");
+    throw new SpikeError("Unsupported", "");
   }
 
   async listVersions(): Promise<Version[]> {
@@ -338,7 +338,7 @@ export class Table implements AsyncDisposable {
 
   private history(): History {
     this.live();
-    if (!this.driver.history) throw new ArteryError("Unsupported", "No history");
+    if (!this.driver.history) throw new SpikeError("Unsupported", "No history");
     return this.driver.history;
   }
 
@@ -351,7 +351,7 @@ export class Table implements AsyncDisposable {
   search(query: IntoVector, queryType?: "auto" | "vector"): VectorQuery;
   search(query: string | FullTextQuery | IntoVector, queryType = "auto", ftsColumns?: string | string[]): Query | VectorQuery {
     if (typeof query !== "string" && !(query instanceof FullTextQuery)) {
-      if (queryType === "fts") throw new ArteryError("Invalid", "Vector query with fts");
+      if (queryType === "fts") throw new SpikeError("Invalid", "Vector query with fts");
       return this.vectorSearch(query);
     }
     if (queryType !== "fts" && typeof query === "string") {
@@ -361,7 +361,7 @@ export class Table implements AsyncDisposable {
         return base.nearestTo(emb.vector).column(emb.column);
       }
     }
-    if (queryType !== "auto" && queryType !== "fts") throw new ArteryError("Unsupported", "No embedding");
+    if (queryType !== "auto" && queryType !== "fts") throw new SpikeError("Unsupported", "No embedding");
     return this.query().fullTextSearch(query, { columns: ftsColumns });
   }
 
@@ -372,7 +372,7 @@ export class Table implements AsyncDisposable {
   async createIndex(column: string, options?: Partial<IndexOptions>): Promise<void> {
     const { fields, handle } = await this.reload();
     const field = fields.find((f) => f.name === column);
-    if (!field) throw new ArteryError("NotFound", `No column '${column}'`);
+    if (!field) throw new SpikeError("NotFound", `No column '${column}'`);
     if (field.kind.type === "vector") {
       const { metric, encoding, filterColumn } = options?.config ?? {};
       await this.driver.createIndex(handle, JSON.stringify({ column, metric, encoding, filter_column: filterColumn }));
@@ -397,7 +397,7 @@ export class Table implements AsyncDisposable {
 
   async indexStats(name: string): Promise<IndexStatistics | null> {
     const { handle } = this.live();
-    if (!this.driver.indexStats) throw new ArteryError("Unsupported", "No indexStats");
+    if (!this.driver.indexStats) throw new SpikeError("Unsupported", "No indexStats");
     const s = JSON.parse(await this.driver.indexStats(handle, name));
     return s.found ? {
       numIndexedRows: s.num_indexed_rows,
@@ -426,7 +426,7 @@ export class Table implements AsyncDisposable {
   }
 
   private live(): Shared {
-    if (!this.isOpen()) throw new ArteryError("Closed", `Table ${this.name} is closed`);
+    if (!this.isOpen()) throw new SpikeError("Closed", `Table ${this.name} is closed`);
     return this.old ?? this.shared;
   }
 }

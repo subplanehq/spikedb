@@ -19,22 +19,22 @@ from data import Data
 FUSED = 64
 
 
-class ArteryDB:
-    package = "arterydb"
-    module = "arterydb"
+class SpikeDB:
+    package = "spikedb"
+    module = "spikedb"
     index = "graph, int8"
     kinds = ("vector", "filtered", "hybrid")
     efforts = (16, 24, 32, 48, 64, 96, 128, 256, 512)
 
     def build(self, path: Path, data: Data) -> None:
-        import arterydb
+        import spikedb
         import pyarrow as pa
 
         vector = pa.field(
-            "vector", pa.list_(pa.float32(), data.dim), metadata={"artery.encoding": "i8", "artery.metric": "cosine"}
+            "vector", pa.list_(pa.float32(), data.dim), metadata={"spike.encoding": "i8", "spike.metric": "cosine"}
         )
         schema = pa.schema([("id", pa.int64()), vector, ("tag", pa.string()), ("text", pa.string())])
-        table = arterydb.connect(path, auto_optimize=False).create_table("bench", schema=schema)
+        table = spikedb.connect(path, auto_optimize=False).create_table("bench", schema=schema)
         table.create_fts_index("text", stem=False, remove_stop_words=False)
         for rows in _arrow_batches(data):
             table.add(rows)
@@ -45,14 +45,14 @@ class ArteryDB:
 
     def clean(self, path: Path) -> None:
         """Removes the versions before the last, which are otherwise kept for a week."""
-        import arterydb
+        import spikedb
 
-        arterydb.connect(path, auto_optimize=False).open_table("bench").cleanup_old_versions(timedelta(0))
+        spikedb.connect(path, auto_optimize=False).open_table("bench").cleanup_old_versions(timedelta(0))
 
     def open(self, path: Path) -> None:
-        import arterydb
+        import spikedb
 
-        self.table = arterydb.connect(path, auto_optimize=False).open_table("bench")
+        self.table = spikedb.connect(path, auto_optimize=False).open_table("bench")
 
     def search(self, k, effort, vector, where=None, text=None) -> list[int]:
         if text is None:
@@ -65,8 +65,8 @@ class ArteryDB:
         return query.ef(effort).select(["id"]).limit(k).to_arrow().column("id").to_pylist()
 
 
-class ArteryDBFilter(ArteryDB):
-    """ArteryDB told which column searches filter on, as Qdrant Edge is by its payload index."""
+class SpikeDBFilter(SpikeDB):
+    """SpikeDB told which column searches filter on, as Qdrant Edge is by its payload index."""
 
     index = "graph with filter links, int8"
 
@@ -130,7 +130,7 @@ class LanceDB:
 
 
 class LanceDBHnsw(LanceDB):
-    """LanceDB's closest match to ArteryDB's own index."""
+    """LanceDB's closest match to SpikeDB's own index."""
 
     index = "IVF-HNSW-SQ, int8"
     efforts = ((1, 32), (1, 64), (2, 128), (4, 256), (8, 512))
@@ -242,8 +242,8 @@ class QdrantEdge:
 
 
 ENGINES = {
-    "arterydb": ArteryDB,
-    "arterydb-filter": ArteryDBFilter,
+    "spikedb": SpikeDB,
+    "spikedb-filter": SpikeDBFilter,
     "lancedb": LanceDB,
     "lancedb-hnsw": LanceDBHnsw,
     "usearch": USearch,

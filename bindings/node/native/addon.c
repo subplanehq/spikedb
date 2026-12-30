@@ -455,7 +455,7 @@ static struct pool *new_pool(napi_env env, uint32_t most) {
   pool->most = most > MAX_THREADS ? MAX_THREADS : most;
   pool->env = env;
   napi_value name;
-  if (napi_create_string_utf8(env, "arterydb", NAPI_AUTO_LENGTH, &name) != napi_ok ||
+  if (napi_create_string_utf8(env, "spikedb", NAPI_AUTO_LENGTH, &name) != napi_ok ||
       napi_create_threadsafe_function(env, NULL, NULL, name, 0, 1, pool, free_pool, pool, settle, &pool->done) != napi_ok) {
     free_pool(env, pool, NULL);
     return NULL;
@@ -495,7 +495,7 @@ static napi_value run(napi_env env, napi_callback_info info) {
   napi_get_cb_info(env, info, &argc, argv, NULL, NULL);
   struct pool *pool = NULL;
   napi_get_instance_data(env, (void **)&pool);
-  if (!loaded || !pool) return fail(env, "the ArteryDB library is not loaded");
+  if (!loaded || !pool) return fail(env, "the SpikeDB library is not loaded");
   if (argc != 4) return fail(env, "run takes four arguments");
 
   struct call *c = calloc(1, sizeof *c);
@@ -552,7 +552,7 @@ static void *symbol_in(void *so, const char *name) {
 static const char *open_error(void) {
 #ifdef _WIN32
   static char text[64];
-  snprintf(text, sizeof text, "Windows could not load the ArteryDB library: error %lu", GetLastError());
+  snprintf(text, sizeof text, "Windows could not load the SpikeDB library: error %lu", GetLastError());
   return text;
 #else
   return dlerror();
@@ -580,52 +580,52 @@ static napi_value load(napi_env env, napi_callback_info info) {
     }
     free(path);
 
-    *(void **)&lib.abi_version = symbol_in(so, "artery_abi_version");
-    if (!lib.abi_version) return fail(env, "this is not an ArteryDB library");
+    *(void **)&lib.abi_version = symbol_in(so, "spike_abi_version");
+    if (!lib.abi_version) return fail(env, "this is not a SpikeDB library");
 #define NEED(field, symbol) \
-  if (!(*(void **)&lib.field = symbol_in(so, symbol))) return fail(env, "the ArteryDB library lacks " symbol)
-    NEED(last_error, "artery_last_error");
-    NEED(connect, "artery_connect");
-    NEED(connect_with, "artery_connect_with");
-    NEED(disconnect, "artery_disconnect");
-    NEED(set_auto_optimize, "artery_set_auto_optimize");
-    NEED(set_verify_on_open, "artery_set_verify_on_open");
-    NEED(table_names, "artery_table_names");
-    NEED(create_table, "artery_create_table");
-    NEED(replace_table, "artery_replace_table");
-    NEED(open_table, "artery_open_table");
-    NEED(drop_table, "artery_drop_table");
-    NEED(table_close, "artery_table_close");
-    NEED(table_schema, "artery_table_schema");
-    NEED(table_add, "artery_table_add");
-    NEED(table_delete, "artery_table_delete");
-    NEED(table_update, "artery_table_update");
-    NEED(table_merge, "artery_table_merge");
-    NEED(table_change_columns, "artery_table_change_columns");
-    NEED(table_count, "artery_table_count");
-    NEED(table_optimize, "artery_table_optimize");
-    NEED(table_optimize_only, "artery_table_optimize_only");
-    NEED(table_clean, "artery_table_clean");
-    NEED(table_version, "artery_table_version");
-    NEED(table_versions, "artery_table_versions");
-    NEED(table_open_version, "artery_table_open_version");
-    NEED(table_restore, "artery_table_restore");
-    NEED(table_tag, "artery_table_tag");
-    NEED(table_current_branch, "artery_table_current_branch");
-    NEED(table_branches, "artery_table_branches");
-    NEED(table_create_branch, "artery_table_create_branch");
-    NEED(table_checkout_branch, "artery_table_checkout_branch");
-    NEED(table_delete_branch, "artery_table_delete_branch");
-    NEED(table_branch_diff, "artery_table_branch_diff");
-    NEED(table_branch_cherry_pick, "artery_table_branch_cherry_pick");
-    NEED(last_version, "artery_last_version");
-    NEED(table_verify, "artery_table_verify");
-    NEED(table_create_index, "artery_table_create_index");
-    NEED(table_index_stats, "artery_table_index_stats");
-    NEED(table_search, "artery_table_search");
-    NEED(table_search_vector, "artery_table_search_vector");
-    NEED(result_data, "artery_result_data");
-    NEED(result_free, "artery_result_free");
+  if (!(*(void **)&lib.field = symbol_in(so, symbol))) return fail(env, "the SpikeDB library lacks " symbol)
+    NEED(last_error, "spike_last_error");
+    NEED(connect, "spike_connect");
+    NEED(connect_with, "spike_connect_with");
+    NEED(disconnect, "spike_disconnect");
+    NEED(set_auto_optimize, "spike_set_auto_optimize");
+    NEED(set_verify_on_open, "spike_set_verify_on_open");
+    NEED(table_names, "spike_table_names");
+    NEED(create_table, "spike_create_table");
+    NEED(replace_table, "spike_replace_table");
+    NEED(open_table, "spike_open_table");
+    NEED(drop_table, "spike_drop_table");
+    NEED(table_close, "spike_table_close");
+    NEED(table_schema, "spike_table_schema");
+    NEED(table_add, "spike_table_add");
+    NEED(table_delete, "spike_table_delete");
+    NEED(table_update, "spike_table_update");
+    NEED(table_merge, "spike_table_merge");
+    NEED(table_change_columns, "spike_table_change_columns");
+    NEED(table_count, "spike_table_count");
+    NEED(table_optimize, "spike_table_optimize");
+    NEED(table_optimize_only, "spike_table_optimize_only");
+    NEED(table_clean, "spike_table_clean");
+    NEED(table_version, "spike_table_version");
+    NEED(table_versions, "spike_table_versions");
+    NEED(table_open_version, "spike_table_open_version");
+    NEED(table_restore, "spike_table_restore");
+    NEED(table_tag, "spike_table_tag");
+    NEED(table_current_branch, "spike_table_current_branch");
+    NEED(table_branches, "spike_table_branches");
+    NEED(table_create_branch, "spike_table_create_branch");
+    NEED(table_checkout_branch, "spike_table_checkout_branch");
+    NEED(table_delete_branch, "spike_table_delete_branch");
+    NEED(table_branch_diff, "spike_table_branch_diff");
+    NEED(table_branch_cherry_pick, "spike_table_branch_cherry_pick");
+    NEED(last_version, "spike_last_version");
+    NEED(table_verify, "spike_table_verify");
+    NEED(table_create_index, "spike_table_create_index");
+    NEED(table_index_stats, "spike_table_index_stats");
+    NEED(table_search, "spike_table_search");
+    NEED(table_search_vector, "spike_table_search_vector");
+    NEED(result_data, "spike_result_data");
+    NEED(result_free, "spike_result_free");
     NEED(last_trap_code, "blood_last_trap_code");
     NEED(last_trap_msg, "blood_last_trap_msg");
 #undef NEED

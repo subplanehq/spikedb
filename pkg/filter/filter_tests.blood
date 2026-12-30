@@ -1,6 +1,6 @@
-namespace artery.filter.tests
+namespace spike.filter.tests
 
-priv fn str_column(texts: [str]) -> artery.core.ColumnData {
+priv fn str_column(texts: [str]) -> spike.core.ColumnData {
     let ends: Vec<u32> = []
     let bytes: Vec<u8> = []
     for t in texts {
@@ -10,12 +10,12 @@ priv fn str_column(texts: [str]) -> artery.core.ColumnData {
     .Str { ends, bytes }
 }
 
-priv fn field(name: str, kind: artery.core.ColumnType) -> artery.core.Field {
-    artery.core.Field { name: name.clone(), kind, nullable: true }
+priv fn field(name: str, kind: spike.core.ColumnType) -> spike.core.Field {
+    spike.core.Field { name: name.clone(), kind, nullable: true }
 }
 
-priv fn schema() -> artery.core.Schema {
-    artery.core.Schema {
+priv fn schema() -> spike.core.Schema {
+    spike.core.Schema {
         fields: [
             field("id", .I64)
             field("tag", .Str)
@@ -27,55 +27,55 @@ priv fn schema() -> artery.core.Schema {
     }
 }
 
-priv fn sample() -> artery.core.Batch {
+priv fn sample() -> spike.core.Batch {
     let nan = 0.0 / 0.0
-    let known = artery.core.DocBits.all(8)
+    let known = spike.core.DocBits.all(8)
     known.remove(7)
-    let b = artery.core.Batch {
+    let b = spike.core.Batch {
         schema: schema()
         rows: 8
         columns: [
-            artery.core.Column { data: .I64([1i64, 2, 3, 4, 5, std.i64.MAX, std.i64.MIN, 0].to_vec()) }
-            artery.core.Column { data: str_column(["systems", "storage", "it's", "50%", "é", "", "Systems", "systems"]), valid: .Some(known.clone()) }
-            artery.core.Column { data: .F64([0.5f64, -0.0, nan, 1e300, -2.5, 3.0, 0.0, 0.5].to_vec()), valid: .Some(known.clone()) }
-            artery.core.Column { data: .Bool([true, false, true, false, true, false, true, true].to_vec()), valid: .Some(known.clone()) }
-            artery.core.Column { data: .I64([1i64, 1, 1, 1, 2, 2, 2, 2].to_vec()), valid: .Some(known.clone()) }
-            artery.core.Column { data: .Vector { dim: 1, values: Vec.filled(8, 1.0f32) }, valid: .Some(move known) }
+            spike.core.Column { data: .I64([1i64, 2, 3, 4, 5, std.i64.MAX, std.i64.MIN, 0].to_vec()) }
+            spike.core.Column { data: str_column(["systems", "storage", "it's", "50%", "é", "", "Systems", "systems"]), valid: .Some(known.clone()) }
+            spike.core.Column { data: .F64([0.5f64, -0.0, nan, 1e300, -2.5, 3.0, 0.0, 0.5].to_vec()), valid: .Some(known.clone()) }
+            spike.core.Column { data: .Bool([true, false, true, false, true, false, true, true].to_vec()), valid: .Some(known.clone()) }
+            spike.core.Column { data: .I64([1i64, 1, 1, 1, 2, 2, 2, 2].to_vec()), valid: .Some(known.clone()) }
+            spike.core.Column { data: .Vector { dim: 1, values: Vec.filled(8, 1.0f32) }, valid: .Some(move known) }
         ]
     }
     b
 }
 
-priv fn docs(bits: artery.core.DocBits) -> Vec<u32> { [d for d in 0..bits.len() if bits.contains(d)] }
+priv fn docs(bits: spike.core.DocBits) -> Vec<u32> { [d for d in 0..bits.len() if bits.contains(d)] }
 
-priv fn rows(batch: artery.core.Batch, text: str) -> Vec<u32> fails { artery.core.Error } {
-    let e = artery.filter.parse(text, batch.schema)?
-    let scanned = docs(artery.filter.eval(e, batch)?)
+priv fn rows(batch: spike.core.Batch, text: str) -> Vec<u32> fails { spike.core.Error } {
+    let e = spike.filter.parse(text, batch.schema)?
+    let scanned = docs(spike.filter.eval(e, batch)?)
     let sections = build_all(batch)?
     let indexes = open_all(sections, batch)?
-    assert docs(artery.filter.eval_indexed(e, batch, indexes, .None)?) == scanned
+    assert docs(spike.filter.eval_indexed(e, batch, indexes, .None)?) == scanned
     for i in 0..indexes.len() {
-        assert docs(artery.filter.eval_indexed(e, batch, indexes.view_of()[i..i + 1], .None)?) == scanned
+        assert docs(spike.filter.eval_indexed(e, batch, indexes.view_of()[i..i + 1], .None)?) == scanned
     }
     scanned
 }
 
-priv fn build_all(batch: artery.core.Batch) -> Vec<(u32, std.bytes.Bytes)> fails { artery.core.Error } {
+priv fn build_all(batch: spike.core.Batch) -> Vec<(u32, std.bytes.Bytes)> fails { spike.core.Error } {
     let out: Vec<(u32, std.bytes.Bytes)> = []
     for i in 0..batch.schema.fields.len() {
         let kind = batch.schema.fields[i].kind
         if kind is .Bytes {
-            if artery.filter.build_list_index(batch, i.to_u32(), batch.schema.fields[i])? is .Some(section) { out.push((i.to_u32(), section)) }
-        } else if !(kind is .Vector { .. }) { out.push((i.to_u32(), artery.filter.build_index(batch, i.to_u32(), kind)?)) }
+            if spike.filter.build_list_index(batch, i.to_u32(), batch.schema.fields[i])? is .Some(section) { out.push((i.to_u32(), section)) }
+        } else if !(kind is .Vector { .. }) { out.push((i.to_u32(), spike.filter.build_index(batch, i.to_u32(), kind)?)) }
     }
     out
 }
 
-priv fn open_all(sections: [(u32, std.bytes.Bytes)], batch: artery.core.Batch) -> Vec<artery.filter.Index> fails { artery.core.Error } {
-    let out: Vec<artery.filter.Index> = []
+priv fn open_all(sections: [(u32, std.bytes.Bytes)], batch: spike.core.Batch) -> Vec<spike.filter.Index> fails { spike.core.Error } {
+    let out: Vec<spike.filter.Index> = []
     for s in sections {
         let list = batch.schema.fields[s.0.to_u64()].kind is .Bytes
-        out.push(if list { artery.filter.Index.open_list(s.1, s.0, batch.rows)? } else { artery.filter.Index.open(s.1, s.0, batch.rows)? })
+        out.push(if list { spike.filter.Index.open_list(s.1, s.0, batch.rows)? } else { spike.filter.Index.open(s.1, s.0, batch.rows)? })
     }
     out
 }
@@ -185,8 +185,8 @@ test "expressions keep the rows SQL says they keep" {
     }
 }
 
-priv fn shown(b: artery.core.Batch, text: str) -> str fails { artery.core.Error } {
-    let v = artery.filter.parse_value(text, b.schema)?
+priv fn shown(b: spike.core.Batch, text: str) -> str fails { spike.core.Error } {
+    let v = spike.filter.parse_value(text, b.schema)?
     let c = v.cast(field("shown", .Str))?.eval(b, [0])?
     if c.valid is .Some(_) { return "NULL" }
     match c.data {
@@ -227,30 +227,30 @@ test "values come out as LanceDB gives them" {
         "repeat(tag, 9223372036854775807)", "repeat(tag, 40000000)", "lpad(tag, 40000000, 'é')", "rpad(tag, 40000000, 'é')"
         "chr(id - 2)", "cast(id * 1000 as tinyint)"]
     for text in failing {
-        let v = artery.filter.parse_value(text, b.schema)?
+        let v = spike.filter.parse_value(text, b.schema)?
         assert (try v.eval(b, [0])) is .Err(.Invalid { .. })
     }
 }
 
 test "a value knows its type, and gives columns for any rows" {
     let b = sample()
-    let v = artery.filter.parse_value("id * 2", b.schema)?
+    let v = spike.filter.parse_value("id * 2", b.schema)?
     assert v.field("twice") == field("twice", .I64)
-    assert !artery.filter.parse_value("coalesce(id, 0)", b.schema)?.field("x").nullable
-    assert artery.filter.parse_value("null", b.schema)?.field("x").meaning == .Some(.Null)
-    assert artery.filter.parse_value("lower(tag)", b.schema)?.field("x").kind == .Str
+    assert !spike.filter.parse_value("coalesce(id, 0)", b.schema)?.field("x").nullable
+    assert spike.filter.parse_value("null", b.schema)?.field("x").meaning == .Some(.Null)
+    assert spike.filter.parse_value("lower(tag)", b.schema)?.field("x").kind == .Str
     let c = v.eval(b, [3u32, 0, 0])?
     assert c.data is .I64(xs) && xs == [8i64, 2, 2].to_vec()
     assert v.eval(b, [])?.data is .I64(none) && none.is_empty()
-    assert artery.filter.parse_value("'a'", b.schema)?.eval(b, [1u32, 2])?.data is .Str { ends, .. } && ends == [1u32, 2].to_vec()
-    assert artery.filter.parse_value("5", b.schema)?.cast(field("x", .F64))?.eval(b, [1u32])?.data is .F64(ys) && ys == [5.0f64].to_vec()
-    let nested = artery.core.Schema { fields: [field("target.price", .I64), field("price", .F64)] }
-    assert artery.filter.parse_value("target.price", nested)?.column() == .Some(0)
+    assert spike.filter.parse_value("'a'", b.schema)?.eval(b, [1u32, 2])?.data is .Str { ends, .. } && ends == [1u32, 2].to_vec()
+    assert spike.filter.parse_value("5", b.schema)?.cast(field("x", .F64))?.eval(b, [1u32])?.data is .F64(ys) && ys == [5.0f64].to_vec()
+    let nested = spike.core.Schema { fields: [field("target.price", .I64), field("price", .F64)] }
+    assert spike.filter.parse_value("target.price", nested)?.column() == .Some(0)
 }
 
-priv fn with_times_and_lists() -> artery.core.Batch fails { artery.core.Error } {
+priv fn with_times_and_lists() -> spike.core.Batch fails { spike.core.Error } {
     let b = sample()
-    let known = artery.core.DocBits.all(8)
+    let known = spike.core.DocBits.all(8)
     known.remove(7)
     let numbers: Vec<i64> = [1709214310123456, 0, -1, -86400000001, 1, std.i64.MAX, std.i64.MIN, 0]
     let time = field("at", .I64)
@@ -260,10 +260,10 @@ priv fn with_times_and_lists() -> artery.core.Batch fails { artery.core.Error } 
     let every: Vec<u32> = [d for d in 0u32..8]
     b.schema.fields.push(move time)
     b.schema.fields.push(move day)
-    b.columns.push(artery.core.Column { data: .I64(move numbers), valid: .Some(known.clone()) })
-    b.columns.push(artery.core.Column { data: .I64([19782i64, 0, -1, 1, 2, 3, 4, 0].to_vec()), valid: .Some(known.clone()) })
-    let words = artery.filter.parse_value("[tag, 'x', null]", b.schema)?
-    let bits = artery.filter.parse_value("make_array(id, 7)", b.schema)?
+    b.columns.push(spike.core.Column { data: .I64(move numbers), valid: .Some(known.clone()) })
+    b.columns.push(spike.core.Column { data: .I64([19782i64, 0, -1, 1, 2, 3, 4, 0].to_vec()), valid: .Some(known.clone()) })
+    let words = spike.filter.parse_value("[tag, 'x', null]", b.schema)?
+    let bits = spike.filter.parse_value("make_array(id, 7)", b.schema)?
     for (name, v) in [("words", words), ("bits", bits)] {
         let c = v.eval(b, every)?
         c.valid = .Some(known.clone())
@@ -301,7 +301,7 @@ test "times and lists come out as LanceDB gives them" {
 
 test "a list that is damaged is an error" {
     let b = with_times_and_lists()?
-    let v = artery.filter.parse_value("array_has(words, 'x')", b.schema)?
+    let v = spike.filter.parse_value("array_has(words, 'x')", b.schema)?
     let at = (b.schema.index_of("words") ?? 0).to_u64()
     let .Str { ends, bytes } = b.columns[at].data else { return }
     let (ends, bytes) = (ends.clone(), bytes.clone())
@@ -315,9 +315,9 @@ test "a list that is damaged is an error" {
     }
 }
 
-priv fn labelled(mut rng: std.Tape, n: u32, kinds: u64, item: artery.core.Field) -> artery.core.Batch fails { artery.core.Error } {
+priv fn labelled(mut rng: std.Tape, n: u32, kinds: u64, item: spike.core.Field) -> spike.core.Batch fails { spike.core.Error } {
     let (ends, bytes): (Vec<u32>, Vec<u8>) = ([], [])
-    let valid = artery.core.DocBits.all(n)
+    let valid = spike.core.DocBits.all(n)
     for i in 0..n {
         if rng.pick(9) == 0 { valid.remove(i) } else {
             let (count, optional) = (rng.pick(5), rng.pick(4) == 0)
@@ -330,7 +330,7 @@ priv fn labelled(mut rng: std.Tape, n: u32, kinds: u64, item: artery.core.Field)
                     if !there { continue }
                 }
                 let x = if rng.pick(3) == 0 { 0u64 } else { rng.pick(kinds) }
-                if artery.core.cell_width(item) is .Some(width) {
+                if spike.core.cell_width(item) is .Some(width) {
                     for b in 0..width { bytes.push(((x >> (8 * b)) & 0xff).to_u8()) }
                 } else {
                     let text = std.bytes.of_str(if x == 0 { "" } else { "label $x" })
@@ -344,18 +344,18 @@ priv fn labelled(mut rng: std.Tape, n: u32, kinds: u64, item: artery.core.Field)
     let list = field("l", .Bytes)
     list.nullable = true
     list.meaning = .Some(.List { size: 0, items: [item.clone()] })
-    let b = artery.core.Batch {
-        schema: artery.core.Schema { fields: [move list, field("n", .I64)] }
+    let b = spike.core.Batch {
+        schema: spike.core.Schema { fields: [move list, field("n", .I64)] }
         rows: n
-        columns: [artery.core.Column { data: .Str { ends, bytes }, valid: .Some(move valid) }, artery.core.Column { data: .I64([i.to_i64() for i in 0..n]) }]
+        columns: [spike.core.Column { data: .Str { ends, bytes }, valid: .Some(move valid) }, spike.core.Column { data: .I64([i.to_i64() for i in 0..n]) }]
     }
     b.validate()?
     b
 }
 
-priv fn list_items() -> Vec<artery.core.Field> {
-    let out: Vec<artery.core.Field> = []
-    for meaning in [Option<artery.core.Meaning>.None, .Some(.Int { bits: 8, signed: true }), .Some(.Int { bits: 16, signed: false }), .Some(.Date { bits: 32 })] {
+priv fn list_items() -> Vec<spike.core.Field> {
+    let out: Vec<spike.core.Field> = []
+    for meaning in [Option<spike.core.Meaning>.None, .Some(.Int { bits: 8, signed: true }), .Some(.Int { bits: 16, signed: false }), .Some(.Date { bits: 32 })] {
         let f = field("item", .I64)
         f.nullable = true
         f.meaning = meaning.clone()
@@ -367,7 +367,7 @@ priv fn list_items() -> Vec<artery.core.Field> {
     out
 }
 
-priv fn label_text(x: u64, item: artery.core.Field) -> str {
+priv fn label_text(x: u64, item: spike.core.Field) -> str {
     if item.kind is .Str { return if x == 0 { "''" } else { "'label $x'" } }
     if item.meaning is .Some(.Date { .. }) { "date '1970-01-01' + $x" } else { "$x" }
 }
@@ -376,14 +376,14 @@ test "looking for items gives the same rows with an index as without" (seed: u64
     let rng = std.tape.fresh(seed)
     for item in list_items() {
         for (n, kinds) in [(200u32, 20u64), (9_000, 6_000), (70_000, 5)] {
-            let small = artery.core.cell_width(item) == .Some(1)
+            let small = spike.core.cell_width(item) == .Some(1)
             let kinds = if small { std.num.min(kinds, 100) } else { kinds }
             let b = labelled(mut rng, n, kinds, item)?
-            let index = artery.filter.build_list_index(b, 0, b.schema.fields[0])? ?? std.bytes.Bytes.new()
+            let index = spike.filter.build_list_index(b, 0, b.schema.fields[0])? ?? std.bytes.Bytes.new()
             let sections = build_all(b)?
             let indexes = open_all(sections, b)?
             assert index.view_of() == sections[0].1.view_of()
-            let live = artery.core.DocBits.all(n)
+            let live = spike.core.DocBits.all(n)
             for _ in 0..n / 10 { live.remove(rng.pick(n.to_u64()).to_u32()) }
             for round in 0..12u64 {
                 let wanted = ""
@@ -399,13 +399,13 @@ test "looking for items gives the same rows with an index as without" (seed: u64
                     _ => "array_has_any(l, [$one, $wanted ${if wanted.is_empty() { "null" } else { "" }}])"
                 }
                 for text in ["$test_of", "not $test_of", "$test_of and n % 3 = 1", "$test_of or n < 50", "l is null or $test_of"] {
-                    let e = match (try artery.filter.parse(text, b.schema)) {
+                    let e = match (try spike.filter.parse(text, b.schema)) {
                         .Ok(e) => e
                         .Err(e) => { std.test.fail_msg("$text: $e"); return }
                     }
-                    let scanned = docs(artery.filter.eval_indexed(e, b, [], .Some(live.clone()))?)
-                    if docs(artery.filter.eval_indexed(e, b, indexes, .Some(live.clone()))?) != scanned { std.test.fail_msg("$text of ${item.meaning}") }
-                    if docs(artery.filter.eval_indexed(e, b, indexes.view_of()[0..1], .Some(live.clone()))?) != scanned { std.test.fail_msg("$text of ${item.meaning}") }
+                    let scanned = docs(spike.filter.eval_indexed(e, b, [], .Some(live.clone()))?)
+                    if docs(spike.filter.eval_indexed(e, b, indexes, .Some(live.clone()))?) != scanned { std.test.fail_msg("$text of ${item.meaning}") }
+                    if docs(spike.filter.eval_indexed(e, b, indexes.view_of()[0..1], .Some(live.clone()))?) != scanned { std.test.fail_msg("$text of ${item.meaning}") }
                 }
             }
         }
@@ -424,25 +424,25 @@ test "a number that the items' type cannot hold is in no list" {
 test "a damaged list index is an error or changes nothing it should not" (seed: u64) {
     let rng = std.tape.fresh(seed)
     let b = labelled(mut rng, 3_000, 2_000, list_items()[4])?
-    let section = artery.filter.build_list_index(b, 0, b.schema.fields[0])? ?? std.bytes.Bytes.new()
-    let e = artery.filter.parse("array_has(l, 'label 7') or array_has_any(l, ['', 'label 9']) or not array_has_all(l, ['label 3', null])", b.schema)?
+    let section = spike.filter.build_list_index(b, 0, b.schema.fields[0])? ?? std.bytes.Bytes.new()
+    let e = spike.filter.parse("array_has(l, 'label 7') or array_has_any(l, ['', 'label 9']) or not array_has_all(l, ['label 3', null])", b.schema)?
     for _ in 0..400u64 {
         let bad = section.view_of().to_vec()
         let at = rng.pick(if rng.pick(2) == 0 { 400 } else { bad.len() })
         bad[at] ^= (1u64 << rng.pick(8)).to_u8()
         let found = try {
-            let indexes = [artery.filter.Index.open_list(bad, 0, b.rows)?]
-            artery.filter.eval_indexed(e, b, indexes, .None)?
+            let indexes = [spike.filter.Index.open_list(bad, 0, b.rows)?]
+            spike.filter.eval_indexed(e, b, indexes, .None)?
         }
         assert found is .Ok(_) | .Err(.Corrupt { .. } | .Version { .. })
     }
     for len in [0u64, 3, 15, 16, 60, section.len() / 2] {
         let cut = section.view_of()[0..len]
-        let found = try { artery.filter.eval_indexed(e, b, [artery.filter.Index.open_list(cut, 0, b.rows)?], .None)? }
+        let found = try { spike.filter.eval_indexed(e, b, [spike.filter.Index.open_list(cut, 0, b.rows)?], .None)? }
         assert found is .Err(.Corrupt { .. })
     }
-    let numbers = artery.filter.build_index(b, 1, .I64)?
-    assert (try artery.filter.Index.open_list(numbers, 0, b.rows)) is .Err(_) && (try artery.filter.Index.open(section, 0, b.rows)) is .Err(.Corrupt { .. })
+    let numbers = spike.filter.build_index(b, 1, .I64)?
+    assert (try spike.filter.Index.open_list(numbers, 0, b.rows)) is .Err(_) && (try spike.filter.Index.open(section, 0, b.rows)) is .Err(.Corrupt { .. })
 }
 
 priv fn digits(s: str) -> str {
@@ -461,8 +461,8 @@ priv fn digits(s: str) -> str {
 
 test "floats are written with the fewest digits that read back" (seed: u64) {
     let rng = std.tape.fresh(seed)
-    let schema = artery.core.Schema { fields: [field("x", .F64)] }
-    let v = artery.filter.parse_value("cast(cast(x as string) as double)", schema)?
+    let schema = spike.core.Schema { fields: [field("x", .F64)] }
+    let v = spike.filter.parse_value("cast(cast(x as string) as double)", schema)?
     let xs = [5e-324f64, 2.2250738585072014e-308, 1.7976931348623157e308, 9007199254740993.0, 1e22, 1e23, 0.3, 4.35, 1e-5, 123456789012345680.0]
         .to_vec()
     for _ in 0..500u64 {
@@ -470,10 +470,10 @@ test "floats are written with the fewest digits that read back" (seed: u64) {
         if !x.is_nan() { xs.push(x) }
     }
     let n = xs.len().to_u32()
-    let b = artery.core.Batch { schema: move schema, rows: n, columns: [artery.core.Column { data: .F64(xs.clone()) }] }
+    let b = spike.core.Batch { schema: move schema, rows: n, columns: [spike.core.Column { data: .F64(xs.clone()) }] }
     let every: Vec<u32> = [d for d in 0..n]
     assert v.eval(b, every)?.data is .F64(back) && [x.to_bits() for x in back] == [x.to_bits() for x in xs]
-    let texts = artery.filter.parse_value("cast(x as string)", b.schema)?.eval(b, every)?
+    let texts = spike.filter.parse_value("cast(x as string)", b.schema)?.eval(b, every)?
     if texts.data is .Str { ends, bytes } {
         for i in 1..ends.len() {
             let ours = std.text.from_utf8_lossy(bytes.view_of()[ends[i - 1].to_u64()..ends[i].to_u64()])
@@ -484,11 +484,11 @@ test "floats are written with the fewest digits that read back" (seed: u64) {
 
 test "deleted rows cannot make a filter fail" {
     let b = sample()
-    let e = artery.filter.parse("10 / id > 1", b.schema)?
-    assert (try artery.filter.eval(e, b)) is .Err(.Invalid { .. })
-    let live = artery.core.DocBits.all(8)
+    let e = spike.filter.parse("10 / id > 1", b.schema)?
+    assert (try spike.filter.eval(e, b)) is .Err(.Invalid { .. })
+    let live = spike.core.DocBits.all(8)
     live.remove(7)
-    assert docs(artery.filter.eval_indexed(e, b, [], .Some(live))?) == [0u32, 1, 2, 3, 4].to_vec()
+    assert docs(spike.filter.eval_indexed(e, b, [], .Some(live))?) == [0u32, 1, 2, 3, 4].to_vec()
 }
 
 test "a bad expression says where it goes wrong" {
@@ -502,14 +502,14 @@ test "a bad expression says where it goes wrong" {
         ("case when live then true end", 0), ("cast(id as blob) = 1", 11), ("tag ~ '('", 6)
     ]
     for c in cases {
-        match (try artery.filter.parse(c.0, s)) {
+        match (try spike.filter.parse(c.0, s)) {
             .Err(.Parse { at, .. }) => if at != c.1 { std.test.fail_msg("'${c.0}': at $at, want ${c.1}") }
             _ => std.test.fail_msg("'${c.0}' was not refused as a parse error")
         }
     }
-    let twins = artery.core.Schema { fields: [field("Tag", .I64), field("tag", .I64)] }
-    assert (try artery.filter.parse("TAG = 1", twins)) is .Err(.Parse { .. })
-    assert artery.filter.parse("Tag = 1", twins)? == .Compare { op: .Eq, field: 0, value: .I64(1) }
+    let twins = spike.core.Schema { fields: [field("Tag", .I64), field("tag", .I64)] }
+    assert (try spike.filter.parse("TAG = 1", twins)) is .Err(.Parse { .. })
+    assert spike.filter.parse("Tag = 1", twins)? == .Compare { op: .Eq, field: 0, value: .I64(1) }
 }
 
 test "deep nesting is refused and long chains are not" {
@@ -519,21 +519,21 @@ test "deep nesting is refused and long chains are not" {
     let open = ""
     for _ in 0..100_000u64 { open.push("(") }
     open.push(deep)
-    assert (try artery.filter.parse(open, s)) is .Err(.Parse { at: 100, .. })
+    assert (try spike.filter.parse(open, s)) is .Err(.Parse { at: 100, .. })
     let nots = ""
     for _ in 0..100_000u64 { nots.push("not ") }
     nots.push("live")
-    assert (try artery.filter.parse(nots, s)) is .Err(.Parse { .. })
+    assert (try spike.filter.parse(nots, s)) is .Err(.Parse { .. })
     let subs = ""
     for _ in 0..100_000u64 { subs.push("id[") }
     subs.push("id")
     for _ in 0..100_000u64 { subs.push("]") }
-    assert (try artery.filter.parse(subs, s)) is .Err(.Parse { .. })
+    assert (try spike.filter.parse(subs, s)) is .Err(.Parse { .. })
     let ins = ""
     for _ in 0..100_000u64 { ins.push("id in (") }
     ins.push("id")
     for _ in 0..100_000u64 { ins.push(")") }
-    assert (try artery.filter.parse(ins, s)) is .Err(.Parse { .. })
+    assert (try spike.filter.parse(ins, s)) is .Err(.Parse { .. })
     let chain = "id = 0"
     for i in 1..5_000u64 { chain.push(" or id = $i") }
     assert rows(sample(), chain)?.len() == 6
@@ -554,9 +554,9 @@ test "no text makes the parser trap" (seed: u64) {
             text.push(words[rng.pick(words.len())])
             if rng.pick(4) != 0 { text.push(" ") }
         }
-        if (try artery.filter.parse_value(text, s)) is .Ok(v) { let _ = try v.eval(b, [7u32, 0, 0, 3]) }
-        let place = match (try artery.filter.parse(text, s)) {
-            .Ok(e) => { let _ = try artery.filter.eval(e, b); 0 }
+        if (try spike.filter.parse_value(text, s)) is .Ok(v) { let _ = try v.eval(b, [7u32, 0, 0, 3]) }
+        let place = match (try spike.filter.parse(text, s)) {
+            .Ok(e) => { let _ = try spike.filter.eval(e, b); 0 }
             .Err(.Parse { at, .. }) => at
             .Err(_) => ~0u64
         }
@@ -574,7 +574,7 @@ priv fn like(text: [u8], pattern: [u8]) -> bool {
     (pattern[0] == '_' || pattern[0] == text[0]) && like(text[1..text.len()], pattern[1..pattern.len()])
 }
 
-priv fn passes(op: artery.filter.Compare, order: std.Ordering) -> bool {
+priv fn passes(op: spike.filter.Compare, order: std.Ordering) -> bool {
     match op {
         .Eq => order is .Equal
         .Ne => !(order is .Equal)
@@ -585,7 +585,7 @@ priv fn passes(op: artery.filter.Compare, order: std.Ordering) -> bool {
     }
 }
 
-priv fn order(b: artery.core.Batch, field: u32, doc: u32, value: artery.filter.Literal) -> std.Ordering {
+priv fn order(b: spike.core.Batch, field: u32, doc: u32, value: spike.filter.Literal) -> std.Ordering {
     match value {
         .Bool(v) => (if b.bool_at(field, doc) { 1u32 } else { 0 }).cmp(if v { 1u32 } else { 0 })
         .I64(v) => b.int_at(field, doc).cmp(v)
@@ -597,7 +597,7 @@ priv fn order(b: artery.core.Batch, field: u32, doc: u32, value: artery.filter.L
     }
 }
 
-priv fn truth(e: artery.filter.Expr, b: artery.core.Batch, doc: u32) -> Option<bool> {
+priv fn truth(e: spike.filter.Expr, b: spike.core.Batch, doc: u32) -> Option<bool> {
     match e {
         .Compare { op, field, value } => if b.is_null(field, doc) { .None } else { .Some(passes(op, order(b, field, doc, value))) }
         .In { field, values } => {
@@ -642,29 +642,29 @@ priv fn random_text(mut rng: std.Tape, most: u64) -> str {
     s
 }
 
-priv fn random_batch(mut rng: std.Tape, rows: u32, spread: u64) -> artery.core.Batch {
+priv fn random_batch(mut rng: std.Tape, rows: u32, spread: u64) -> spike.core.Batch {
     let n = rows.to_u64()
     let half = (spread / 2).to_i64()
-    let columns: Vec<artery.core.Column> = [
-        artery.core.Column { data: .I64([rng.pick(spread).to_i64() - half for _ in 0..n]) }
-        artery.core.Column { data: str_column([random_text(mut rng, if spread > 100 { 12 } else { 3 }) for _ in 0..n]) }
-        artery.core.Column { data: .F64([(rng.pick(spread).to_i64() - half).to_f64() / 2.0 for _ in 0..n]) }
-        artery.core.Column { data: .Bool([rng.pick(3) == 0 for _ in 0..n]) }
+    let columns: Vec<spike.core.Column> = [
+        spike.core.Column { data: .I64([rng.pick(spread).to_i64() - half for _ in 0..n]) }
+        spike.core.Column { data: str_column([random_text(mut rng, if spread > 100 { 12 } else { 3 }) for _ in 0..n]) }
+        spike.core.Column { data: .F64([(rng.pick(spread).to_i64() - half).to_f64() / 2.0 for _ in 0..n]) }
+        spike.core.Column { data: .Bool([rng.pick(3) == 0 for _ in 0..n]) }
     ]
     for c in mut columns {
-        let known = artery.core.DocBits.all(rows)
+        let known = spike.core.DocBits.all(rows)
         let every = rng.pick(4)
         if every > 0 { for d in 0..rows { if rng.pick(every * 3) == 0 { known.remove(d) } } }
         c.valid = .Some(move known)
     }
-    artery.core.Batch {
-        schema: artery.core.Schema { fields: [field("i", .I64), field("s", .Str), field("f", .F64), field("b", .Bool)] }
+    spike.core.Batch {
+        schema: spike.core.Schema { fields: [field("i", .I64), field("s", .Str), field("f", .F64), field("b", .Bool)] }
         rows
         columns
     }
 }
 
-priv fn random_literal(mut rng: std.Tape, field: u32, spread: u64) -> artery.filter.Literal {
+priv fn random_literal(mut rng: std.Tape, field: u32, spread: u64) -> spike.filter.Literal {
     let n = rng.pick(spread + 4).to_i64() - (spread / 2).to_i64() - 2
     match field {
         0 => .I64(n)
@@ -674,7 +674,7 @@ priv fn random_literal(mut rng: std.Tape, field: u32, spread: u64) -> artery.fil
     }
 }
 
-priv fn random_expr(mut rng: std.Tape, depth: u32, spread: u64) -> artery.filter.Expr {
+priv fn random_expr(mut rng: std.Tape, depth: u32, spread: u64) -> spike.filter.Expr {
     let field = rng.pick(4).to_u32()
     match rng.pick(if depth == 0 { 6 } else { 10 }) {
         0 => .IsNull { field }
@@ -688,18 +688,18 @@ priv fn random_expr(mut rng: std.Tape, depth: u32, spread: u64) -> artery.filter
         7 | 8 => .And([random_expr(mut rng, depth - 1, spread) for _ in 0..rng.pick(4)])
         9 => .Or([random_expr(mut rng, depth - 1, spread) for _ in 0..rng.pick(4)])
         _ => {
-            let op: artery.filter.Compare = match rng.pick(6) { 0 => .Eq, 1 => .Ne, 2 => .Lt, 3 => .Le, 4 => .Gt, _ => .Ge }
+            let op: spike.filter.Compare = match rng.pick(6) { 0 => .Eq, 1 => .Ne, 2 => .Lt, 3 => .Le, 4 => .Gt, _ => .Ge }
             .Compare { op, field, value: random_literal(mut rng, field, spread) }
         }
     }
 }
 
-priv fn agree(e: artery.filter.Expr, b: artery.core.Batch, indexes: [artery.filter.Index]) fails { artery.core.Error } {
+priv fn agree(e: spike.filter.Expr, b: spike.core.Batch, indexes: [spike.filter.Index]) fails { spike.core.Error } {
     let want = [d for d in 0..b.rows if truth(e, b, d) == .Some(true)]
-    assert docs(artery.filter.eval(e, b)?) == want
-    assert docs(artery.filter.eval_indexed(e, b, indexes, .None)?) == want
+    assert docs(spike.filter.eval(e, b)?) == want
+    assert docs(spike.filter.eval_indexed(e, b, indexes, .None)?) == want
     let some = indexes[1..3]
-    assert docs(artery.filter.eval_indexed(e, b, some, .None)?) == want
+    assert docs(spike.filter.eval_indexed(e, b, some, .None)?) == want
 }
 
 test "scans and indexes agree with SQL's logic row by row" (seed: u64) {
@@ -724,17 +724,17 @@ test "an index on more values than it has bins agrees too" (seed: u64) {
 test "bitmaps of every container shape read back" {
     let n: u32 = 200_000
     let ids: Vec<i64> = [(if d < 90_000 { 0i64 } else if d % 2 == 0 { 1 } else if d % 1000 == 1 { 2 } else { 3 }) for d in 0..n]
-    let b = artery.core.Batch {
-        schema: artery.core.Schema { fields: [field("i", .I64)] }
+    let b = spike.core.Batch {
+        schema: spike.core.Schema { fields: [field("i", .I64)] }
         rows: n
-        columns: [artery.core.Column { data: .I64(ids) }]
+        columns: [spike.core.Column { data: .I64(ids) }]
     }
     let sections = build_all(b)?
     let indexes = open_all(sections, b)?
     for v in 0..4i64 {
-        for op in [artery.filter.Compare.Eq, .Ne, .Le, .Gt] {
-            let e: artery.filter.Expr = .Compare { op, field: 0, value: .I64(v) }
-            let (scanned, indexed) = (artery.filter.eval(e, b)?, artery.filter.eval_indexed(e, b, indexes, .None)?)
+        for op in [spike.filter.Compare.Eq, .Ne, .Le, .Gt] {
+            let e: spike.filter.Expr = .Compare { op, field: 0, value: .I64(v) }
+            let (scanned, indexed) = (spike.filter.eval(e, b)?, spike.filter.eval_indexed(e, b, indexes, .None)?)
             assert scanned.words() == indexed.words()
             assert indexed.count() > 0 || v == 3
         }
@@ -751,12 +751,12 @@ test "ranges over many containers and cuts agree with scans" (seed: u64) {
     let without = open_all(old, b)?
     for i in 0..12u64 {
         let field = [0u32, 1, 2][i % 3]
-        let bound: artery.filter.Expr = .Compare { op: .Ge, field, value: random_literal(mut rng, field, 1_000_000) }
-        let other: artery.filter.Expr = .Compare { op: .Lt, field, value: random_literal(mut rng, field, 1_000_000) }
-        let e: artery.filter.Expr = if i % 2 == 0 { .And([bound, other]) } else { .Not(Box.new(bound)) }
-        let scanned = artery.filter.eval(e, b)?
-        assert artery.filter.eval_indexed(e, b, indexes, .None)?.words() == scanned.words()
-        assert artery.filter.eval_indexed(e, b, without, .None)?.words() == scanned.words()
+        let bound: spike.filter.Expr = .Compare { op: .Ge, field, value: random_literal(mut rng, field, 1_000_000) }
+        let other: spike.filter.Expr = .Compare { op: .Lt, field, value: random_literal(mut rng, field, 1_000_000) }
+        let e: spike.filter.Expr = if i % 2 == 0 { .And([bound, other]) } else { .Not(Box.new(bound)) }
+        let scanned = spike.filter.eval(e, b)?
+        assert spike.filter.eval_indexed(e, b, indexes, .None)?.words() == scanned.words()
+        assert spike.filter.eval_indexed(e, b, without, .None)?.words() == scanned.words()
     }
 }
 
@@ -767,43 +767,43 @@ test "texts that share long beginnings or end in zero bytes are told apart" {
         let start = ["", "a common beginning ", "12345678", "a common beginning of 32 bytes.."][i / ends.len() % 4]
         texts.push("$start${ends[i * 7 % ends.len()]}")
     }
-    let b = artery.core.Batch {
-        schema: artery.core.Schema { fields: [field("s", .Str)] }
+    let b = spike.core.Batch {
+        schema: spike.core.Schema { fields: [field("s", .Str)] }
         rows: 600
-        columns: [artery.core.Column { data: str_column(texts) }]
+        columns: [spike.core.Column { data: str_column(texts) }]
     }
     let sections = build_all(b)?
     let indexes = open_all(sections, b)?
     for i in 0..48u64 {
-        for op in [artery.filter.Compare.Eq, .Lt, .Le, .Gt] {
+        for op in [spike.filter.Compare.Eq, .Lt, .Le, .Gt] {
             agree_one(.Compare { op, field: 0, value: .Str(texts[i].clone()) }, b, indexes)?
         }
     }
 }
 
-priv fn agree_one(e: artery.filter.Expr, b: artery.core.Batch, indexes: [artery.filter.Index]) fails { artery.core.Error } {
+priv fn agree_one(e: spike.filter.Expr, b: spike.core.Batch, indexes: [spike.filter.Index]) fails { spike.core.Error } {
     let want = [d for d in 0..b.rows if truth(e, b, d) == .Some(true)]
-    assert docs(artery.filter.eval(e, b)?) == want
-    assert docs(artery.filter.eval_indexed(e, b, indexes, .None)?) == want
+    assert docs(spike.filter.eval(e, b)?) == want
+    assert docs(spike.filter.eval_indexed(e, b, indexes, .None)?) == want
 }
 
 test "special floats sort the same in a scan of whole blocks" {
     let inf: f64 = 1.0 / 0.0
     let nan = std.f64.from_bits(0x7ff8_0000_0000_0000)
     let kinds: Vec<f64> = [-inf, -1e300, -1.5, 0.0, 1.5, 1e300, inf, nan, std.f64.from_bits(0xfff8_0000_0000_0000)]
-    let b = artery.core.Batch {
-        schema: artery.core.Schema { fields: [field("f", .F64)] }
+    let b = spike.core.Batch {
+        schema: spike.core.Schema { fields: [field("f", .F64)] }
         rows: 200
-        columns: [artery.core.Column { data: .F64([kinds[i % 9] for i in 0..200u64]) }]
+        columns: [spike.core.Column { data: .F64([kinds[i % 9] for i in 0..200u64]) }]
     }
     let sections = build_all(b)?
     let indexes = open_all(sections, b)?
     for k in 0..7u64 {
-        for op in [artery.filter.Compare.Eq, .Ne, .Lt, .Le, .Gt, .Ge] {
-            let e: artery.filter.Expr = .Compare { op, field: 0, value: .F64(kinds[k]) }
+        for op in [spike.filter.Compare.Eq, .Ne, .Lt, .Le, .Gt, .Ge] {
+            let e: spike.filter.Expr = .Compare { op, field: 0, value: .F64(kinds[k]) }
             let want = [d for d in 0..200u32 if passes(op, std.num.min(d.to_u64() % 9, 7).cmp(k))]
-            assert docs(artery.filter.eval(e, b)?) == want
-            assert docs(artery.filter.eval_indexed(e, b, indexes, .None)?) == want
+            assert docs(spike.filter.eval(e, b)?) == want
+            assert docs(spike.filter.eval_indexed(e, b, indexes, .None)?) == want
         }
     }
 }
@@ -814,16 +814,16 @@ test "a damaged index is refused or misread, never a trap" (seed: u64) {
     let sections = build_all(b)?
     let exprs = [random_expr(mut rng, 1, 40) for _ in 0..12u64]
     for s in sections {
-        assert (try artery.filter.Index.open(s.1, s.0, 201)) is .Err(.Corrupt { .. })
+        assert (try spike.filter.Index.open(s.1, s.0, 201)) is .Err(.Corrupt { .. })
         for _ in 0..400u64 {
             let bad = s.1.view_of().to_vec()
             if rng.pick(4) == 0 { bad.truncate(rng.pick(bad.len())) } else {
                 let reach = if rng.pick(2) == 0 { std.num.min(bad.len(), 200) } else { bad.len() }
                 bad[rng.pick(reach)] = rng.pick(256).to_u8()
             }
-            let opened = try artery.filter.Index.open(bad, s.0, b.rows)
+            let opened = try spike.filter.Index.open(bad, s.0, b.rows)
             if opened is .Ok(index) {
-                for e in exprs { let _ = try artery.filter.eval_indexed(e, b, [index], .None) }
+                for e in exprs { let _ = try spike.filter.eval_indexed(e, b, [index], .None) }
             }
         }
     }
@@ -831,10 +831,10 @@ test "a damaged index is refused or misread, never a trap" (seed: u64) {
 
 test "a newer index version says so" {
     let b = sample()
-    let section = artery.filter.build_index(b, 0, .I64)?
+    let section = spike.filter.build_index(b, 0, .I64)?
     section.put_u32_le(0, 3)
-    assert (try artery.filter.Index.open(section, 0, 8)) is .Err(.Version { found: 3, supported: 2 })
-    assert (try artery.filter.build_index(b, 5, .Vector { dim: 1, encoding: .F32 })) is .Err(.Invalid { .. })
+    assert (try spike.filter.Index.open(section, 0, 8)) is .Err(.Version { found: 3, supported: 2 })
+    assert (try spike.filter.build_index(b, 5, .Vector { dim: 1, encoding: .F32 })) is .Err(.Invalid { .. })
 }
 
 test "an empty table has no rows to keep" {
@@ -871,22 +871,22 @@ priv fn make_map_str_i64(entries: [(str, Option<i64>)]) -> Vec<u8> {
     out
 }
 
-priv fn bytes_column(cells: [Vec<u8>], valid: Option<artery.core.DocBits>) -> artery.core.Column {
+priv fn bytes_column(cells: [Vec<u8>], valid: Option<spike.core.DocBits>) -> spike.core.Column {
     let (ends, bytes): (Vec<u32>, Vec<u8>) = ([], [])
     for cell in cells {
         bytes.push_bytes(cell)
         ends.push(bytes.len().to_u32())
     }
-    artery.core.Column { data: .Str { ends, bytes }, valid: valid.clone() }
+    spike.core.Column { data: .Str { ends, bytes }, valid: valid.clone() }
 }
 
-priv fn extra_batch() -> artery.core.Batch {
-    let map_items: Vec<artery.core.Field> = [
-        artery.core.Field { name: "entries", kind: .Bool, nullable: false, meaning: .Some(.Struct { fields: 2 }) }
-        artery.core.Field { name: "entries.key", kind: .Str, nullable: false }
-        artery.core.Field { name: "entries.value", kind: .I64, nullable: true }
+priv fn extra_batch() -> spike.core.Batch {
+    let map_items: Vec<spike.core.Field> = [
+        spike.core.Field { name: "entries", kind: .Bool, nullable: false, meaning: .Some(.Struct { fields: 2 }) }
+        spike.core.Field { name: "entries.key", kind: .Str, nullable: false }
+        spike.core.Field { name: "entries.value", kind: .I64, nullable: true }
     ]
-    let valid_last = artery.core.DocBits.all(5)
+    let valid_last = spike.core.DocBits.all(5)
     valid_last.remove(4)
     let u_vals: Vec<u64> = [0, 42, 9223372036854788153, 18446744073709551615, 0]
     let d_vals: Vec<Vec<u8>> = [
@@ -912,22 +912,22 @@ priv fn extra_batch() -> artery.core.Batch {
         make_map_str_i64([("c", .Some(3))])
         []
     ]
-    artery.core.Batch {
-        schema: artery.core.Schema {
+    spike.core.Batch {
+        schema: spike.core.Schema {
             fields: [
-                artery.core.Field { name: "u", kind: .I64, nullable: true, meaning: .Some(.Int { bits: 64, signed: false }) }
-                artery.core.Field { name: "s", kind: .I64, nullable: true }
-                artery.core.Field { name: "d", kind: .Bytes, nullable: true, meaning: .Some(.Decimal { bits: 128, precision: 10, scale: 2 }) }
-                artery.core.Field { name: "d4", kind: .Bytes, nullable: true, meaning: .Some(.Decimal { bits: 128, precision: 12, scale: 4 }) }
-                artery.core.Field { name: "b", kind: .Bytes, nullable: true }
-                artery.core.Field { name: "f", kind: .Bytes, nullable: true, meaning: .Some(.Fixed { size: 2 }) }
-                artery.core.Field { name: "m", kind: .Bytes, nullable: true, meaning: .Some(.Map { sorted: false, items: map_items }) }
+                spike.core.Field { name: "u", kind: .I64, nullable: true, meaning: .Some(.Int { bits: 64, signed: false }) }
+                spike.core.Field { name: "s", kind: .I64, nullable: true }
+                spike.core.Field { name: "d", kind: .Bytes, nullable: true, meaning: .Some(.Decimal { bits: 128, precision: 10, scale: 2 }) }
+                spike.core.Field { name: "d4", kind: .Bytes, nullable: true, meaning: .Some(.Decimal { bits: 128, precision: 12, scale: 4 }) }
+                spike.core.Field { name: "b", kind: .Bytes, nullable: true }
+                spike.core.Field { name: "f", kind: .Bytes, nullable: true, meaning: .Some(.Fixed { size: 2 }) }
+                spike.core.Field { name: "m", kind: .Bytes, nullable: true, meaning: .Some(.Map { sorted: false, items: map_items }) }
             ]
         }
         rows: 5
         columns: [
-            artery.core.Column { data: .I64([x.cast_signed() for x in u_vals]), valid: .Some(valid_last.clone()) }
-            artery.core.Column { data: .I64([-1, 42, -5, 100, 0]), valid: .Some(valid_last.clone()) }
+            spike.core.Column { data: .I64([x.cast_signed() for x in u_vals]), valid: .Some(valid_last.clone()) }
+            spike.core.Column { data: .I64([-1, 42, -5, 100, 0]), valid: .Some(valid_last.clone()) }
             bytes_column(d_vals, .Some(valid_last.clone()))
             bytes_column(d4_vals, .Some(valid_last.clone()))
             bytes_column(b_vals, .Some(valid_last.clone()))
@@ -968,7 +968,7 @@ test "Decimal exact comparisons, cross-scale comparison, and CAST AS DECIMAL" {
     assert rows(b, "d IS DISTINCT FROM 1.50")? == [0u32, 1, 3, 4]
     assert rows(b, "d = 1.50000000000000001")? == []
     assert rows(b, "d < 1.50000000000000001")? == [0u32, 1, 2]
-    let c = artery.filter.parse_value("TRY_CAST('bad' AS DECIMAL(10, 2))", b.schema)?.eval(b, [0u32])?
+    let c = spike.filter.parse_value("TRY_CAST('bad' AS DECIMAL(10, 2))", b.schema)?.eval(b, [0u32])?
     assert c.valid is .Some(v) && !v.contains(0)
 }
 
@@ -988,9 +988,9 @@ test "Binary and FixedSizeBinary comparisons with hex literals and CAST" {
     assert rows(b, "CAST('hi' AS BINARY) = X'6869'")? == [0u32, 1, 2, 3, 4]
     assert rows(b, "b = CAST('' AS VARBINARY)")? == [0u32]
     assert rows(b, "CAST('18446744073709551615' AS BIGINT UNSIGNED) = u")? == [3u32]
-    assert (try artery.filter.parse("b = X'abc'", b.schema)) is .Err(.Parse { .. })
-    assert (try artery.filter.parse("b = X'zz'", b.schema)) is .Err(.Parse { .. })
-    assert (try artery.filter.parse("b = 'text'", b.schema)) is .Err(.Parse { .. })
+    assert (try spike.filter.parse("b = X'abc'", b.schema)) is .Err(.Parse { .. })
+    assert (try spike.filter.parse("b = X'zz'", b.schema)) is .Err(.Parse { .. })
+    assert (try spike.filter.parse("b = 'text'", b.schema)) is .Err(.Parse { .. })
 }
 
 test "Map element_at and array_element" {
@@ -1002,20 +1002,20 @@ test "Map element_at and array_element" {
     assert rows(b, "array_length(element_at(m, 'missing')) = 0")? == [0u32, 1, 2, 3]
     assert rows(b, "element_at(m, 'a')[1] IS NULL")? == [2u32, 3, 4]
     assert rows(b, "m IS NULL")? == [4u32]
-    assert (try artery.filter.parse("m = 'a'", b.schema)) is .Err(.Parse { .. })
-    assert (try artery.filter.parse("element_at(m, 1)[1] = 1", b.schema)) is .Err(.Parse { .. })
+    assert (try spike.filter.parse("m = 'a'", b.schema)) is .Err(.Parse { .. })
+    assert (try spike.filter.parse("element_at(m, 1)[1] = 1", b.schema)) is .Err(.Parse { .. })
 }
 
 test "division and modulo by zero are deferred until eval runs on rows" {
     let b = sample()
-    let e = artery.filter.parse("1 / 0 = 1", b.schema)?
-    assert (try artery.filter.eval(e, b)) is .Err(.Invalid { .. })
-    let none = artery.core.DocBits.none(b.rows)
-    assert docs(artery.filter.eval_indexed(e, b, [], .Some(none))?) == []
-    let v = artery.filter.parse_value("1 / 0", b.schema)?
+    let e = spike.filter.parse("1 / 0 = 1", b.schema)?
+    assert (try spike.filter.eval(e, b)) is .Err(.Invalid { .. })
+    let none = spike.core.DocBits.none(b.rows)
+    assert docs(spike.filter.eval_indexed(e, b, [], .Some(none))?) == []
+    let v = spike.filter.parse_value("1 / 0", b.schema)?
     assert v.eval(b, [])?.valid is .None
     assert (try v.eval(b, [0u32])) is .Err(.Invalid { .. })
-    let m = artery.filter.parse_value("1 % 0", b.schema)?
+    let m = spike.filter.parse_value("1 % 0", b.schema)?
     assert m.eval(b, [])?.valid is .None
     assert (try m.eval(b, [0u32])) is .Err(.Invalid { .. })
 }
@@ -1032,15 +1032,15 @@ priv fn make_list_u64(items: [u64]) -> Vec<u8> {
 }
 
 test "List<UInt64> array_has, array_has_any, array_has_all with i64 and u64 literals" {
-    let item = artery.core.Field { name: "item", kind: .I64, nullable: true, meaning: .Some(.Int { bits: 64, signed: false }) }
+    let item = spike.core.Field { name: "item", kind: .I64, nullable: true, meaning: .Some(.Int { bits: 64, signed: false }) }
     let list_cells: Vec<Vec<u8>> = [
         make_list_u64([0, 42])
         make_list_u64([42, 18446744073709551615])
         make_list_u64([9223372036854788153])
     ]
-    let b = artery.core.Batch {
-        schema: artery.core.Schema {
-            fields: [artery.core.Field { name: "l", kind: .Bytes, nullable: true, meaning: .Some(.List { size: 0, items: [item] }) }]
+    let b = spike.core.Batch {
+        schema: spike.core.Schema {
+            fields: [spike.core.Field { name: "l", kind: .Bytes, nullable: true, meaning: .Some(.List { size: 0, items: [item] }) }]
         }
         rows: 3
         columns: [bytes_column(list_cells, .None)]
@@ -1053,14 +1053,14 @@ test "List<UInt64> array_has, array_has_any, array_has_all with i64 and u64 lite
 }
 
 test "float NOT IN with mixed i64, f64, and u64 literals does not trap" {
-    let valid = artery.core.DocBits.all(3)
+    let valid = spike.core.DocBits.all(3)
     valid.remove(2)
-    let b = artery.core.Batch {
-        schema: artery.core.Schema {
-            fields: [artery.core.Field { name: "f", kind: .F64, nullable: true }]
+    let b = spike.core.Batch {
+        schema: spike.core.Schema {
+            fields: [spike.core.Field { name: "f", kind: .F64, nullable: true }]
         }
         rows: 3
-        columns: [artery.core.Column { data: .F64([1.5, 1e3, 0.0]), valid: .Some(valid) }]
+        columns: [spike.core.Column { data: .F64([1.5, 1e3, 0.0]), valid: .Some(valid) }]
     }
     assert rows(b, "f NOT IN (9007199254740993, 1e3, 1.5, 9223372036854775808)")? == []
     assert rows(b, "f NOT IN (9007199254740993, 1e3, 9223372036854775808)")? == [0u32]
@@ -1074,67 +1074,67 @@ test "lazy branches are not evaluated when a value is already known" {
     assert rows(b, "not (false and 1 / 0 = 0)")? == all
     assert rows(b, "true or 1 / 0 = 0")? == all
     let docs = [3u32, 0]
-    let c = artery.filter.parse_value("coalesce(1, 1 / 0)", b.schema)?.eval(b, docs)?
+    let c = spike.filter.parse_value("coalesce(1, 1 / 0)", b.schema)?.eval(b, docs)?
     assert c.data is .I64(xs) && xs == [1i64, 1].to_vec()
-    let n = artery.filter.parse_value("nvl2(true, 1, 1 / 0)", b.schema)?.eval(b, docs)?
+    let n = spike.filter.parse_value("nvl2(true, 1, 1 / 0)", b.schema)?.eval(b, docs)?
     assert n.data is .I64(xs) && xs == [1i64, 1].to_vec()
-    let a = artery.filter.parse_value("not (false and 1 / 0 = 0)", b.schema)?.eval(b, docs)?
+    let a = spike.filter.parse_value("not (false and 1 / 0 = 0)", b.schema)?.eval(b, docs)?
     assert a.data is .Bool(xs) && xs == [true, true].to_vec()
-    let o = artery.filter.parse_value("true or 1 / 0 = 0", b.schema)?.eval(b, docs)?
+    let o = spike.filter.parse_value("true or 1 / 0 = 0", b.schema)?.eval(b, docs)?
     assert o.data is .Bool(xs) && xs == [true, true].to_vec()
-    assert (try artery.filter.parse_value("nullif(1, 1 / 0)", b.schema)?.eval(b, [0u32])) is .Err(.Invalid { .. })
+    assert (try spike.filter.parse_value("nullif(1, 1 / 0)", b.schema)?.eval(b, [0u32])) is .Err(.Invalid { .. })
 }
 
 test "decimal casts reject bad scales and huge literals" {
     let b = extra_batch()
-    assert (try artery.filter.parse("d = CAST('1.50' AS DECIMAL(10, 11))", b.schema)) is .Err(.Parse { .. })
-    assert (try artery.filter.parse("d = CAST('1.50' AS DECIMAL(10, -1))", b.schema)) is .Err(.Parse { .. })
+    assert (try spike.filter.parse("d = CAST('1.50' AS DECIMAL(10, 11))", b.schema)) is .Err(.Parse { .. })
+    assert (try spike.filter.parse("d = CAST('1.50' AS DECIMAL(10, -1))", b.schema)) is .Err(.Parse { .. })
     let big = ""
     for _ in 0..100_000u64 { big.push("9") }
-    let v = artery.filter.parse_value("CAST('$big' AS DECIMAL(38, 2))", b.schema)?
+    let v = spike.filter.parse_value("CAST('$big' AS DECIMAL(38, 2))", b.schema)?
     assert (try v.eval(b, [0u32])) is .Err(.Invalid { .. })
-    if (try artery.filter.parse_value("[$big.0]", b.schema)) is .Ok(lit) {
+    if (try spike.filter.parse_value("[$big.0]", b.schema)) is .Ok(lit) {
         assert (try lit.eval(b, [0u32])) is .Ok(_) | .Err(.Parse { .. } | .Invalid { .. })
     }
     let zeros = ""
     for _ in 0..100_000u64 { zeros.push("0") }
-    let z = artery.filter.parse_value("CAST('$zeros' AS DECIMAL(38, 2))", b.schema)?
+    let z = spike.filter.parse_value("CAST('$zeros' AS DECIMAL(38, 2))", b.schema)?
     assert (try z.eval(b, [0u32])) is .Err(.Invalid { .. })
 }
 
 test "malformed text and oversized edits do not trap text functions" {
-    let malformed = artery.core.Batch {
-        schema: artery.core.Schema { fields: [field("s", .Str)] }
+    let malformed = spike.core.Batch {
+        schema: spike.core.Schema { fields: [field("s", .Str)] }
         rows: 1
         columns: [bytes_column([[0x80u8, 0x80].to_vec()], .None)]
     }
-    let lev = artery.filter.parse_value("levenshtein(s, 'a')", malformed.schema)?
+    let lev = spike.filter.parse_value("levenshtein(s, 'a')", malformed.schema)?
     assert (try lev.eval(malformed, [0u32])) is .Err(.Invalid { .. })
-    let reg = artery.filter.parse_value("regexp_instr(s, 'a')", malformed.schema)?
+    let reg = spike.filter.parse_value("regexp_instr(s, 'a')", malformed.schema)?
     assert (try reg.eval(malformed, [0u32])) is .Err(.Invalid { .. })
     let long = ""
     for _ in 0..5000u64 { long.push("a") }
     let cell: Vec<u8> = []
     cell.push_str(long)
-    let big = artery.core.Batch {
-        schema: artery.core.Schema { fields: [field("s", .Str)] }
+    let big = spike.core.Batch {
+        schema: spike.core.Schema { fields: [field("s", .Str)] }
         rows: 1
         columns: [bytes_column([move cell], .None)]
     }
-    let edit = artery.filter.parse_value("levenshtein(s, s)", big.schema)?
+    let edit = spike.filter.parse_value("levenshtein(s, s)", big.schema)?
     assert (try edit.eval(big, [0u32])) is .Err(.Invalid { .. })
 }
 
 test "a list whose item count is far beyond its bytes is refused" {
-    let item = artery.core.Field { name: "item", kind: .I64, nullable: true }
+    let item = spike.core.Field { name: "item", kind: .I64, nullable: true }
     let cell: Vec<u8> = [0xffu8, 0xff, 0xff, 0xff, 0]
-    let b = artery.core.Batch {
-        schema: artery.core.Schema {
-            fields: [artery.core.Field { name: "l", kind: .Bytes, nullable: true, meaning: .Some(.List { size: 0, items: [item] }) }]
+    let b = spike.core.Batch {
+        schema: spike.core.Schema {
+            fields: [spike.core.Field { name: "l", kind: .Bytes, nullable: true, meaning: .Some(.List { size: 0, items: [item] }) }]
         }
         rows: 1
         columns: [bytes_column([cell], .None)]
     }
-    let v = artery.filter.parse_value("array_length(l)", b.schema)?
+    let v = spike.filter.parse_value("array_length(l)", b.schema)?
     assert (try v.eval(b, [0u32])) is .Err(.Corrupt { .. })
 }

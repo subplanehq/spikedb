@@ -1,6 +1,6 @@
-namespace artery.storage
+namespace spike.storage
 
-priv fn remote_sync(mut t: Table) -> Change needs { std.sys.Fs, StoreOps, std.tasks.Tasks } fails { artery.core.Error } {
+priv fn remote_sync(mut t: Table) -> Change needs { std.sys.Fs, StoreOps, std.tasks.Tasks } fails { spike.core.Error } {
     let r = match remote_copy(t) { .Some(r) => r, .None => return .None }
     let fetched = StoreOps.fetch_head(r, t.branch, t.head_etag)?
     if !fetched.changed { return .None }
@@ -27,7 +27,7 @@ priv fn Table.become(mut t: Table, move fresh: Table) needs { std.sys.Fs } {
     old.abandon()
 }
 
-priv fn remote_begin(mut t: Table) -> Change needs { std.sys.Fs, StoreOps, std.tasks.Tasks } fails { artery.core.Error } {
+priv fn remote_begin(mut t: Table) -> Change needs { std.sys.Fs, StoreOps, std.tasks.Tasks } fails { spike.core.Error } {
     if t.poisoned { fail .Poisoned }
     if t.held { return .None }
     let r = match remote_copy(t) { .Some(r) => r, .None => return .None }
@@ -53,7 +53,7 @@ priv fn remote_begin(mut t: Table) -> Change needs { std.sys.Fs, StoreOps, std.t
 
 /// Brings a shared table up to date with what others have written, at the cost of a few calls to
 /// the system when that is nothing. Fails `NotFound` once the table was dropped.
-pub fn Table.refresh(mut t: Table) -> Change needs { std.sys.Fs, StoreOps, std.tasks.Tasks } fails { artery.core.Error } {
+pub fn Table.refresh(mut t: Table) -> Change needs { std.sys.Fs, StoreOps, std.tasks.Tasks } fails { spike.core.Error } {
     if CAN_REMOTE && t.remote != 0 { return remote_sync(mut t)? }
     if !can_share(t.options) { return .None }
     if t.poisoned { fail .Poisoned }
@@ -70,7 +70,7 @@ pub fn Table.refresh(mut t: Table) -> Change needs { std.sys.Fs, StoreOps, std.t
     let bytes = std.bytes.Bytes.new()
     read_from(t.log, t.log_end, mut bytes, path)?
     let at: u64 = 0
-    while artery.format.read_frame(bytes, at) is .Frame(f) {
+    while spike.format.read_frame(bytes, at) is .Frame(f) {
         if f.seq != t.next_seq || !is_whole(bytes, f, t.log_version) { return t.reopen()? }
         t.tail = .Some((t.log_end + at, std.bytes.load_u64_le(bytes, at + 16)))
         t.next_seq += 1
@@ -84,7 +84,7 @@ pub fn Table.refresh(mut t: Table) -> Change needs { std.sys.Fs, StoreOps, std.t
     .Logged(LogReader { log: move bytes, at: 0, version: t.log_version, schema: t.schema.clone(), scanned: true })
 }
 
-priv fn superseded(t: Table) -> bool needs { std.sys.Fs } fails { artery.core.Error } {
+priv fn superseded(t: Table) -> bool needs { std.sys.Fs } fails { spike.core.Error } {
     let .Some(fd) = t.current else { return true }
     let path = head_path_of(t.dir, t.branch)
     try { !same_file(fd, path)? } catch {
@@ -92,7 +92,7 @@ priv fn superseded(t: Table) -> bool needs { std.sys.Fs } fails { artery.core.Er
     }
 }
 
-priv fn Table.take_over(mut t: Table) -> Change needs { std.sys.Fs, std.tasks.Tasks } fails { artery.core.Error } {
+priv fn Table.take_over(mut t: Table) -> Change needs { std.sys.Fs, std.tasks.Tasks } fails { spike.core.Error } {
     let path = log_path(t.dir, t.log_number)
     let same_log = match (try same_file(t.log, path)) { .Ok(same) => same, .Err(_) => false }
     let segments = t.rows_at()
@@ -116,7 +116,7 @@ priv fn Table.rows_at(t: Table) -> Vec<(u32, Vec<u64>)> {
     [(s.id, match s.deleted { .Some(d) => d.words().to_vec(), .None => [] }) for s in t.segments()]
 }
 
-priv fn Table.reopen(mut t: Table) -> Change needs { std.sys.Fs, std.tasks.Tasks } fails { artery.core.Error } {
+priv fn Table.reopen(mut t: Table) -> Change needs { std.sys.Fs, std.tasks.Tasks } fails { spike.core.Error } {
     if std.os.target() is .Wasm {
         t.become(open_reader(t.dir, t.options)?)
         return .Published

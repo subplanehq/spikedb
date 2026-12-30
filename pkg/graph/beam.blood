@@ -1,4 +1,4 @@
-namespace artery.graph
+namespace spike.graph
 
 /// Working memory for `search`, reused between queries so a warm search does not allocate.
 pub struct Scratch {
@@ -85,7 +85,7 @@ priv enum Walk {
     Past { near: u64 }
 }
 
-priv fn beam<S: artery.core.Scorer, L: Links, D: artery.core.DocSet>(scorer: S, links: L, docs: D, starts: [u32], ef: u64, walk: Walk, mut t: Scratch) -> bool fails { artery.core.Error } {
+priv fn beam<S: spike.core.Scorer, L: Links, D: spike.core.DocSet>(scorer: S, links: L, docs: D, starts: [u32], ef: u64, walk: Walk, mut t: Scratch) -> bool fails { spike.core.Error } {
     let (past, wide): (bool, u64) = match walk { .Past { near } => (true, near), .Through { limit: _ } => (false, 0) }
     t.reset(links.count(), std.num.max(links.width(), links.alike_width()), std.num.max(links.width() * 3 + links.alike_width(), starts.len()), past)
     t.make_room(starts.len() + 1)
@@ -136,15 +136,15 @@ priv fn beam<S: artery.core.Scorer, L: Links, D: artery.core.DocSet>(scorer: S, 
     if t.near.peek_view() is .Some(top) { key <= top.to_owned() } else { false }
 }
 
-priv fn walk_all<S: artery.core.Scorer, L: Links>(scorer: S, links: L, docs: u32, start: u32, ef: u64, mut t: Scratch) fails { artery.core.Error } {
+priv fn walk_all<S: spike.core.Scorer, L: Links>(scorer: S, links: L, docs: u32, start: u32, ef: u64, mut t: Scratch) fails { spike.core.Error } {
     let _ = if std.os.target() is .Wasm {
-        beam(scorer, links, artery.core.AnyDocs.All { n: docs }, [start], ef, EVERYWHERE, mut t)?
+        beam(scorer, links, spike.core.AnyDocs.All { n: docs }, [start], ef, EVERYWHERE, mut t)?
     } else {
-        beam(scorer, links, artery.core.AllDocs { n: docs }, [start], ef, EVERYWHERE, mut t)?
+        beam(scorer, links, spike.core.AllDocs { n: docs }, [start], ef, EVERYWHERE, mut t)?
     }
 }
 
-@inline(always) priv fn Scratch.score<S: artery.core.Scorer, L: Links>(mut t: Scratch, scorer: S, links: L, from: u64) fails { artery.core.Error } {
+@inline(always) priv fn Scratch.score<S: spike.core.Scorer, L: Links>(mut t: Scratch, scorer: S, links: L, from: u64) fails { spike.core.Error } {
     if t.frontier.peek_view() is .Some(next) { links.warm(key_slot(~next.to_owned())) }
     if links.is_bottom() {
         scorer.dist_many(t.queued[from..t.n], mut t.dists)
@@ -159,7 +159,7 @@ priv fn walk_all<S: artery.core.Scorer, L: Links>(scorer: S, links: L, docs: u32
     scorer.dist_many(t.docs, mut t.dists)
 }
 
-priv fn scan<S: artery.core.Scorer, D: artery.core.DocSet>(scorer: S, docs: D, keep: u64, mut t: Scratch) {
+priv fn scan<S: spike.core.Scorer, D: spike.core.DocSet>(scorer: S, docs: D, keep: u64, mut t: Scratch) {
     t.reset(0, 0, SCAN_BATCH + 64, false)
     if t.docs.len() < SCAN_BATCH + 64 { t.docs = Vec.filled(SCAN_BATCH + 64, 0) }
     let words = (scorer.len().to_u64() + 63) / 64
@@ -183,7 +183,7 @@ priv fn scan<S: artery.core.Scorer, D: artery.core.DocSet>(scorer: S, docs: D, k
     }
 }
 
-priv fn scan_likely<S: artery.core.Scorer, D: artery.core.DocSet>(scorer: S, docs: D, keep: u64, share: u64, patience: u64, mut t: Scratch) -> bool {
+priv fn scan_likely<S: spike.core.Scorer, D: spike.core.DocSet>(scorer: S, docs: D, keep: u64, share: u64, patience: u64, mut t: Scratch) -> bool {
     if std.os.target() is .Wasm { return false }
     t.reset(0, 0, SCAN_BATCH, false)
     t.make_room(docs.count().to_u64() + 64)
@@ -235,7 +235,7 @@ priv enum Guide {
     Wrong
 }
 
-priv fn rescore<S: artery.core.Scorer>(exact: S, proportional: bool, mut t: Scratch) -> Guide {
+priv fn rescore<S: spike.core.Scorer>(exact: S, proportional: bool, mut t: Scratch) -> Guide {
     let n = t.best.len()
     t.docs.clear()
     t.trail.clear()
@@ -247,7 +247,7 @@ priv fn rescore<S: artery.core.Scorer>(exact: S, proportional: bool, mut t: Scra
     exact.dist_many(t.docs, mut t.dists)
     t.found.clear()
     for i in 0..n { t.found.push(pack(t.dists[i], t.docs[i])) }
-    artery.core.sort(mut t.found)
+    spike.core.sort(mut t.found)
     if n < MISLED_FEW { return .Good }
     let near = key_dist(t.found[n / MISLED_FEW - 1])
     let (claims, surprises): (u64, u64) = (0, 0)
@@ -270,13 +270,13 @@ priv const CROWD: f32 = 1.03
 priv const MISLED_FEW: u64 = 16
 priv const MISLED_MOST: u64 = 3
 
-@inline(always) priv fn Scratch.read<L: Links>(mut t: Scratch, links: L, slot: u32) -> u64 fails { artery.core.Error } {
+@inline(always) priv fn Scratch.read<L: Links>(mut t: Scratch, links: L, slot: u32) -> u64 fails { spike.core.Error } {
     let (n, top) = links.read(slot, mut t.row)
     if n > 0 && top >= links.count() { fail beyond(top, links.count()) }
     n
 }
 
-@inline(always) priv fn Scratch.expand<L: Links>(mut t: Scratch, links: L, slot: u32) fails { artery.core.Error } {
+@inline(always) priv fn Scratch.expand<L: Links>(mut t: Scratch, links: L, slot: u32) fails { spike.core.Error } {
     t.make_room(links.width() + 1)
     let n = t.read(links, slot)?
     for i in 0..n {
@@ -286,7 +286,7 @@ priv const MISLED_MOST: u64 = 3
     }
 }
 
-priv fn Scratch.expand_past<L: Links, D: artery.core.DocSet>(mut t: Scratch, links: L, docs: D, slot: u32, all: bool, look: bool) fails { artery.core.Error } {
+priv fn Scratch.expand_past<L: Links, D: spike.core.DocSet>(mut t: Scratch, links: L, docs: D, slot: u32, all: bool, look: bool) fails { spike.core.Error } {
     let width = links.width()
     t.make_room(width * 3 + links.alike_width() + 1)
     let held = t.sort_row(links, docs, slot, 0, all)?
@@ -328,7 +328,7 @@ priv fn Scratch.expand_past<L: Links, D: artery.core.DocSet>(mut t: Scratch, lin
     t.passed.push(slot)
 }
 
-@inline(always) priv fn Scratch.look_past<L: Links, D: artery.core.DocSet>(mut t: Scratch, links: L, docs: D, slot: u32) fails { artery.core.Error } {
+@inline(always) priv fn Scratch.look_past<L: Links, D: spike.core.DocSet>(mut t: Scratch, links: L, docs: D, slot: u32) fails { spike.core.Error } {
     let n = t.read(links, slot)?
     let seen = t.row.view_of()[0..n]
     let i: u64 = 0
@@ -346,7 +346,7 @@ priv fn Scratch.expand_past<L: Links, D: artery.core.DocSet>(mut t: Scratch, lin
 }
 
 @inline(always) @overflow(wrap)
-priv fn passing<D: artery.core.DocSet>(docs: D, slots: [u32]) -> u64 {
+priv fn passing<D: spike.core.DocSet>(docs: D, slots: [u32]) -> u64 {
     let (out, i): (u64, u32) = (0, 0)
     for slot in slots {
         out |= passes(docs, slot) << i
@@ -356,9 +356,9 @@ priv fn passing<D: artery.core.DocSet>(docs: D, slots: [u32]) -> u64 {
 }
 
 @inline(always) @overflow(wrap)
-priv fn passes<D: artery.core.DocSet>(docs: D, doc: u32) -> u64 { (docs.word(doc >> 6) >> (doc & 63)) & 1 }
+priv fn passes<D: spike.core.DocSet>(docs: D, doc: u32) -> u64 { (docs.word(doc >> 6) >> (doc & 63)) & 1 }
 
-@inline(always) priv fn Scratch.sort_row<L: Links, D: artery.core.DocSet>(mut t: Scratch, links: L, docs: D, slot: u32, hidden: u64, all: bool) -> (u64, u64) fails { artery.core.Error } {
+@inline(always) priv fn Scratch.sort_row<L: Links, D: spike.core.DocSet>(mut t: Scratch, links: L, docs: D, slot: u32, hidden: u64, all: bool) -> (u64, u64) fails { spike.core.Error } {
     if t.hidden.len() < hidden + links.width() + 1 { grow(mut t.hidden, (hidden + links.width()) * 2 + 1) }
     let end = hidden
     let n = t.read(links, slot)?
@@ -390,9 +390,9 @@ priv fn take_found(mut t: Scratch) {
     t.found.reverse()
 }
 
-priv fn first_nearest(t: Scratch, k: u64) -> Vec<artery.core.Near> {
+priv fn first_nearest(t: Scratch, k: u64) -> Vec<spike.core.Near> {
     let n = std.num.min(k, t.found.len())
-    let out: Vec<artery.core.Near> = Vec.with_capacity(n)
-    for key in t.found.view_of()[0..n] { out.push(artery.core.Near { doc: key_slot(key), dist: key_dist(key) }) }
+    let out: Vec<spike.core.Near> = Vec.with_capacity(n)
+    for key in t.found.view_of()[0..n] { out.push(spike.core.Near { doc: key_slot(key), dist: key_dist(key) }) }
     out
 }

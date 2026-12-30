@@ -1,4 +1,4 @@
-namespace artery.storage
+namespace spike.storage
 
 /// Parsed `s3://bucket/prefix` (or `s3://bucket`).
 @derive(Eq, Show)
@@ -61,7 +61,7 @@ pub fn parse_s3_uri(uri: str) -> Option<S3Uri> {
 }
 
 /// Like [[parse_s3_uri]], but fails with `.Invalid` for anything else.
-pub fn require_s3_uri(uri: str) -> S3Uri fails { artery.core.Error } {
+pub fn require_s3_uri(uri: str) -> S3Uri fails { spike.core.Error } {
     let .Some(u) = parse_s3_uri(uri) else { fail .Invalid { what: "not an s3://bucket[/prefix] URI" } }
     u
 }
@@ -89,14 +89,14 @@ priv fn option_lower(s: str) -> str { std.text.ascii_lower_str(s) }
 
 priv fn option_trim(s: str) -> str { std.text.trim(s) }
 
-priv fn parse_bool_option(name: str, value: str) -> bool fails { artery.core.Error } {
+priv fn parse_bool_option(name: str, value: str) -> bool fails { spike.core.Error } {
     let v: str = option_lower(option_trim(value))
     if v == "true" || v == "1" || v == "yes" || v == "on" { return true }
     if v == "false" || v == "0" || v == "no" || v == "off" || v.is_empty() { return false }
     fail .Invalid { what: "storage option $name must be true or false" }
 }
 
-priv fn parse_u64_option(name: str, value: str) -> u64 fails { artery.core.Error } {
+priv fn parse_u64_option(name: str, value: str) -> u64 fails { spike.core.Error } {
     let v: str = option_trim(value)
     let n: u64 = try { std.num.parse_u64(v)? } catch {
         std.Malformed { .. } | std.Overflow { .. } => fail .Invalid { what: "storage option $name must be an unsigned integer" },
@@ -120,7 +120,7 @@ priv fn env_find(names: [str]) -> Option<str> needs { std.sys.Env } {
 
 /// Parse a flat JSON object of storage options into ordered `(name, value)` pairs.
 /// String, boolean and unsigned-integer values are accepted; nested values are skipped.
-pub fn parse_storage_options_json(text: str) -> Vec<(str, str)> fails { artery.core.Error } {
+pub fn parse_storage_options_json(text: str) -> Vec<(str, str)> fails { spike.core.Error } {
     let value: std.json.Value = try { std.json.decode_value_bytes(text, 8)? } catch {
         std.json.Bad { .. } => fail .Invalid { what: "storage_options is not valid JSON" },
     }
@@ -145,7 +145,7 @@ pub fn parse_storage_options_json(text: str) -> Vec<(str, str)> fails { artery.c
 }
 
 /// Alias for [[parse_storage_options_json]].
-pub fn parse_storage_options(text: str) -> Vec<(str, str)> fails { artery.core.Error } {
+pub fn parse_storage_options(text: str) -> Vec<(str, str)> fails { spike.core.Error } {
     parse_storage_options_json(text)?
 }
 
@@ -153,13 +153,13 @@ pub fn parse_storage_options(text: str) -> Vec<(str, str)> fails { artery.core.E
 pub fn S3Config.default() -> S3Config { S3Config {} }
 
     /// Parse `s3://bucket/prefix` with environment fallbacks only.
-pub fn S3Config.from_uri(uri: str) -> S3Config needs { std.sys.Env } fails { artery.core.Error } {
+pub fn S3Config.from_uri(uri: str) -> S3Config needs { std.sys.Env } fails { spike.core.Error } {
         S3Config.from_options(uri, [])?
     }
 
     /// Parse a URI plus `(name, value)` storage options, using AWS environment variables as
     /// fallbacks for credentials, region and endpoint.
-pub fn S3Config.from_options(uri: str, pairs: Vec<(str, str)>) -> S3Config needs { std.sys.Env } fails { artery.core.Error } {
+pub fn S3Config.from_options(uri: str, pairs: Vec<(str, str)>) -> S3Config needs { std.sys.Env } fails { spike.core.Error } {
         let parsed: S3Uri = require_s3_uri(uri)?
         let cfg: S3Config = S3Config {
             bucket: parsed.bucket.clone(),
@@ -288,12 +288,12 @@ pub fn S3Config.from_options(uri: str, pairs: Vec<(str, str)>) -> S3Config needs
     }
 
     /// Parse a JSON options object together with a URI.
-pub fn S3Config.from_json(uri: str, json: str) -> S3Config needs { std.sys.Env } fails { artery.core.Error } {
+pub fn S3Config.from_json(uri: str, json: str) -> S3Config needs { std.sys.Env } fails { spike.core.Error } {
         S3Config.from_options(uri, parse_storage_options_json(json)?)?
     }
 
     /// Alias for [[S3Config.from_json]].
-pub fn S3Config.from_json_options(uri: str, json: str) -> S3Config needs { std.sys.Env } fails { artery.core.Error } {
+pub fn S3Config.from_json_options(uri: str, json: str) -> S3Config needs { std.sys.Env } fails { spike.core.Error } {
         S3Config.from_json(uri, json)?
     }
 

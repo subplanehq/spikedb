@@ -1,10 +1,10 @@
-namespace artery.storage
+namespace spike.storage
 
 /// The sections of a segment that storage owns: the schema, the data of every column but vectors,
 /// and validity for each column with nulls. Append the index sections and pass them all to
-/// `artery.format.encode_segment`. The values of a vector column are not looked at if there are none,
+/// `spike.format.encode_segment`. The values of a vector column are not looked at if there are none,
 /// so a caller that stores them itself can leave them out.
-pub fn encode_columns(rows: artery.core.Batch) -> Vec<artery.format.Part> fails { artery.core.Error } {
+pub fn encode_columns(rows: spike.core.Batch) -> Vec<spike.format.Part> fails { spike.core.Error } {
     rows.schema.validate()?
     if rows.columns.len() != rows.schema.fields.len() {
         fail .Invalid { what: "${rows.columns.len()} columns for ${rows.schema.fields.len()} fields" }
@@ -19,8 +19,8 @@ pub fn encode_columns(rows: artery.core.Batch) -> Vec<artery.format.Part> fails 
             rows.columns[i].validate(field, rows.rows)?
         }
     }
-    let parts: Vec<artery.format.Part> = [
-        artery.format.Part { kind: .Schema, field: 0, bytes: encode_schema(rows.schema) }
+    let parts: Vec<spike.format.Part> = [
+        spike.format.Part { kind: .Schema, field: 0, bytes: encode_schema(rows.schema) }
     ]
     for i in 0..rows.columns.len() {
         let field = i.to_u32()
@@ -28,13 +28,13 @@ pub fn encode_columns(rows: artery.core.Batch) -> Vec<artery.format.Part> fails 
         if !(rows.schema.fields[i].kind is .Vector { .. }) {
             let bytes = std.bytes.Bytes.new()
             push_data(mut bytes, column.data)
-            parts.push(artery.format.Part { kind: .ColumnData, field, bytes })
+            parts.push(spike.format.Part { kind: .ColumnData, field, bytes })
         }
         if column.valid is .Some(valid) {
             if valid.count() != rows.rows {
                 let bytes = std.bytes.Bytes.new()
                 push_bits(mut bytes, valid)
-                parts.push(artery.format.Part { kind: .ColumnValid, field, bytes })
+                parts.push(spike.format.Part { kind: .ColumnValid, field, bytes })
             }
         }
     }
@@ -44,43 +44,43 @@ pub fn encode_columns(rows: artery.core.Batch) -> Vec<artery.format.Part> fails 
 /// The file of segment `m` with `schema`, which may differ from its own only in text rules, and with
 /// `parts` in place of the sections of the same kind and field. Every document keeps its number. Fails
 /// `Corrupt` if anything it copies is damaged. Not for a segment that [[Mapped.is_pieced]].
-pub fn Mapped.with_parts(m: Mapped, schema: artery.core.Schema, move parts: Vec<artery.format.Part>) -> std.bytes.Bytes fails { artery.core.Error } {
+pub fn Mapped.with_parts(m: Mapped, schema: spike.core.Schema, move parts: Vec<spike.format.Part>) -> std.bytes.Bytes fails { spike.core.Error } {
     if m.is_pieced() { fail .Invalid { what: "segment ${m.id} is more than one file" } }
-    parts.push(artery.format.Part { kind: .Schema, field: 0, bytes: encode_schema(schema) })
+    parts.push(spike.format.Part { kind: .Schema, field: 0, bytes: encode_schema(schema) })
     let file = m.bytes()
     for s in m.head.sections {
         if parts.any({ p => p.kind == s.kind && p.field == s.field }) { continue }
         s.verify(file)?
         let bytes = std.bytes.Bytes.with_capacity(s.len)
         bytes.push_bytes(file[s.offset..s.offset + s.len])
-        parts.push(artery.format.Part { kind: s.kind, field: s.field, bytes })
+        parts.push(spike.format.Part { kind: s.kind, field: s.field, bytes })
     }
-    artery.format.encode_segment(m.head.docs, parts)
+    spike.format.encode_segment(m.head.docs, parts)
 }
 
-priv fn is_left_out(c: artery.core.Column, field: artery.core.Field) -> bool {
+priv fn is_left_out(c: spike.core.Column, field: spike.core.Field) -> bool {
     c.data is .Vector { values, .. } && field.kind is .Vector { .. } && values.is_empty()
 }
 
 @derive(Copy)
-priv struct StoredColumn { kind: artery.core.ColumnType, data: [u8], valid: [u8] }
+priv struct StoredColumn { kind: spike.core.ColumnType, data: [u8], valid: [u8] }
 
 /// The scalar columns of a segment, read in place. Opening checks each column's size, so no access
 /// below leaves its section whatever the bytes are.
 pub struct SegmentColumns { priv docs: u32, priv columns: Vec<StoredColumn> }
 
 @derive(Copy)
-priv struct ColumnPlace { file: u32, kind: artery.core.ColumnType, data: (u64, u64), valid: (u64, u64) }
+priv struct ColumnPlace { file: u32, kind: spike.core.ColumnType, data: (u64, u64), valid: (u64, u64) }
 
 /// Opens the columns of the segment `head` was read from; `file` is its bytes.
-pub fn SegmentColumns.open(head: artery.format.Segment, file: [u8]) -> SegmentColumns from { file } fails { artery.core.Error } {
+pub fn SegmentColumns.open(head: spike.format.Segment, file: [u8]) -> SegmentColumns from { file } fails { spike.core.Error } {
     let (_, places) = find_columns(head, file)?
     let columns: Vec<StoredColumn> = Vec.with_capacity(places.len())
     for i in 0..places.len() { columns.push(open_column(head.docs, places[i], i, file)?) }
     SegmentColumns { docs: head.docs, columns }
 }
 
-priv fn find_columns(head: artery.format.Segment, file: [u8]) -> (artery.core.Schema, Vec<ColumnPlace>) fails { artery.core.Error } {
+priv fn find_columns(head: spike.format.Segment, file: [u8]) -> (spike.core.Schema, Vec<ColumnPlace>) fails { spike.core.Error } {
     let .Some(schema_section) = head.find(.Schema, 0) else { fail corrupt("segment has no schema section") }
     schema_section.verify(file)?
     let schema = decode_schema(head.bytes(file, .Schema, 0)?)?
@@ -94,12 +94,12 @@ priv fn find_columns(head: artery.format.Segment, file: [u8]) -> (artery.core.Sc
     (schema, out)
 }
 
-priv fn place(head: artery.format.Segment, kind: artery.format.SectionKind, field: u32) -> (u64, u64) fails { artery.core.Error } {
+priv fn place(head: spike.format.Segment, kind: spike.format.SectionKind, field: u32) -> (u64, u64) fails { spike.core.Error } {
     let .Some(s) = head.find(kind, field) else { fail corrupt("segment has no $kind section for field $field") }
     (s.offset, s.offset + s.len)
 }
 
-priv fn open_column(docs: u32, p: ColumnPlace, i: u64, file: [u8]) -> StoredColumn from { file } fails { artery.core.Error } {
+priv fn open_column(docs: u32, p: ColumnPlace, i: u64, file: [u8]) -> StoredColumn from { file } fails { spike.core.Error } {
     if p.data.0 > p.data.1 || p.data.1 > file.len() || p.valid.0 > p.valid.1 || p.valid.1 > file.len() {
         fail corrupt("column $i lies outside its file")
     }
@@ -118,7 +118,7 @@ priv fn open_column(docs: u32, p: ColumnPlace, i: u64, file: [u8]) -> StoredColu
     StoredColumn { kind: p.kind, data, valid }
 }
 
-priv fn find_layout(m: Mapped, schema: artery.core.Schema) -> Vec<ColumnPlace> fails { artery.core.Error } {
+priv fn find_layout(m: Mapped, schema: spike.core.Schema) -> Vec<ColumnPlace> fails { spike.core.Error } {
     let (own_schema, own) = find_columns(m.head, m.bytes())?
     if m.places.is_empty() {
         if own_schema.fields.len() != schema.fields.len() { fail corrupt("segment schema does not match the manifest") }
@@ -143,11 +143,11 @@ priv fn find_layout(m: Mapped, schema: artery.core.Schema) -> Vec<ColumnPlace> f
     out
 }
 
-priv fn same_layout(a: artery.core.ColumnType, b: artery.core.ColumnType) -> bool {
+priv fn same_layout(a: spike.core.ColumnType, b: spike.core.ColumnType) -> bool {
     match a { .Vector { dim, .. } => b is .Vector { dim: other, .. } && dim == other, _ => a == b }
 }
 
-impl artery.core.Columns for SegmentColumns {
+impl spike.core.Columns for SegmentColumns {
     fn len(s: Self) -> u32 { s.docs }
     fn is_null(s: Self, field: u32, doc: u32) -> bool {
         assert doc < s.docs
@@ -183,7 +183,7 @@ impl artery.core.Columns for SegmentColumns {
         let valid = s.columns[field.to_u64()].valid
         let at = i.to_u64() * 8
         if at >= valid.len() { return 0 }
-        artery.core.AllDocs { n: s.docs }.word(i) & ~std.bytes.load_u64_le(valid, at)
+        spike.core.AllDocs { n: s.docs }.word(i) & ~std.bytes.load_u64_le(valid, at)
     }
     fn true_word(s: Self, field: u32, i: u32) -> u64 {
         let c = s.columns[field.to_u64()]

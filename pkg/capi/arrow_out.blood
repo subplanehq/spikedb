@@ -1,18 +1,18 @@
-/// [[artery.core.Batch]] to Arrow IPC.
-namespace artery.capi
+/// [[spike.core.Batch]] to Arrow IPC.
+namespace spike.capi
 
 priv const VERSION: u16 = 4
 
 priv fn is_score(name: str) -> bool { name == "_distance" || name == "_score" || name == "_relevance_score" }
 
-priv fn schema_stream(s: artery.core.Schema) -> std.bytes.Bytes fails { artery.core.Error } {
+priv fn schema_stream(s: spike.core.Schema) -> std.bytes.Bytes fails { spike.core.Error } {
     let out = std.bytes.Bytes.new()
     put_schema(mut out, s)?
     put_end(mut out)
     out
 }
 
-priv fn batch_stream(b: artery.core.Batch) -> std.bytes.Bytes fails { artery.core.Error } {
+priv fn batch_stream(b: spike.core.Batch) -> std.bytes.Bytes fails { spike.core.Error } {
     let out = std.bytes.Bytes.new()
     put_schema(mut out, b.schema)?
     put_batch(mut out, b)?
@@ -39,35 +39,35 @@ priv fn put_message(mut out: std.bytes.Bytes, kind: u64) -> Message {
     Message { start, header: slots[2], body_length: slots[3] }
 }
 
-priv fn end_metadata(mut out: std.bytes.Bytes, m: Message) fails { artery.core.Error } {
+priv fn end_metadata(mut out: std.bytes.Bytes, m: Message) fails { spike.core.Error } {
     pad(mut out, 8)
     let len = out.len() - m.start
     if len > std.u32.MAX.to_u64() { fail .Invalid { what: "Arrow metadata is larger than 4 GB" } }
     out.put_u32_le(m.start - 4, len.to_u32())
 }
 
-priv fn put_schema(mut out: std.bytes.Bytes, s: artery.core.Schema) fails { artery.core.Error } {
+priv fn put_schema(mut out: std.bytes.Bytes, s: spike.core.Schema) fails { spike.core.Error } {
     let m = put_message(mut out, SCHEMA)
     let slots = put_table(mut out, m.header, [2, 4])
     put_fields(mut out, slots[1], s.fields, 0, s.fields.len(), 0)?
     end_metadata(mut out, m)?
 }
 
-priv fn put_fields(mut out: std.bytes.Bytes, slot: u64, fields: [artery.core.Field], i: u64, end: u64, skip: u64) fails { artery.core.Error } {
+priv fn put_fields(mut out: std.bytes.Bytes, slot: u64, fields: [spike.core.Field], i: u64, end: u64, skip: u64) fails { spike.core.Error } {
     let starts: Vec<u64> = []
     let at = i
     while at < end {
         starts.push(at)
-        at += artery.core.field_span(fields, at)
+        at += spike.core.field_span(fields, at)
     }
     let refs = put_vector(mut out, slot, starts.len(), 4)
     for k in 0..starts.len() { put_field(mut out, refs + k * 4, fields, starts[k], skip)? }
 }
 
-priv fn put_field(mut out: std.bytes.Bytes, from: u64, fields: [artery.core.Field], i: u64, skip: u64) fails { artery.core.Error } {
+priv fn put_field(mut out: std.bytes.Bytes, from: u64, fields: [spike.core.Field], i: u64, skip: u64) fails { spike.core.Error } {
     let f = fields[i]
     if f.meaning is .Some(m) && !(m is .Int { .. } | .Float { .. }) {
-        artery.core.need_extras()?
+        spike.core.need_extras()?
         return put_rare_field(mut out, from, fields, i, skip)?
     }
     let (tag, sizes): (u64, Vec<u64>) = match f.meaning {
@@ -105,8 +105,8 @@ priv fn put_field(mut out: std.bytes.Bytes, from: u64, fields: [artery.core.Fiel
         }
     }
     if f.kind is .Vector { .. } {
-        let item = if f.kind is .Vector { encoding: .U8, .. } { artery.core.Field { name: "item", kind: .I64, nullable: true, meaning: .Some(.Int { bits: 8, signed: false }) } } else {
-            artery.core.Field { name: "item", kind: .F64, nullable: true, meaning: .Some(.Float { bits: 32 }) }
+        let item = if f.kind is .Vector { encoding: .U8, .. } { spike.core.Field { name: "item", kind: .I64, nullable: true, meaning: .Some(.Int { bits: 8, signed: false }) } } else {
+            spike.core.Field { name: "item", kind: .F64, nullable: true, meaning: .Some(.Float { bits: 32 }) }
         }
         put_fields(mut out, slots[5], [item], 0, 1, 0)?
     } else {
@@ -125,7 +125,7 @@ priv fn put_field(mut out: std.bytes.Bytes, from: u64, fields: [artery.core.Fiel
     }
 }
 
-@inline(never) priv fn put_rare_field(mut out: std.bytes.Bytes, from: u64, fields: [artery.core.Field], i: u64, skip: u64) fails { artery.core.Error } {
+@inline(never) priv fn put_rare_field(mut out: std.bytes.Bytes, from: u64, fields: [spike.core.Field], i: u64, skip: u64) fails { spike.core.Error } {
     let f = fields[i]
     let .Some(meaning) = f.meaning else { assert false; return }
     let (tag, sizes): (u64, Vec<u64>) = match meaning {
@@ -169,7 +169,7 @@ priv fn put_field(mut out: std.bytes.Bytes, from: u64, fields: [artery.core.Fiel
         .Null | .Struct { .. } | .Int { .. } | .Float { .. } => ()
     }
     match meaning {
-        .Struct { .. } => put_fields(mut out, slots[5], fields, i + 1, i + artery.core.field_span(fields, i), f.name.len() + 1)?
+        .Struct { .. } => put_fields(mut out, slots[5], fields, i + 1, i + spike.core.field_span(fields, i), f.name.len() + 1)?
         .List { items, .. } | .Map { items, .. } => put_fields(mut out, slots[5], items, 0, items.len(), 0)?
         _ => { let _ = put_vector(mut out, slots[5], 0, 4) }
     }
@@ -197,7 +197,7 @@ priv fn end_buffer(mut out: std.bytes.Bytes, mut b: Body, from: u64) {
     pad(mut out, 8)
 }
 
-priv fn put_batch(mut out: std.bytes.Bytes, b: artery.core.Batch) fails { artery.core.Error } {
+priv fn put_batch(mut out: std.bytes.Bytes, b: spike.core.Batch) fails { spike.core.Error } {
     let rows = b.rows.to_u64()
     let nodes: Vec<(u64, u64)> = []
     let buffers: u64 = 0
@@ -240,7 +240,7 @@ priv fn put_batch(mut out: std.bytes.Bytes, b: artery.core.Batch) fails { artery
     out.put_u64_le(m.body_length, out.len() - body.start)
 }
 
-priv fn put_column(mut out: std.bytes.Bytes, mut b: Body, f: artery.core.Field, c: artery.core.Column) fails { artery.core.Error } {
+priv fn put_column(mut out: std.bytes.Bytes, mut b: Body, f: spike.core.Field, c: spike.core.Column) fails { spike.core.Error } {
     if f.meaning is .Some(.Null) { return }
     let from = out.len()
     if c.valid is .Some(valid) {
@@ -249,7 +249,7 @@ priv fn put_column(mut out: std.bytes.Bytes, mut b: Body, f: artery.core.Field, 
     end_buffer(mut out, mut b, from)
     if f.meaning is .Some(.Struct { .. }) { return }
     from = out.len()
-    let width = artery.core.cell_width(f) ?? 0
+    let width = spike.core.cell_width(f) ?? 0
     match c.data {
         .Bool(v) => put_bits(mut out, v)
         .I64(v) => {
@@ -264,7 +264,7 @@ priv fn put_column(mut out: std.bytes.Bytes, mut b: Body, f: artery.core.Field, 
         .F64(v) => {
             out.reserve(v.len() * width)
             if width == 2 {
-                for x in v { out.push_u16_le(artery.kernel.narrow_f16(x.to_f32())) }
+                for x in v { out.push_u16_le(spike.kernel.narrow_f16(x.to_f32())) }
             } else if width == 4 || is_score(f.name) {
                 for x in v { out.push_u32_le(x.to_f32().to_bits()) }
             } else {
@@ -307,7 +307,7 @@ priv fn put_column(mut out: std.bytes.Bytes, mut b: Body, f: artery.core.Field, 
             } else {
                 let start = out.len()
                 out.resize(start + values.len() * 4, 0)
-                artery.kernel.store_f32(values, mut out.slice_mut(start, start + values.len() * 4))
+                spike.kernel.store_f32(values, mut out.slice_mut(start, start + values.len() * 4))
             }
         }
     }

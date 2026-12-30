@@ -449,8 +449,8 @@ if __name__ == "__main__":
     programs = [Compiler((frostem / f"src/algorithms/{name}_stemmer.rs").read_text()).program() for name in LANGUAGES]
     words = [stop_words(lists, name).encode() for name in LANGUAGES]
     print(HEAD + "\n".join(f"/// {line}".rstrip() for line in (frostem / "LICENSE-SNOWBALL").read_text().strip().splitlines()))
-    print("namespace artery.text\n")
-    print("/// By language, in the order of `artery.core.Language` without English, where its program ends in")
+    print("namespace spike.text\n")
+    print("/// By language, in the order of `spike.core.Language` without English, where its program ends in")
     print("/// `PROGRAMS` and its stop words end in `STOP_WORDS_OF`.")
     ends = [(sum(map(len, programs[: i + 1])), sum(map(len, words[: i + 1]))) for i in range(len(LANGUAGES))]
     print(f"const LANGUAGE_ENDS: [(u32, u32); {len(ends)}] = [{', '.join(map(str, ends))}]\n")

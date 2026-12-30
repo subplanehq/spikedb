@@ -1,17 +1,17 @@
 /// Tests for the pure-Blood S3 client: URI/options parsing, AWS SigV4 vectors, XML responses,
 /// retry/error classification, and optional live tests against a local S3 server (`s0`).
 ///
-/// Live tests run only when `ARTERY_S3_TEST_ENDPOINT` is set (for example
+/// Live tests run only when `SPIKE_S3_TEST_ENDPOINT` is set (for example
 /// `http://127.0.0.1:19000`); credentials default to s0's `admin` / `change-this` or come from
-/// `ARTERY_S3_TEST_ACCESS_KEY` / `ARTERY_S3_TEST_SECRET_KEY`, and the bucket from
-/// `ARTERY_S3_TEST_BUCKET` (default `artery-s3-client-test`).
-namespace artery.storage
+/// `SPIKE_S3_TEST_ACCESS_KEY` / `SPIKE_S3_TEST_SECRET_KEY`, and the bucket from
+/// `SPIKE_S3_TEST_BUCKET` (default `spike-s3-client-test`).
+namespace spike.storage
 
 priv const EMPTY_SHA: str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
 priv const AWS_AK: str = "AKIAIOSFODNN7EXAMPLE"
 priv const AWS_SK: str = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"
 
-test "S3 URI and file URI parsing" { provide { std.sys.Clock.Live, std.sys.Env.Empty, http.Client.Stub(http.ClientStubConfig.empty()), artery.storage.StoreOps.Off } {
+test "S3 URI and file URI parsing" { provide { std.sys.Clock.Live, std.sys.Env.Empty, http.Client.Stub(http.ClientStubConfig.empty()), spike.storage.StoreOps.Off } {
     let .Some(u1) = parse_s3_uri("s3://bucket") else { assert false; return }
     assert u1.bucket == "bucket" && u1.prefix.is_empty()
     let .Some(u2) = parse_s3_uri("s3://my-bucket/a/b/") else { assert false; return }
@@ -31,7 +31,7 @@ test "S3 URI and file URI parsing" { provide { std.sys.Clock.Live, std.sys.Env.E
     assert (try { require_s3_uri("ftp://b/p")? }) is .Err(.Invalid { .. })
  }}
 
-test "S3 options parse, defaults, aliases, JSON and environment fallbacks" { provide { std.sys.Clock.Live, http.Client.Stub(http.ClientStubConfig.empty()), artery.storage.StoreOps.Off } {
+test "S3 options parse, defaults, aliases, JSON and environment fallbacks" { provide { std.sys.Clock.Live, http.Client.Stub(http.ClientStubConfig.empty()), spike.storage.StoreOps.Off } {
     provide { std.sys.Env.Empty } {
         let c1 = S3Config.from_uri("s3://bucket/root")?
         assert c1.bucket == "bucket" && c1.prefix == "root"
@@ -103,7 +103,7 @@ test "S3 options parse, defaults, aliases, JSON and environment fallbacks" { pro
     }
  }}
 
-test "AWS Signature V4 matches official test vectors and signing key" { provide { std.sys.Clock.Live, std.sys.Env.Empty, http.Client.Stub(http.ClientStubConfig.empty()), artery.storage.StoreOps.Off } {
+test "AWS Signature V4 matches official test vectors and signing key" { provide { std.sys.Clock.Live, std.sys.Env.Empty, http.Client.Stub(http.ClientStubConfig.empty()), spike.storage.StoreOps.Off } {
     assert sigv4_payload_hash(b"") == EMPTY_SHA
     let key: [u8; 32] = sigv4_signing_key(AWS_SK, "20130524", SigV4Scope { aws_region: "us-east-1", service: "s3" })
     assert std.enc.hex_str(key) == "dbb893acc010964918f1fd433add87c70e8b0db6be30c1fbeafefa5ec6ba8378"
@@ -147,7 +147,7 @@ test "AWS Signature V4 matches official test vectors and signing key" { provide 
     assert amz_date_from_ms(1_369_353_600_000) == "20130524T000000Z"
  }}
 
-test "S3 XML response parsers" { provide { std.sys.Clock.Live, std.sys.Env.Empty, http.Client.Stub(http.ClientStubConfig.empty()), artery.storage.StoreOps.Off } {
+test "S3 XML response parsers" { provide { std.sys.Clock.Live, std.sys.Env.Empty, http.Client.Stub(http.ClientStubConfig.empty()), spike.storage.StoreOps.Off } {
     let page_xml = "<ListBucketResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><Name>b</Name><Prefix>p/</Prefix><KeyCount>2</KeyCount><MaxKeys>1000</MaxKeys><IsTruncated>false</IsTruncated><Contents><Key>p/a b</Key><LastModified>2024-01-02T03:04:05.000Z</LastModified><ETag>&quot;etag-1&quot;</ETag><Size>5</Size><StorageClass>STANDARD</StorageClass></Contents><Contents><Key>p/b</Key><ETag>&quot;etag-2&quot;</ETag><Size>0</Size></Contents></ListBucketResult>"
     let page = parse_list_page(page_xml)?
     assert page.entries.len() == 2 && !page.is_truncated && page.next_token.is_empty()
@@ -173,7 +173,7 @@ test "S3 XML response parsers" { provide { std.sys.Clock.Live, std.sys.Env.Empty
     assert xml_first_text(fault, "Missing") is .None
  }}
 
-test "S3 retry policy, backoff and error mapping" { provide { std.sys.Clock.Live, std.sys.Env.Empty, http.Client.Stub(http.ClientStubConfig.empty()), artery.storage.StoreOps.Off } {
+test "S3 retry policy, backoff and error mapping" { provide { std.sys.Clock.Live, std.sys.Env.Empty, http.Client.Stub(http.ClientStubConfig.empty()), spike.storage.StoreOps.Off } {
     for s in [408u16, 425, 429, 500, 502, 503, 504] { assert is_retryable_status(s) }
     for s in [200u16, 301, 400, 401, 403, 404, 409, 412, 416] { assert !is_retryable_status(s) }
 
@@ -199,9 +199,9 @@ test "S3 retry policy, backoff and error mapping" { provide { std.sys.Clock.Live
     assert error_for_status(400, b"", "s3://b/k") is .Invalid { .. }
  }}
 
-test "S3 live operations against a local S3 server when configured" { provide { artery.storage.StoreOps.Off } {
+test "S3 live operations against a local S3 server when configured" { provide { spike.storage.StoreOps.Off } {
     provide { std.sys.Host } {
-        let maybe_endpoint = std.sys.Env.var_non_empty("ARTERY_S3_TEST_ENDPOINT")
+        let maybe_endpoint = std.sys.Env.var_non_empty("SPIKE_S3_TEST_ENDPOINT")
         if maybe_endpoint is .None {
             assert maybe_endpoint is .None
             return
@@ -210,10 +210,10 @@ test "S3 live operations against a local S3 server when configured" { provide { 
             assert maybe_endpoint is .None
             return
         }
-        let bucket: str = std.sys.Env.var_non_empty("ARTERY_S3_TEST_BUCKET") ?? "artery-s3-client-test"
-        let ak: str = std.sys.Env.var_non_empty("ARTERY_S3_TEST_ACCESS_KEY") ?? "admin"
-        let sk: str = std.sys.Env.var_non_empty("ARTERY_S3_TEST_SECRET_KEY") ?? "change-this"
-        let aws_region: str = std.sys.Env.var_non_empty("ARTERY_S3_TEST_REGION") ?? "us-east-1"
+        let bucket: str = std.sys.Env.var_non_empty("SPIKE_S3_TEST_BUCKET") ?? "spike-s3-client-test"
+        let ak: str = std.sys.Env.var_non_empty("SPIKE_S3_TEST_ACCESS_KEY") ?? "admin"
+        let sk: str = std.sys.Env.var_non_empty("SPIKE_S3_TEST_SECRET_KEY") ?? "change-this"
+        let aws_region: str = std.sys.Env.var_non_empty("SPIKE_S3_TEST_REGION") ?? "us-east-1"
         let allow_http: bool = endpoint.starts_with("http://")
         let opts: Vec<(str, str)> = [
             ("access_key_id", ak),
@@ -230,7 +230,7 @@ test "S3 live operations against a local S3 server when configured" { provide { 
     }
  }}
 
-priv fn live_s3_checks(cfg0: S3Config) -> () needs { http.Client, std.sys.Clock } fails { artery.core.Error } {
+priv fn live_s3_checks(cfg0: S3Config) -> () needs { http.Client, std.sys.Clock } fails { spike.core.Error } {
     let cfg: S3Config = cfg0.clone()
     cfg.retry_base_ms = 0
     cfg.max_retries = 1
@@ -316,7 +316,7 @@ priv fn rel_key(full: str) -> str {
     if full.starts_with(prefix) { full[prefix.len..].clone() } else { full.clone() }
 }
 
-test "S3 mock fault-injection classification: retries skip permanent errors" { provide { std.sys.Clock.Live, std.sys.Env.Empty, http.Client.Stub(http.ClientStubConfig.empty()), artery.storage.StoreOps.Off } {
+test "S3 mock fault-injection classification: retries skip permanent errors" { provide { std.sys.Clock.Live, std.sys.Env.Empty, http.Client.Stub(http.ClientStubConfig.empty()), spike.storage.StoreOps.Off } {
     let statuses: [(u16, bool); 6] = [(400, false), (403, false), (404, false), (412, false), (429, true), (503, true)]
     for pair in statuses {
         assert is_retryable_status(pair.0) == pair.1
@@ -351,7 +351,7 @@ priv layer FlipOnSleepClock: std.sys.Clock needs { http.ClientStubCtrl } {
     }
 }
 
-test "S3 mock fault injection retries transient 503 then succeeds" { provide { std.sys.Clock.Live, std.sys.Env.Empty, artery.storage.StoreOps.Off } {
+test "S3 mock fault injection retries transient 503 then succeeds" { provide { std.sys.Clock.Live, std.sys.Env.Empty, spike.storage.StoreOps.Off } {
     let cfg: S3Config = S3Config {
         bucket: "b",
         endpoint: "https://stub.test",
@@ -379,7 +379,7 @@ test "S3 mock fault injection retries transient 503 then succeeds" { provide { s
     }
  }}
 
-test "S3 mock fault injection retries connection reset" { provide { std.sys.Clock.Live, std.sys.Env.Empty, artery.storage.StoreOps.Off } {
+test "S3 mock fault injection retries connection reset" { provide { std.sys.Clock.Live, std.sys.Env.Empty, spike.storage.StoreOps.Off } {
     let cfg: S3Config = S3Config {
         bucket: "b",
         endpoint: "https://stub.test",
@@ -402,7 +402,7 @@ test "S3 mock fault injection retries connection reset" { provide { std.sys.Cloc
     }
  }}
 
-test "S3 mock fault injection does not retry 403" { provide { std.sys.Env.Empty, artery.storage.StoreOps.Off } {
+test "S3 mock fault injection does not retry 403" { provide { std.sys.Env.Empty, spike.storage.StoreOps.Off } {
     let cfg: S3Config = S3Config {
         bucket: "b",
         endpoint: "https://stub.test",
@@ -426,7 +426,7 @@ test "S3 mock fault injection does not retry 403" { provide { std.sys.Env.Empty,
     }
  }}
 
-test "S3 rejects authority injection and redacts credentials" { provide { std.sys.Clock.Live, std.sys.Env.Empty, http.Client.Stub(http.ClientStubConfig.empty()), artery.storage.StoreOps.Off } {
+test "S3 rejects authority injection and redacts credentials" { provide { std.sys.Clock.Live, std.sys.Env.Empty, http.Client.Stub(http.ClientStubConfig.empty()), spike.storage.StoreOps.Off } {
     for bad in ["s3://b@evil/p", "s3://b?x/p", "s3://b#x/p", "s3://b:x/p", "s3://b|x/p", "s3://b c/p", "s3://b\tc/p"] {
         assert parse_s3_uri(bad) is .None
         assert (try { S3Config.from_options(bad, [])? }) is .Err(.Invalid { .. })
@@ -449,7 +449,7 @@ test "S3 rejects authority injection and redacts credentials" { provide { std.sy
     assert (try client.put("k", b"x")) is .Err(.Invalid { .. })
  }}
 
-test "S3 conditional puts reject empty etags before sending and cache keys are unambiguous" { provide { std.sys.Clock.Live, std.sys.Env.Empty, http.Client.Stub(http.ClientStubConfig.empty()), artery.storage.StoreOps.Off } {
+test "S3 conditional puts reject empty etags before sending and cache keys are unambiguous" { provide { std.sys.Clock.Live, std.sys.Env.Empty, http.Client.Stub(http.ClientStubConfig.empty()), spike.storage.StoreOps.Off } {
     let cfg = S3Config {
         bucket: "b"
         endpoint: "https://stub.test"
@@ -471,7 +471,7 @@ test "S3 conditional puts reject empty etags before sending and cache keys are u
     }
  }}
 
-test "S3 multipart validates part count up front and aborts on any failure" { provide { std.sys.Clock.Live, std.sys.Env.Empty, http.Client.Stub(http.ClientStubConfig.empty()), artery.storage.StoreOps.Off } {
+test "S3 multipart validates part count up front and aborts on any failure" { provide { std.sys.Clock.Live, std.sys.Env.Empty, http.Client.Stub(http.ClientStubConfig.empty()), spike.storage.StoreOps.Off } {
     let cfg = S3Config {
         bucket: "b"
         endpoint: "https://stub.test"

@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""Writes arterydb-icu-1.dat, the file the `icu` words of text columns need. `pkg/text/icu.blood` reads it.
+"""Writes spikedb-icu-1.dat, the file the `icu` words of text columns need. `pkg/text/icu.blood` reads it.
 
-    python3 -I tools/icu_words.py ICU_SEGMENTER_DATA LANCE_TOKENIZER > data/arterydb-icu-1.dat
+    python3 -I tools/icu_words.py ICU_SEGMENTER_DATA LANCE_TOKENIZER > data/spikedb-icu-1.dat
 
 The arguments are the sources of two crates LanceDB 0.42.1 is made with: icu_segmenter_data 2.2.0, which has
 Unicode's rules for the ends of words and the dictionaries for Chinese, Japanese, Thai, Lao, Khmer and
-Burmese, and lance-tokenizer 15.0.0, which has the stop words. Their licences are in data/arterydb-icu-1.LICENSE.txt.
+Burmese, and lance-tokenizer 15.0.0, which has the stop words. Their licences are in data/spikedb-icu-1.LICENSE.txt.
 
 Terms are stored, so what the file says must never change. Other data goes in a file of another name, for
 another kind of word.

@@ -10,7 +10,7 @@ from typing import Any
 import pyarrow as pa
 import pytest
 
-import arterydb
+import spikedb
 
 lancedb = pytest.importorskip("lancedb")
 pydantic = pytest.importorskip("pydantic")
@@ -55,13 +55,13 @@ def test_index_stats_and_list_indices(tmp_path):
         {"id": i, "text": f"document number {i}", "tags": [f"t{i % 3}"], "vector": [float(i), 1.0], "raw": b"ab"}
         for i in range(12)
     ]
-    a_db = arterydb.connect(tmp_path / "artery")
+    a_db = spikedb.connect(tmp_path / "spike")
     l_db = lancedb.connect(tmp_path / "lance")
     a_tbl = a_db.create_table("items", rows)
     l_tbl = l_db.create_table("items", rows)
 
-    a_tbl.create_index("id", config=arterydb.index.BTree())
-    a_tbl.create_index("tags", config=arterydb.index.LabelList())
+    a_tbl.create_index("id", config=spikedb.index.BTree())
+    a_tbl.create_index("tags", config=spikedb.index.LabelList())
     a_tbl.create_fts_index("text")
     a_tbl.optimize()
 
@@ -69,7 +69,7 @@ def test_index_stats_and_list_indices(tmp_path):
     l_tbl.create_index("tags", config=lancedb.index.LabelList())
     l_tbl.create_index("text", config=lancedb.index.FTS())
 
-    from arterydb.index import IndexConfig, IndexStatistics
+    from spikedb.index import IndexConfig, IndexStatistics
     from lancedb.table import IndexStatistics as LanceIndexStatistics
 
     assert [f.name for f in dataclasses.fields(IndexStatistics)] == [
@@ -138,7 +138,7 @@ def test_index_stats_and_list_indices(tmp_path):
 
 def test_index_stats_async(tmp_path):
     async def run():
-        db = await arterydb.connect_async(tmp_path / "artery_async")
+        db = await spikedb.connect_async(tmp_path / "spike_async")
         tbl = await db.create_table("items", [{"id": i, "text": f"doc {i}", "vector": [float(i), 1.0]} for i in range(5)])
         await tbl.optimize()
         stats = await tbl.index_stats("vector_idx")
@@ -167,10 +167,10 @@ def test_order_by_parity(tmp_path):
         pa.field("group", pa.string()),
         pa.field("score", pa.int64(), nullable=True),
     ])
-    a_tbl = arterydb.connect(tmp_path / "artery").create_table("t", rows, schema=schema)
+    a_tbl = spikedb.connect(tmp_path / "spike").create_table("t", rows, schema=schema)
     l_tbl = lancedb.connect(tmp_path / "lance").create_table("t", rows, schema=schema)
 
-    from arterydb.query import ColumnOrdering as AOrder
+    from spikedb.query import ColumnOrdering as AOrder
     from lancedb.query import ColumnOrdering as LOrder
 
     cases = [
@@ -215,7 +215,7 @@ def test_order_by_parity(tmp_path):
             l_tbl.search().order_by(bad)
 
     async def run():
-        a_conn = await arterydb.connect_async(tmp_path / "artery_async")
+        a_conn = await spikedb.connect_async(tmp_path / "spike_async")
         a_atbl = await a_conn.create_table("t", rows, schema=schema)
         l_conn = await lancedb.connect_async(tmp_path / "lance_async")
         l_atbl = await l_conn.create_table("t", rows, schema=schema)
@@ -239,14 +239,14 @@ def test_combined_fields_query_parity(tmp_path):
         {"id": 4, "title": "memory tuning", "body": "rust allocator notes", "vector": [0.7, 0.3]},
         {"id": 5, "title": "rust", "body": "rust rust overview", "vector": [0.9, 0.1]},
     ]
-    a_tbl = arterydb.connect(tmp_path / "artery").create_table("docs", rows)
+    a_tbl = spikedb.connect(tmp_path / "spike").create_table("docs", rows)
     l_tbl = lancedb.connect(tmp_path / "lance").create_table("docs", rows)
 
-    for tbl, fts in ((a_tbl, arterydb.index.FTS()), (l_tbl, lancedb.index.FTS())):
+    for tbl, fts in ((a_tbl, spikedb.index.FTS()), (l_tbl, lancedb.index.FTS())):
         tbl.create_index("title", config=fts)
         tbl.create_index("body", config=fts)
 
-    from arterydb.query import (
+    from spikedb.query import (
         BooleanQuery as ABoolean,
         CombinedFieldsQuery as ACombined,
         FullTextOperator as AOp,
@@ -321,7 +321,7 @@ def test_combined_fields_query_parity(tmp_path):
 
 
 
-def test_import_arterydb_is_lazy():
+def test_import_spikedb_is_lazy():
     import os
     from pathlib import Path
 
@@ -329,7 +329,7 @@ def test_import_arterydb_is_lazy():
     py_root = str(Path(__file__).resolve().parents[1])
     env["PYTHONPATH"] = f"{py_root}{os.pathsep}{env['PYTHONPATH']}" if env.get("PYTHONPATH") else py_root
     code = (
-        "import sys, arterydb; "
+        "import sys, spikedb; "
         "bad = [m for m in ('pydantic', 'openai', 'sentence_transformers', 'ollama', 'transformers', 'torch') if m in sys.modules]; "
         "assert not bad, bad"
     )
@@ -337,7 +337,7 @@ def test_import_arterydb_is_lazy():
 
 
 def test_embeddings_builtin_registry_is_lazy():
-    from arterydb.embeddings import get_registry
+    from spikedb.embeddings import get_registry
 
     names = get_registry().list_functions()
     for name in ("openai", "sentence-transformers", "ollama", "huggingface"):
@@ -347,7 +347,7 @@ def test_embeddings_builtin_registry_is_lazy():
 
 
 def test_embeddings_registry_variables():
-    from arterydb.embeddings import TextEmbeddingFunction, get_registry
+    from spikedb.embeddings import TextEmbeddingFunction, get_registry
 
     reg = get_registry()
 
@@ -381,8 +381,8 @@ def test_embeddings_registry_variables():
 
 
 def test_embeddings_parity_end_to_end(tmp_path):
-    from arterydb.embeddings import TextEmbeddingFunction as AText, get_registry as a_get_registry
-    from arterydb.pydantic import LanceModel as AModel
+    from spikedb.embeddings import TextEmbeddingFunction as AText, get_registry as a_get_registry
+    from spikedb.pydantic import LanceModel as AModel
     from lancedb.embeddings import TextEmbeddingFunction as LText, get_registry as l_get_registry
     from lancedb.pydantic import LanceModel as LModel
 
@@ -415,7 +415,7 @@ def test_embeddings_parity_end_to_end(tmp_path):
     l_schema = LDoc.to_arrow_schema()
     assert a_schema.metadata[b"embedding_functions"] == l_schema.metadata[b"embedding_functions"]
 
-    a_db = arterydb.connect(tmp_path / "artery")
+    a_db = spikedb.connect(tmp_path / "spike")
     l_db = lancedb.connect(tmp_path / "lance")
 
     seed = [
@@ -494,7 +494,7 @@ def test_embeddings_parity_end_to_end(tmp_path):
     assert b"artery.embedding_function" not in (a_reopened.schema.field("vector").metadata or {})
 
     async def run():
-        a_ac = await arterydb.connect_async(tmp_path / "artery")
+        a_ac = await spikedb.connect_async(tmp_path / "spike")
         a_atbl = await a_ac.open_table("docs")
         funcs = await a_atbl.embedding_functions()
         assert list(funcs.keys()) == ["vector"]
@@ -523,7 +523,7 @@ def test_embeddings_parity_end_to_end(tmp_path):
 
 
 def test_embeddings_auto_falls_back_to_fts_without_function(tmp_path):
-    tbl = arterydb.connect(tmp_path / "plain").create_table(
+    tbl = spikedb.connect(tmp_path / "plain").create_table(
         "docs", [{"id": 1, "text": "hello world", "vector": [1.0, 0.0]}]
     )
     assert tbl.embedding_functions == {}

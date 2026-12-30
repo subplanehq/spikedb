@@ -5,9 +5,9 @@ import {
   Int16, Int32, Int64, Int8, List as ArrowList, makeData, Map_ as ArrowMap, Null, RecordBatch, Schema, Struct, Table, tableFromArrays, TimeMicrosecond, TimeSecond,
   TimestampMicrosecond, TimestampNanosecond, TimestampSecond, Uint32, Uint64, Uint8, Utf8,
 } from "apache-arrow";
-import type * as arterydb from "arterydb";
+import type * as spikedb from "spikedb";
 
-type Package = Omit<typeof arterydb, "connect">;
+type Package = Omit<typeof spikedb, "connect">;
 
 const DOCS = [
   { id: 1, text: "memory mapped graph", vector: [1, 0], tag: "systems", ok: true, big: 5n },
@@ -20,7 +20,7 @@ const close = (a: number, b: number): boolean => Math.abs(a - b) < 1e-5;
 /** `connect` opens the database `name`, the same one each time within a run. */
 export function suite({
   BooleanQuery, BoostQuery, CombinedFieldsQuery, FullTextQueryType, Index, MatchQuery, MultiMatchQuery, Occur, Operator, PhraseQuery, rerankers, Vector,
-}: Package, connect: (name: string) => Promise<arterydb.Connection>): void {
+}: Package, connect: (name: string) => Promise<spikedb.Connection>): void {
   let count = 0;
   const fresh = () => connect(`db${count++}`);
   const withDocs = async () => {
@@ -323,9 +323,9 @@ export function suite({
     await assert.rejects(table.search('"quick brown"').toArray(), /positions/);
     await table.createIndex("text", { config: Index.fts({ withPosition: true, customStopWords: ["the"] }) });
     await table.createIndex("body", { config: Index.fts() });
-    const find = async (query: arterydb.FullTextQuery | string, columns?: string[]) =>
+    const find = async (query: spikedb.FullTextQuery | string, columns?: string[]) =>
       (await table.query().fullTextSearch(query, { columns }).toArray()).map((row) => [row.id, Math.round(row._score * 1000) / 1000]);
-    const match = (words: string, options?: arterydb.MatchOptions) => new MatchQuery(words, "text", options);
+    const match = (words: string, options?: spikedb.MatchOptions) => new MatchQuery(words, "text", options);
     assert.deepEqual(await find(match("quick fox")), [[0, 0.894], [2, 0.524], [1, 0.447]]);
     assert.deepEqual(await find(match("quick fox", { operator: Operator.And })), [[0, 0.894]]);
     assert.deepEqual(await find(match("quack", { fuzziness: 1 })), [[0, 0.447], [1, 0.447]]);
@@ -1063,18 +1063,18 @@ export function suite({
     const vector = new FixedSizeList(2, new Field("item", new Float32(), true));
     const schema = new Schema([
       new Field("id", new Int32(), false),
-      new Field("vector", vector, true, new Map([["artery.metric", "cosine"], ["artery.encoding", "f32"]])),
+      new Field("vector", vector, true, new Map([["spike.metric", "cosine"], ["spike.encoding", "f32"]])),
     ]);
     const table = await db.createTable("meta", [{ id: 1, vector: [1, 0] }, { id: 2, vector: [0, 1] }], { schema });
     const metadata = async () => (await table.schema()).fields.find((field) => field.name === "vector")!.metadata;
-    assert.equal((await metadata()).get("artery.metric"), "cosine");
-    assert.equal((await metadata()).get("artery.encoding"), "f32");
+    assert.equal((await metadata()).get("spike.metric"), "cosine");
+    assert.equal((await metadata()).get("spike.encoding"), "f32");
     await table.alterColumns([{ path: "vector", dataType: new FixedSizeList(2, new Field("item", new Float16(), true)) }]);
-    assert.equal((await metadata()).get("artery.metric"), "cosine");
-    assert.equal((await metadata()).get("artery.encoding"), "f16");
+    assert.equal((await metadata()).get("spike.metric"), "cosine");
+    assert.equal((await metadata()).get("spike.encoding"), "f16");
     await table.alterColumns([{ path: "vector", dataType: new FixedSizeList(2, new Field("item", new Float32(), true)) }]);
-    assert.equal((await metadata()).get("artery.metric"), "cosine");
-    assert.equal((await metadata()).get("artery.encoding"), "f32");
+    assert.equal((await metadata()).get("spike.metric"), "cosine");
+    assert.equal((await metadata()).get("spike.encoding"), "f32");
     const bytes = new FixedSizeList(2, new Field("item", new Uint8(), true));
     const hashes = await db.createEmptyTable("hash_meta", new Schema([
       new Field("id", new Int32(), false),
@@ -1083,8 +1083,8 @@ export function suite({
     await hashes.add([{ id: 1, hash: [1, 2] }]);
     await hashes.alterColumns([{ path: "hash", dataType: bytes }]);
     const hashMeta = (await hashes.schema()).fields.find((field) => field.name === "hash")!.metadata;
-    assert.equal(hashMeta.get("artery.metric"), "hamming");
-    assert.equal(hashMeta.get("artery.encoding"), "u8");
+    assert.equal(hashMeta.get("spike.metric"), "hamming");
+    assert.equal(hashMeta.get("spike.encoding"), "u8");
   });
 
   test("createIndex optimizes scalar and list columns", async () => {

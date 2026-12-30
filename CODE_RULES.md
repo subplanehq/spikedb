@@ -1,6 +1,6 @@
-# CODE_RULES.md — ArteryDB Implementation Laws
+# CODE_RULES.md — SpikeDB Implementation Laws
 
-Binding design rules for writing and changing implementation code in ArteryDB,
+Binding design rules for writing and changing implementation code in SpikeDB,
 written in Blood. Enforced via [AGENTS.md](AGENTS.md). Every contributor and AI
 agent must apply these laws before editing code and before declaring a change
 done.
@@ -41,7 +41,7 @@ Encode invariants once in types at the boundary, and trust them inside. Use
 Blood `enum`s for mutually exclusive states, newtypes for validated values,
 and linear types so a resource cannot be copied or silently dropped. Parse
 once; never pass raw bytes, integers, or flags everywhere and re-validate
-defensively in every function. Failures are values of `artery.core.Error`,
+defensively in every function. Failures are values of `spike.core.Error`,
 never traps.
 
 - **Avoid:** scattered guard clauses, half-valid structs, and ad-hoc status
@@ -70,7 +70,7 @@ layer in front of it.
 ### 7. Pure core, I/O at the edges.
 
 Validation, planning, ranking, and state transitions take values and return
-values — no disk, network, or wall clock inside them. Only `artery.storage`
+values — no disk, network, or wall clock inside them. Only `spike.storage`
 does I/O, through `std.sys.Fs`, with its `needs` effects declared on the
 signature and every durable operation covered by a power-loss sweep.
 

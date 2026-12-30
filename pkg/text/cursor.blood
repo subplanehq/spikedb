@@ -1,5 +1,5 @@
 /// One term's postings and the state used to score them.
-namespace artery.text
+namespace spike.text
 
 priv const END: u32 = 0xffff_ffff
 priv const NO_BLOCK: u64 = 0xffff_ffff_ffff_ffff
@@ -50,7 +50,7 @@ struct Cursor {
     rough: [u8; 128] = [0; 128]
 }
 
-fn Cursor.open(index: Index, found: Found, weight: f32, scale: Scale) -> Cursor fails { artery.core.Error } {
+fn Cursor.open(index: Index, found: Found, weight: f32, scale: Scale) -> Cursor fails { spike.core.Error } {
     if found.docs > index.docs { fail .Corrupt { what: "postings out of place", at: found.at } }
     let base = found.at.checked_add(found.len) ?? { fail .Corrupt { what: "postings out of place", at: found.at } }
     let end = base.checked_add(POSTINGS_PAD) ?? { fail .Corrupt { what: "postings out of place", at: found.at } }
@@ -151,7 +151,7 @@ fn Cursor.rewind(mut c: Cursor) {
     c.at = 0
 }
 
-fn Cursor.unpack(mut c: Cursor, block: u64) fails { artery.core.Error } {
+fn Cursor.unpack(mut c: Cursor, block: u64) fails { spike.core.Error } {
     if c.block == block { return }
     c.block = NO_BLOCK
     let span = c.span(block)?
@@ -174,7 +174,7 @@ fn Cursor.unpack(mut c: Cursor, block: u64) fails { artery.core.Error } {
 }
 
 @overflow(wrap)
-fn Cursor.count(mut c: Cursor) fails { artery.core.Error } {
+fn Cursor.count(mut c: Cursor) fails { spike.core.Error } {
     if c.counted { return }
     let span = c.span(c.block)?
     if span.n == BLOCK {
@@ -186,7 +186,7 @@ fn Cursor.count(mut c: Cursor) fails { artery.core.Error } {
     c.counted = true
 }
 
-fn Cursor.score(mut c: Cursor, norms: [u8], scale: Scale) fails { artery.core.Error } {
+fn Cursor.score(mut c: Cursor, norms: [u8], scale: Scale) fails { spike.core.Error } {
     if c.scored { return }
     c.count()?
     let lengths: [f32; 128] = [0.0; 128]
@@ -200,7 +200,7 @@ fn Cursor.score(mut c: Cursor, norms: [u8], scale: Scale) fails { artery.core.Er
     c.scored = true
 }
 
-fn Cursor.count_in(c: Cursor, doc: u32) -> u32 fails { artery.core.Error } {
+fn Cursor.count_in(c: Cursor, doc: u32) -> u32 fails { spike.core.Error } {
     let d = doc.to_u64()
     let line = c.data + d / CODED * CODES
     let (byte, shift) = code_place(d)
@@ -213,7 +213,7 @@ fn Cursor.count_in(c: Cursor, doc: u32) -> u32 fails { artery.core.Error } {
     c.more_at(d, rank)?.saturating_add(MANY)
 }
 
-fn Cursor.more_at(c: Cursor, d: u64, rank: u64) -> u32 fails { artery.core.Error } {
+fn Cursor.more_at(c: Cursor, d: u64, rank: u64) -> u32 fails { spike.core.Error } {
     let entry = std.bytes.load_u64_le(c.list, bounds_bytes(c.limit.to_u64()) + d / CODED * 8)
     let width = (entry & 255).to_u32()
     let bit = rank * width.to_u64()
@@ -271,7 +271,7 @@ fn Cursor.reach(mut c: Cursor, doc: u32, scale: Scale) -> f32 {
     c.probe_most
 }
 
-fn Cursor.find(mut c: Cursor, doc: u32, norm: f32, scale: Scale) -> Option<f32> fails { artery.core.Error } {
+fn Cursor.find(mut c: Cursor, doc: u32, norm: f32, scale: Scale) -> Option<f32> fails { spike.core.Error } {
     if c.spans == 0 || c.probe >= c.blocks { return .None }
     c.unpack(c.probe)?
     let i = first_from(c.docs, c.at, doc)
@@ -284,7 +284,7 @@ fn Cursor.find(mut c: Cursor, doc: u32, norm: f32, scale: Scale) -> Option<f32> 
 @derive(Copy)
 priv struct Span { n: u64, doc_bits: u32, tf_bits: u32, docs_at: u64, tfs_at: u64 }
 
-priv fn Cursor.span(c: Cursor, block: u64) -> Span fails { artery.core.Error } {
+priv fn Cursor.span(c: Cursor, block: u64) -> Span fails { spike.core.Error } {
     let end = c.list.len() - POSTINGS_PAD
     let widths_at = if c.short { 0 } else { block * BLOCK_ENTRY + 14 }
     if widths_at + 2 > end { fail .Corrupt { what: "postings cut short", at: 0 } }
@@ -325,7 +325,7 @@ fn first_from(docs: [u32; 128], at: u64, doc: u32) -> u64 {
 fn Cursor.resume(mut c: Cursor, from: u32) -> u64 { first_from(c.docs, c.next, from) }
 
 @overflow(wrap)
-fn Cursor.add_counts(c: Cursor, norms: [u8], scale: Scale, from: u32, to: u32, mut page: Page) fails { artery.core.Error } {
+fn Cursor.add_counts(c: Cursor, norms: [u8], scale: Scale, from: u32, to: u32, mut page: Page) fails { spike.core.Error } {
     if c.spans == 0 { return }
     let n = (to - from).to_u64() + 1
     for i in 0..(n + 7) / 8 {

@@ -1,9 +1,9 @@
-namespace artery.engine
+namespace spike.engine
 
 priv const TIDY_MIN_ROWS: u64 = 1024
 priv const TIDY_BATCH: u64 = 16_384
 
-priv fn tidy_if_worn(mut t: Table) needs { std.sys.Fs, artery.storage.StoreOps } {
+priv fn tidy_if_worn(mut t: Table) needs { std.sys.Fs, spike.storage.StoreOps } {
     let gone = t.logged.gone.len()
     if gone < t.tidy_at || gone * 2 < t.logged.rows.len.to_u64() { return }
     if t.store.is_building() { return }
@@ -11,7 +11,7 @@ priv fn tidy_if_worn(mut t: Table) needs { std.sys.Fs, artery.storage.StoreOps }
 }
 
 priv fn dead_segments(t: Table) -> Vec<u64> {
-    [i for i in 0..t.live.len() if t.live[i] is .Some(bits) && artery.core.DocBits.count(bits) == 0]
+    [i for i in 0..t.live.len() if t.live[i] is .Some(bits) && spike.core.DocBits.count(bits) == 0]
 }
 
 fn Table.frees_space(t: Table) -> bool {
@@ -20,11 +20,11 @@ fn Table.frees_space(t: Table) -> bool {
     freed >= t.logged.rows.len.to_u64() - t.logged.gone.len()
 }
 
-fn tidy_now(mut t: Table, counts: bool) -> bool needs { std.sys.Fs, artery.storage.StoreOps } fails { artery.core.Error } {
+fn tidy_now(mut t: Table, counts: bool) -> bool needs { std.sys.Fs, spike.storage.StoreOps } fails { spike.core.Error } {
     t.tidy(counts)?
 }
 
-@inline(never) priv fn Table.tidy(mut t: Table, counts: bool) -> bool needs { std.sys.Fs, artery.storage.StoreOps } fails { artery.core.Error } {
+@inline(never) priv fn Table.tidy(mut t: Table, counts: bool) -> bool needs { std.sys.Fs, spike.storage.StoreOps } fails { spike.core.Error } {
     let dead = dead_segments(t)
     let empty = dead.len() == t.live.len()
     let schema = if empty { t.schema.clone() } else { t.store.schema().to_owned() }
@@ -37,8 +37,8 @@ fn tidy_now(mut t: Table, counts: bool) -> bool needs { std.sys.Fs, artery.stora
     true
 }
 
-priv fn deleted_rows(t: Table, skip: [u64]) -> Vec<(u32, artery.core.DocBits)> {
-    let out: Vec<(u32, artery.core.DocBits)> = []
+priv fn deleted_rows(t: Table, skip: [u64]) -> Vec<(u32, spike.core.DocBits)> {
+    let out: Vec<(u32, spike.core.DocBits)> = []
     for i in 0..t.live.len() {
         if skip.any({ at => at == i }) { continue }
         if t.live[i] is .Some(live) {
@@ -53,7 +53,7 @@ priv fn deleted_rows(t: Table, skip: [u64]) -> Vec<(u32, artery.core.DocBits)> {
 /// Writes logged rows out as an indexed segment and merges small ones. Segments whose indexes an earlier
 /// version wrote in a way this one cannot use are rebuilt from their rows. Others can go on writing until
 /// it is built. Fails `Corrupt`, and changes nothing, if a segment to be merged has damaged rows.
-pub fn Table.optimize(mut t: Table) needs { std.sys.Fs, std.tasks.Tasks, artery.storage.StoreOps } fails { artery.core.Error } {
+pub fn Table.optimize(mut t: Table) needs { std.sys.Fs, std.tasks.Tasks, spike.storage.StoreOps } fails { spike.core.Error } {
     rebuild(mut t, .Fold)?
 }
 
@@ -72,10 +72,10 @@ pub fn Table.optimize(mut t: Table) needs { std.sys.Fs, std.tasks.Tasks, artery.
 pub fn Table.create_index(
     mut t: Table,
     column: Option<str>,
-    metric: Option<artery.core.Metric>,
-    encoding: Option<artery.core.Encoding>,
+    metric: Option<spike.core.Metric>,
+    encoding: Option<spike.core.Encoding>,
     filter_column: Option<str>,
-) needs { std.sys.Fs, std.tasks.Tasks, artery.storage.StoreOps } fails { artery.core.Error } {
+) needs { std.sys.Fs, std.tasks.Tasks, spike.storage.StoreOps } fails { spike.core.Error } {
     rebuild(mut t, .Index { column: column.clone(), metric, encoding, filter_column: filter_column.clone() })?
 }
 
@@ -85,16 +85,16 @@ pub fn Table.create_index(
 /// A table that is made now has LanceDB's rules, those of `TextRules {}`, from the start, and one from
 /// before there were any keeps lower-casing alone until this is called. Other rules mean reading the
 /// column again and writing every segment anew, but not building its graphs again.
-pub fn Table.create_text_index(mut t: Table, column: str, rules: artery.core.TextRules) needs { std.sys.Fs, std.tasks.Tasks, artery.storage.StoreOps } fails { artery.core.Error } {
-    let chosen = artery.core.TextRules { picked: true, ..rules.clone() }
+pub fn Table.create_text_index(mut t: Table, column: str, rules: spike.core.TextRules) needs { std.sys.Fs, std.tasks.Tasks, spike.storage.StoreOps } fails { spike.core.Error } {
+    let chosen = spike.core.TextRules { picked: true, ..rules.clone() }
     if !chosen.drop_stop_words { chosen.stop_words = .None }
     if !chosen.stem && (!chosen.drop_stop_words || chosen.stop_words is .Some(_)) { chosen.language = .English }
     chosen.validate()?
-    artery.text.check_rules(chosen)?
+    spike.text.check_rules(chosen)?
     rebuild(mut t, .Text { column: column.clone(), rules: chosen })?
 }
 
-priv fn filter_field(schema: artery.core.Schema, name: str) -> Option<u32> fails { artery.core.Error } {
+priv fn filter_field(schema: spike.core.Schema, name: str) -> Option<u32> fails { spike.core.Error } {
     if name.is_empty() { return .None }
     let f = field_named(schema, name)?
     if schema.fields[f].kind is .Vector { .. } { fail .Invalid { what: "'$name' is a vector column, which filters cannot use" } }
@@ -104,13 +104,13 @@ priv fn filter_field(schema: artery.core.Schema, name: str) -> Option<u32> fails
 
 priv enum Rebuild {
     Fold
-    Index { column: Option<str>, metric: Option<artery.core.Metric>, encoding: Option<artery.core.Encoding>, filter_column: Option<str> }
-    Text { column: str, rules: artery.core.TextRules }
+    Index { column: Option<str>, metric: Option<spike.core.Metric>, encoding: Option<spike.core.Encoding>, filter_column: Option<str> }
+    Text { column: str, rules: spike.core.TextRules }
 }
 
 priv const OPEN_BUILDS: u32 = 2
 
-@inline(never) priv fn rebuild(mut t: Table, why: Rebuild) needs { std.sys.Fs, std.tasks.Tasks, artery.storage.StoreOps } fails { artery.core.Error } {
+@inline(never) priv fn rebuild(mut t: Table, why: Rebuild) needs { std.sys.Fs, std.tasks.Tasks, spike.storage.StoreOps } fails { spike.core.Error } {
     if t.store.is_read_only() { fail old_version() }
     for tried in 0..=OPEN_BUILDS {
         let alone = SINGLE || tried == OPEN_BUILDS
@@ -123,7 +123,7 @@ priv const OPEN_BUILDS: u32 = 2
     }
 }
 
-priv fn rebuild_once(mut t: Table, why: Rebuild) -> bool needs { std.sys.Fs, std.tasks.Tasks, artery.storage.StoreOps } fails { artery.core.Error } {
+priv fn rebuild_once(mut t: Table, why: Rebuild) -> bool needs { std.sys.Fs, std.tasks.Tasks, spike.storage.StoreOps } fails { spike.core.Error } {
     let schema = t.schema.clone()
     let filter_fields = t.filter_fields.clone()
     let groups: Vec<Vec<u64>> = []
@@ -139,11 +139,11 @@ priv fn rebuild_once(mut t: Table, why: Rebuild) -> bool needs { std.sys.Fs, std
             let old = std.mem.replace(mut schema.fields[field].text, rules.clone())
             let merge = small_segments(t)
             if t.logged.rows.len == 0 && merge.is_empty() && old == rules { return true }
-            let same = artery.core.TextRules { picked: rules.picked, ..old }
+            let same = spike.core.TextRules { picked: rules.picked, ..old }
             if same != rules {
                 split_again = .Some(field.to_u32())
                 for i in 0..t.live.len() {
-                    if (t.store.segments()[i].head.version < artery.format.SEGMENT_SOUND || t.store.segments()[i].is_pieced()) && !merge.contains(i) { groups.push([i]) }
+                    if (t.store.segments()[i].head.version < spike.format.SEGMENT_SOUND || t.store.segments()[i].is_pieced()) && !merge.contains(i) { groups.push([i]) }
                 }
             }
             groups.push(move merge)
@@ -155,7 +155,7 @@ priv fn rebuild_once(mut t: Table, why: Rebuild) -> bool needs { std.sys.Fs, std
                 if (old_encoding is .U8) != (encoding.unwrap_or(old_encoding) is .U8) {
                     fail .Invalid { what: "vectors of bytes cannot become vectors of numbers, nor the other way round" }
                 }
-                artery.core.check_metric(old_encoding, metric.unwrap_or(old_metric))?
+                spike.core.check_metric(old_encoding, metric.unwrap_or(old_metric))?
                 schema.fields[field].kind = .Vector {
                     dim
                     encoding: encoding.unwrap_or(old_encoding)
@@ -179,7 +179,7 @@ pub fn Table.wants_optimize(t: Table, rows: u64) -> bool {
     let work = t.logged.rows.len.to_u64() - t.logged.gone.len()
     for i in 0..t.live.len() {
         if t.live[i] is .Some(live) {
-            let gone = (live.len() - artery.core.DocBits.count(live)).to_u64()
+            let gone = (live.len() - spike.core.DocBits.count(live)).to_u64()
             if gone * 5 >= live.len().to_u64() { work += gone }
         }
     }
@@ -187,12 +187,12 @@ pub fn Table.wants_optimize(t: Table, rows: u64) -> bool {
 }
 
 /// What [[Table.build]] made.
-pub struct Built { priv plan: Rewrite, priv schema: artery.core.Schema }
+pub struct Built { priv plan: Rewrite, priv schema: spike.core.Schema }
 
 /// The first half of [[Table.optimize]]: builds a segment, without the lock and without writing anything.
 /// `.None` if there is nothing to do or someone else is at it. Otherwise ends with [[Table.publish]] or
 /// [[Table.discard]]. In between nothing else may be done with `t`.
-pub fn Table.build(mut t: Table) -> Option<Built> needs { std.sys.Fs, std.tasks.Tasks, artery.storage.StoreOps } fails { artery.core.Error } {
+pub fn Table.build(mut t: Table) -> Option<Built> needs { std.sys.Fs, std.tasks.Tasks, spike.storage.StoreOps } fails { spike.core.Error } {
     t.refresh()?
     let merge = small_segments(t)
     if (t.logged.rows.len == 0 && merge.is_empty()) || t.store.is_building() { return .None }
@@ -208,7 +208,7 @@ pub fn Table.build(mut t: Table) -> Option<Built> needs { std.sys.Fs, std.tasks.
 }
 
 /// The second half. False if someone else published meanwhile, and then nothing has changed.
-pub fn Table.publish(mut t: Table, move built: Built) -> bool needs { std.sys.Fs, std.tasks.Tasks, artery.storage.StoreOps } fails { artery.core.Error } {
+pub fn Table.publish(mut t: Table, move built: Built) -> bool needs { std.sys.Fs, std.tasks.Tasks, spike.storage.StoreOps } fails { spike.core.Error } {
     let Built { plan, schema } = move built
     let done = try { publish_rewrite(mut t, move plan, schema)? }
     t.store.end_build()
@@ -222,7 +222,7 @@ priv fn small_segments(t: Table) -> Vec<u64> {
     choose_merge(t.logged.rows.len.to_u64() - t.logged.gone.len(), logged_text(t.logged), segment_sizes(t))
 }
 
-priv struct Moving { segment: u32, live: artery.core.DocBits, into: u32 }
+priv struct Moving { segment: u32, live: spike.core.DocBits, into: u32 }
 
 priv struct Rewrite {
     merge: Vec<u64>
@@ -233,7 +233,7 @@ priv struct Rewrite {
     logged: u32
 }
 
-@inline(never) priv fn plan_rewrite(t: Table, move groups: Vec<Vec<u64>>, schema: artery.core.Schema, filter_fields: [Option<u32>], split_again: Option<u32>) -> Rewrite needs { std.tasks.Tasks } fails { artery.core.Error } {
+@inline(never) priv fn plan_rewrite(t: Table, move groups: Vec<Vec<u64>>, schema: spike.core.Schema, filter_fields: [Option<u32>], split_again: Option<u32>) -> Rewrite needs { std.tasks.Tasks } fails { spike.core.Error } {
     let files: Vec<std.bytes.Bytes> = []
     let moving: Vec<Moving> = []
     let merge: Vec<u64> = []
@@ -241,7 +241,7 @@ priv struct Rewrite {
         for i in 0..t.live.len() {
             if groups.any({ g => g.contains(i) }) { continue }
             let m = t.store.segments()[i]
-            if !SINGLE { moving.push(Moving { segment: m.id, live: artery.core.DocBits.all(m.head.docs), into: files.len().to_u32() }) }
+            if !SINGLE { moving.push(Moving { segment: m.id, live: spike.core.DocBits.all(m.head.docs), into: files.len().to_u32() }) }
             files.push(split_segment(m, stored_schema(t, schema), field, t.text_data())?)
             merge.push(i)
         }
@@ -252,9 +252,9 @@ priv struct Rewrite {
         if !SINGLE {
             for i in groups[g] {
                 let m = t.store.segments()[i]
-                moving.push(Moving { segment: m.id, live: match t.live[i] { .Some(bits) => bits.clone(), .None => artery.core.DocBits.all(m.head.docs) }, into })
+                moving.push(Moving { segment: m.id, live: match t.live[i] { .Some(bits) => bits.clone(), .None => spike.core.DocBits.all(m.head.docs) }, into })
             }
-            if last { moving.push(Moving { segment: artery.storage.LOG_SEGMENT, live: t.logged.live(), into }) }
+            if last { moving.push(Moving { segment: spike.storage.LOG_SEGMENT, live: t.logged.live(), into }) }
         }
         if build_segment(t, groups[g], last, schema, filter_fields)? is .Some(bytes) { files.push(move bytes) }
         merge.append_copy(groups[g])
@@ -262,13 +262,13 @@ priv struct Rewrite {
     Rewrite { merge, copied, files, moving, through: t.store.last_seq(), logged: t.logged.rows.len }
 }
 
-priv fn stored_schema(t: Table, schema: artery.core.Schema) -> artery.core.Schema {
+priv fn stored_schema(t: Table, schema: spike.core.Schema) -> spike.core.Schema {
     let out = t.store.schema().to_owned()
     for f in 0..out.fields.len() { out.fields[f].text = schema.fields[f].text.clone() }
     out
 }
 
-priv fn publish_rewrite(mut t: Table, move plan: Rewrite, schema: artery.core.Schema) -> bool needs { std.sys.Fs, std.tasks.Tasks, artery.storage.StoreOps } fails { artery.core.Error } {
+priv fn publish_rewrite(mut t: Table, move plan: Rewrite, schema: spike.core.Schema) -> bool needs { std.sys.Fs, std.tasks.Tasks, spike.storage.StoreOps } fails { spike.core.Error } {
     if SINGLE { return publish_saved(mut t, move plan, schema)? }
     let done = try {
         t.store.save_ahead(plan.files)?
@@ -278,10 +278,10 @@ priv fn publish_rewrite(mut t: Table, move plan: Rewrite, schema: artery.core.Sc
     done?
 }
 
-priv fn publish_saved(mut t: Table, move plan: Rewrite, schema: artery.core.Schema) -> bool needs { std.sys.Fs, std.tasks.Tasks, artery.storage.StoreOps } fails { artery.core.Error } {
+priv fn publish_saved(mut t: Table, move plan: Rewrite, schema: spike.core.Schema) -> bool needs { std.sys.Fs, std.tasks.Tasks, spike.storage.StoreOps } fails { spike.core.Error } {
     let .Some(later) = begin_write(mut t)? else { return false }
     let Rewrite { merge, copied, files, moving, through, logged } = move plan
-    let moved: Vec<(u64, Vec<artery.core.RowId>)> = []
+    let moved: Vec<(u64, Vec<spike.core.RowId>)> = []
     if !SINGLE && later.any({ ids => !ids.is_empty() }) {
         let places = new_places(moving)
         for i in 0..later.len() {
@@ -320,18 +320,18 @@ priv fn new_places(moving: [Moving]) -> Vec<(u32, Vec<u32>)> {
     out
 }
 
-priv fn new_ids(ids: [artery.core.RowId], moving: [Moving], places: [(u32, Vec<u32>)], logged: u32, first: u32) -> Vec<artery.core.RowId> {
-    let out: Vec<artery.core.RowId> = []
+priv fn new_ids(ids: [spike.core.RowId], moving: [Moving], places: [(u32, Vec<u32>)], logged: u32, first: u32) -> Vec<spike.core.RowId> {
+    let out: Vec<spike.core.RowId> = []
     for id in ids {
-        if id.segment == artery.storage.LOG_SEGMENT && id.doc >= logged {
-            out.push(artery.core.RowId { segment: id.segment, doc: id.doc - logged })
+        if id.segment == spike.storage.LOG_SEGMENT && id.doc >= logged {
+            out.push(spike.core.RowId { segment: id.segment, doc: id.doc - logged })
             continue
         }
         let .Some(i) = moving.find_index({ m => m.segment == id.segment }) else {
             out.push(id)
             continue
         }
-        if (try places[i].1.binary_search(id.doc)) is .Ok(at) { out.push(artery.core.RowId { segment: first + moving[i].into, doc: places[i].0 + at.to_u32() }) }
+        if (try places[i].1.binary_search(id.doc)) is .Ok(at) { out.push(spike.core.RowId { segment: first + moving[i].into, doc: places[i].0 + at.to_u32() }) }
     }
     out
 }

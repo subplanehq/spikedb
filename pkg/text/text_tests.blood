@@ -1,18 +1,18 @@
-namespace artery.text.tests
+namespace spike.text.tests
 
-priv fn column(rows: [str], nulls: bool) -> artery.core.Batch {
+priv fn column(rows: [str], nulls: bool) -> spike.core.Batch {
     let ends: Vec<u32> = []
     let bytes: Vec<u8> = []
-    let valid = artery.core.DocBits.all(rows.len().to_u32())
+    let valid = spike.core.DocBits.all(rows.len().to_u32())
     for i in 0..rows.len() {
         bytes.push_str(rows[i])
         ends.push(bytes.len().to_u32())
         if nulls && rows[i].is_empty() { valid.remove(i.to_u32()) }
     }
-    artery.core.Batch {
-        schema: artery.core.Schema { fields: [artery.core.Field { name: "text", kind: .Str, nullable: nulls }] }
+    spike.core.Batch {
+        schema: spike.core.Schema { fields: [spike.core.Field { name: "text", kind: .Str, nullable: nulls }] }
         rows: rows.len().to_u32()
-        columns: [artery.core.Column { data: .Str { ends, bytes }, valid: if nulls { .Some(valid) } else { .None } }]
+        columns: [spike.core.Column { data: .Str { ends, bytes }, valid: if nulls { .Some(valid) } else { .None } }]
     }
 }
 
@@ -29,14 +29,14 @@ priv fn sample(mut rng: std.Tape, n: u64, vocab: u64, longest: u64) -> Vec<str> 
     rows
 }
 
-priv fn stats_of(index: artery.text.Index, terms: [str]) -> artery.text.Stats fails { artery.core.Error } {
-    let stats = artery.text.Stats { found: Vec.filled(terms.len(), 0) }
+priv fn stats_of(index: spike.text.Index, terms: [str]) -> spike.text.Stats fails { spike.core.Error } {
+    let stats = spike.text.Stats { found: Vec.filled(terms.len(), 0) }
     index.add_stats(terms, mut stats)?
     stats
 }
 
-priv fn flat<D: artery.core.DocSet>(rows: Vec<str>, terms: [str], stats: artery.text.Stats, bm25: artery.text.Bm25, docs: D, k: u32) -> Vec<artery.core.Match> fails { artery.core.Error } {
-    let top = artery.core.TopK.new<artery.core.Match>(k.to_u64())
+priv fn flat<D: spike.core.DocSet>(rows: Vec<str>, terms: [str], stats: spike.text.Stats, bm25: spike.text.Bm25, docs: D, k: u32) -> Vec<spike.core.Match> fails { spike.core.Error } {
+    let top = spike.core.TopK.new<spike.core.Match>(k.to_u64())
     let average = std.num.max(stats.tokens.to_f64() / stats.docs.to_f64(), 1.0)
     let weights: Vec<f32> = []
     let sum = 0.0f32
@@ -51,8 +51,8 @@ priv fn flat<D: artery.core.DocSet>(rows: Vec<str>, terms: [str], stats: artery.
     let unit = std.f64.exp2(std.f64.floor(std.f64.log2(sum.to_f64())) - 22.0)
     for doc in 0..rows.len() {
         if !docs.contains(doc.to_u32()) { continue }
-        let words = artery.text.tokenize(rows[doc], artery.core.TextRules.plain(), [])?
-        let len = artery.text.norm_len(artery.text.norm_of(words.len().to_u32())).to_f64()
+        let words = spike.text.tokenize(rows[doc], spike.core.TextRules.plain(), [])?
+        let len = spike.text.norm_len(spike.text.norm_of(words.len().to_u32())).to_f64()
         let norm = (bm25.k1.to_f64() * (1.0 - bm25.b.to_f64() + bm25.b.to_f64() * (len / average))).to_f32()
         let units = 0.0f64
         let hit = false
@@ -71,28 +71,28 @@ priv fn flat<D: artery.core.DocSet>(rows: Vec<str>, terms: [str], stats: artery.
             hit = true
             units += std.f64.round_ties_even((weight / (1.0 + norm / tf.to_f32())).to_f64() / unit)
         }
-        if hit { let _ = top.push(artery.core.Match { doc: doc.to_u32(), score: (units * unit).to_f32() }) }
+        if hit { let _ = top.push(spike.core.Match { doc: doc.to_u32(), score: (units * unit).to_f32() }) }
     }
     top.finish()
 }
 
 test "words are lowercased letters and digits" {
-    assert artery.text.tokenize("Zero-copy  mmap'd HNSW, v2.0!", artery.core.TextRules.plain(), [])? == ["zero", "copy", "mmap", "d", "hnsw", "v2", "0"]
-    assert artery.text.tokenize("", artery.core.TextRules.plain(), [])?.is_empty() && artery.text.tokenize(" ,.; ", artery.core.TextRules.plain(), [])?.is_empty()
-    assert artery.text.tokenize("ÉCOLE Straße ΟΔΟΣ οδος", artery.core.TextRules.plain(), [])? == ["école", "straße", "οδοσ", "οδοσ"]
+    assert spike.text.tokenize("Zero-copy  mmap'd HNSW, v2.0!", spike.core.TextRules.plain(), [])? == ["zero", "copy", "mmap", "d", "hnsw", "v2", "0"]
+    assert spike.text.tokenize("", spike.core.TextRules.plain(), [])?.is_empty() && spike.text.tokenize(" ,.; ", spike.core.TextRules.plain(), [])?.is_empty()
+    assert spike.text.tokenize("ÉCOLE Straße ΟΔΟΣ οδος", spike.core.TextRules.plain(), [])? == ["école", "straße", "οδοσ", "οδοσ"]
 }
 
 test "marks stay in their word, and Han and hiragana stand alone" {
-    assert artery.text.tokenize("re\u{301}sume\u{301}", artery.core.TextRules.plain(), [])? == ["re\u{301}sume\u{301}"]
-    assert artery.text.tokenize("हिन्दी भाषा", artery.core.TextRules.plain(), [])? == ["हिन्दी", "भाषा"]
-    assert artery.text.tokenize("東京tower の カメラ", artery.core.TextRules.plain(), [])? == ["東", "京", "tower", "の", "カメラ"]
+    assert spike.text.tokenize("re\u{301}sume\u{301}", spike.core.TextRules.plain(), [])? == ["re\u{301}sume\u{301}"]
+    assert spike.text.tokenize("हिन्दी भाषा", spike.core.TextRules.plain(), [])? == ["हिन्दी", "भाषा"]
+    assert spike.text.tokenize("東京tower の カメラ", spike.core.TextRules.plain(), [])? == ["東", "京", "tower", "の", "カメラ"]
 }
 
 test "words too long to be words are dropped" {
     let long = ""
     for _ in 0..256u64 { long.push("a") }
-    assert artery.text.tokenize("x $long y", artery.core.TextRules.plain(), [])? == ["x", "y"]
-    assert artery.text.tokenize(long[1..256], artery.core.TextRules.plain(), [])?.len() == 1
+    assert spike.text.tokenize("x $long y", spike.core.TextRules.plain(), [])? == ["x", "y"]
+    assert spike.text.tokenize(long[1..256], spike.core.TextRules.plain(), [])?.len() == 1
 }
 
 test "ASCII splits into the same words 64 bytes at a time" (seed: u64) {
@@ -102,29 +102,29 @@ test "ASCII splits into the same words 64 bytes at a time" (seed: u64) {
         let usual: [u8] = "azAZ09mQ"
         let odd = rng.pick(300) + 1
         for _ in 0..rng.pick(700) { text.push(if rng.pick(odd) == 0 { rng.pick(128).to_u8() } else { usual[rng.pick(8)] }) }
-        let fast = artery.text.Row.new()
-        let slow = artery.text.Row.new()
+        let fast = spike.text.Row.new()
+        let slow = spike.text.Row.new()
         let (lower, most) = (rng.pick(2) == 0, 1 + rng.pick(255))
         assert fast.split_ascii(text, lower, most)
         slow.split_any(text, lower, most)
         assert fast.len() == slow.len()
         for i in 0..fast.len() { assert fast.word(i) == slow.word(i) }
     }
-    let row = artery.text.Row.new()
-    assert !row.split([97u8, 255], artery.core.TextRules.plain(), []) && row.split([97u8, 32, 98], artery.core.TextRules.plain(), []) && row.len() == 2
+    let row = spike.text.Row.new()
+    assert !row.split([97u8, 255], spike.core.TextRules.plain(), []) && row.split([97u8, 32, 98], spike.core.TextRules.plain(), []) && row.len() == 2
 }
 
 test "length norms never decrease and stay within 3.2%" {
     let last: u8 = 0
     for len in 0..600_000u32 {
-        let norm = artery.text.norm_of(len)
+        let norm = spike.text.norm_of(len)
         assert norm >= last
         last = norm
-        let got = artery.text.norm_len(norm)
+        let got = spike.text.norm_len(norm)
         if len < 32 { assert got == len.to_f32() }
         if len < 500_000 { assert (got - len.to_f32()).abs() <= len.to_f32() * 0.032 }
     }
-    assert artery.text.norm_of(0xffff_ffff) == 255
+    assert spike.text.norm_of(0xffff_ffff) == 255
 }
 
 test "packed numbers read back at every width" (seed: u64) {
@@ -133,17 +133,17 @@ test "packed numbers read back at every width" (seed: u64) {
         let xs: [u32; 128] = [0; 128]
         for i in 0..128u64 { xs[i] = (rng.pick(1u64 << 32) & ((1u64 << width) - 1)).to_u32() }
         let out = std.bytes.Bytes.new()
-        artery.text.pack_block(xs, width, mut out)
-        assert out.len() == artery.text.block_bytes(width)
+        spike.text.pack_block(xs, width, mut out)
+        assert out.len() == spike.text.block_bytes(width)
         let back: [u32; 128] = [7; 128]
-        artery.text.unpack_block(out, width, mut back)
+        spike.text.unpack_block(out, width, mut back)
         assert back == xs
         let n = rng.pick(128)
         let short = std.bytes.Bytes.new()
-        artery.text.pack_stream(xs[0..n], width, mut short)
-        assert short.len() == artery.text.stream_bytes(n, width)
+        spike.text.pack_stream(xs[0..n], width, mut short)
+        assert short.len() == spike.text.stream_bytes(n, width)
         short.push_u64_le(0xffff_ffff_ffff_ffff)
-        artery.text.unpack_stream(short, n, width, mut back)
+        spike.text.unpack_stream(short, n, width, mut back)
         assert back[0..n] == xs[0..n]
     }
 }
@@ -151,13 +151,13 @@ test "packed numbers read back at every width" (seed: u64) {
 test "every term is found with its count, and others are not" (seed: u64) {
     let rng = std.tape.fresh(seed)
     let rows = sample(mut rng, 300, 2000, 30)
-    let e = artery.text.build(column(rows, false), 0, artery.core.TextRules.plain(), [])?
-    let index = artery.text.Index.open(e.terms, e.postings, e.norms, 300)?
+    let e = spike.text.build(column(rows, false), 0, spike.core.TextRules.plain(), [])?
+    let index = spike.text.Index.open(e.terms, e.postings, e.norms, 300)?
     let terms = ["w${i}" for i in 0..2100u64]
     let want: Vec<u64> = Vec.filled(terms.len(), 0)
     let tokens: u64 = 0
     for row in rows {
-        let words = artery.text.tokenize(row, artery.core.TextRules.plain(), [])?
+        let words = spike.text.tokenize(row, spike.core.TextRules.plain(), [])?
         tokens += words.len()
         let seen: Set<str> = Set.new()
         for w in words { if seen.insert(w.clone()) { want[std.num.parse_u64(w[1..w.len()])?] += 1 } }
@@ -171,21 +171,21 @@ test "search agrees with scoring every row" (seed: u64) {
     let rng = std.tape.fresh(seed)
     let n = [1u64, 5, 127, 128, 129, 700, 5000, 9000][seed % 8]
     let rows = sample(mut rng, n, 300, 12)
-    let e = artery.text.build(column(rows, true), 0, artery.core.TextRules.plain(), [])?
-    let index = artery.text.Index.open(e.terms, e.postings, e.norms, n.to_u32())?
+    let e = spike.text.build(column(rows, true), 0, spike.core.TextRules.plain(), [])?
+    let index = spike.text.Index.open(e.terms, e.postings, e.norms, n.to_u32())?
     for round in 0..12u64 {
         let terms: Vec<str> = []
         for _ in 0..rng.pick(6) + 1 { terms.push("w${rng.pick(rng.pick(310) + 1)}") }
         let bm25 = match round % 4 {
-            0 => artery.text.Bm25 { k1: 0.0, b: 0.5 }
-            1 => artery.text.Bm25 { k1: 3.0, b: 1.0 }
-            _ => artery.text.Bm25 {}
+            0 => spike.text.Bm25 { k1: 0.0, b: 0.5 }
+            1 => spike.text.Bm25 { k1: 3.0, b: 1.0 }
+            _ => spike.text.Bm25 {}
         }
         let k = [1u32, 10, 100, 10_000][rng.pick(4)]
         let stats = stats_of(index, terms)?
-        let all = artery.core.AllDocs { n: n.to_u32() }
+        let all = spike.core.AllDocs { n: n.to_u32() }
         assert index.search(terms, stats, bm25, all, k)? == flat(rows, terms, stats, bm25, all, k)?
-        let some = artery.core.DocBits.none(n.to_u32())
+        let some = spike.core.DocBits.none(n.to_u32())
         let keep = [2u64, 10, 200, 3000][rng.pick(4)]
         for doc in 0..n { if rng.pick(keep) == 0 { some.insert(doc.to_u32()) } }
         assert index.search(terms, stats, bm25, some, k)? == flat(rows, terms, stats, bm25, some, k)?
@@ -204,15 +204,15 @@ test "words in most rows and words repeated hundreds of times still search exact
         if i > 4500 { row.push("late ") }
         rows.push(row)
     }
-    let e = artery.text.build(column(rows, false), 0, artery.core.TextRules.plain(), [])?
-    let index = artery.text.Index.open(e.terms, e.postings, e.norms, n.to_u32())?
-    let docs = artery.core.AllDocs { n: n.to_u32() }
-    let some = artery.core.DocBits.none(n.to_u32())
+    let e = spike.text.build(column(rows, false), 0, spike.core.TextRules.plain(), [])?
+    let index = spike.text.Index.open(e.terms, e.postings, e.norms, n.to_u32())?
+    let docs = spike.core.AllDocs { n: n.to_u32() }
+    let some = spike.core.DocBits.none(n.to_u32())
     for doc in 0..n { if doc % 700 == 3 || doc / 900 == 5 { some.insert(doc.to_u32()) } }
     let all = ["other", "again", "most", "rare", "late"]
     for terms in [all[0..2], all[0..5], all[2..4], all[4..5]] {
         let stats = stats_of(index, terms)?
-        for bm25 in [artery.text.Bm25 {}, artery.text.Bm25 { k1: 900.0, b: 0.0 }] {
+        for bm25 in [spike.text.Bm25 {}, spike.text.Bm25 { k1: 900.0, b: 0.0 }] {
             for k in [1u32, 300] {
                 assert index.search(terms, stats, bm25, docs, k)? == flat(rows, terms, stats, bm25, docs, k)?
                 assert index.search(terms, stats, bm25, some, k)? == flat(rows, terms, stats, bm25, some, k)?
@@ -224,14 +224,14 @@ test "words in most rows and words repeated hundreds of times still search exact
 test "postings of the first layout are still read" (seed: u64) {
     let rng = std.tape.fresh(seed)
     let rows = sample(mut rng, 1500, 60, 12)
-    let e = artery.text.build(column(rows, false), 0, artery.core.TextRules.plain(), [])?
+    let e = spike.text.build(column(rows, false), 0, spike.core.TextRules.plain(), [])?
     let lists: Map<str, Vec<u64>> = Map.new()
     for doc in 0..rows.len() {
         let counts: Map<str, u32> = Map.new()
-        for word in artery.text.tokenize(rows[doc], artery.core.TextRules.plain(), [])? { counts.insert(word.clone(), (counts.get(word) ?? 0) + 1) }
+        for word in spike.text.tokenize(rows[doc], spike.core.TextRules.plain(), [])? { counts.insert(word.clone(), (counts.get(word) ?? 0) + 1) }
         for entry in counts.into_entries() {
             let list = lists.remove(entry.0) ?? []
-            list.push(artery.text.posting(doc.to_u32(), entry.1))
+            list.push(spike.text.posting(doc.to_u32(), entry.1))
             lists.insert(entry.0.clone(), move list)
         }
     }
@@ -239,43 +239,43 @@ test "postings of the first layout are still read" (seed: u64) {
     norms.resize(e.norms.len() * 10, 0)
     let words = lists.keys()
     words.sort()
-    let terms = artery.text.TermsWriter.new()
+    let terms = spike.text.TermsWriter.new()
     let postings = std.bytes.Bytes.new()
     for word in words {
         let list = lists.get(word) ?? []
         let at = postings.len()
         if list.len() >= 128 { postings.push_u64_le(0) }
-        artery.text.push_list(list, norms, mut postings)?
-        terms.add(word, artery.text.Found { docs: list.len().to_u32(), at, len: postings.len() - at })?
+        spike.text.push_list(list, norms, mut postings)?
+        terms.add(word, spike.text.Found { docs: list.len().to_u32(), at, len: postings.len() - at })?
     }
     postings.push_u64_le(0)
     let old = e.norms.clone()
     old.put_u32_le(8, 0)
-    let first = artery.text.Index.open(terms.finish()?, postings, old, 1500)?
-    let docs = artery.core.AllDocs { n: 1500 }
+    let first = spike.text.Index.open(terms.finish()?, postings, old, 1500)?
+    let docs = spike.core.AllDocs { n: 1500 }
     let asked = ["w0", "w1", "w7", "w30"]
     let stats = stats_of(first, asked)?
     assert stats.found[0] * 6 > 1500
-    assert first.search(asked, stats, artery.text.Bm25 {}, docs, 50)? == flat(rows, asked, stats, artery.text.Bm25 {}, docs, 50)?
+    assert first.search(asked, stats, spike.text.Bm25 {}, docs, 50)? == flat(rows, asked, stats, spike.text.Bm25 {}, docs, 50)?
     old.put_u32_le(8, 3)
-    assert (try artery.text.Index.open(e.terms, e.postings, old, 1500)) is .Err(.Version { found: 3, supported: 2 })
+    assert (try spike.text.Index.open(e.terms, e.postings, old, 1500)) is .Err(.Version { found: 3, supported: 2 })
 }
 
 test "a row scores the same whichever segment holds it" {
     let rows = ["red fox", "red red hen", "blue fox and a long tail of words", "grey wolf"]
     let terms = ["red", "fox"]
-    let whole = artery.text.build(column(rows, false), 0, artery.core.TextRules.plain(), [])?
-    let one = artery.text.Index.open(whole.terms, whole.postings, whole.norms, 4)?
-    let all = one.search(terms, stats_of(one, terms)?, artery.text.Bm25 {}, artery.core.AllDocs { n: 4 }, 10)?
-    let ea = artery.text.build(column(rows[0..1], false), 0, artery.core.TextRules.plain(), [])?
-    let eb = artery.text.build(column(rows[1..4], false), 0, artery.core.TextRules.plain(), [])?
-    let a = artery.text.Index.open(ea.terms, ea.postings, ea.norms, 1)?
-    let b = artery.text.Index.open(eb.terms, eb.postings, eb.norms, 3)?
+    let whole = spike.text.build(column(rows, false), 0, spike.core.TextRules.plain(), [])?
+    let one = spike.text.Index.open(whole.terms, whole.postings, whole.norms, 4)?
+    let all = one.search(terms, stats_of(one, terms)?, spike.text.Bm25 {}, spike.core.AllDocs { n: 4 }, 10)?
+    let ea = spike.text.build(column(rows[0..1], false), 0, spike.core.TextRules.plain(), [])?
+    let eb = spike.text.build(column(rows[1..4], false), 0, spike.core.TextRules.plain(), [])?
+    let a = spike.text.Index.open(ea.terms, ea.postings, ea.norms, 1)?
+    let b = spike.text.Index.open(eb.terms, eb.postings, eb.norms, 3)?
     let stats = stats_of(a, terms)?
     b.add_stats(terms, mut stats)?
-    let split = a.search(terms, stats, artery.text.Bm25 {}, artery.core.AllDocs { n: 1 }, 10)?
-    for m in b.search(terms, stats, artery.text.Bm25 {}, artery.core.AllDocs { n: 3 }, 10)? {
-        split.push(artery.core.Match { doc: m.doc + 1, score: m.score })
+    let split = a.search(terms, stats, spike.text.Bm25 {}, spike.core.AllDocs { n: 1 }, 10)?
+    for m in b.search(terms, stats, spike.text.Bm25 {}, spike.core.AllDocs { n: 3 }, 10)? {
+        split.push(spike.core.Match { doc: m.doc + 1, score: m.score })
     }
     split.sort()
     assert all.len() == 3 && all[0].doc == 0 && split == all
@@ -283,41 +283,41 @@ test "a row scores the same whichever segment holds it" {
 
 test "an empty column, an empty query and k of zero find nothing" {
     let none: Vec<str> = []
-    let e = artery.text.build(column(none, false), 0, artery.core.TextRules.plain(), [])?
-    let index = artery.text.Index.open(e.terms, e.postings, e.norms, 0)?
+    let e = spike.text.build(column(none, false), 0, spike.core.TextRules.plain(), [])?
+    let index = spike.text.Index.open(e.terms, e.postings, e.norms, 0)?
     let terms = ["a"]
-    assert index.search(terms, stats_of(index, terms)?, artery.text.Bm25 {}, artery.core.AllDocs { n: 0 }, 5)?.is_empty()
+    assert index.search(terms, stats_of(index, terms)?, spike.text.Bm25 {}, spike.core.AllDocs { n: 0 }, 5)?.is_empty()
     let rows = ["a", ""]
-    let f = artery.text.build(column(rows, true), 0, artery.core.TextRules.plain(), [])?
-    let two = artery.text.Index.open(f.terms, f.postings, f.norms, 2)?
-    let docs = artery.core.AllDocs { n: 2 }
+    let f = spike.text.build(column(rows, true), 0, spike.core.TextRules.plain(), [])?
+    let two = spike.text.Index.open(f.terms, f.postings, f.norms, 2)?
+    let docs = spike.core.AllDocs { n: 2 }
     let nothing: Vec<str> = []
-    assert two.search(nothing, stats_of(two, nothing)?, artery.text.Bm25 {}, docs, 5)?.is_empty()
-    assert two.search(terms, stats_of(two, terms)?, artery.text.Bm25 {}, docs, 0)?.is_empty()
-    assert two.search(terms, stats_of(two, terms)?, artery.text.Bm25 {}, docs, 5)?.len() == 1
+    assert two.search(nothing, stats_of(two, nothing)?, spike.text.Bm25 {}, docs, 5)?.is_empty()
+    assert two.search(terms, stats_of(two, terms)?, spike.text.Bm25 {}, docs, 0)?.is_empty()
+    assert two.search(terms, stats_of(two, terms)?, spike.text.Bm25 {}, docs, 5)?.len() == 1
 }
 
 test "unusable settings and statistics are refused" {
     let rows = ["a b", "a"]
-    let e = artery.text.build(column(rows, false), 0, artery.core.TextRules.plain(), [])?
-    let index = artery.text.Index.open(e.terms, e.postings, e.norms, 2)?
+    let e = spike.text.build(column(rows, false), 0, spike.core.TextRules.plain(), [])?
+    let index = spike.text.Index.open(e.terms, e.postings, e.norms, 2)?
     let terms = ["a"]
-    let docs = artery.core.AllDocs { n: 2 }
+    let docs = spike.core.AllDocs { n: 2 }
     let good = stats_of(index, terms)?
     let nan = 0.0f32 / 0.0
-    assert (try index.search(terms, good, artery.text.Bm25 { k1: -1.0 }, docs, 5)) is .Err(.Invalid { .. })
-    assert (try index.search(terms, good, artery.text.Bm25 { b: nan }, docs, 5)) is .Err(.Invalid { .. })
-    assert (try index.search(terms, artery.text.Stats { found: [] }, artery.text.Bm25 {}, docs, 5)) is .Err(.Invalid { .. })
-    assert (try index.search(terms, artery.text.Stats { found: [0u64].to_vec() }, artery.text.Bm25 {}, docs, 5)) is .Err(.Invalid { .. })
-    assert (try index.add_stats(terms, mut artery.text.Stats { found: [] })) is .Err(.Invalid { .. })
+    assert (try index.search(terms, good, spike.text.Bm25 { k1: -1.0 }, docs, 5)) is .Err(.Invalid { .. })
+    assert (try index.search(terms, good, spike.text.Bm25 { b: nan }, docs, 5)) is .Err(.Invalid { .. })
+    assert (try index.search(terms, spike.text.Stats { found: [] }, spike.text.Bm25 {}, docs, 5)) is .Err(.Invalid { .. })
+    assert (try index.search(terms, spike.text.Stats { found: [0u64].to_vec() }, spike.text.Bm25 {}, docs, 5)) is .Err(.Invalid { .. })
+    assert (try index.add_stats(terms, mut spike.text.Stats { found: [] })) is .Err(.Invalid { .. })
 }
 
 test "damaged sections fail or answer, but never trap" (seed: u64) {
     let rng = std.tape.fresh(seed)
     let rows = sample(mut rng, 600, 80, 12)
-    let e = artery.text.build(column(rows, false), 0, artery.core.TextRules.plain(), [])?
+    let e = spike.text.build(column(rows, false), 0, spike.core.TextRules.plain(), [])?
     let terms = ["w0", "w1", "w5", "w40", "w79"]
-    let docs = artery.core.AllDocs { n: 600 }
+    let docs = spike.core.AllDocs { n: 600 }
     for round in 0..400u64 {
         let t = e.terms.clone()
         let p = e.postings.clone()
@@ -331,19 +331,19 @@ test "damaged sections fail or answer, but never trap" (seed: u64) {
             }
         }
         if rng.pick(20) == 0 { n.truncate(rng.pick(n.len())) }
-        if (try artery.text.Index.open(t, p, n, 600)) is .Ok(index) {
-            let stats = artery.text.Stats { docs: 600, tokens: 3600, found: Vec.filled(5, 600) }
-            assert (try index.search(terms, stats, artery.text.Bm25 {}, docs, 10)) is .Ok(_) | .Err(.Corrupt { .. }) | .Err(.Invalid { .. })
+        if (try spike.text.Index.open(t, p, n, 600)) is .Ok(index) {
+            let stats = spike.text.Stats { docs: 600, tokens: 3600, found: Vec.filled(5, 600) }
+            assert (try index.search(terms, stats, spike.text.Bm25 {}, docs, 10)) is .Ok(_) | .Err(.Corrupt { .. }) | .Err(.Invalid { .. })
         }
     }
 }
 
 test "short postings are refused and out-of-range lengths are safe" {
     let rows = ["a b", "a"]
-    let e = artery.text.build(column(rows, false), 0, artery.core.TextRules.plain(), [])?
+    let e = spike.text.build(column(rows, false), 0, spike.core.TextRules.plain(), [])?
     let short = e.postings.view_of()[0..4]
-    assert (try artery.text.Index.open(e.terms, short, e.norms, 2)) is .Err(.Corrupt { .. })
-    let index = artery.text.Index.open(e.terms, e.postings, e.norms, 2)?
+    assert (try spike.text.Index.open(e.terms, short, e.norms, 2)) is .Err(.Corrupt { .. })
+    let index = spike.text.Index.open(e.terms, e.postings, e.norms, 2)?
     assert index.doc_len(0) == 2.0 && index.doc_len(1) == 1.0
     assert index.doc_len(2) == 0.0 && index.doc_len(99) == 0.0
 }
@@ -361,11 +361,11 @@ test "dense terms with counts above 255 score exactly" {
         }
         rows.push(row)
     }
-    let e = artery.text.build(column(rows, false), 0, artery.core.TextRules.plain(), [])?
-    let index = artery.text.Index.open(e.terms, e.postings, e.norms, n.to_u32())?
+    let e = spike.text.build(column(rows, false), 0, spike.core.TextRules.plain(), [])?
+    let index = spike.text.Index.open(e.terms, e.postings, e.norms, n.to_u32())?
     let terms = ["hot"]
-    let docs = artery.core.AllDocs { n: n.to_u32() }
-    for bm25 in [artery.text.Bm25 {}, artery.text.Bm25 { k1: 900.0, b: 0.0 }] {
+    let docs = spike.core.AllDocs { n: n.to_u32() }
+    for bm25 in [spike.text.Bm25 {}, spike.text.Bm25 { k1: 900.0, b: 0.0 }] {
         let stats = stats_of(index, terms)?
         for k in [1u32, 10, 300] {
             assert index.search(terms, stats, bm25, docs, k)? == flat(rows, terms, stats, bm25, docs, k)?
@@ -375,13 +375,13 @@ test "dense terms with counts above 255 score exactly" {
 
 test "forms of a word are counted as one, and stop words not at all" {
     let rows = ["the refund of refunds", "Café", "cafes and the cafe", "of the", "refunding a café"]
-    let rules = artery.core.TextRules {}
-    let e = artery.text.build(column(rows, false), 0, rules, [])?
-    let index = artery.text.Index.open(e.terms, e.postings, e.norms, 5)?
+    let rules = spike.core.TextRules {}
+    let e = spike.text.build(column(rows, false), 0, rules, [])?
+    let index = spike.text.Index.open(e.terms, e.postings, e.norms, 5)?
     assert std.bytes.load_u64_le(e.norms, 0) == 7
     for (word, docs) in [("refund", 2u32), ("cafe", 3)] { assert index.find(word)? is .Some(found) && found.docs == docs }
     for word in ["refunds", "the", "café", "cafes", "of"] { assert index.find(word)? is .None }
-    let terms = artery.text.tokenize("REFUNDED", rules, [])?
-    let hits = index.search(terms, stats_of(index, terms)?, artery.text.Bm25 {}, artery.core.AllDocs { n: 5 }, 10)?
+    let terms = spike.text.tokenize("REFUNDED", rules, [])?
+    let hits = index.search(terms, stats_of(index, terms)?, spike.text.Bm25 {}, spike.core.AllDocs { n: 5 }, 10)?
     assert [h.doc for h in hits] == [0, 4]
 }

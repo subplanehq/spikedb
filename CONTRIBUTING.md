@@ -1,12 +1,12 @@
 # Contributing
 
-Practical setup and local workflows for ArteryDB. Process and change policy live
+Practical setup and local workflows for SpikeDB. Process and change policy live
 in [.github/GOVERNANCE.md](.github/GOVERNANCE.md), implementation design laws
 in [CODE_RULES.md](CODE_RULES.md), and binding technical rules in
 [AGENTS.md](AGENTS.md). When this page disagrees with `AGENTS.md`, `AGENTS.md`
 wins.
 
-ArteryDB has **no GitHub CI**. Every required check is a local gate: run it
+SpikeDB has **no GitHub CI**. Every required check is a local gate: run it
 yourself before you push or mark a pull request ready.
 
 ## Start in the right place
@@ -30,7 +30,7 @@ accepted issue before opening a pull request.
 | `wasm-ld` | Links the WebAssembly module built by `tools/build.sh` | LLVM 16+ from your package manager |
 | `just` | Task runner; all gate recipes live in [`justfile`](justfile) | `cargo install just` |
 | `typos-cli` | Spell check run by the gates | `cargo install typos-cli --locked` |
-| Python 3.10+ with `pytest`, `numpy`, `pyarrow`, `mypy` | Python binding tests, helper scripts, smoke tests and type checks | `python3 -m pip install pytest numpy pyarrow mypy` (add `lancedb`, `pandas` and `pylance` for the LanceDB parity and smoke comparisons) |
+| Python 3.10+ with `pytest`, `numpy`, `pyarrow`, `mypy` | Python binding tests, helper scripts, smoke tests and type checks | `python3 -m pip install pytest numpy pyarrow mypy` (add `lancedb`, `pandas`, `pydantic`, `polars` and `pylance` for the LanceDB parity and smoke comparisons, and `boto3` with an [s0](https://github.com/subplanehq/s0) server at `~/.local/bin/s0` for the S3 tests, which are skipped without them) |
 | Node 22.18+ | Node and WebAssembly binding builds and tests | [nodejs.org](https://nodejs.org) |
 
 ## First build
@@ -87,7 +87,7 @@ Run additional recipes based on what changed:
 | Wasm or a `DOORS` function | `blood build` (it finds link errors that `blood check` and native tests do not), `node --test tools/wasm-small.test.mjs`, and `npm run build && npm test` in `bindings/wasm` (the build prints the size; the package must stay under 150 KB). Add any new `need_text`, `need_extras` or `need_regex` call to `bindings/wasm/test/extras.test.ts` |
 | On-disk format or what stored bytes mean | Follow [Changing the format](docs/format.md#changing-the-format), bump the affected versions, keep reading every older version, save a new sample table in `pkg/engine/samples` (never edit or delete an existing one), add the version-table line, and run `blood test pkg/engine/` |
 | Storage or durability | Add a power-loss sweep in the style of `pkg/storage/storage_tests.blood`, run `blood test pkg/storage/`, and run `python3 tools/soak.py --dir /tmp/soak` for longer mixed work |
-| Performance or kernels | Test tuned kernels against `artery.kernel.scalar` and graph search against `artery.core.flat_search`; run `blood test pkg/kernel/` and `blood test --release`, plus the benchmarks under `benchmarks/` when results are meant to change |
+| Performance or kernels | Test tuned kernels against `spike.kernel.scalar` and graph search against `spike.core.flat_search`; run `blood test pkg/kernel/` and `blood test --release`, plus the benchmarks under `benchmarks/` when results are meant to change |
 
 `blood build` is what finds link errors like missing Wasm doors. Design laws for
 every change live in [CODE_RULES.md](CODE_RULES.md) and

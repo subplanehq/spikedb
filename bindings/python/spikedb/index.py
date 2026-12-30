@@ -1,6 +1,6 @@
 """LanceDB's index configurations, for `table.create_index("column", config=...)`.
 
-ArteryDB has one kind of index for each kind of column: a graph for vectors, BM25 for strings, and
+SpikeDB has one kind of index for each kind of column: a graph for vectors, BM25 for strings, and
 a value index for filters. So of a vector configuration only `distance_type` counts, and of the others
 nothing does. The settings that tune LanceDB's own index types are accepted and do nothing.
 """
@@ -151,7 +151,7 @@ def text_rules(
         raise ValueError(f"analyzer={analyzer!r} does not go with base_tokenizer={tokenizer!r}")
     words = _WORDS.get(tokenizer)
     if words is None:
-        warnings.warn(f"ArteryDB has no {tokenizer!r} tokenizer, so it splits text into words", stacklevel=3)
+        warnings.warn(f"SpikeDB has no {tokenizer!r} tokenizer, so it splits text into words", stacklevel=3)
         words = "letters"
     plain = words in ("grams", "code")
     rules = {

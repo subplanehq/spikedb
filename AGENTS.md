@@ -1,4 +1,4 @@
-# AGENTS.md — ArteryDB contributor & agent rules
+# AGENTS.md — SpikeDB contributor & agent rules
 
 Binding rules for humans and AI agents. Read [ARCHITECTURE.md](ARCHITECTURE.md)
 first: it says what each package owns and how they meet.
@@ -28,7 +28,7 @@ just check
   checks, no suppressed lint warnings, no unreasoned allowances, no ignored
   failing tests.
 - Supporting tools: `tools/check.sh`, `python3 -m pytest smoke/` (real use
-  cases on LanceDB and ArteryDB, ~30 seconds), `python3 tools/soak.py --dir
+  cases on LanceDB and SpikeDB, ~30 seconds), `python3 tools/soak.py --dir
   /tmp/soak` (mixed work, leaks and decay), and `python3 tools/platform_check.py`
   (Mac/Windows report). `blood check` and `blood lint pkg/` are fast; fix lint
   warnings (`unused_needs` advice on a function that still fails `Unsupported`
@@ -53,15 +53,15 @@ just check
 - `@target_feature` is refused outside `std`, so one build cannot switch to
   AVX-512 at run time. `BLOOD_CPU=x86-64-v4` or `BLOOD_CPU=icelake-server`
   (adds VNNI) compiles a whole library for it.
-- `f16` conversions do not link on WebAssembly: use `artery.kernel.f16_at` and
+- `f16` conversions do not link on WebAssembly: use `spike.kernel.f16_at` and
   `narrow_f16`. `fma` is an emulated call there, so write `a * b + c`.
 - The browser package has to stay under 150 KB: `npm run build` in
   `bindings/wasm` prints its size. One `f32` or `f64` printed in a message adds
   16 KB of tables, so say what is wrong with it instead, and the first use of
-  std's `sort` or `sort_by` adds 5 KB: `artery.core.sort` does not.
+  std's `sort` or `sort_by` adds 5 KB: `spike.core.sort` does not.
 - That package keeps text search and rarely used code in files of their own:
   `DOORS` in `bindings/wasm/scripts/split.mjs` names the functions that begin
-  each. Call `artery.core.need_text()?`, `need_extras()?` or `need_regex()?`
+  each. Call `spike.core.need_text()?`, `need_extras()?` or `need_regex()?`
   before anything that reaches one, while the call has changed nothing yet, and
   add the call to `bindings/wasm/test/extras.test.ts`.
 - `blood build` is what finds link errors like that one. `blood check` and
@@ -74,13 +74,13 @@ just check
 - **File size ceiling**: no file over 800 lines
   (`scripts/check-file-sizes.py`).
 - **Package boundaries** (`scripts/check-boundaries.py`): stay in your package.
-  If you need another package's public signature changed, or `artery.core` or
-  `artery.format`, make that a small pull request of its own so other work can
+  If you need another package's public signature changed, or `spike.core` or
+  `spike.format`, make that a small pull request of its own so other work can
   pick it up.
-- Fail with `artery.core.Error`. Never trap on bytes read from disk or
+- Fail with `spike.core.Error`. Never trap on bytes read from disk or
   arguments from a caller. For an impossible case write `assert false` and
   return some value.
-- Only `artery.storage` does I/O, through `std.sys.Fs`, with `needs` effects
+- Only `spike.storage` does I/O, through `std.sys.Fs`, with `needs` effects
   declared on the signature.
 - A function that fails `Unsupported` is a contract waiting for a body. Replace
   the body, drop the `_` from its parameters, keep the signature and doc comment
@@ -90,9 +90,9 @@ just check
 
 ## 4. Determinism & verification invariants
 
-- Tuned kernels are tested against `artery.kernel.scalar`, and graph search
-  against `artery.core.flat_search`.
-- Every durable operation in `artery.storage` has a power-loss sweep like the
+- Tuned kernels are tested against `spike.kernel.scalar`, and graph search
+  against `spike.core.flat_search`.
+- Every durable operation in `spike.storage` has a power-loss sweep like the
   ones in `pkg/storage/storage_tests.blood`.
 - Never edit or delete a table in `pkg/engine/samples`.
 - The format of local tables is frozen: every later build opens the tables

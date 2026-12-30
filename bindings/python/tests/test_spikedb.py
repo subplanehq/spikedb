@@ -1,4 +1,4 @@
-"""Behavior that is ArteryDB's own, or where it differs from LanceDB on purpose."""
+"""Behavior that is SpikeDB's own, or where it differs from LanceDB on purpose."""
 
 import gc
 
@@ -6,16 +6,16 @@ import numpy as np
 import pyarrow as pa
 import pytest
 
-import arterydb
-from arterydb.exceptions import CorruptError, DimensionError, FilterError, InvalidInputError, NotFoundError
-from arterydb.rerankers import LinearCombinationReranker, RRFReranker
+import spikedb
+from spikedb.exceptions import CorruptError, DimensionError, FilterError, InvalidInputError, NotFoundError
+from spikedb.rerankers import LinearCombinationReranker, RRFReranker
 
 ROWS = [{"id": i, "text": f"word{i} shared", "vector": [float(i), 1.0]} for i in range(20)]
 
 
 @pytest.fixture
 def db(tmp_path):
-    return arterydb.connect(tmp_path)
+    return spikedb.connect(tmp_path)
 
 
 @pytest.fixture
@@ -25,7 +25,7 @@ def table(db):
 
 def test_refuses_remote_databases():
     with pytest.raises(ValueError, match="local path, file:// or s3://"):
-        arterydb.connect("gs://bucket/db")
+        spikedb.connect("gs://bucket/db")
 
 
 def test_errors_carry_the_librarys_message_and_type(db, table):
@@ -40,7 +40,7 @@ def test_errors_carry_the_librarys_message_and_type(db, table):
 @pytest.mark.parametrize("encoding", ["f32", "f16", "i8", "bit"])
 @pytest.mark.parametrize("metric", ["l2", "cosine", "dot"])
 def test_encoding_and_metric_from_the_schema(db, encoding, metric):
-    metadata = {"artery.encoding": encoding, "artery.metric": metric}
+    metadata = {"spike.encoding": encoding, "spike.metric": metric}
     schema = pa.schema(
         [pa.field("id", pa.int64()), pa.field("vector", pa.list_(pa.float32(), 8), metadata=metadata)]
     )
@@ -54,7 +54,7 @@ def test_encoding_and_metric_from_the_schema(db, encoding, metric):
 def test_create_index_changes_the_metric_searches_use(table):
     table.create_index(metric="cosine", encoding="i8")
     metadata = table.schema.field("vector").metadata
-    assert (metadata[b"artery.metric"], metadata[b"artery.encoding"]) == (b"cosine", b"i8")
+    assert (metadata[b"spike.metric"], metadata[b"spike.encoding"]) == (b"cosine", b"i8")
     [row] = table.search([0.0, 5.0]).limit(1).to_list()
     assert row["id"] == 0 and row["_distance"] == pytest.approx(0.0, abs=1e-4)
 
@@ -146,7 +146,7 @@ def test_a_forgotten_table_releases_its_lock(db, tmp_path):
     for _ in range(3):
         db.create_table("t", data=ROWS, mode="overwrite")
         gc.collect()
-        assert arterydb.connect(tmp_path).open_table("t").count_rows() == 20
+        assert spikedb.connect(tmp_path).open_table("t").count_rows() == 20
 
 
 def test_close_then_use_reopens(table):
@@ -197,7 +197,7 @@ def test_an_overwrite_shows_in_open_tables_and_a_failed_one_changes_nothing(db):
     assert table.schema.names == ["other"] and table.count_rows() == 2
     table.add([{"other": "c"}])
     assert db.open_table("t").count_rows("other = 'c'") == 1
-    f16 = pa.field("v", pa.list_(pa.float32(), 2), metadata={"artery.encoding": "f16"})
+    f16 = pa.field("v", pa.list_(pa.float32(), 2), metadata={"spike.encoding": "f16"})
     with pytest.raises(InvalidInputError):
         db.create_table("t", data=[{"v": [1e30, 1.0]}], schema=pa.schema([f16]), mode="overwrite")
     assert table.count_rows() == 3
@@ -219,7 +219,7 @@ def test_verify_finds_damage(db, tmp_path):
 @pytest.mark.parametrize("how, vectors", [("fill", [[1, 2], [1, 0], [0, 0]]), ("drop", [[1, 2]]), ("null", [[1, 2], None, None])])
 def test_bad_vectors_of_bytes(tmp_path, how, vectors):
     rows = [{"vector": [1, 2]}, {"vector": [1]}, {"vector": None}]
-    table = arterydb.connect(tmp_path / "db").create_table("t", data=rows, on_bad_vectors=how)
+    table = spikedb.connect(tmp_path / "db").create_table("t", data=rows, on_bad_vectors=how)
     assert table.schema.field("vector").type == pa.list_(pa.uint8(), 2)
     assert [row["vector"] for row in table.to_arrow().to_pylist()] == vectors
 
@@ -231,7 +231,7 @@ def test_a_filter_that_few_rows_pass_finds_the_nearest_in_a_large_table(db):
     basis = rng.normal(size=(24, dim)).astype("f4")
     vectors = rng.normal(size=(rows, 24)).astype("f4") @ basis + rng.normal(size=(rows, dim)).astype("f4") * 0.5
     label = rng.integers(100, size=rows)
-    i8 = {"artery.encoding": "i8", "artery.metric": "cosine"}
+    i8 = {"spike.encoding": "i8", "spike.metric": "cosine"}
     schema = pa.schema([("id", pa.int64()), ("label", pa.int64()), pa.field("vector", pa.list_(pa.float32(), dim), metadata=i8)])
     table = db.create_table("large", schema=schema)
     column = pa.FixedSizeListArray.from_arrays(pa.array(vectors.reshape(-1)), dim)

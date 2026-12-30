@@ -1,4 +1,4 @@
-"""Embedded vector and hybrid search with the LanceDB API: `import arterydb as lancedb`."""
+"""Embedded vector and hybrid search with the LanceDB API: `import spikedb as lancedb`."""
 
 import os as _os
 

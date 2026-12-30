@@ -402,11 +402,11 @@ class QueryBuilder:
         return self
 
     def nprobes(self, nprobes: int) -> "QueryBuilder":
-        """Does nothing: it tunes LanceDB's IVF index, which ArteryDB does not have. See `ef`."""
+        """Does nothing: it tunes LanceDB's IVF index, which SpikeDB does not have. See `ef`."""
         return self
 
     def refine_factor(self, refine_factor: int) -> "QueryBuilder":
-        """Does nothing: it tunes LanceDB's PQ index, which ArteryDB does not have. See `ef`."""
+        """Does nothing: it tunes LanceDB's PQ index, which SpikeDB does not have. See `ef`."""
         return self
 
     def fast_search(self) -> "QueryBuilder":

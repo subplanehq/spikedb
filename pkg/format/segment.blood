@@ -1,4 +1,4 @@
-namespace artery.format
+namespace spike.format
 
 /// The first eight bytes of every segment file.
 pub const SEGMENT_MAGIC: [u8; 8] = b"ARTERY1\0"
@@ -158,9 +158,9 @@ priv fn head_checksum(head: [u8]) -> u64 {
 /// Decodes and checks the header and section table: every section lies inside the file, past the
 /// table. Reads nothing else, so opening is O(sections) however large the file is; call `verify`
 /// to check the sections themselves. Sections of an unknown kind are skipped.
-pub fn Segment.open(file: [u8]) -> Segment fails { artery.core.Error } {
+pub fn Segment.open(file: [u8]) -> Segment fails { spike.core.Error } {
     if file.len() < HEADER { fail .Corrupt { what: "segment shorter than its header", at: file.len() } }
-    if file[0..8] != SEGMENT_MAGIC[..] { fail .Corrupt { what: "not an ArteryDB segment", at: 0 } }
+    if file[0..8] != SEGMENT_MAGIC[..] { fail .Corrupt { what: "not a SpikeDB segment", at: 0 } }
     let version = std.bytes.load_u32_le(file, 8)
     if version < SEGMENT_OLDEST || version > SEGMENT_VERSION { fail .Version { found: version, supported: SEGMENT_VERSION } }
     let count = std.bytes.load_u32_le(file, 12)
@@ -207,7 +207,7 @@ pub fn Segment.find(s: Segment, kind: SectionKind, field: u32) -> Option<Section
 }
 
 /// The section's bytes, borrowed from `file`: the one `s` was opened from.
-pub fn Segment.bytes(s: Segment, file: [u8], kind: SectionKind, field: u32) -> [u8] from { file } fails { artery.core.Error } {
+pub fn Segment.bytes(s: Segment, file: [u8], kind: SectionKind, field: u32) -> [u8] from { file } fails { spike.core.Error } {
     let .Some(section) = s.find(kind, field) else {
         fail .NotFound { what: "$kind section for field $field" }
     }
@@ -218,12 +218,12 @@ pub fn Segment.bytes(s: Segment, file: [u8], kind: SectionKind, field: u32) -> [
 }
 
 /// Checks every section's checksum. Reads the whole file.
-pub fn Segment.verify(s: Segment, file: [u8]) fails { artery.core.Error } {
+pub fn Segment.verify(s: Segment, file: [u8]) fails { spike.core.Error } {
     for section in s.sections {
         section.verify(file)?
         if section.kind is .Vectors {
             let bytes = s.bytes(file, .Vectors, section.field)?
-            if bytes.len() >= artery.format.VECTOR_HEADER_BYTES {
+            if bytes.len() >= spike.format.VECTOR_HEADER_BYTES {
                 let turned = std.bytes.load_u32_le(bytes, 20)
                 if turned == 1 && s.version < 3 {
                     fail .Corrupt { what: "turned vectors in a segment older than version 3", at: section.offset + 20 }
@@ -234,7 +234,7 @@ pub fn Segment.verify(s: Segment, file: [u8]) fails { artery.core.Error } {
 }
 
 /// Checks one section's checksum. `file` is the one it was opened from.
-pub fn Section.verify(s: Section, file: [u8]) fails { artery.core.Error } {
+pub fn Section.verify(s: Section, file: [u8]) fails { spike.core.Error } {
     if s.offset > file.len() || s.len > file.len() - s.offset {
         fail .Corrupt { what: "${s.kind} section is outside the file", at: s.offset }
     }

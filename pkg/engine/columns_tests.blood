@@ -1,5 +1,5 @@
 /// Changes to a table's columns, against plain rows that are changed the same way.
-namespace artery.engine
+namespace spike.engine
 
 @derive(Eq, Show)
 priv enum Cell { Null, Int(i64), Text(str), Angle(i64) }
@@ -9,14 +9,14 @@ priv enum Holds { Ints, Texts, Vectors }
 
 priv struct Shadow { name: str, holds: Holds, cells: Vec<Cell> }
 
-priv fn shadow_field(name: str, holds: Holds) -> artery.core.Field {
+priv fn shadow_field(name: str, holds: Holds) -> spike.core.Field {
     field(name, match holds { .Ints => .I64, .Texts => .Str, .Vectors => .Vector { dim: 4, encoding: .F32, metric: .L2 } })
 }
 
-priv fn shadow_column(holds: Holds, cells: [Cell]) -> artery.core.Column {
-    let bits = artery.core.DocBits.all(cells.len().to_u32())
+priv fn shadow_column(holds: Holds, cells: [Cell]) -> spike.core.Column {
+    let bits = spike.core.DocBits.all(cells.len().to_u32())
     for i in 0..cells.len() { if cells[i] is .Null { bits.remove(i.to_u32()) } }
-    let data: artery.core.ColumnData = match holds {
+    let data: spike.core.ColumnData = match holds {
         .Ints => .I64([match c { .Int(x) => x, _ => 0 } for c in cells])
         .Texts => {
             let column = strings([match c { .Text(x) => x.clone(), _ => "" } for c in cells])
@@ -28,26 +28,26 @@ priv fn shadow_column(holds: Holds, cells: [Cell]) -> artery.core.Column {
             .Vector { dim: 4, values }
         }
     }
-    artery.core.Column { data, valid: .Some(move bits) }
+    spike.core.Column { data, valid: .Some(move bits) }
 }
 
-priv fn shadow_batch(columns: [Shadow], from: u64) -> artery.core.Batch {
+priv fn shadow_batch(columns: [Shadow], from: u64) -> spike.core.Batch {
     let end = columns[0].cells.len()
-    artery.core.Batch {
-        schema: artery.core.Schema { fields: [shadow_field(c.name, c.holds) for c in columns] }
+    spike.core.Batch {
+        schema: spike.core.Schema { fields: [shadow_field(c.name, c.holds) for c in columns] }
         rows: (end - from).to_u32()
         columns: [shadow_column(c.holds, c.cells.view_of()[from..end]) for c in columns]
     }
 }
 
-priv fn check_shadow(mut t: Table, want: [Shadow]) needs { std.sys.Fs, std.tasks.Tasks, artery.storage.StoreOps } fails { artery.core.Error } {
+priv fn check_shadow(mut t: Table, want: [Shadow]) needs { std.sys.Fs, std.tasks.Tasks, spike.storage.StoreOps } fails { spike.core.Error } {
     t.refresh()?
-    let found = t.search(artery.core.Query { limit: 100_000 })?
+    let found = t.search(spike.core.Query { limit: 100_000 })?
     let n = want[0].cells.len()
     assert found.rows.to_u64() == n && found.schema.fields.len() == want.len() + 1
     let place: Vec<u64> = Vec.filled(n, n)
     for row in 0..found.rows {
-        let id = artery.core.Columns.int_at(found, 0, row)
+        let id = spike.core.Columns.int_at(found, 0, row)
         for i in 0..n { if want[0].cells[i] == .Int(id) { place[row.to_u64()] = i } }
         assert place[row.to_u64()] < n
     }
@@ -55,11 +55,11 @@ priv fn check_shadow(mut t: Table, want: [Shadow]) needs { std.sys.Fs, std.tasks
         assert found.schema.fields[c].name == want[c].name
         for row in 0..found.rows {
             let cell = want[c].cells[place[row.to_u64()]].clone()
-            assert artery.core.Columns.is_null(found, c.to_u32(), row) == (cell is .Null)
+            assert spike.core.Columns.is_null(found, c.to_u32(), row) == (cell is .Null)
             match cell {
                 .Null => ()
-                .Int(x) => assert artery.core.Columns.int_at(found, c.to_u32(), row) == x
-                .Text(x) => assert artery.core.Columns.bytes_at(found, c.to_u32(), row) == std.bytes.of_str(x)
+                .Int(x) => assert spike.core.Columns.int_at(found, c.to_u32(), row) == x
+                .Text(x) => assert spike.core.Columns.bytes_at(found, c.to_u32(), row) == std.bytes.of_str(x)
                 .Angle(x) => if found.columns[c].data is .Vector { values, .. } {
                     let at = row.to_u64() * 4
                     assert near_enough(values.view_of()[at..at + 4], circle(x.to_f32()))
@@ -75,14 +75,14 @@ priv fn check_shadow(mut t: Table, want: [Shadow]) needs { std.sys.Fs, std.tasks
             .Int(x) => assert t.count_rows(.Some("$name = $x"))? == same
             .Text(x) => {
                 assert t.count_rows(.Some("$name = '$x'"))? == same
-                let hits = t.search(artery.core.Query { text: .Some(artery.core.Words.any(x)), text_column: .Some(name.clone()), limit: 100_000 })?
+                let hits = t.search(spike.core.Query { text: .Some(spike.core.Words.any(x)), text_column: .Some(name.clone()), limit: 100_000 })?
                 assert hits.rows.to_u64() == same
             }
             .Angle(x) => {
-                let hits = t.search(artery.core.Query { vector: .Some(circle(x.to_f32())), vector_column: .Some(name.clone()), metric: .Some(.L2), limit: same.to_u32(), ef: 256 })?
+                let hits = t.search(spike.core.Query { vector: .Some(circle(x.to_f32())), vector_column: .Some(name.clone()), metric: .Some(.L2), limit: same.to_u32(), ef: 256 })?
                 assert hits.rows.to_u64() == same
                 for row in 0..hits.rows {
-                    let id = artery.core.Columns.int_at(hits, 0, row)
+                    let id = spike.core.Columns.int_at(hits, 0, row)
                     let at = want[0].cells.find_index({ c => c == .Int(id) }) ?? n
                     assert want[c].cells[at] == .Angle(x)
                 }
@@ -112,10 +112,10 @@ priv fn grow(mut rng: std.Tape, mut want: Vec<Shadow>, mut next: i64, n: u64) ->
     from
 }
 
-test "columns added, dropped and altered leave the rows as they should be" (seed: u64) { provide { artery.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+test "columns added, dropped and altered leave the rows as they should be" (seed: u64) { provide { spike.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
     let rng = std.tape.fresh(seed)
     provide { std.sys.Host, std.tasks.PoolTasks } {
-        let dir = std.r#test.TempDir.with_prefix("artery")?
+        let dir = std.r#test.TempDir.with_prefix("spike")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let db = connect(dir.join("db"))?
         let want: Vec<Shadow> = [
@@ -146,7 +146,7 @@ test "columns added, dropped and altered leave the rows as they should be" (seed
                     for c in 0..want.len() { want[c].cells = [want[c].cells[i].clone() for i in keep] }
                 }
                 4 => {
-                    a.add_columns([artery.core.Expression { name: "n$round", sql: "id * 2 + 1" }, artery.core.Expression { name: "s$round", sql: "'word' || (id % 7)" }])?
+                    a.add_columns([spike.core.Expression { name: "n$round", sql: "id * 2 + 1" }, spike.core.Expression { name: "s$round", sql: "'word' || (id % 7)" }])?
                     want.push(Shadow { name: "n$round", holds: .Ints, cells: [match c { .Int(id) => .Int(id * 2 + 1), _ => .Null } for c in want[0].cells] })
                     want.push(Shadow { name: "s$round", holds: .Texts, cells: [match c { .Int(id) => .Text("word${id % 7}"), _ => .Null } for c in want[0].cells] })
                 }
@@ -156,7 +156,7 @@ test "columns added, dropped and altered leave the rows as they should be" (seed
                     for i in 0..3u64 { want.push(Shadow { name: "e$round$i", holds: kinds[i], cells: [.Null for _ in want[0].cells] }) }
                 }
                 6 => if one <= last {
-                    a.add_columns([artery.core.Expression { name: "c$round", sql: want[one].name.clone() }])?
+                    a.add_columns([spike.core.Expression { name: "c$round", sql: want[one].name.clone() }])?
                     want.push(Shadow { name: "c$round", holds: want[one].holds, cells: want[one].cells.clone() })
                 }
                 7 => if one <= last {
@@ -168,17 +168,17 @@ test "columns added, dropped and altered leave the rows as they should be" (seed
                     want[one].name = "r$round"
                 }
                 9 => if one <= last {
-                    let to: artery.core.Field = match want[one].holds {
-                        .Ints => artery.core.Field { name: "", kind: .I64, meaning: .Some(.Int { bits: 16, signed: true }) }
-                        .Texts => artery.core.Field { name: "", kind: .Str }
-                        .Vectors => artery.core.Field { name: "", kind: .Vector { dim: 4, encoding: .F16, metric: .L2 } }
+                    let to: spike.core.Field = match want[one].holds {
+                        .Ints => spike.core.Field { name: "", kind: .I64, meaning: .Some(.Int { bits: 16, signed: true }) }
+                        .Texts => spike.core.Field { name: "", kind: .Str }
+                        .Vectors => spike.core.Field { name: "", kind: .Vector { dim: 4, encoding: .F16, metric: .L2 } }
                     }
                     a.alter_columns([ColumnChange { path: want[one].name.clone(), to: .Some(to) }])?
                 }
                 _ => if one <= last && !want[0].cells.is_empty() {
                     let m = rng.pick(3).to_i64() + 1
                     let cell = random_cell(mut rng, want[one].holds)
-                    let row = artery.core.Batch { schema: artery.core.Schema { fields: [shadow_field(want[one].name, want[one].holds)] }, rows: 1, columns: [shadow_column(want[one].holds, [cell.clone()])] }
+                    let row = spike.core.Batch { schema: spike.core.Schema { fields: [shadow_field(want[one].name, want[one].holds)] }, rows: 1, columns: [shadow_column(want[one].holds, [cell.clone()])] }
                     let _ = a.update(.Some("id % $m = 0"), move row, [])?
                     for i in 0..want[0].cells.len() { if want[0].cells[i] is .Int(id) && id % m == 0 { want[one].cells[i] = cell.clone() } }
                 }
@@ -222,96 +222,96 @@ priv fn i16_list_cell(items: [Option<i64>]) -> Vec<u8> {
     out
 }
 
-priv fn col_bytes(cells: [Vec<u8>], valid: Option<artery.core.DocBits>) -> artery.core.Column {
+priv fn col_bytes(cells: [Vec<u8>], valid: Option<spike.core.DocBits>) -> spike.core.Column {
     let (ends, bytes): (Vec<u32>, Vec<u8>) = ([], [])
     for cell in cells {
         bytes.push_bytes(cell)
         ends.push(bytes.len().to_u32())
     }
-    artery.core.Column { data: .Str { ends, bytes }, valid: valid.clone() }
+    spike.core.Column { data: .Str { ends, bytes }, valid: valid.clone() }
 }
 
-test "alter_columns rescales decimals, widens list items, and checks UInt64 bounds atomically" { provide { artery.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+test "alter_columns rescales decimals, widens list items, and checks UInt64 bounds atomically" { provide { spike.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
     provide { std.sys.Host, std.tasks.PoolTasks } {
-        let dir = std.r#test.TempDir.with_prefix("artery")?
+        let dir = std.r#test.TempDir.with_prefix("spike")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let db = connect(dir.join("db"))?
-        let valid = artery.core.DocBits.all(2)
-        let i16_item = artery.core.Field { name: "item", kind: .I64, nullable: true, meaning: .Some(.Int { bits: 16, signed: true }) }
-        let batch = artery.core.Batch {
-            schema: artery.core.Schema {
+        let valid = spike.core.DocBits.all(2)
+        let i16_item = spike.core.Field { name: "item", kind: .I64, nullable: true, meaning: .Some(.Int { bits: 16, signed: true }) }
+        let batch = spike.core.Batch {
+            schema: spike.core.Schema {
                 fields: [
-                    artery.core.Field { name: "id", kind: .I64 }
-                    artery.core.Field { name: "price", kind: .Bytes, nullable: true, meaning: .Some(.Decimal { bits: 128, precision: 10, scale: 2 }) }
-                    artery.core.Field { name: "nums", kind: .Bytes, nullable: true, meaning: .Some(.List { size: 0, items: [i16_item] }) }
-                    artery.core.Field { name: "u", kind: .I64, meaning: .Some(.Int { bits: 64, signed: false }) }
+                    spike.core.Field { name: "id", kind: .I64 }
+                    spike.core.Field { name: "price", kind: .Bytes, nullable: true, meaning: .Some(.Decimal { bits: 128, precision: 10, scale: 2 }) }
+                    spike.core.Field { name: "nums", kind: .Bytes, nullable: true, meaning: .Some(.List { size: 0, items: [i16_item] }) }
+                    spike.core.Field { name: "u", kind: .I64, meaning: .Some(.Int { bits: 64, signed: false }) }
                 ]
             }
             rows: 2
             columns: [
-                artery.core.Column { data: .I64([1, 2]) }
+                spike.core.Column { data: .I64([1, 2]) }
                 col_bytes([dec_bytes(150, 0), dec_bytes((-200i64).cast_unsigned(), ~0u64)], .Some(valid.clone()))
                 col_bytes([i16_list_cell([.Some(-5), .None, .Some(300)]), i16_list_cell([.Some(7)])], .Some(valid))
-                artery.core.Column { data: .I64([10, 9223372036854788153u64.cast_signed()]) }
+                spike.core.Column { data: .I64([10, 9223372036854788153u64.cast_signed()]) }
             ]
         }
         let t = db.create_table("alt", move batch)?
         defer t.close()?
         t.optimize()?
-        let i16_item2 = artery.core.Field { name: "item", kind: .I64, nullable: true, meaning: .Some(.Int { bits: 16, signed: true }) }
-        let more = artery.core.Batch {
-            schema: artery.core.Schema {
+        let i16_item2 = spike.core.Field { name: "item", kind: .I64, nullable: true, meaning: .Some(.Int { bits: 16, signed: true }) }
+        let more = spike.core.Batch {
+            schema: spike.core.Schema {
                 fields: [
-                    artery.core.Field { name: "id", kind: .I64 }
-                    artery.core.Field { name: "price", kind: .Bytes, nullable: true, meaning: .Some(.Decimal { bits: 128, precision: 10, scale: 2 }) }
-                    artery.core.Field { name: "nums", kind: .Bytes, nullable: true, meaning: .Some(.List { size: 0, items: [i16_item2] }) }
-                    artery.core.Field { name: "u", kind: .I64, meaning: .Some(.Int { bits: 64, signed: false }) }
+                    spike.core.Field { name: "id", kind: .I64 }
+                    spike.core.Field { name: "price", kind: .Bytes, nullable: true, meaning: .Some(.Decimal { bits: 128, precision: 10, scale: 2 }) }
+                    spike.core.Field { name: "nums", kind: .Bytes, nullable: true, meaning: .Some(.List { size: 0, items: [i16_item2] }) }
+                    spike.core.Field { name: "u", kind: .I64, meaning: .Some(.Int { bits: 64, signed: false }) }
                 ]
             }
             rows: 1
             columns: [
-                artery.core.Column { data: .I64([3]) }
+                spike.core.Column { data: .I64([3]) }
                 col_bytes([dec_bytes(125, 0)], .None)
                 col_bytes([i16_list_cell([.Some(9)])], .None)
-                artery.core.Column { data: .I64([25]) }
+                spike.core.Column { data: .I64([25]) }
             ]
         }
         t.add(move more)?
 
-        t.alter_columns([ColumnChange { path: "price", to: .Some(artery.core.Field { name: "", kind: .Bytes, meaning: .Some(.Decimal { bits: 128, precision: 14, scale: 4 }) }) }])?
+        t.alter_columns([ColumnChange { path: "price", to: .Some(spike.core.Field { name: "", kind: .Bytes, meaning: .Some(.Decimal { bits: 128, precision: 14, scale: 4 }) }) }])?
         assert t.count_rows(.Some("price = 1.50 AND price = 1.5000"))? == 1
         assert t.count_rows(.Some("price = -2.00"))? == 1
         assert t.count_rows(.Some("price = 1.25"))? == 1
 
         let v_before = t.version()
-        assert (try t.alter_columns([ColumnChange { path: "price", to: .Some(artery.core.Field { name: "", kind: .Bytes, meaning: .Some(.Decimal { bits: 128, precision: 10, scale: 1 }) }) }])) is .Err(.Invalid { .. })
+        assert (try t.alter_columns([ColumnChange { path: "price", to: .Some(spike.core.Field { name: "", kind: .Bytes, meaning: .Some(.Decimal { bits: 128, precision: 10, scale: 1 }) }) }])) is .Err(.Invalid { .. })
         assert t.version() == v_before
         assert t.schema().fields[1].meaning == .Some(.Decimal { bits: 128, precision: 14, scale: 4 })
 
-        assert (try t.alter_columns([ColumnChange { path: "price", to: .Some(artery.core.Field { name: "", kind: .Bytes, meaning: .Some(.Decimal { bits: 128, precision: 4, scale: 4 }) }) }])) is .Err(.Invalid { .. })
+        assert (try t.alter_columns([ColumnChange { path: "price", to: .Some(spike.core.Field { name: "", kind: .Bytes, meaning: .Some(.Decimal { bits: 128, precision: 4, scale: 4 }) }) }])) is .Err(.Invalid { .. })
         assert t.version() == v_before
 
-        t.alter_columns([ColumnChange { path: "price", to: .Some(artery.core.Field { name: "", kind: .Bytes, meaning: .Some(.Decimal { bits: 256, precision: 40, scale: 2 }) }) }])?
+        t.alter_columns([ColumnChange { path: "price", to: .Some(spike.core.Field { name: "", kind: .Bytes, meaning: .Some(.Decimal { bits: 256, precision: 40, scale: 2 }) }) }])?
         assert t.count_rows(.Some("price = 1.25"))? == 1
 
-        t.alter_columns([ColumnChange { path: "nums", to: .Some(artery.core.Field { name: "", kind: .Bytes, meaning: .Some(.List { size: 0, items: [artery.core.Field { name: "item", kind: .I64, nullable: true }] }) }) }])?
+        t.alter_columns([ColumnChange { path: "nums", to: .Some(spike.core.Field { name: "", kind: .Bytes, meaning: .Some(.List { size: 0, items: [spike.core.Field { name: "item", kind: .I64, nullable: true }] }) }) }])?
         assert t.count_rows(.Some("array_has(nums, 300) AND array_has(nums, -5)"))? == 1
         assert t.count_rows(.Some("array_has(nums, 9)"))? == 1
 
         let v_list = t.version()
-        assert (try t.alter_columns([ColumnChange { path: "nums", to: .Some(artery.core.Field { name: "", kind: .Bytes, meaning: .Some(.List { size: 0, items: [artery.core.Field { name: "item", kind: .I64, nullable: true, meaning: .Some(.Int { bits: 8, signed: true }) }] }) }) }])) is .Err(.Invalid { .. })
+        assert (try t.alter_columns([ColumnChange { path: "nums", to: .Some(spike.core.Field { name: "", kind: .Bytes, meaning: .Some(.List { size: 0, items: [spike.core.Field { name: "item", kind: .I64, nullable: true, meaning: .Some(.Int { bits: 8, signed: true }) }] }) }) }])) is .Err(.Invalid { .. })
         assert t.version() == v_list
 
-        assert (try t.alter_columns([ColumnChange { path: "nums", to: .Some(artery.core.Field { name: "", kind: .Bytes, meaning: .Some(.List { size: 0, items: [artery.core.Field { name: "item", kind: .F64, nullable: true }] }) }) }])) is .Err(.Invalid { .. })
+        assert (try t.alter_columns([ColumnChange { path: "nums", to: .Some(spike.core.Field { name: "", kind: .Bytes, meaning: .Some(.List { size: 0, items: [spike.core.Field { name: "item", kind: .F64, nullable: true }] }) }) }])) is .Err(.Invalid { .. })
 
         let v_u = t.version()
-        assert (try t.alter_columns([ColumnChange { path: "u", to: .Some(artery.core.Field { name: "", kind: .I64 }) }])) is .Err(.Invalid { .. })
+        assert (try t.alter_columns([ColumnChange { path: "u", to: .Some(spike.core.Field { name: "", kind: .I64 }) }])) is .Err(.Invalid { .. })
         assert t.version() == v_u
         let _ = t.delete("id = 2")?
-        t.alter_columns([ColumnChange { path: "u", to: .Some(artery.core.Field { name: "", kind: .I64 }) }])?
-        assert (try t.alter_columns([ColumnChange { path: "id", to: .Some(artery.core.Field { name: "", kind: .I64, meaning: .Some(.Int { bits: 64, signed: false }) }) }])) is .Ok(_)
-        let _ = t.update(.Some("u = 10"), artery.core.Batch { schema: artery.core.Schema { fields: [artery.core.Field { name: "u", kind: .I64 }] }, rows: 1, columns: [artery.core.Column { data: .I64([-1]) }] }, [])?
-        assert (try t.alter_columns([ColumnChange { path: "u", to: .Some(artery.core.Field { name: "", kind: .I64, meaning: .Some(.Int { bits: 64, signed: false }) }) }])) is .Err(.Invalid { .. })
+        t.alter_columns([ColumnChange { path: "u", to: .Some(spike.core.Field { name: "", kind: .I64 }) }])?
+        assert (try t.alter_columns([ColumnChange { path: "id", to: .Some(spike.core.Field { name: "", kind: .I64, meaning: .Some(.Int { bits: 64, signed: false }) }) }])) is .Ok(_)
+        let _ = t.update(.Some("u = 10"), spike.core.Batch { schema: spike.core.Schema { fields: [spike.core.Field { name: "u", kind: .I64 }] }, rows: 1, columns: [spike.core.Column { data: .I64([-1]) }] }, [])?
+        assert (try t.alter_columns([ColumnChange { path: "u", to: .Some(spike.core.Field { name: "", kind: .I64, meaning: .Some(.Int { bits: 64, signed: false }) }) }])) is .Err(.Invalid { .. })
         t.verify()?
     }
  } }}

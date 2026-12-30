@@ -1,4 +1,4 @@
-namespace artery.filter
+namespace spike.filter
 
 priv const BINS: u64 = 1024
 priv const CUT: u32 = 64
@@ -6,7 +6,7 @@ priv const INDEX_VERSION: u32 = 2
 priv const INDEX_HEADER: u64 = 16
 priv const INDEX_ENTRY: u64 = 40
 
-priv fn index_tag(kind: artery.core.ColumnType) -> Option<u32> {
+priv fn index_tag(kind: spike.core.ColumnType) -> Option<u32> {
     match kind { .Bool => .Some(0), .I64 => .Some(1), .F64 => .Some(2), .Str => .Some(3), .Bytes | .Vector { .. } => .None }
 }
 
@@ -31,7 +31,7 @@ priv fn IndexWriter.entry(mut w: IndexWriter, len: u64, rows: u64, min: (u64, u3
     w.entries.push_u32_le(max.1)
 }
 
-priv fn IndexWriter.bound<C: artery.core.Columns>(mut w: IndexWriter, columns: C, number: Option<NumberKind>, field: u32, doc: u32) -> (u64, u32) {
+priv fn IndexWriter.bound<C: spike.core.Columns>(mut w: IndexWriter, columns: C, number: Option<NumberKind>, field: u32, doc: u32) -> (u64, u32) {
     if number is .Some(kind) { return (key_at(columns, kind, field, doc).to_u64(), 0) }
     w.text(columns.bytes_at(field, doc))
 }
@@ -55,7 +55,7 @@ fn IndexWriter.finish(w: IndexWriter, version: u32, tag: u32, docs: u32, bins: u
 
 /// Builds the `ColumnIndex` section for one column: a roaring bitmap for each value, or for each run
 /// of neighboring values when there are many. `kind` is the field's type; vectors have no index.
-pub fn build_index<C: artery.core.Columns>(columns: C, field: u32, kind: artery.core.ColumnType) -> std.bytes.Bytes fails { artery.core.Error } {
+pub fn build_index<C: spike.core.Columns>(columns: C, field: u32, kind: spike.core.ColumnType) -> std.bytes.Bytes fails { spike.core.Error } {
     let .Some(tag) = index_tag(kind) else { fail .Invalid { what: "vector columns have no value index" } }
     let number: Option<NumberKind> = match kind { .Bool => .Some(.Bool), .I64 => .Some(.I64), .F64 => .Some(.F64), _ => .None }
     let nulls: Vec<u32> = []
@@ -96,7 +96,7 @@ pub fn build_index<C: artery.core.Columns>(columns: C, field: u32, kind: artery.
         let max = if b.first == b.last { min } else { w.bound(columns, number, field, known[end - 1]) }
         if b.first != b.last {
             let part = known.slice_mut(start, end)
-            artery.core.sort(mut part)
+            spike.core.sort(mut part)
         }
         w.push(known.view_of()[start..end], min, max)
     }
@@ -134,7 +134,7 @@ priv fn make_bins(starts: [u64], share: u64) -> Vec<Bin> {
 pub struct Index { pub field: u32, priv docs: u32, priv tag: u32, priv bins: u32, priv cuts: u32, priv bytes: [u8] }
 
 /// Checks the header and that the table fits. What the table points at is checked as it is read.
-pub fn Index.open(section: [u8], field: u32, docs: u32) -> Index fails { artery.core.Error } {
+pub fn Index.open(section: [u8], field: u32, docs: u32) -> Index fails { spike.core.Error } {
     let (version, tag, bins) = index_header(section, docs, INDEX_VERSION)?
     if tag > 3 { fail .Corrupt { what: "column index of unknown type $tag", at: 4 } }
     if INDEX_HEADER + entries(bins) * INDEX_ENTRY > section.len() {
@@ -143,7 +143,7 @@ pub fn Index.open(section: [u8], field: u32, docs: u32) -> Index fails { artery.
     Index { field, docs, tag, bins, cuts: if version == 1 { 0 } else { cuts(bins) }, bytes: section }
 }
 
-priv fn index_header(section: [u8], docs: u32, newest: u32) -> (u32, u32, u32) fails { artery.core.Error } {
+priv fn index_header(section: [u8], docs: u32, newest: u32) -> (u32, u32, u32) fails { spike.core.Error } {
     if section.len() < INDEX_HEADER { fail .Corrupt { what: "column index shorter than its header", at: section.len() } }
     let version = std.bytes.load_u32_le(section, 0)
     if version == 0 || version > newest { fail .Version { found: version, supported: newest } }
@@ -154,21 +154,21 @@ priv fn index_header(section: [u8], docs: u32, newest: u32) -> (u32, u32, u32) f
 
 @inline priv fn entry_at(i: u32) -> u64 { INDEX_HEADER + i.to_u64() * INDEX_ENTRY }
 
-fn Index.part(x: Index, entry: u64, at: u64, len: u32) -> [u8] fails { artery.core.Error } {
+fn Index.part(x: Index, entry: u64, at: u64, len: u32) -> [u8] fails { spike.core.Error } {
     if at > x.bytes.len() || len.to_u64() > x.bytes.len() - at {
         fail .Corrupt { what: "column index entry past the end", at: entry }
     }
     x.bytes[at..at + len.to_u64()]
 }
 
-fn Index.set(x: Index, i: u32) -> [u8] fails { artery.core.Error } {
+fn Index.set(x: Index, i: u32) -> [u8] fails { spike.core.Error } {
     let entry = entry_at(i)
     x.part(entry, std.bytes.load_u64_le(x.bytes, entry), std.bytes.load_u32_le(x.bytes, entry + 8))?
 }
 
 fn Index.rows(x: Index, i: u32) -> u64 { std.bytes.load_u32_le(x.bytes, entry_at(i) + 12).to_u64() }
 
-fn Index.flip(x: Index, i: u32, mut words: Vec<u64>) fails { artery.core.Error } {
+fn Index.flip(x: Index, i: u32, mut words: Vec<u64>) fails { spike.core.Error } {
     if !flip_roaring(x.set(i)?, mut words) { fail .Corrupt { what: "column index bitmap", at: entry_at(i) } }
 }
 
@@ -176,7 +176,7 @@ fn Index.flip(x: Index, i: u32, mut words: Vec<u64>) fails { artery.core.Error }
     std.bytes.load_i64_le(x.bytes, entry_at(b + 1) + (if end is .Min { 16 } else { 24 }))
 }
 
-priv fn Index.text(x: Index, b: u32, end: End) -> [u8] fails { artery.core.Error } {
+priv fn Index.text(x: Index, b: u32, end: End) -> [u8] fails { spike.core.Error } {
     let entry = entry_at(b + 1)
     let (at, len) = if end is .Min { (16u64, 32u64) } else { (24u64, 36u64) }
     x.part(entry, std.bytes.load_u64_le(x.bytes, entry + at), std.bytes.load_u32_le(x.bytes, entry + len))?
@@ -195,7 +195,7 @@ priv fn Index.keys_below(x: Index, end: End, key: i64, inclusive: bool) -> u32 {
     lo
 }
 
-priv fn Index.texts_below(x: Index, end: End, text: [u8], inclusive: bool, prefix: bool) -> u32 fails { artery.core.Error } {
+priv fn Index.texts_below(x: Index, end: End, text: [u8], inclusive: bool, prefix: bool) -> u32 fails { spike.core.Error } {
     let (lo, hi) = (0u32, x.bins)
     while lo < hi {
         let mid = lo + (hi - lo) / 2
@@ -206,7 +206,7 @@ priv fn Index.texts_below(x: Index, end: End, text: [u8], inclusive: bool, prefi
     lo
 }
 
-fn Index.bin_of(x: Index, item: Option<Vec<u8>>) -> Option<(u32, bool)> fails { artery.core.Error } {
+fn Index.bin_of(x: Index, item: Option<Vec<u8>>) -> Option<(u32, bool)> fails { spike.core.Error } {
     let .Some(text) = item else { return .None }
     let b = x.texts_below(.Max, text, false, false)?
     if b == x.bins { return .None }
@@ -240,7 +240,7 @@ priv fn add_range(mut spans: Vec<Span>, from: u32, to: u32, first: bool, last: b
     add_span(mut spans, to - 1, to, last)
 }
 
-priv fn Index.find(x: Index, check: Check) -> Vec<Span> fails { artery.core.Error } {
+priv fn Index.find(x: Index, check: Check) -> Vec<Span> fails { spike.core.Error } {
     let out: Vec<Span> = []
     match check {
         .Never => ()
@@ -300,7 +300,7 @@ priv fn Index.cost_of(x: Index, from: u32, to: u32) -> u64 {
     sum
 }
 
-priv fn Index.flip_bins(x: Index, from: u32, to: u32, mut words: Vec<u64>) fails { artery.core.Error } {
+priv fn Index.flip_bins(x: Index, from: u32, to: u32, mut words: Vec<u64>) fails { spike.core.Error } {
     let (a, b) = (x.route(from), x.route(to))
     if (x.cuts == 0 || to - from <= CUT * 2) && x.cost_of(from, to) <= a.cost + b.cost {
         for i in from..to { x.flip(i + 1, mut words)? }
@@ -323,7 +323,7 @@ priv fn Index.route(x: Index, bin: u32) -> Route {
     if below <= above { Route { bin, cut: c, cost: below } } else { Route { bin, cut: c + 1, cost: above } }
 }
 
-priv fn Index.flip_before(x: Index, r: Route, mut words: Vec<u64>) fails { artery.core.Error } {
+priv fn Index.flip_before(x: Index, r: Route, mut words: Vec<u64>) fails { spike.core.Error } {
     if r.cut > x.cuts {
         let all = words.view_of_mut()
         flip_run(mut all, 0, x.docs.to_u64())
@@ -335,7 +335,7 @@ priv fn Index.flip_before(x: Index, r: Route, mut words: Vec<u64>) fails { arter
     for i in std.num.min(at, r.bin)..std.num.max(at, r.bin) { x.flip(i + 1, mut words)? }
 }
 
-priv fn narrow_by_index<C: artery.core.Columns>(x: Index, leaf: Leaf, columns: C, mut rows: Vec<u64>) fails { artery.core.Error } {
+priv fn narrow_by_index<C: spike.core.Columns>(x: Index, leaf: Leaf, columns: C, mut rows: Vec<u64>) fails { spike.core.Error } {
     let tag = match leaf.check {
         .Never => x.tag
         .Range(r) => number_tag(r.kind)

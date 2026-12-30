@@ -1,4 +1,4 @@
-"""Adding, altering and dropping columns, run against LanceDB itself and against ArteryDB."""
+"""Adding, altering and dropping columns, run against LanceDB itself and against SpikeDB."""
 
 import datetime
 import importlib
@@ -24,7 +24,7 @@ START = [
 ]
 
 
-@pytest.fixture(params=["lancedb", "arterydb"])
+@pytest.fixture(params=["lancedb", "spikedb"])
 def module(request):
     if request.param == "lancedb":
         pytest.importorskip("lancedb")
@@ -210,7 +210,7 @@ def test_times_are_never_cut_short(tmp_path, old, value, new, indexed):
         return table.schema.field("at").type, table.to_arrow()["at"].to_pylist()
 
     pytest.importorskip("lancedb")
-    assert outcome("arterydb") == outcome("lancedb")
+    assert outcome("spikedb") == outcome("lancedb")
 
 
 def test_vectors_in_half_the_space(table):

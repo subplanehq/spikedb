@@ -4,7 +4,7 @@
 /// together and never writes early. This model assumes neither: whatever was not flushed may or may
 /// not survive, each thing on its own. It proves the order of flushes, not the code, so a change to
 /// `append`, `publish` or recovery needs the same change here.
-namespace artery.storage.tests
+namespace spike.storage.tests
 
 @derive(Copy, Eq, Hash, Show)
 priv enum Phase {
@@ -205,13 +205,13 @@ priv fn power_loss(s: Disk, tail: bool, current: bool, files: bool, names: bool)
     }
 }
 
-test "verify: no order of steps, failures and power losses breaks the commit protocol" { provide { std.sys.Clock.Live, std.sys.Env.Empty, http.Client.Stub(http.ClientStubConfig.empty()), artery.storage.StoreOps.Off } {
+test "verify: no order of steps, failures and power losses breaks the commit protocol" { provide { std.sys.Clock.Live, std.sys.Env.Empty, http.Client.Stub(http.ClientStubConfig.empty()), spike.storage.StoreOps.Off } {
     let model = verify.spec<Protocol, Disk, Act>(Protocol { mistake: .None, max: 4 })
     let space = model.explore(.{ name: "commit_protocol", deadlock: true })
     assert space.states_len() > 50
  }}
 
-test "verify: the model catches each flush left out" { provide { std.sys.Clock.Live, std.sys.Env.Empty, http.Client.Stub(http.ClientStubConfig.empty()), artery.storage.StoreOps.Off } {
+test "verify: the model catches each flush left out" { provide { std.sys.Clock.Live, std.sys.Env.Empty, http.Client.Stub(http.ClientStubConfig.empty()), spike.storage.StoreOps.Off } {
     for (mistake, kind) in [
         (Mistake.AppendWithoutFlush, Broken.OperationLost)
         (Mistake.NoteBeforeFlush, Broken.NoteWrong)
@@ -403,13 +403,13 @@ priv fn power_loss_branch(s: BranchState, files: bool, names: bool) -> BranchSta
     next
 }
 
-test "verify: branch create, writes, delete and collection keep live files" { provide { std.sys.Clock.Live, std.sys.Env.Empty, http.Client.Stub(http.ClientStubConfig.empty()), artery.storage.StoreOps.Off } {
+test "verify: branch create, writes, delete and collection keep live files" { provide { std.sys.Clock.Live, std.sys.Env.Empty, http.Client.Stub(http.ClientStubConfig.empty()), spike.storage.StoreOps.Off } {
     let model = verify.spec<BranchProtocol, BranchState, BranchAct>(BranchProtocol { mistake: .None })
     let space = model.explore(.{ name: "branch_protocol", deadlock: true })
     assert space.states_len() > 20
  }}
 
-test "verify: the branch model catches unflushed heads and collecting live files" { provide { std.sys.Clock.Live, std.sys.Env.Empty, http.Client.Stub(http.ClientStubConfig.empty()), artery.storage.StoreOps.Off } {
+test "verify: the branch model catches unflushed heads and collecting live files" { provide { std.sys.Clock.Live, std.sys.Env.Empty, http.Client.Stub(http.ClientStubConfig.empty()), spike.storage.StoreOps.Off } {
     for (mistake, kind) in [
         (BranchMistake.RenameUnflushed, BranchBroken.MissingFiles)
         (BranchMistake.CollectLive, BranchBroken.LostLive)

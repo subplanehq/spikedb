@@ -1,66 +1,66 @@
-namespace artery.fusion.tests
+namespace spike.fusion.tests
 
-priv fn row(doc: u32) -> artery.core.RowId { artery.core.RowId { segment: doc % 3, doc } }
+priv fn row(doc: u32) -> spike.core.RowId { spike.core.RowId { segment: doc % 3, doc } }
 
-priv fn docs(hits: Vec<artery.core.Scored>) -> Vec<u32> { [h.row.doc for h in hits] }
+priv fn docs(hits: Vec<spike.core.Scored>) -> Vec<u32> { [h.row.doc for h in hits] }
 
 test "RRF adds one over k plus rank from each list" {
     let vector = [(row(1), 0.1f32), (row(2), 0.2), (row(3), 0.3)]
     let text = [(row(3), 9.0f32), (row(4), 8.0)]
-    let hits = artery.fusion.fuse(vector, text, .Rrf { k: 60.0 }, 10)?
+    let hits = spike.fusion.fuse(vector, text, .Rrf { k: 60.0 }, 10)?
     assert hits[0].row == row(3) && hits[1].row == row(1)
     assert hits[0].score == (1.0f64 / 63.0 + 1.0 / 61.0).to_f32()
     assert hits[1].score == (1.0f64 / 61.0).to_f32()
     assert hits[2].score == hits[3].score && hits[2].row < hits[3].row
-    assert docs(artery.fusion.fuse(vector, text, .Rrf { k: 60.0 }, 1)?) == [3u32].to_vec()
-    assert artery.fusion.fuse(vector, text, .Rrf { k: 60.0 }, 0)?.is_empty()
+    assert docs(spike.fusion.fuse(vector, text, .Rrf { k: 60.0 }, 1)?) == [3u32].to_vec()
+    assert spike.fusion.fuse(vector, text, .Rrf { k: 60.0 }, 0)?.is_empty()
 }
 
 test "linear fusion scales each list, with low distances best" {
     let vector = [(row(1), 1.0f32), (row(2), 2.0), (row(3), 5.0)]
     let text = [(row(3), 10.0f32), (row(2), 5.0), (row(4), 0.0)]
-    let hits = artery.fusion.fuse(vector, text, .Linear { weight: 0.75 }, 10)?
+    let hits = spike.fusion.fuse(vector, text, .Linear { weight: 0.75 }, 10)?
     assert docs(hits) == [1u32, 2, 3, 4].to_vec()
     assert [h.score for h in hits] == [0.75f32, 0.6875, 0.25, 0.0].to_vec()
-    assert docs(artery.fusion.fuse(vector, text, .Linear { weight: 0.0 }, 2)?) == [3u32, 2].to_vec()
-    assert docs(artery.fusion.fuse(vector, text, .Linear { weight: 1.0 }, 2)?) == [1u32, 2].to_vec()
+    assert docs(spike.fusion.fuse(vector, text, .Linear { weight: 0.0 }, 2)?) == [3u32, 2].to_vec()
+    assert docs(spike.fusion.fuse(vector, text, .Linear { weight: 1.0 }, 2)?) == [1u32, 2].to_vec()
 }
 
 test "one list, ties and values that are not numbers" {
-    let none: Vec<(artery.core.RowId, f32)> = []
+    let none: Vec<(spike.core.RowId, f32)> = []
     let tied = [(row(5), 2.0f32), (row(6), 2.0)]
-    assert [h.score for h in artery.fusion.fuse(tied, none, .Linear { weight: 0.5 }, 9)?] == [0.5f32, 0.5].to_vec()
-    assert artery.fusion.fuse(none, none, .Rrf { k: 60.0 }, 9)?.is_empty()
+    assert [h.score for h in spike.fusion.fuse(tied, none, .Linear { weight: 0.5 }, 9)?] == [0.5f32, 0.5].to_vec()
+    assert spike.fusion.fuse(none, none, .Rrf { k: 60.0 }, 9)?.is_empty()
     let nan = 0.0f32 / 0.0
     let odd = [(row(1), 1.0f32), (row(2), 3.0), (row(7), 1.0f32 / 0.0), (row(8), nan)]
-    let hits = artery.fusion.fuse(odd, none, .Linear { weight: 1.0 }, 9)?
+    let hits = spike.fusion.fuse(odd, none, .Linear { weight: 1.0 }, 9)?
     assert hits[0].row == row(1) && hits[0].score == 1.0
     for i in 1..4u64 { assert hits[i].score == 0.0 }
 }
 
 test "a row listed twice counts once" {
     let twice = [(row(1), 1.0f32), (row(2), 2.0), (row(1), 3.0)]
-    let hits = artery.fusion.fuse(twice, twice, .Rrf { k: 1.0 }, 9)?
+    let hits = spike.fusion.fuse(twice, twice, .Rrf { k: 1.0 }, 9)?
     assert hits.len() == 2 && hits[0].score == 1.0
 }
 
 test "unusable settings are refused" {
-    let none: Vec<(artery.core.RowId, f32)> = []
+    let none: Vec<(spike.core.RowId, f32)> = []
     let nan = 0.0f32 / 0.0
     for k in [-1.0f32, nan, 1.0f32 / 0.0] {
-        assert (try artery.fusion.fuse(none, none, .Rrf { k }, 9)) is .Err(.Invalid { .. })
+        assert (try spike.fusion.fuse(none, none, .Rrf { k }, 9)) is .Err(.Invalid { .. })
     }
     for weight in [-0.1f32, 1.1, nan] {
-        assert (try artery.fusion.fuse(none, none, .Linear { weight }, 9)) is .Err(.Invalid { .. })
-        assert (try artery.fusion.fuse_all(none, none, .Linear { weight }, 9)) is .Err(.Invalid { .. })
+        assert (try spike.fusion.fuse(none, none, .Linear { weight }, 9)) is .Err(.Invalid { .. })
+        assert (try spike.fusion.fuse_all(none, none, .Linear { weight }, 9)) is .Err(.Invalid { .. })
     }
 }
 
 test "fuse_all preserves raw distance and text score for RRF and linear fusion" {
     let vector = [(row(1), 0.1f32), (row(2), 0.2), (row(3), 0.3)]
     let text = [(row(3), 9.0f32), (row(4), 8.0)]
-    let rrf = artery.fusion.fuse_all(vector, text, .Rrf { k: 60.0 }, 10)?
-    let plain_rrf = artery.fusion.fuse(vector, text, .Rrf { k: 60.0 }, 10)?
+    let rrf = spike.fusion.fuse_all(vector, text, .Rrf { k: 60.0 }, 10)?
+    let plain_rrf = spike.fusion.fuse(vector, text, .Rrf { k: 60.0 }, 10)?
     assert rrf.len() == plain_rrf.len()
     for i in 0..rrf.len() {
         assert rrf[i].row == plain_rrf[i].row && rrf[i].score == plain_rrf[i].score
@@ -73,8 +73,8 @@ test "fuse_all preserves raw distance and text score for RRF and linear fusion" 
     }
     let lv = [(row(1), 1.0f32), (row(2), 2.0), (row(3), 5.0)]
     let lt = [(row(3), 10.0f32), (row(2), 5.0), (row(4), 0.0)]
-    let lin = artery.fusion.fuse_all(lv, lt, .Linear { weight: 0.75 }, 10)?
-    let plain_lin = artery.fusion.fuse(lv, lt, .Linear { weight: 0.75 }, 10)?
+    let lin = spike.fusion.fuse_all(lv, lt, .Linear { weight: 0.75 }, 10)?
+    let plain_lin = spike.fusion.fuse(lv, lt, .Linear { weight: 0.75 }, 10)?
     assert lin.len() == plain_lin.len()
     for i in 0..lin.len() {
         assert lin[i].row == plain_lin[i].row && lin[i].score == plain_lin[i].score
@@ -85,39 +85,39 @@ test "fuse_all preserves raw distance and text score for RRF and linear fusion" 
     assert lin[3].distance is .None && lin[3].text_score == .Some(0.0)
     let dup = [(row(1), 1.0f32), (row(2), 2.0), (row(1), 9.0)]
     let dup_t = [(row(1), 7.0f32), (row(2), 3.0), (row(1), 1.0)]
-    let merged = artery.fusion.fuse_all(dup, dup_t, .Rrf { k: 1.0 }, 9)?
+    let merged = spike.fusion.fuse_all(dup, dup_t, .Rrf { k: 1.0 }, 9)?
     assert merged.len() == 2 && merged[0].distance == .Some(1.0) && merged[0].text_score == .Some(7.0)
-    assert artery.fusion.fuse_all(dup, dup_t, .Rrf { k: 1.0 }, 0)?.is_empty()
+    assert spike.fusion.fuse_all(dup, dup_t, .Rrf { k: 1.0 }, 0)?.is_empty()
 }
 
 test "linear fusion scores non-finite lists from their better and worse sides" {
-    let none: Vec<(artery.core.RowId, f32)> = []
+    let none: Vec<(spike.core.RowId, f32)> = []
     let inf = 1.0f32 / 0.0
     let worst = [(row(1), inf), (row(2), inf)]
-    let worst_hits = artery.fusion.fuse(worst, none, .Linear { weight: 1.0 }, 9)?
+    let worst_hits = spike.fusion.fuse(worst, none, .Linear { weight: 1.0 }, 9)?
     for hit in worst_hits { assert hit.score == 0.0 }
     let best = [(row(1), -inf), (row(2), -inf)]
-    let best_hits = artery.fusion.fuse(best, none, .Linear { weight: 1.0 }, 9)?
+    let best_hits = spike.fusion.fuse(best, none, .Linear { weight: 1.0 }, 9)?
     assert best_hits.len() == 2
     for hit in best_hits { assert hit.score == 1.0 }
     let low_text = [(row(1), -inf), (row(2), -inf)]
-    let low_hits = artery.fusion.fuse(none, low_text, .Linear { weight: 0.0 }, 9)?
+    let low_hits = spike.fusion.fuse(none, low_text, .Linear { weight: 0.0 }, 9)?
     for hit in low_hits { assert hit.score == 0.0 }
     let high_text = [(row(1), inf), (row(2), inf)]
-    let high_hits = artery.fusion.fuse(none, high_text, .Linear { weight: 0.0 }, 9)?
+    let high_hits = spike.fusion.fuse(none, high_text, .Linear { weight: 0.0 }, 9)?
     assert high_hits.len() == 2
     for hit in high_hits { assert hit.score == 1.0 }
-    let even = artery.fusion.fuse_all(worst, low_text, .Linear { weight: 0.5 }, 9)?
+    let even = spike.fusion.fuse_all(worst, low_text, .Linear { weight: 0.5 }, 9)?
     for hit in even { assert hit.score == 0.0 }
 }
 
 test "RRF ranks skip duplicate rows in each list" {
     let dup = [(row(1), 0.1f32), (row(1), 0.2), (row(2), 0.3)]
-    let hits = artery.fusion.fuse(dup, [], .Rrf { k: 1.0 }, 9)?
+    let hits = spike.fusion.fuse(dup, [], .Rrf { k: 1.0 }, 9)?
     assert hits.len() == 2
     assert hits[0].row == row(1) && hits[0].score == 0.5
     assert hits[1].row == row(2) && hits[1].score == 1.0 / 3.0
-    let both = artery.fusion.fuse_all(dup, dup, .Rrf { k: 1.0 }, 9)?
+    let both = spike.fusion.fuse_all(dup, dup, .Rrf { k: 1.0 }, 9)?
     assert both.len() == 2
     assert both[0].row == row(1) && both[0].score == 1.0
     assert both[1].row == row(2) && both[1].score == (2.0f64 / 3.0).to_f32()

@@ -1,6 +1,6 @@
 /// Support for UInt64, Decimal128/256, Binary/FixedSizeBinary, hex literals, and Map `element_at`.
-/// All entry points reachable from the WebAssembly core are gated behind `artery.core.need_extras()?`.
-namespace artery.filter
+/// All entry points reachable from the WebAssembly core are gated behind `spike.core.need_extras()?`.
+namespace spike.filter
 
 priv const TWO_64: f64 = 18446744073709551616.0
 priv const DEC_DIGITS: u64 = 128
@@ -12,7 +12,7 @@ priv const DEC_TEXT: u64 = 1024
     Value { node: .RawConst(raw.into_vec()), holds: .U64, nullable: false, at, depth: 0, meaning: .Some(.Int { bits: 64, signed: false }) }
 }
 
-priv fn hex_literal(text: str, at: u64) -> Value fails { artery.core.Error } {
+priv fn hex_literal(text: str, at: u64) -> Value fails { spike.core.Error } {
     let src: [u8] = text
     if src.len() % 2 != 0 { fail bad("hex literal has odd length", at) }
     let out: Vec<u8> = Vec.with_capacity(src.len() / 2)
@@ -263,7 +263,7 @@ priv fn parse_dec_text(text: [u8]) -> Option<(Dec, i32)> {
     .Some((Dec { neg, words }, scale.to_i32()))
 }
 
-priv fn dec_scale_to(move d: Dec, from_scale: i32, to_bits: u32, to_precision: u32, to_scale: i32, exact: bool) -> Vec<u8> fails { artery.core.Error } {
+priv fn dec_scale_to(move d: Dec, from_scale: i32, to_bits: u32, to_precision: u32, to_scale: i32, exact: bool) -> Vec<u8> fails { spike.core.Error } {
     if to_bits != 128 && to_bits != 256 { fail .Invalid { what: "decimal width must be 128 or 256 bits" } }
     let max_prec: u32 = if to_bits == 128 { 38 } else { 76 }
     if to_precision == 0 || to_precision > max_prec { fail .Invalid { what: "decimal precision $to_precision is out of range for Decimal$to_bits" } }
@@ -315,12 +315,12 @@ priv fn dec_scale_to(move d: Dec, from_scale: i32, to_bits: u32, to_precision: u
 
 /// Rescales a raw little-endian signed 128- or 256-bit decimal value exactly.
 /// Fails `Invalid` if scaling down has a non-zero remainder or if the result overflows `to_precision` or `to_bits`.
-pub fn rescale_decimal(raw: [u8], from_bits: u32, from_scale: i32, to_bits: u32, to_precision: u32, to_scale: i32) -> Vec<u8> fails { artery.core.Error } {
+pub fn rescale_decimal(raw: [u8], from_bits: u32, from_scale: i32, to_bits: u32, to_precision: u32, to_scale: i32) -> Vec<u8> fails { spike.core.Error } {
     if raw.len() != (from_bits / 8).to_u64() { fail .Invalid { what: "decimal value has the wrong byte length" } }
     dec_scale_to(dec_decode(raw), from_scale, to_bits, to_precision, to_scale, true)?
 }
 
-priv fn parse_decimal_bytes(text: [u8], bits: u32, precision: u32, scale: i32, exact: bool) -> Vec<u8> fails { artery.core.Error } {
+priv fn parse_decimal_bytes(text: [u8], bits: u32, precision: u32, scale: i32, exact: bool) -> Vec<u8> fails { spike.core.Error } {
     let .Some((d, from_scale)) = parse_dec_text(text) else { fail failed("cannot cast ${quote(text)} to DECIMAL($precision, $scale)") }
     dec_scale_to(move d, from_scale, bits, precision, scale, exact)?
 }
@@ -359,7 +359,7 @@ priv fn cmp_extra(kind_a: Kind, scale_a: i32, a: Block, i: u64, kind_b: Kind, sc
     }
 }
 
-priv fn to_uint_value(move v: Value) -> Value fails { artery.core.Error } {
+priv fn to_uint_value(move v: Value) -> Value fails { spike.core.Error } {
     if v.holds is .U64 { return v }
     if v.holds is .Null {
         v.holds = .U64
@@ -373,13 +373,13 @@ priv fn to_uint_value(move v: Value) -> Value fails { artery.core.Error } {
     fail bad("${describe(v)} cannot be in this list", v.at)
 }
 
-priv fn alike_uint(move args: Vec<Value>) -> (Vec<Value>, Kind, Option<artery.core.Meaning>) fails { artery.core.Error } {
+priv fn alike_uint(move args: Vec<Value>) -> (Vec<Value>, Kind, Option<spike.core.Meaning>) fails { spike.core.Error } {
     let out: Vec<Value> = []
     for arg in move args { out.push(to_uint_value(move arg)?) }
     (out, .U64, .Some(.Int { bits: 64, signed: false }))
 }
 
-priv fn like_uint_items(move list: Value, move other: Value) -> (Value, Value) fails { artery.core.Error } {
+priv fn like_uint_items(move list: Value, move other: Value) -> (Value, Value) fails { spike.core.Error } {
     let (kind, _) = item_of(list)
     if !(kind is .U64) { fail bad("${describe(other)} cannot be in this list", other.at) }
     if other.holds is .List {
@@ -437,7 +437,7 @@ priv fn exact_decimal(p: Parser, move v: Value) -> Value {
     literal_decimal(buf, v.at) ?? v
 }
 
-priv fn as_decimal(p: Parser, move v: Value) -> Value fails { artery.core.Error } {
+priv fn as_decimal(p: Parser, move v: Value) -> Value fails { spike.core.Error } {
     if v.holds is .Decimal | .Null { return v }
     if (v.holds is .U64 && v.node is .RawConst(_)) || v.node is .Const(.Some(.I64(_) | .F64(_))) {
         let exact = exact_decimal(p, v.clone())
@@ -456,7 +456,7 @@ priv fn as_decimal(p: Parser, move v: Value) -> Value fails { artery.core.Error 
     out
 }
 
-priv fn prepare_extra_pair(p: Parser, move left: Value, move right: Value) -> (Value, Value) fails { artery.core.Error } {
+priv fn prepare_extra_pair(p: Parser, move left: Value, move right: Value) -> (Value, Value) fails { spike.core.Error } {
     let a = left
     let b = right
     if a.holds is .Null && b.holds is .Decimal { return (a, b) }
@@ -486,7 +486,7 @@ priv fn prepare_extra_pair(p: Parser, move left: Value, move right: Value) -> (V
     (a, b)
 }
 
-@inline(never) priv fn compare_extra(p: Parser, op: Compare, move left: Value, move right: Value) -> Value fails { artery.core.Error } {
+@inline(never) priv fn compare_extra(p: Parser, op: Compare, move left: Value, move right: Value) -> Value fails { spike.core.Error } {
     if left.holds is .Map || right.holds is .Map {
         fail bad("maps only support IS NULL and element_at", left.at)
     }
@@ -503,7 +503,7 @@ priv fn prepare_extra_pair(p: Parser, move left: Value, move right: Value) -> (V
     call(.CmpExtra { op, a: ka, b: kb, scale_a: sa, scale_b: sb, distinct: false }, [move a, move b], .Bool, at)?
 }
 
-@inline(never) priv fn within_extra(p: Parser, move x: Value, move items: Vec<Value>) -> Value fails { artery.core.Error } {
+@inline(never) priv fn within_extra(p: Parser, move x: Value, move items: Vec<Value>) -> Value fails { spike.core.Error } {
     let at = x.at
     let parts: Vec<Value> = []
     for item in move items {
@@ -512,14 +512,14 @@ priv fn prepare_extra_pair(p: Parser, move left: Value, move right: Value) -> (V
     call(.Or, move parts, .Bool, at)?
 }
 
-@inline(never) priv fn between_extra(p: Parser, move left: Value, move lo: Value, move hi: Value) -> Value fails { artery.core.Error } {
+@inline(never) priv fn between_extra(p: Parser, move left: Value, move lo: Value, move hi: Value) -> Value fails { spike.core.Error } {
     let at = left.at
     let above = compare_extra(p, .Ge, left.clone(), move lo)?
     let below = compare_extra(p, .Le, move left, move hi)?
     call(.And, [move above, move below], .Bool, at)?
 }
 
-priv fn distinct_extra(p: Parser, move left: Value, move right: Value) -> Value fails { artery.core.Error } {
+priv fn distinct_extra(p: Parser, move left: Value, move right: Value) -> Value fails { spike.core.Error } {
     let at = left.at
     if left.holds is .Null && right.holds is .Null { return constant(.Some(.Bool(false)), at) }
     if left.holds is .Null { return negate(is_null(move right)?)? }
@@ -530,7 +530,7 @@ priv fn distinct_extra(p: Parser, move left: Value, move right: Value) -> Value 
     call(.CmpExtra { op: .Eq, a: ka, b: kb, scale_a: sa, scale_b: sb, distinct: true }, [move a, move b], .Bool, at)?
 }
 
-priv fn cast_decimal_row(of: Kind, from_scale: i32, bits: u32, precision: u32, scale: i32, from: Block, i: u64, mut out: Block) fails { artery.core.Error } {
+priv fn cast_decimal_row(of: Kind, from_scale: i32, bits: u32, precision: u32, scale: i32, from: Block, i: u64, mut out: Block) fails { spike.core.Error } {
     let bytes: Vec<u8> = match of {
         .Decimal => dec_scale_to(dec_decode(from.text(i)), from_scale, bits, precision, scale, false)?
         .Str => parse_decimal_bytes(from.text(i), bits, precision, scale, false)?
@@ -548,16 +548,16 @@ priv fn cast_decimal_row(of: Kind, from_scale: i32, bits: u32, precision: u32, s
     append(mut out.bytes, bytes)
 }
 
-priv fn read_cell_into(mut target: Block, kind: Kind, fields: [artery.core.Field], at: u64, mut r: artery.core.CellReader) fails { artery.core.Error } {
+priv fn read_cell_into(mut target: Block, kind: Kind, fields: [spike.core.Field], at: u64, mut r: spike.core.CellReader) fails { spike.core.Error } {
     if kind is .Other {
         r.skip(fields, at)?
         target.ints.push(0)
     } else if kind is .Str | .Bytes | .Decimal {
-        let raw = if artery.core.cell_width(fields[at]) is .Some(w) { r.take(w)? } else { r.text()? }
+        let raw = if spike.core.cell_width(fields[at]) is .Some(w) { r.take(w)? } else { r.text()? }
         append(mut target.bytes, raw)
         target.end_text()?
     } else {
-        let raw = r.take(artery.core.cell_width(fields[at]) ?? 0)?
+        let raw = r.take(spike.core.cell_width(fields[at]) ?? 0)?
         if is_float(kind) {
             target.floats.push(fraction(raw)?)
             target.keep()
@@ -568,7 +568,7 @@ priv fn read_cell_into(mut target: Block, kind: Kind, fields: [artery.core.Field
     target.keep()
 }
 
-priv fn cell_kind_of(field: artery.core.Field) -> (Kind, Option<artery.core.Meaning>) {
+priv fn cell_kind_of(field: spike.core.Field) -> (Kind, Option<spike.core.Meaning>) {
     if field.meaning is .Some(.Null) { return (.Null, .None) }
     let kind = kind_of(field)
     if kind is .List | .Map || field.meaning is .Some(.Float { bits: 16 } | .Struct { .. }) {
@@ -578,10 +578,10 @@ priv fn cell_kind_of(field: artery.core.Field) -> (Kind, Option<artery.core.Mean
     }
 }
 
-priv fn load_map<C: artery.core.Columns>(columns: C, v: Value, field: u32, docs: [u32]) -> Block fails { artery.core.Error } {
+priv fn load_map<C: spike.core.Columns>(columns: C, v: Value, field: u32, docs: [u32]) -> Block fails { spike.core.Error } {
     let out = load(columns, .Other, field, docs)
     let .Some(.Map { items, .. }) = v.meaning else { return out }
-    let val_at = 1 + artery.core.field_span(items, 1)
+    let val_at = 1 + spike.core.field_span(items, 1)
     let key_kind = cell_kind_of(items[1]).0
     let val_kind = cell_kind_of(items[val_at]).0
     let keys = Block {}
@@ -589,7 +589,7 @@ priv fn load_map<C: artery.core.Columns>(columns: C, v: Value, field: u32, docs:
     for i in 0..docs.len() {
         if out.has(i) {
             let cell = columns.bytes_at(field, docs[i])
-            let r = artery.core.CellReader.new(cell)
+            let r = spike.core.CellReader.new(cell)
             let (n, optional) = r.list(0)?
             if n > cell.len() / 2 { fail .Corrupt { what: "a list is damaged", at: 0 } }
             if n > MOST_TEXT || keys.values(key_kind) > MOST_TEXT - n || vals.values(val_kind) > MOST_TEXT - n { fail too_long() }
@@ -612,14 +612,14 @@ priv fn load_map<C: artery.core.Columns>(columns: C, v: Value, field: u32, docs:
     out
 }
 
-priv fn map_call(name: str, mut args: Vec<Value>, at: u64) -> Option<Value> fails { artery.core.Error } {
+priv fn map_call(name: str, mut args: Vec<Value>, at: u64) -> Option<Value> fails { spike.core.Error } {
     if !same_word(name, "element_at") { return .None }
     if args.len() != 2 { fail bad("$name does not take ${args.len()} arguments", at) }
     let key_arg = last(mut args)
     let map_arg = last(mut args)
     let .Some(.Map { items: raw_items, .. }) = map_arg.meaning else { fail bad("expected a map, and this is ${describe(map_arg)}", map_arg.at) }
     let items = raw_items.clone()
-    let val_at = 1 + artery.core.field_span(items, 1)
+    let val_at = 1 + spike.core.field_span(items, 1)
     let (key_kind, key_meaning) = cell_kind_of(items[1])
     let (val_kind, _) = cell_kind_of(items[val_at])
     if key_kind is .Other { fail bad("cannot look up map key", map_arg.at) }
@@ -654,7 +654,7 @@ priv fn map_call(name: str, mut args: Vec<Value>, at: u64) -> Option<Value> fail
     let out_item = items[val_at].clone()
     out_item.name = "item"
     out_item.nullable = true
-    let out_items: Vec<artery.core.Field> = [out_item]
+    let out_items: Vec<spike.core.Field> = [out_item]
     let old_prefix = items[val_at].name.len()
     for k in val_at + 1..items.len() {
         let child = items[k].clone()
@@ -665,7 +665,7 @@ priv fn map_call(name: str, mut args: Vec<Value>, at: u64) -> Option<Value> fail
     .Some(v)
 }
 
-priv fn map_row(f: Func, args: [Block], i: u64, mut out: Block) -> Option<bool> fails { artery.core.Error } {
+priv fn map_row(f: Func, args: [Block], i: u64, mut out: Block) -> Option<bool> fails { spike.core.Error } {
     let .ElementAt { key, arg_key, val, scale_a, scale_b } = f else { return .None }
     let map = args[0]
     let (from, to) = map.span(i)

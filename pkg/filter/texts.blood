@@ -1,5 +1,5 @@
 /// The functions on text. Positions and lengths count characters, from 1.
-namespace artery.filter
+namespace spike.filter
 
 priv fn char_at(text: [u8], n: u64) -> u64 {
     let i: u64 = 0
@@ -86,18 +86,18 @@ priv fn push_upper(text: [u8], mut out: Vec<u8>) {
     }
 }
 
-priv fn lower(c: std.text.Char) -> u32 { if SMALL { artery.text.lower(c) } else { std.text.lower_char(c) } }
+priv fn lower(c: std.text.Char) -> u32 { if SMALL { spike.text.lower(c) } else { std.text.lower_char(c) } }
 
-priv fn upper(c: std.text.Char) -> u32 { if SMALL { artery.text.upper(c) } else { std.text.upper_char(c) } }
+priv fn upper(c: std.text.Char) -> u32 { if SMALL { spike.text.upper(c) } else { std.text.upper_char(c) } }
 
 priv fn is_letter(code: u32) -> bool {
-    if SMALL { return artery.text.is_letter(code) }
+    if SMALL { return spike.text.is_letter(code) }
     if std.text.Char.check(code) is .Some(c) { std.text.is_alphanumeric(c) } else { false }
 }
 
 priv fn folded(text: [u8]) -> Vec<u8> {
     let out: Vec<u8> = []
-    change_case(text, true, mut out) { c => if SMALL { artery.text.without_case(c) } else { std.text.fold_char(c) } }
+    change_case(text, true, mut out) { c => if SMALL { spike.text.without_case(c) } else { std.text.fold_char(c) } }
     out
 }
 
@@ -113,11 +113,11 @@ priv fn finds(f: Func, text: [u8], part: [u8]) -> bool {
     match f {
         .StartsWith => std.bytes.starts_with(text, part)
         .EndsWith => std.bytes.ends_with(text, part)
-        _ => part.len() == 0 || artery.core.find(text, 0, text.len(), part) < text.len()
+        _ => part.len() == 0 || spike.core.find(text, 0, text.len(), part) < text.len()
     }
 }
 
-priv fn text_row(f: Func, args: [Block], i: u64, mut out: Block, mut patterns: Patterns) -> bool fails { artery.core.Error } {
+priv fn text_row(f: Func, args: [Block], i: u64, mut out: Block, mut patterns: Patterns) -> bool fails { spike.core.Error } {
     if f is .Concat | .ConcatWs {
         let first = if f is .Concat { 0u64 } else { 1 }
         if first == 1 && !args[0].has(i) { return false }
@@ -179,7 +179,7 @@ priv fn text_row(f: Func, args: [Block], i: u64, mut out: Block, mut patterns: P
             let (from, to) = (args[1].text(i), args[2].text(i))
             let at: u64 = 0
             while from.len() > 0 {
-                let found = artery.core.find(text, at, text.len(), from)
+                let found = spike.core.find(text, at, text.len(), from)
                 if found >= text.len() { break }
                 append(mut out.bytes, text[at..found])
                 append(mut out.bytes, to)
@@ -191,7 +191,7 @@ priv fn text_row(f: Func, args: [Block], i: u64, mut out: Block, mut patterns: P
         .StartsWith | .EndsWith | .Contains => out.ints.push(if finds(f, text, args[1].text(i)) { 1 } else { 0 })
         .Find => {
             let part = args[1].text(i)
-            let at = if part.len() == 0 { 0 } else { artery.core.find(text, 0, text.len(), part) }
+            let at = if part.len() == 0 { 0 } else { spike.core.find(text, 0, text.len(), part) }
             out.ints.push(if at == text.len() && part.len() > 0 { 0 } else { count_chars(text[0..at]).to_i64() + 1 })
         }
         .SplitPart => {
@@ -225,7 +225,7 @@ priv fn pieces(text: [u8], mark: [u8]) -> Vec<(u64, u64)> {
     let out: Vec<(u64, u64)> = []
     let at: u64 = 0
     while mark.len() > 0 {
-        let found = artery.core.find(text, at, text.len(), mark)
+        let found = spike.core.find(text, at, text.len(), mark)
         if found >= text.len() { break }
         out.push((at, found))
         at = found + mark.len()

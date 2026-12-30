@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""ArteryDB against Qdrant Edge at equal recall, taking turns. See "The rematch" in README.md.
+"""SpikeDB against Qdrant Edge at equal recall, taking turns. See "The rematch" in README.md.
 
     python benchmarks/rematch.py labels --data DIR              # once per data set: labels and exact answers
     python benchmarks/rematch.py build --data DIR --tables T    # every table, one after another
@@ -136,8 +136,8 @@ def make_labels(directory: Path) -> None:
 
 
 
-class ArteryDB:
-    name = "arterydb"
+class SpikeDB:
+    name = "spikedb"
     efforts = {"ef": EFS}
     hybrid_efforts = (64, 96)
 
@@ -145,17 +145,17 @@ class ArteryDB:
         self.encoding = "f16" if option == "f16" else "i8"
         self.filter_column = None if option == "f16" else option
         if option:
-            self.name = "arterydb f16" if option == "f16" else f"arterydb filter_column={option}"
-        self.folder = f"arterydb-{option or 'plain'}"
+            self.name = "spikedb f16" if option == "f16" else f"spikedb filter_column={option}"
+        self.folder = f"spikedb-{option or 'plain'}"
 
     def create(self, path: Path, dim: int, columns=(*RANDOM, "subject")):
-        import arterydb
+        import spikedb
         import pyarrow as pa
 
-        encoding = {"artery.encoding": self.encoding, "artery.metric": "cosine"}
+        encoding = {"spike.encoding": self.encoding, "spike.metric": "cosine"}
         fields = [("id", pa.int64()), pa.field("vector", pa.list_(pa.float32(), dim), metadata=encoding)]
         fields += [(name, pa.string()) for name in columns] + [("price", pa.int64()), ("text", pa.string())]
-        self.table = arterydb.connect(path, auto_optimize=False).create_table("bench", schema=pa.schema(fields))
+        self.table = spikedb.connect(path, auto_optimize=False).create_table("bench", schema=pa.schema(fields))
         self.table.create_fts_index("text", stem=False, remove_stop_words=False)
 
     def add(self, start, vectors, columns, texts) -> None:
@@ -174,9 +174,9 @@ class ArteryDB:
         self.table.cleanup_old_versions(timedelta(0))
 
     def open(self, path: Path) -> None:
-        import arterydb
+        import spikedb
 
-        self.table = arterydb.connect(path, auto_optimize=False).open_table("bench")
+        self.table = spikedb.connect(path, auto_optimize=False).open_table("bench")
 
     def close(self) -> None:
         self.table = None
@@ -309,9 +309,9 @@ class QdrantEdge:
 
 
 def engine_named(name: str):
-    """`arterydb`, `arterydb:tag` with that filter_column, `arterydb:f16` with f16 vectors, `qdrant`, or `qdrant:Bits4` with TurboQuant codes."""
+    """`spikedb`, `spikedb:tag` with that filter_column, `spikedb:f16` with f16 vectors, `qdrant`, or `qdrant:Bits4` with TurboQuant codes."""
     kind, _, option = name.partition(":")
-    return {"arterydb": ArteryDB, "qdrant": QdrantEdge}[kind](option or None)
+    return {"spikedb": SpikeDB, "qdrant": QdrantEdge}[kind](option or None)
 
 
 
@@ -465,7 +465,7 @@ def turns(labels: Labels, tables: Path, names: list[str], passes: int, cases: li
             if kind == "hybrid":
                 if engine.name not in own_text:
                     own_text[engine.name] = [engine.search(DEEP, None, where=a["where"], text=a["text"]) for a in given]
-                deep = max(job["effort"], FUSED) if isinstance(engine, ArteryDB) else FUSED
+                deep = max(job["effort"], FUSED) if isinstance(engine, SpikeDB) else FUSED
                 exact = [fuse(best[:deep], ids[:deep]) for best, ids in zip(truth, own_text[engine.name])]
                 job["recall"] = overlap(job.pop("found"), exact)
             else:
@@ -486,10 +486,10 @@ def turns(labels: Labels, tables: Path, names: list[str], passes: int, cases: li
 def summary(result: dict) -> str:
     """For each kind of search and goal, the fastest setting of each engine that reaches it."""
     lines = [
-        "Milliseconds, p50 / p99, and the recall behind them. *Lead* is Qdrant Edge's time divided by ArteryDB's,",
-        "p50 / p99: above 1, ArteryDB is faster.",
+        "Milliseconds, p50 / p99, and the recall behind them. *Lead* is Qdrant Edge's time divided by SpikeDB's,",
+        "p50 / p99: above 1, SpikeDB is faster.",
         "",
-        "| Search | Recall | Qdrant Edge | ArteryDB | Lead | With `filter_column` | Lead |",
+        "| Search | Recall | Qdrant Edge | SpikeDB | Lead | With `filter_column` | Lead |",
         "| --- | --- | --- | --- | --- | --- | --- |",
     ]
     for case, runs in ((case, each["runs"]) for case, each in result.items()):
@@ -610,7 +610,7 @@ def load(labels: Labels, tables: Path, jobs: list[tuple], shapes: list[tuple], r
 
 def write(labels: Labels, tables: Path, names: list[str], rounds: int, out: Path) -> None:
     """Adding rows to an empty table, in calls of 1, 100, 1,000 and 10,000 rows; `+flush` makes Qdrant
-    Edge flush after every call, which ArteryDB always does. Then searching rows not indexed yet."""
+    Edge flush after every call, which SpikeDB always does. Then searching rows not indexed yet."""
     _, vectors, columns, texts = next(labels.batches())
     result = []
     for r in range(rounds):
@@ -632,7 +632,7 @@ def write(labels: Labels, tables: Path, names: list[str], rounds: int, out: Path
                     "engine": name, "rows_per_call": size, "round": r, "rows_per_second": size * calls / sum(seconds),
                     "p50": float(np.percentile(seconds, 50)) * 1000, "p99": float(np.percentile(seconds, 99)) * 1000,
                 }
-                effort = 64 if name.startswith("arterydb") else (64, 2, False)
+                effort = 64 if name.startswith("spikedb") else (64, 2, False)
                 queries = [{"vector": labels.data.queries[i], "where": None} for i in range(200)]
                 start = time.perf_counter()
                 engine.search(K, effort, **queries[0])
@@ -650,14 +650,14 @@ def main() -> None:
     parser.add_argument("step", choices=("labels", "build", "turns", "summary", "load", "write"))
     parser.add_argument("--data", type=Path)
     parser.add_argument("--tables", type=Path)
-    parser.add_argument("--engines", default="arterydb,arterydb:tag,arterydb:subject,qdrant", help="comma-separated, see engine_named")
+    parser.add_argument("--engines", default="spikedb,spikedb:tag,spikedb:subject,qdrant", help="comma-separated, see engine_named")
     parser.add_argument("--index-every", type=int, default=0, help="for build: rows to add before indexing, for what does not fit in memory")
     parser.add_argument("--cases", help="for turns, separated by ';', such as 'vector;filtered: 1 in 10;hybrid'")
     parser.add_argument("--passes", type=int, default=9)
     parser.add_argument("--again", action="store_true", help="for turns: another run at the settings the first one in --out chose")
     parser.add_argument("--rounds", type=int, default=3)
     parser.add_argument("--seconds", type=float, default=4)
-    parser.add_argument("--jobs", help='for load, as JSON: [["arterydb", "vector", 72], ["qdrant", "vector", [64, 2, false]]]')
+    parser.add_argument("--jobs", help='for load, as JSON: [["spikedb", "vector", 72], ["qdrant", "vector", [64, 2, false]]]')
     parser.add_argument("--shapes", default="1x1,1x2,1x4,2x1,4x1", help="for load: processes x threads")
     parser.add_argument("--out", type=Path)
     options = parser.parse_args()

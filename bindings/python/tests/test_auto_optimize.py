@@ -10,7 +10,7 @@ import time
 from datetime import timedelta
 from pathlib import Path
 
-import arterydb
+import spikedb
 import numpy as np
 import pyarrow as pa
 import pytest
@@ -42,7 +42,7 @@ def ids(table) -> list[int]:
 
 
 def test_enough_new_rows_are_indexed_without_being_asked(tmp_path):
-    table = arterydb.connect(tmp_path).create_table("t", rows(0, 100))
+    table = spikedb.connect(tmp_path).create_table("t", rows(0, 100))
     table.add(rows(100, ENOUGH - 200))
     time.sleep(0.3)
     assert not segments(tmp_path)
@@ -55,17 +55,17 @@ def test_enough_new_rows_are_indexed_without_being_asked(tmp_path):
 
 @pytest.mark.parametrize("how", ["create", "open"])
 def test_a_table_that_starts_out_large_is_too(tmp_path, how):
-    db = arterydb.connect(tmp_path, auto_optimize=how == "create")
+    db = spikedb.connect(tmp_path, auto_optimize=how == "create")
     table = db.create_table("t", rows(0, ENOUGH))
     if how == "open":
         table.close()
-        table = arterydb.connect(tmp_path).open_table("t")
+        table = spikedb.connect(tmp_path).open_table("t")
     wait_for(lambda: segments(tmp_path))
     assert len(table) == ENOUGH
 
 
 def test_it_can_be_turned_off(tmp_path):
-    db = arterydb.connect(tmp_path, auto_optimize=False)
+    db = spikedb.connect(tmp_path, auto_optimize=False)
     table = db.create_table("t", rows(0, ENOUGH))
     table.add(rows(ENOUGH, ENOUGH))
     time.sleep(1.5)
@@ -74,7 +74,7 @@ def test_it_can_be_turned_off(tmp_path):
 
 
 def test_writes_go_on_meanwhile(tmp_path):
-    table = arterydb.connect(tmp_path).create_table("t", rows(0, 10))
+    table = spikedb.connect(tmp_path).create_table("t", rows(0, 10))
     want = set(range(10))
     for i in range(60):
         first = 10 + i * 1000
@@ -86,12 +86,12 @@ def test_writes_go_on_meanwhile(tmp_path):
     wait_for(lambda: sum(f.stat().st_size for f in (tmp_path / "t.artery").glob("wal-*.log")) >= 0 and segments(tmp_path))
     assert ids(table) == sorted(want)
     table.close()
-    assert ids(arterydb.connect(tmp_path).open_table("t")) == sorted(want)
+    assert ids(spikedb.connect(tmp_path).open_table("t")) == sorted(want)
 
 
 def test_closing_does_not_wait_for_it_and_nothing_is_written_after(tmp_path):
     for _ in range(3):
-        table = arterydb.connect(tmp_path / "db").create_table("t", rows(0, 40_000, 64))
+        table = spikedb.connect(tmp_path / "db").create_table("t", rows(0, 40_000, 64))
         time.sleep(0.2)
         start = time.monotonic()
         table.close()
@@ -102,7 +102,7 @@ def test_closing_does_not_wait_for_it_and_nothing_is_written_after(tmp_path):
 
 
 def test_a_table_can_be_dropped_or_replaced_meanwhile(tmp_path):
-    db = arterydb.connect(tmp_path)
+    db = spikedb.connect(tmp_path)
     db.create_table("t", rows(0, 30_000))
     db.drop_table("t")
     assert db.table_names() == []
@@ -113,7 +113,7 @@ def test_a_table_can_be_dropped_or_replaced_meanwhile(tmp_path):
 
 
 def test_asking_for_it_as_well_does_no_harm(tmp_path):
-    table = arterydb.connect(tmp_path).create_table("t", rows(0, 20_000))
+    table = spikedb.connect(tmp_path).create_table("t", rows(0, 20_000))
     table.optimize()
     assert len(segments(tmp_path)) >= 1
     table.create_index(metric="cosine")
@@ -123,11 +123,11 @@ def test_asking_for_it_as_well_does_no_harm(tmp_path):
 @pytest.mark.skipif(not hasattr(os, "fork"), reason="needs fork")
 @pytest.mark.filterwarnings("ignore:.*fork.*:DeprecationWarning")
 def test_a_child_forked_meanwhile_has_its_own(tmp_path):
-    table = arterydb.connect(tmp_path).create_table("t", rows(0, 30_000))
+    table = spikedb.connect(tmp_path).create_table("t", rows(0, 30_000))
     child = os.fork()
     if child == 0:
         try:
-            other = arterydb.connect(tmp_path).open_table("t")
+            other = spikedb.connect(tmp_path).open_table("t")
             other.add(rows(30_000, 100))
             os._exit(0 if len(other) == 30_100 else 1)
         except BaseException:
@@ -143,17 +143,17 @@ def test_a_program_can_end_meanwhile(tmp_path, end):
 import os, sys, time
 sys.path[:0] = {sys.path!r}
 from test_auto_optimize import *
-t = arterydb.connect({str(tmp_path)!r}).create_table("t", rows(0, 40_000, 64))
+t = spikedb.connect({str(tmp_path)!r}).create_table("t", rows(0, 40_000, 64))
 time.sleep(0.1)
 {end}
 """
     done = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=60, env={**os.environ, "PYTHONPATH": str(Path(__file__).parent)})
     assert done.returncode == {"": 0, "sys.exit(3)": 3}.get(end, -signal.SIGKILL), done.stderr
-    assert len(arterydb.connect(tmp_path, auto_optimize=False).open_table("t")) == 40_000
+    assert len(spikedb.connect(tmp_path, auto_optimize=False).open_table("t")) == 40_000
 
 
 def test_signals_still_reach_the_main_thread(tmp_path):
-    arterydb.connect(tmp_path).create_table("t", rows(0, 40_000, 64))
+    spikedb.connect(tmp_path).create_table("t", rows(0, 40_000, 64))
     seen = []
     before = signal.signal(signal.SIGUSR1, lambda *_: seen.append(threading.current_thread()))
     try:
@@ -167,14 +167,14 @@ def test_signals_still_reach_the_main_thread(tmp_path):
 
 def test_optimize_does_not_wait_for_the_slow_kind(tmp_path):
     """The one in the background has one core. With a call waiting it gets them all."""
-    table = arterydb.connect(tmp_path).create_table("t", rows(0, 20_000, 128))
+    table = spikedb.connect(tmp_path).create_table("t", rows(0, 20_000, 128))
     table.optimize()
     assert len(segments(tmp_path)) == 1
     assert ids(table) == list(range(20_000))
 
 
 def test_cleaning_up_does_not_wait_for_a_build(tmp_path):
-    table = arterydb.connect(tmp_path).create_table("t", rows(0, 40_000, 128))
+    table = spikedb.connect(tmp_path).create_table("t", rows(0, 40_000, 128))
     took = []
     while not segments(tmp_path):
         start = time.monotonic()
@@ -192,13 +192,13 @@ SAMPLE = Path(__file__).parents[3] / "pkg" / "engine" / "samples" / "versions-2"
 def test_only_a_write_removes_old_versions(tmp_path, large):
     """Whoever opens a table may have come for one of them, also if there is reason to optimize it."""
     uri = shutil.copytree(SAMPLE, tmp_path / "db")
-    name = arterydb.connect(uri).table_names()[0]
+    name = spikedb.connect(uri).table_names()[0]
     if large:
-        table = arterydb.connect(uri, auto_optimize=False).open_table(name)
+        table = spikedb.connect(uri, auto_optimize=False).open_table(name)
         rows = table.to_arrow()
         table.add(pa.concat_tables([rows] * (ENOUGH // len(rows) + 1)))
         table.close()
-    table = arterydb.connect(uri).open_table(name)
+    table = spikedb.connect(uri).open_table(name)
     before = [v["version"] for v in table.list_versions()]
     assert len(before) > 3
     newest = table.version

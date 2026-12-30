@@ -1,18 +1,18 @@
 /// One table open several times over, as by several processes.
-namespace artery.engine
+namespace spike.engine
 
-priv fn all_ids(mut t: Table) -> Vec<i64> needs { std.sys.Fs, std.tasks.Tasks, artery.storage.StoreOps } fails { artery.core.Error } {
+priv fn all_ids(mut t: Table) -> Vec<i64> needs { std.sys.Fs, std.tasks.Tasks, spike.storage.StoreOps } fails { spike.core.Error } {
     t.refresh()?
-    let out = ids(t.search(artery.core.Query { limit: 100_000, select: .Some(["id"]) })?)
+    let out = ids(t.search(spike.core.Query { limit: 100_000, select: .Some(["id"]) })?)
     out.sort()
     out
 }
 
 priv fn span(from: i64, to: i64) -> Vec<i64> { [i for i in from..to] }
 
-test "every open table sees what the others wrote, whatever was optimized" { provide { artery.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+test "every open table sees what the others wrote, whatever was optimized" { provide { spike.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
     provide { std.sys.Host, std.tasks.PoolTasks } {
-        let dir = std.r#test.TempDir.with_prefix("artery")?
+        let dir = std.r#test.TempDir.with_prefix("spike")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let db = connect(dir.join("db"))?
         let a = db.create_table("docs", sample(0, 60))?
@@ -36,10 +36,10 @@ test "every open table sees what the others wrote, whatever was optimized" { pro
     }
  } }}
 
-test "rows added and deleted while a segment is built are neither lost nor doubled" (seed: u64) { provide { artery.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+test "rows added and deleted while a segment is built are neither lost nor doubled" (seed: u64) { provide { spike.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
     let rng = std.tape.fresh(seed)
     provide { std.sys.Host, std.tasks.PoolTasks } {
-        let dir = std.r#test.TempDir.with_prefix("artery")?
+        let dir = std.r#test.TempDir.with_prefix("spike")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let db = connect(dir.join("db"))?
         let a = db.create_table("docs", sample(0, 40))?
@@ -100,9 +100,9 @@ priv fn either(ids: [i64]) -> str {
     out
 }
 
-test "a dropped table is not found, and a new one of its name is used" { provide { artery.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+test "a dropped table is not found, and a new one of its name is used" { provide { spike.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
     provide { std.sys.Host, std.tasks.PoolTasks } {
-        let dir = std.r#test.TempDir.with_prefix("artery")?
+        let dir = std.r#test.TempDir.with_prefix("spike")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let db = connect(dir.join("db"))?
         let a = db.create_table("docs", sample(0, 10))?
@@ -116,9 +116,9 @@ test "a dropped table is not found, and a new one of its name is used" { provide
     }
  } }}
 
-test "a replaced table is whole at once, for whoever has it open too" { provide { artery.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+test "a replaced table is whole at once, for whoever has it open too" { provide { spike.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
     provide { std.sys.Host, std.tasks.PoolTasks } {
-        let dir = std.r#test.TempDir.with_prefix("artery")?
+        let dir = std.r#test.TempDir.with_prefix("spike")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let db = connect(dir.join("db"))?
         let a = db.create_table("docs", sample(0, 60))?
@@ -145,9 +145,9 @@ test "a replaced table is whole at once, for whoever has it open too" { provide 
     }
  } }}
 
-test "a segment built from a table that was replaced meanwhile is thrown away" { provide { artery.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+test "a segment built from a table that was replaced meanwhile is thrown away" { provide { spike.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
     provide { std.sys.Host, std.tasks.PoolTasks } {
-        let dir = std.r#test.TempDir.with_prefix("artery")?
+        let dir = std.r#test.TempDir.with_prefix("spike")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let db = connect(dir.join("db"))?
         let a = db.create_table("docs", sample(0, 60))?
@@ -169,9 +169,9 @@ test "a segment built from a table that was replaced meanwhile is thrown away" {
     }
  } }}
 
-test "deletes do not publish while a segment is built, and tidy up afterwards" { provide { artery.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+test "deletes do not publish while a segment is built, and tidy up afterwards" { provide { spike.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
     provide { std.sys.Host, std.tasks.PoolTasks } {
-        let dir = std.r#test.TempDir.with_prefix("artery")?
+        let dir = std.r#test.TempDir.with_prefix("spike")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let db = connect(dir.join("db"))?
         let a = db.create_table("docs", sample(0, 40))?
@@ -202,9 +202,9 @@ test "deletes do not publish while a segment is built, and tidy up afterwards" {
     }
  } }}
 
-test "naming a version and removing old ones cost neither a build nor a reload" { provide { artery.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+test "naming a version and removing old ones cost neither a build nor a reload" { provide { spike.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
     provide { std.sys.Host, std.tasks.PoolTasks } {
-        let dir = std.r#test.TempDir.with_prefix("artery")?
+        let dir = std.r#test.TempDir.with_prefix("spike")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let db = connect(dir.join("db"))?
         let a = db.create_table("docs", sample(0, 40))?
@@ -236,9 +236,9 @@ test "naming a version and removing old ones cost neither a build nor a reload" 
     }
  } }}
 
-test "optimize in two halves, with others writing in between" { provide { artery.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+test "optimize in two halves, with others writing in between" { provide { spike.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
     provide { std.sys.Host, std.tasks.PoolTasks } {
-        let dir = std.r#test.TempDir.with_prefix("artery")?
+        let dir = std.r#test.TempDir.with_prefix("spike")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let db = connect(dir.join("db"))?
         let a = db.create_table("docs", sample(0, 40))?

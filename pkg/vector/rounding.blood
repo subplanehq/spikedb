@@ -8,7 +8,7 @@
 /// Wikipedia passages, a scan of the rows then finds 99.6% instead of 99.4%.
 ///
 /// A row rounded like this is read like any other, so nothing about it is stored.
-namespace artery.vector
+namespace spike.vector
 
 /// How to round the rows of one column, worked out from a sample of them.
 pub struct Rounding {
@@ -31,11 +31,11 @@ pub fn Rounding.new(v: Vectors, docs: [u32]) -> Option<Rounding> {
     let total: f32 = 0.0
     for i in 0..ask {
         turned_row(v, docs[i * docs.len() / ask], .Cosine, mut row)
-        let size2 = artery.kernel.norm2(row)
+        let size2 = spike.kernel.norm2(row)
         if !size2.is_finite() { continue }
         total += size2
-        artery.kernel.store_f32(row, mut bytes.slice_mut(0, n * 4))
-        for j in 0..n { artery.kernel.add_f32(mut products[j * n..j * n + j + 1], row[j], bytes) }
+        spike.kernel.store_f32(row, mut bytes.slice_mut(0, n * 4))
+        for j in 0..n { spike.kernel.add_f32(mut products[j * n..j * n + j + 1], row[j], bytes) }
     }
     if !(total > 0.0 && total.is_finite()) { return .None }
     let floor = total / n.to_f32() * ROUNDING_FLOOR
@@ -47,10 +47,10 @@ pub fn Rounding.new(v: Vectors, docs: [u32]) -> Option<Rounding> {
         line.clear()
         for i in 0..j + 1 { line.push(products[j * n + i]) }
         line[j] += floor
-        for i in 0..j { line[i] = (line[i] - artery.kernel.dot_f32(line[0..i], shares.view_of()[i * n * 4..(i * n + i) * 4])) / sizes[i] }
-        let left = line[j] - artery.kernel.norm2(line[0..j])
+        for i in 0..j { line[i] = (line[i] - spike.kernel.dot_f32(line[0..i], shares.view_of()[i * n * 4..(i * n + i) * 4])) / sizes[i] }
+        let left = line[j] - spike.kernel.norm2(line[0..j])
         sizes.push(std.num.max(left, floor * 0.5).sqrt())
-        artery.kernel.store_f32(line[0..j], mut shares.slice_mut(j * n * 4, (j * n + j) * 4))
+        spike.kernel.store_f32(line[0..j], mut shares.slice_mut(j * n * 4, (j * n + j) * 4))
     }
     for back in 1..n {
         let j = n - back
@@ -77,13 +77,13 @@ priv fn Rounding.store(r: Rounding, xs: [f32], scale: f32, mut out: [u8]) {
         let step = std.num.clamp(owed[j].round(), -127.0, 127.0)
         out[j] = step.to_i32().to_u8()
         let error = step - xs[j] / scale
-        artery.kernel.add_f32(mut owed[0..j], -error, r.shares.view_of()[j * r.dim * 4..(j * r.dim + j) * 4])
+        spike.kernel.add_f32(mut owed[0..j], -error, r.shares.view_of()[j * r.dim * 4..(j * r.dim + j) * 4])
     }
 }
 
 /// [[Encoded.push]], but an `I8` row that is turned is rounded as `by` says. Traps unless `by` is for
 /// vectors of this length.
-pub fn Encoded.push_rounded(mut e: Encoded, values: [f32], by: Rounding) fails { artery.core.Error } {
+pub fn Encoded.push_rounded(mut e: Encoded, values: [f32], by: Rounding) fails { spike.core.Error } {
     assert e.header.dim.to_u64() == by.dim
     e.push(values)?
     if !e.header.turned { return }
@@ -105,4 +105,4 @@ pub fn Encoded.append(mut e: Encoded, more: Encoded) {
 }
 
 /// A column of the same kind without rows.
-pub fn Encoded.empty_like(e: Encoded) -> Encoded fails { artery.core.Error } { Encoded.new(e.header.dim, e.header.encoding, e.header.metric)? }
+pub fn Encoded.empty_like(e: Encoded) -> Encoded fails { spike.core.Error } { Encoded.new(e.header.dim, e.header.encoding, e.header.metric)? }

@@ -2,7 +2,7 @@
 /// far the code is from the vector. The distance between two codes, less how far off both are, is
 /// never more than the real distance, so a row whose code is already too far is passed over without
 /// reading its floats. What is left is scored exactly: the answer is that of `flat_search`.
-namespace artery.engine
+namespace spike.engine
 
 priv const CODED_MIN_ROWS: u32 = 1024
 priv const TASK_BYTES: u64 = 524_288
@@ -15,21 +15,21 @@ priv struct Mark {
     length: f32
 }
 
-struct VectorLog { rows: artery.vector.Encoded, codes: std.bytes.Bytes, marks: Vec<Mark> }
+struct VectorLog { rows: spike.vector.Encoded, codes: std.bytes.Bytes, marks: Vec<Mark> }
 
-priv fn new_vector_log(dim: u32, encoding: artery.core.Encoding = .F32) -> VectorLog fails { artery.core.Error } {
-    if encoding is .U8 { return VectorLog { rows: artery.vector.Encoded.new(dim, .U8, .Hamming)?, codes: std.bytes.Bytes.new(), marks: [] } }
-    VectorLog { rows: artery.vector.Encoded.new(dim, .F32, .L2)?, codes: std.bytes.Bytes.new(), marks: [] }
+priv fn new_vector_log(dim: u32, encoding: spike.core.Encoding = .F32) -> VectorLog fails { spike.core.Error } {
+    if encoding is .U8 { return VectorLog { rows: spike.vector.Encoded.new(dim, .U8, .Hamming)?, codes: std.bytes.Bytes.new(), marks: [] } }
+    VectorLog { rows: spike.vector.Encoded.new(dim, .F32, .L2)?, codes: std.bytes.Bytes.new(), marks: [] }
 }
 
-fn VectorLog.open(v: VectorLog) -> artery.vector.Vectors from { v } fails { artery.core.Error } {
-    artery.vector.Vectors.open(v.rows.rows, v.rows.side, v.rows.len().to_u32())?
+fn VectorLog.open(v: VectorLog) -> spike.vector.Vectors from { v } fails { spike.core.Error } {
+    spike.vector.Vectors.open(v.rows.rows, v.rows.side, v.rows.len().to_u32())?
 }
 
-priv fn code_stride(dim: u32) -> u64 { artery.format.align_up(dim.to_u64(), 32) }
+priv fn code_stride(dim: u32) -> u64 { spike.format.align_up(dim.to_u64(), 32) }
 
-fn VectorLog.encode(mut v: VectorLog) fails { artery.core.Error } {
-    let vectors = artery.vector.Vectors.open(v.rows.rows, v.rows.side, v.rows.len().to_u32())?
+fn VectorLog.encode(mut v: VectorLog) fails { spike.core.Error } {
+    let vectors = spike.vector.Vectors.open(v.rows.rows, v.rows.side, v.rows.len().to_u32())?
     if vectors.header.encoding is .U8 { return }
     let from = v.marks.len()
     for doc in from..v.rows.len() { v.marks.push(push_code(mut v.codes, vectors.row(doc.to_u32()), vectors.header.dim)) }
@@ -101,27 +101,27 @@ priv fn float_at(row: [u8], i: u64) -> f32 { std.f32.from_bits(std.bytes.load_u3
 
 priv struct Scan {
     log: view VectorLog
-    exact: artery.vector.QueryScorer
-    metric: artery.core.Metric
+    exact: spike.vector.QueryScorer
+    metric: spike.core.Metric
     code: std.bytes.Bytes
     wide: Vec<i16>
     mark: Mark
     slack: f32
 }
 
-priv fn Scan.new(log: VectorLog, query: [f32], metric: artery.core.Metric) -> Scan from { log } fails { artery.core.Error } {
+priv fn Scan.new(log: VectorLog, query: [f32], metric: spike.core.Metric) -> Scan from { log } fails { spike.core.Error } {
     let code = std.bytes.Bytes.new()
     let dim = query.len().to_u32()
     let row: Vec<u8> = Vec.filled(query.len() * 4, 0)
-    artery.kernel.store_f32(query, mut row)
+    spike.kernel.store_f32(query, mut row)
     let mark = push_code(mut code, row, dim)
-    let wide: Vec<i16> = if !artery.kernel.HAS_BYTE_DOT { [b.to_i8().to_i16() for b in code.view_of()] } else { [] }
+    let wide: Vec<i16> = if !spike.kernel.HAS_BYTE_DOT { [b.to_i8().to_i16() for b in code.view_of()] } else { [] }
     let lent: view VectorLog = log
     Scan { log: lent, exact: log.open()?.query(query, metric)?, metric, code, wide, mark, slack: rounding(dim) }
 }
 
-priv fn Scan.run<D: artery.core.DocSet>(s: Scan, docs: D, from: u32, to: u32, k: u64) -> Vec<artery.core.Near> {
-    let best = artery.core.TopK.new<artery.core.Near>(k)
+priv fn Scan.run<D: spike.core.DocSet>(s: Scan, docs: D, from: u32, to: u32, k: u64) -> Vec<spike.core.Near> {
+    let best = spike.core.TopK.new<spike.core.Near>(k)
     let stride = s.code.len()
     let (q, code, wide, codes) = (s.mark, s.code.view_of(), s.wide.view_of(), s.log.codes.view_of())
     let limit = std.f32.INFINITY
@@ -138,7 +138,7 @@ priv fn Scan.run<D: artery.core.DocSet>(s: Scan, docs: D, from: u32, to: u32, k:
             if n <= 32 {
                 for i in 0..n {
                     let at = batch[i].to_u64() * stride
-                    artery.kernel.warm(codes[at..at + stride])
+                    spike.kernel.warm(codes[at..at + stride])
                 }
             }
         }
@@ -146,7 +146,7 @@ priv fn Scan.run<D: artery.core.DocSet>(s: Scan, docs: D, from: u32, to: u32, k:
         next += 1
         let at = doc.to_u64() * stride
         let m = s.log.marks[doc.to_u64()]
-        let raw_dot = if artery.kernel.HAS_BYTE_DOT { artery.kernel.dot_i8(code, codes[at..at + stride]) } else { artery.kernel.dot_i8_wide(wide, codes[at..at + stride]) }
+        let raw_dot = if spike.kernel.HAS_BYTE_DOT { spike.kernel.dot_i8(code, codes[at..at + stride]) } else { spike.kernel.dot_i8_wide(wide, codes[at..at + stride]) }
         let dot = raw_dot.to_f32() * q.scale * m.scale
         let beyond = match s.metric {
             .L2 => {
@@ -159,7 +159,7 @@ priv fn Scan.run<D: artery.core.DocSet>(s: Scan, docs: D, from: u32, to: u32, k:
             .Hamming => false
         }
         if beyond { continue }
-        if best.push(artery.core.Near { doc, dist: s.exact.dist(doc) }) && best.is_full() {
+        if best.push(spike.core.Near { doc, dist: s.exact.dist(doc) }) && best.is_full() {
             if best.worst() is .Some(worst) {
                 limit = worst.dist
                 radius = worst.dist.sqrt()
@@ -188,23 +188,23 @@ priv fn Scan.error(s: Scan, m: Mark) -> f32 {
     (q.length * m.off + (m.length + m.off) * q.off) + (q.length + q.off) * (m.length + m.off) * s.slack
 }
 
-fn VectorLog.nearest(v: VectorLog, query: [f32], metric: artery.core.Metric, docs: artery.core.AnyDocs, k: u32) -> Vec<artery.core.Near> needs { std.tasks.Tasks } fails { artery.core.Error } {
+fn VectorLog.nearest(v: VectorLog, query: [f32], metric: spike.core.Metric, docs: spike.core.AnyDocs, k: u32) -> Vec<spike.core.Near> needs { std.tasks.Tasks } fails { spike.core.Error } {
     if SINGLE { return v.nearest_of(query, metric, docs, k)? }
     match docs {
-        .All { n } => v.nearest_of(query, metric, artery.core.AllDocs { n }, k)?
+        .All { n } => v.nearest_of(query, metric, spike.core.AllDocs { n }, k)?
         .Some { bits } => v.nearest_of(query, metric, bits, k)?
     }
 }
 
-priv fn VectorLog.nearest_of<D: artery.core.DocSet + std.Shareable>(
+priv fn VectorLog.nearest_of<D: spike.core.DocSet + std.Shareable>(
     v: VectorLog,
     query: [f32],
-    metric: artery.core.Metric,
+    metric: spike.core.Metric,
     docs: D,
     k: u32,
-) -> Vec<artery.core.Near> needs { std.tasks.Tasks } fails { artery.core.Error } {
+) -> Vec<spike.core.Near> needs { std.tasks.Tasks } fails { spike.core.Error } {
     let n = v.marks.len().to_u32()
-    if n == 0 { return artery.core.flat_search(v.open()?.query(query, metric)?, docs, k.to_u64()) }
+    if n == 0 { return spike.core.flat_search(v.open()?.query(query, metric)?, docs, k.to_u64()) }
     let scan = Scan.new(v, query, metric)?
     let share = std.num.min(docs.count(), n).to_u64() * scan.code.len() / TASK_BYTES
     if share < 2 || std.os.target() is .Wasm { return scan.run(docs, 0, n, k.to_u64()) }
@@ -213,7 +213,7 @@ priv fn VectorLog.nearest_of<D: artery.core.DocSet + std.Shareable>(
     let lists = std.tasks.par_map_dynamic(starts, 1, { i =>
         scan.run(docs, (n.to_u64() * i / tasks).to_u32(), (n.to_u64() * (i + 1) / tasks).to_u32(), k.to_u64())
     })
-    let best = artery.core.TopK.new<artery.core.Near>(k.to_u64())
+    let best = spike.core.TopK.new<spike.core.Near>(k.to_u64())
     for list in lists { for x in list { let _ = best.push(x) } }
     best.finish()
 }

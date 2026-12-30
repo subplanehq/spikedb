@@ -6,8 +6,8 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parents[2] / "bindings/python"))
 
-import arterydb
-from arterydb.exceptions import NotFoundError
+import spikedb
+from spikedb.exceptions import NotFoundError
 from session import rows, vector
 
 State = frozenset | None
@@ -116,7 +116,7 @@ def rows_of(ids: list[int]):
 def check(root: Path, states: set[State], use: bool = True) -> list[str]:
     """Opens what is under `root` and answers what is wrong. With `use`, also goes on writing to it."""
     try:
-        db = arterydb.connect(root)
+        db = spikedb.connect(root)
         try:
             table = db.open_table("t")
         except NotFoundError:

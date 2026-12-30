@@ -4,7 +4,7 @@ import numpy as np
 import pyarrow as pa
 import pytest
 
-import arterydb
+import spikedb
 
 ROWS, DIM, TOPICS = 70_000, 256, 50
 
@@ -19,10 +19,10 @@ def searched(tmp_path_factory):
     rows = (rows + rng.normal(size=(ROWS, DIM)) * 0.5).astype("f4")
     rows /= np.linalg.norm(rows, axis=1, keepdims=True)
     luck = rng.integers(100, size=ROWS)
-    vector = pa.field("vector", pa.list_(pa.float32(), DIM), metadata={"artery.metric": "cosine"})
+    vector = pa.field("vector", pa.list_(pa.float32(), DIM), metadata={"spike.metric": "cosine"})
     schema = pa.schema([("id", pa.int64()), ("topic", pa.int64()), ("luck", pa.int64()), vector])
     values = pa.FixedSizeListArray.from_arrays(pa.array(rows.ravel()), DIM)
-    table = arterydb.connect(tmp_path_factory.mktemp("recall"), auto_optimize=False).create_table("t", schema=schema)
+    table = spikedb.connect(tmp_path_factory.mktemp("recall"), auto_optimize=False).create_table("t", schema=schema)
     table.add(pa.table([pa.array(np.arange(ROWS)), pa.array(topic), pa.array(luck), values], schema=schema))
     table.optimize()
     asked = rng.integers(ROWS, size=60)

@@ -36,7 +36,7 @@ The advisory credits the reporter unless they ask not to be named.
 
 ## Supported versions
 
-ArteryDB is pre-1.0. Security fixes land on `main` and ship in the next
+SpikeDB is pre-1.0. Security fixes land on `main` and ship in the next
 release. Older releases do not receive backports.
 
 ## Scope
@@ -46,4 +46,4 @@ the storage backends and the Python, Node and Wasm bindings under `bindings/`.
 
 Out of scope: configuration of the services a deployment relies on, such as
 S3 bucket policies, IAM permissions and encryption; the application or page
-that embeds ArteryDB; and the credentials or models it supplies.
+that embeds SpikeDB; and the credentials or models it supplies.

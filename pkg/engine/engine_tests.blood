@@ -1,19 +1,19 @@
-namespace artery.engine
+namespace spike.engine
 
-priv fn field(name: str, kind: artery.core.ColumnType) -> artery.core.Field {
-    artery.core.Field { name: name.clone(), kind, nullable: true }
+priv fn field(name: str, kind: spike.core.ColumnType) -> spike.core.Field {
+    spike.core.Field { name: name.clone(), kind, nullable: true }
 }
 
-priv fn strings(words: [str]) -> artery.core.Column {
+priv fn strings(words: [str]) -> spike.core.Column {
     let (ends, bytes): (Vec<u32>, Vec<u8>) = ([], [])
     for w in words {
         bytes.push_bytes(std.bytes.of_str(w))
         ends.push(bytes.len().to_u32())
     }
-    artery.core.Column { data: .Str { ends, bytes } }
+    spike.core.Column { data: .Str { ends, bytes } }
 }
 
-priv fn sample(from: u32, to: u32) -> artery.core.Batch {
+priv fn sample(from: u32, to: u32) -> spike.core.Batch {
     let tags = ["red", "green", "blue"]
     let (ids, words, texts, values): (Vec<i64>, Vec<str>, Vec<str>, Vec<f32>) = ([], [], [], [])
     for i in from..to {
@@ -22,20 +22,20 @@ priv fn sample(from: u32, to: u32) -> artery.core.Batch {
         texts.push("row number$i of the sample")
         for x in circle(i.to_f32()) { values.push(x) }
     }
-    artery.core.Batch {
+    spike.core.Batch {
         schema: sample_schema()
         rows: to - from
         columns: [
-            artery.core.Column { data: .I64(ids) }
+            spike.core.Column { data: .I64(ids) }
             strings(words)
             strings(texts)
-            artery.core.Column { data: .Vector { dim: 4, values } }
+            spike.core.Column { data: .Vector { dim: 4, values } }
         ]
     }
 }
 
-priv fn sample_schema() -> artery.core.Schema {
-    artery.core.Schema {
+priv fn sample_schema() -> spike.core.Schema {
+    spike.core.Schema {
         fields: [
             field("id", .I64)
             field("tag", .Str)
@@ -50,36 +50,36 @@ priv fn circle(at: f32) -> Vec<f32> {
     [a.cos(), a.sin(), (a * 2.0).cos(), (a * 2.0).sin()]
 }
 
-priv fn ids(b: artery.core.Batch) -> Vec<i64> {
+priv fn ids(b: spike.core.Batch) -> Vec<i64> {
     let .Some(i) = b.schema.index_of("id") else { return [] }
-    [artery.core.Columns.int_at(b, i, row) for row in 0..b.rows]
+    [spike.core.Columns.int_at(b, i, row) for row in 0..b.rows]
 }
 
-priv fn made(name: str, sql: str) -> artery.core.Expression { artery.core.Expression { name: name.clone(), sql: sql.clone() } }
+priv fn made(name: str, sql: str) -> spike.core.Expression { spike.core.Expression { name: name.clone(), sql: sql.clone() } }
 
-priv fn check_answers(mut t: Table, rows: u32) needs { std.sys.Fs, std.tasks.Tasks } fails { artery.core.Error } {
+priv fn check_answers(mut t: Table, rows: u32) needs { std.sys.Fs, std.tasks.Tasks } fails { spike.core.Error } {
     assert t.count_rows(.None)? == rows.to_u64()
     assert t.count_rows(.Some("id < 9 AND tag = 'red'"))? == 3
 
-    let near = t.search(artery.core.Query { vector: .Some(circle(50.2)), limit: 3 })?
+    let near = t.search(spike.core.Query { vector: .Some(circle(50.2)), limit: 3 })?
     assert ids(near) == [50, 51, 49]
     assert near.schema.index_of("_distance") is .Some(_) && near.schema.index_of("_rowid") is .Some(_)
 
-    let filtered = t.search(artery.core.Query { vector: .Some(circle(50.2)), limit: 2, filter: .Some("tag = 'red'") })?
+    let filtered = t.search(spike.core.Query { vector: .Some(circle(50.2)), limit: 2, filter: .Some("tag = 'red'") })?
     assert ids(filtered) == [51, 48]
 
-    let text = t.search(artery.core.Query { text: .Some(artery.core.Words.any("number77")), text_column: .Some("text"), limit: 5 })?
+    let text = t.search(spike.core.Query { text: .Some(spike.core.Words.any("number77")), text_column: .Some("text"), limit: 5 })?
     assert ids(text) == [77]
     assert text.schema.index_of("_score") is .Some(_)
 
-    let both = t.search(artery.core.Query { vector: .Some(circle(20.0)), text: .Some(artery.core.Words.any("number20")), limit: 1 })?
+    let both = t.search(spike.core.Query { vector: .Some(circle(20.0)), text: .Some(spike.core.Words.any("number20")), limit: 1 })?
     assert ids(both) == [20]
     assert both.schema.index_of("_relevance_score") is .Some(_)
 
-    let scan = t.search(artery.core.Query { filter: .Some("id >= 60"), limit: 2, select: .Some(["id"]) })?
+    let scan = t.search(spike.core.Query { filter: .Some("id >= 60"), limit: 2, select: .Some(["id"]) })?
     assert ids(scan) == [60, 61] && scan.schema.fields.len() == 2
 
-    let query = artery.core.Query { vector: .Some(circle(50.2)), limit: 2, select: .Some(["tag", "vector"]) }
+    let query = spike.core.Query { vector: .Some(circle(50.2)), limit: 2, select: .Some(["tag", "vector"]) }
     query.compute = [made("next", "id + 1"), made("same", "vector"), made("near", "_distance < 1e9"), made("label", "upper(tag) || '-' || id")]
     let worked = t.search(query)?
     assert [f.name.clone() for f in worked.schema.fields] == ["tag", "vector", "next", "same", "near", "label", "_rowid", "_distance"]
@@ -96,13 +96,13 @@ priv fn check_answers(mut t: Table, rows: u32) needs { std.sys.Fs, std.tasks.Tas
         query.compute = [made(name, "id")]
         assert (try t.search(query)) is .Err(.Invalid { .. })
     }
-    let none = artery.core.Query { filter: .Some("id < 0"), compute: [made("x", "1 / id")] }
+    let none = spike.core.Query { filter: .Some("id < 0"), compute: [made("x", "1 / id")] }
     assert t.search(none)?.rows == 0
 }
 
-test "a table answers the same from the log, from segments, and from both" { provide { artery.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+test "a table answers the same from the log, from segments, and from both" { provide { spike.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
     provide { std.sys.Host, std.tasks.PoolTasks } {
-        let dir = std.r#test.TempDir.with_prefix("artery")?
+        let dir = std.r#test.TempDir.with_prefix("spike")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let db = connect(dir.join("db"))?
         let t = db.create_table("docs", sample(0, 60))?
@@ -119,29 +119,29 @@ test "a table answers the same from the log, from segments, and from both" { pro
     }
  } }}
 
-priv fn points(from: u32, to: u32, encoding: artery.core.Encoding) -> artery.core.Batch {
+priv fn points(from: u32, to: u32, encoding: spike.core.Encoding) -> spike.core.Batch {
     let (ids, values): (Vec<i64>, Vec<f32>) = ([], [])
-    let valid = artery.core.DocBits.all(to - from)
+    let valid = spike.core.DocBits.all(to - from)
     for i in from..to {
         ids.push(i.to_i64())
         if i % 10 == 9 { valid.remove(i - from) }
         for x in circle(i.to_f32()) { values.push(if i % 10 == 9 { 0.0 } else { x }) }
     }
-    artery.core.Batch {
-        schema: artery.core.Schema { fields: [field("id", .I64), field("vector", .Vector { dim: 4, encoding })] }
+    spike.core.Batch {
+        schema: spike.core.Schema { fields: [field("id", .I64), field("vector", .Vector { dim: 4, encoding })] }
         rows: to - from
         columns: [
-            artery.core.Column { data: .I64(ids) }
-            artery.core.Column { data: .Vector { dim: 4, values }, valid: .Some(move valid) }
+            spike.core.Column { data: .I64(ids) }
+            spike.core.Column { data: .Vector { dim: 4, values }, valid: .Some(move valid) }
         ]
     }
 }
 
-priv fn near_ids(mut t: Table, at: f32, limit: u32, move filter: Option<str>) -> Vec<i64> needs { std.sys.Fs, std.tasks.Tasks } fails { artery.core.Error } {
-    ids(t.search(artery.core.Query { vector: .Some(circle(at)), limit, filter })?)
+priv fn near_ids(mut t: Table, at: f32, limit: u32, move filter: Option<str>) -> Vec<i64> needs { std.sys.Fs, std.tasks.Tasks } fails { spike.core.Error } {
+    ids(t.search(spike.core.Query { vector: .Some(circle(at)), limit, filter })?)
 }
 
-priv fn write_points(db: Database) needs { std.sys.Fs, std.tasks.Tasks, artery.storage.StoreOps } fails { artery.core.Error } {
+priv fn write_points(db: Database) needs { std.sys.Fs, std.tasks.Tasks, spike.storage.StoreOps } fails { spike.core.Error } {
     let t = db.create_table("points", points(0, 100, .F32))?
     defer t.close()?
     t.optimize()?
@@ -150,7 +150,7 @@ priv fn write_points(db: Database) needs { std.sys.Fs, std.tasks.Tasks, artery.s
     assert t.delete("id = 50")? == 0
 }
 
-priv fn reopen_points(db: Database) needs { std.sys.Fs, std.tasks.Tasks, artery.storage.StoreOps } fails { artery.core.Error } {
+priv fn reopen_points(db: Database) needs { std.sys.Fs, std.tasks.Tasks, spike.storage.StoreOps } fails { spike.core.Error } {
     let t = db.open_table("points")?
     defer t.close()?
     assert t.count_rows(.None)? == 198
@@ -159,9 +159,9 @@ priv fn reopen_points(db: Database) needs { std.sys.Fs, std.tasks.Tasks, artery.
     t.optimize()?
 }
 
-test "acknowledged rows, deletes and indexes are there after closing and opening again" { provide { artery.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+test "acknowledged rows, deletes and indexes are there after closing and opening again" { provide { spike.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
     provide { std.sys.Host, std.tasks.PoolTasks } {
-        let dir = std.r#test.TempDir.with_prefix("artery")?
+        let dir = std.r#test.TempDir.with_prefix("spike")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let db = connect(dir.join("db"))?
         write_points(db)?
@@ -178,9 +178,9 @@ test "acknowledged rows, deletes and indexes are there after closing and opening
     }
  } }}
 
-test "a row whose vector is null is never a neighbor, but is still a row" { provide { artery.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+test "a row whose vector is null is never a neighbor, but is still a row" { provide { spike.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
     provide { std.sys.Host, std.tasks.PoolTasks } {
-        let dir = std.r#test.TempDir.with_prefix("artery")?
+        let dir = std.r#test.TempDir.with_prefix("spike")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let db = connect(dir.join("db"))?
         let t = db.create_table("points", points(0, 20, .F32))?
@@ -188,16 +188,16 @@ test "a row whose vector is null is never a neighbor, but is still a row" { prov
         for _ in 0..2 {
             assert near_ids(mut t, 9.0, 100, .None)?.len() == 18
             assert near_ids(mut t, 9.0, 2, .Some("id = 9"))?.is_empty()
-            let row = t.search(artery.core.Query { filter: .Some("id = 9") })?
-            assert ids(row) == [9] && artery.core.Columns.is_null(row, 1, 0)
+            let row = t.search(spike.core.Query { filter: .Some("id = 9") })?
+            assert ids(row) == [9] && spike.core.Columns.is_null(row, 1, 0)
             t.optimize()?
         }
     }
  } }}
 
-test "a large table finds through its graph what a scan finds" { provide { artery.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+test "a large table finds through its graph what a scan finds" { provide { spike.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
     provide { std.sys.Host, std.tasks.PoolTasks } {
-        let dir = std.r#test.TempDir.with_prefix("artery")?
+        let dir = std.r#test.TempDir.with_prefix("spike")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let db = connect(dir.join("db"))?
         let t = db.create_table("points", points(0, 3000, .F32))?
@@ -211,36 +211,36 @@ test "a large table finds through its graph what a scan finds" { provide { arter
             assert near_ids(mut t, queries[i], 10, .None)? == scanned[i]
             assert near_ids(mut t, queries[i], 10, .Some("id < 300"))? == few[i]
         }
-        let dots = t.search(artery.core.Query { vector: .Some(circle(777.3)), metric: .Some(.Cosine), limit: 1 })?
+        let dots = t.search(spike.core.Query { vector: .Some(circle(777.3)), metric: .Some(.Cosine), limit: 1 })?
         assert ids(dots) == [777]
     }
  } }}
 
-priv fn noise(n: u64) -> artery.core.Batch {
+priv fn noise(n: u64) -> spike.core.Batch {
     let rng = std.rand.seeded(5)
-    let fields: Vec<artery.core.Field> = [
-        artery.core.Field { name: "id", kind: .I64 }
-        artery.core.Field { name: "vector", kind: .Vector { dim: 256, encoding: .F32, metric: .L2 } }
+    let fields: Vec<spike.core.Field> = [
+        spike.core.Field { name: "id", kind: .I64 }
+        spike.core.Field { name: "vector", kind: .Vector { dim: 256, encoding: .F32, metric: .L2 } }
     ]
-    artery.core.Batch {
-        schema: artery.core.Schema { fields }
+    spike.core.Batch {
+        schema: spike.core.Schema { fields }
         rows: n.to_u32()
         columns: [
-            artery.core.Column { data: .I64([i.to_i64() for i in 0..n]) }
-            artery.core.Column { data: .Vector { dim: 256, values: [rng.normal_f32() for _ in 0..n * 256] } }
+            spike.core.Column { data: .I64([i.to_i64() for i in 0..n]) }
+            spike.core.Column { data: .Vector { dim: 256, values: [rng.normal_f32() for _ in 0..n * 256] } }
         ]
     }
 }
 
-test "a column with codes gives the distances and nearly all the rows a scan does" { provide { artery.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+test "a column with codes gives the distances and nearly all the rows a scan does" { provide { spike.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
     provide { std.sys.Host, std.tasks.PoolTasks } {
-        let dir = std.r#test.TempDir.with_prefix("artery")?
+        let dir = std.r#test.TempDir.with_prefix("spike")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let db = connect(dir.join("db"))?
         let t = db.create_table("noise", noise(3000))?
         defer t.close()?
         let rng = std.rand.seeded(6)
-        let queries = [artery.core.Query { vector: .Some([rng.normal_f32() for _ in 0..256u64]), limit: 10, ef: 400 } for _ in 0..10u64]
+        let queries = [spike.core.Query { vector: .Some([rng.normal_f32() for _ in 0..256u64]), limit: 10, ef: 400 } for _ in 0..10u64]
         let scanned = [t.search(q)? for q in queries]
         t.optimize()?
         assert t.store.segments()[0].head.find(.TurnedCodes, 1) is .Some(_)
@@ -257,7 +257,7 @@ test "a column with codes gives the distances and nearly all the rows a scan doe
     }
  } }}
 
-priv fn index_points(db: Database) needs { std.sys.Fs, std.tasks.Tasks, artery.storage.StoreOps } fails { artery.core.Error } {
+priv fn index_points(db: Database) needs { std.sys.Fs, std.tasks.Tasks, spike.storage.StoreOps } fails { spike.core.Error } {
     let t = db.create_table("points", points(0, 50, .F32))?
     defer t.close()?
     t.create_index(.Some("vector"), .Some(.Cosine), .Some(.F16), .None)?
@@ -265,9 +265,9 @@ priv fn index_points(db: Database) needs { std.sys.Fs, std.tasks.Tasks, artery.s
     assert (try t.create_index(.Some("id"), .None, .None, .None)) is .Err(.Invalid { .. })
 }
 
-test "an index can be rebuilt smaller and for another metric" { provide { artery.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+test "an index can be rebuilt smaller and for another metric" { provide { spike.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
     provide { std.sys.Host, std.tasks.PoolTasks } {
-        let dir = std.r#test.TempDir.with_prefix("artery")?
+        let dir = std.r#test.TempDir.with_prefix("spike")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let db = connect(dir.join("db"))?
         index_points(db)?
@@ -281,7 +281,7 @@ test "an index can be rebuilt smaller and for another metric" { provide { artery
     }
  } }}
 
-test "merging folds small and worn segments and leaves large ones" { provide { artery.storage.StoreOps.Off } { provide { std.sys.Clock.Live, std.sys.Env.Empty, http.Client.Stub(http.ClientStubConfig.empty()) } {
+test "merging folds small and worn segments and leaves large ones" { provide { spike.storage.StoreOps.Off } { provide { std.sys.Clock.Live, std.sys.Env.Empty, http.Client.Stub(http.ClientStubConfig.empty()) } {
     assert choose_merge(0, 0, []).is_empty()
     assert choose_merge(0, 0, [SegmentSize { docs: 100, live: 100 }]).is_empty()
     let sizes: [SegmentSize; 4] = [
@@ -295,7 +295,7 @@ test "merging folds small and worn segments and leaves large ones" { provide { a
     assert choose_merge(10, 0, sizes[0..3]).is_empty()
  } }}
 
-test "merging stops where a column of text would pass 4 GB" { provide { artery.storage.StoreOps.Off } { provide { std.sys.Clock.Live, std.sys.Env.Empty, http.Client.Stub(http.ClientStubConfig.empty()) } {
+test "merging stops where a column of text would pass 4 GB" { provide { spike.storage.StoreOps.Off } { provide { std.sys.Clock.Live, std.sys.Env.Empty, http.Client.Stub(http.ClientStubConfig.empty()) } {
     let gb: u64 = 1 << 30
     let sizes: [SegmentSize; 3] = [
         SegmentSize { docs: 100, live: 100, text: 3 * gb }
@@ -310,16 +310,16 @@ test "merging stops where a column of text would pass 4 GB" { provide { artery.s
 
 priv fn of(text: u64) -> SegmentSize { SegmentSize { docs: 10, live: 10, text } }
 
-test "indexing everything keeps each segment's text within what it can hold" { provide { artery.storage.StoreOps.Off } { provide { std.sys.Clock.Live, std.sys.Env.Empty, http.Client.Stub(http.ClientStubConfig.empty()) } {
+test "indexing everything keeps each segment's text within what it can hold" { provide { spike.storage.StoreOps.Off } { provide { std.sys.Clock.Live, std.sys.Env.Empty, http.Client.Stub(http.ClientStubConfig.empty()) } {
     assert group_all([], 5, 10) == [[]]
     assert group_all([of(3), of(3), of(3)], 0, 10) == [[0, 1, 2]]
     assert group_all([of(3), of(3), of(3)], 1, 10) == [[0, 1, 2], []]
     assert group_all([of(3), of(12), of(4), of(5)], 0, 10) == [[0], [1], [2, 3]]
  } }}
 
-test "a table with too much text for one segment can be indexed" { provide { artery.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+test "a table with too much text for one segment can be indexed" { provide { spike.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
     provide { std.sys.Host, std.tasks.PoolTasks } {
-        let dir = std.r#test.TempDir.with_prefix("artery")?
+        let dir = std.r#test.TempDir.with_prefix("spike")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let db = connect(dir.join("db"))?
         let t = db.create_table("t", sample(0, 40))?
@@ -344,7 +344,7 @@ test "a table with too much text for one segment can be indexed" { provide { art
     }
  } }}
 
-test "a text is refused for its own length, not its column's" { provide { artery.storage.StoreOps.Off } { provide { std.sys.Clock.Live, std.sys.Env.Empty, http.Client.Stub(http.ClientStubConfig.empty()) } {
+test "a text is refused for its own length, not its column's" { provide { spike.storage.StoreOps.Off } { provide { std.sys.Clock.Live, std.sys.Env.Empty, http.Client.Stub(http.ClientStubConfig.empty()) } {
     let rows = sample(0, 3)
     check_texts(rows, 25)?
     rows.columns[2] = strings(["four", "seven77", "six666"])
@@ -353,17 +353,17 @@ test "a text is refused for its own length, not its column's" { provide { artery
     assert (try check_texts(rows, 6)) is .Err(.Invalid { what: "'text' has over 1 GB of text in row 1" })
  } }}
 
-priv fn one_vector(values: [f32]) -> artery.core.Batch {
-    artery.core.Batch {
-        schema: artery.core.Schema { fields: [field("vector", .Vector { dim: 4, encoding: .F32 })] }
+priv fn one_vector(values: [f32]) -> spike.core.Batch {
+    spike.core.Batch {
+        schema: spike.core.Schema { fields: [field("vector", .Vector { dim: 4, encoding: .F32 })] }
         rows: 1
-        columns: [artery.core.Column { data: .Vector { dim: 4, values: values.to_vec() } }]
+        columns: [spike.core.Column { data: .Vector { dim: 4, values: values.to_vec() } }]
     }
 }
 
-test "values no index can hold are refused before they are logged" { provide { artery.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+test "values no index can hold are refused before they are logged" { provide { spike.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
     provide { std.sys.Host, std.tasks.PoolTasks } {
-        let dir = std.r#test.TempDir.with_prefix("artery")?
+        let dir = std.r#test.TempDir.with_prefix("spike")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let db = connect(dir.join("db"))?
         let t = db.create_table("t", sample(0, 3))?
@@ -389,31 +389,31 @@ test "values no index can hold are refused before they are logged" { provide { a
     }
  } }}
 
-test "a batch is rearranged to the table's columns" { provide { artery.storage.StoreOps.Off } { provide { std.sys.Clock.Live, std.sys.Env.Empty, http.Client.Stub(http.ClientStubConfig.empty()) } {
-    let schema = artery.core.Schema {
-        fields: [field("a", .F64), artery.core.Field { name: "b", kind: .I64 }, field("c", .Str)]
+test "a batch is rearranged to the table's columns" { provide { spike.storage.StoreOps.Off } { provide { std.sys.Clock.Live, std.sys.Env.Empty, http.Client.Stub(http.ClientStubConfig.empty()) } {
+    let schema = spike.core.Schema {
+        fields: [field("a", .F64), spike.core.Field { name: "b", kind: .I64 }, field("c", .Str)]
     }
-    let rows = artery.core.Batch {
-        schema: artery.core.Schema { fields: [field("b", .I64), field("a", .I64)] }
+    let rows = spike.core.Batch {
+        schema: spike.core.Schema { fields: [field("b", .I64), field("a", .I64)] }
         rows: 2
-        columns: [artery.core.Column { data: .I64([7, 8]) }, artery.core.Column { data: .I64([1, 2]) }]
+        columns: [spike.core.Column { data: .I64([7, 8]) }, spike.core.Column { data: .I64([1, 2]) }]
     }
     let got = conform(rows.clone(), schema)?
     assert got.schema == schema
-    assert artery.core.Columns.float_at(got, 0, 1) == 2.0 && artery.core.Columns.int_at(got, 1, 0) == 7
-    assert artery.core.Columns.is_null(got, 2, 0) && artery.core.Columns.is_null(got, 2, 1)
+    assert spike.core.Columns.float_at(got, 0, 1) == 2.0 && spike.core.Columns.int_at(got, 1, 0) == 7
+    assert spike.core.Columns.is_null(got, 2, 0) && spike.core.Columns.is_null(got, 2, 1)
 
-    let extra = artery.core.Schema { fields: [field("a", .F64)] }
+    let extra = spike.core.Schema { fields: [field("a", .F64)] }
     assert (try conform(rows.clone(), extra)) is .Err(.Invalid { .. })
-    let needs = artery.core.Schema { fields: [field("a", .F64), field("b", .I64), artery.core.Field { name: "d", kind: .I64 }] }
+    let needs = spike.core.Schema { fields: [field("a", .F64), field("b", .I64), spike.core.Field { name: "d", kind: .I64 }] }
     assert (try conform(rows, needs)) is .Err(.Invalid { .. })
  } }}
 
-test "rows gathered from batches keep their values, offsets and nulls" { provide { artery.storage.StoreOps.Off } { provide { std.sys.Clock.Live, std.sys.Env.Empty, http.Client.Stub(http.ClientStubConfig.empty()) } {
+test "rows gathered from batches keep their values, offsets and nulls" { provide { spike.storage.StoreOps.Off } { provide { std.sys.Clock.Live, std.sys.Env.Empty, http.Client.Stub(http.ClientStubConfig.empty()) } {
     let all = new_rows(sample_schema())
     push_batch(mut all, sample(0, 70))
     let holes = sample(70, 75)
-    let valid = artery.core.DocBits.all(5)
+    let valid = spike.core.DocBits.all(5)
     valid.remove(3)
     holes.columns[1].valid = .Some(move valid)
     push_batch(mut all, holes)
@@ -425,22 +425,22 @@ test "rows gathered from batches keep their values, offsets and nulls" { provide
     let got = into_batch(move some)
     got.validate()?
     assert ids(got) == [74, 73, 2]
-    assert artery.core.Columns.is_null(got, 1, 1) && !artery.core.Columns.is_null(got, 1, 0)
-    assert artery.core.Columns.bytes_at(got, 2, 2) == b"row number2 of the sample"[..]
+    assert spike.core.Columns.is_null(got, 1, 1) && !spike.core.Columns.is_null(got, 1, 0)
+    assert spike.core.Columns.bytes_at(got, 2, 2) == b"row number2 of the sample"[..]
  } }}
 
-test "the first searches of a reopened table answer like the later ones" { provide { artery.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+test "the first searches of a reopened table answer like the later ones" { provide { spike.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
     provide { std.sys.Host, std.tasks.PoolTasks } {
-        let dir = std.r#test.TempDir.with_prefix("artery")?
+        let dir = std.r#test.TempDir.with_prefix("spike")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let db = connect(dir.join("db"))?
-        for (dim, encoding) in [(8u32, artery.core.Encoding.I8), (256, .F32)] {
+        for (dim, encoding) in [(8u32, spike.core.Encoding.I8), (256, .F32)] {
             let batch = sample(0, 1500)
             let values: Vec<f32> = []
             for i in 0..1500u32 { for d in 0..dim { values.push((i.to_f32() * 0.002 * (d % 16 + 1).to_f32()).cos()) } }
-            let kind: artery.core.ColumnType = .Vector { dim, encoding }
+            let kind: spike.core.ColumnType = .Vector { dim, encoding }
             batch.schema.fields[3].kind = kind
-            batch.columns[3] = artery.core.Column { data: .Vector { dim, values } }
+            batch.columns[3] = spike.core.Column { data: .Vector { dim, values } }
             let made = db.create_table("t$dim", batch)?
             let optimized = try made.optimize()
             made.close()?
@@ -453,13 +453,13 @@ test "the first searches of a reopened table answer like the later ones" { provi
                 assert t.cold_searches == (if round == 0 { COLD_SEARCHES } else { 0 })
                 for i in 0..COLD_SEARCHES {
                     let at = i * 90
-                    let query = artery.core.Query { vector: .Some([(at.to_f32() * 0.002 * (d % 16 + 1).to_f32()).cos() for d in 0..dim]), limit: 5 }
-                    if i % 4 == 1 { query.text = .Some(artery.core.Words.any("number$at")) }
+                    let query = spike.core.Query { vector: .Some([(at.to_f32() * 0.002 * (d % 16 + 1).to_f32()).cos() for d in 0..dim]), limit: 5 }
+                    if i % 4 == 1 { query.text = .Some(spike.core.Words.any("number$at")) }
                     if i % 4 == 2 { query.filter = .Some("tag = 'red'") }
                     let got = t.search(query)?
                     assert got.rows == 5 && ids(got)[0] == at.to_i64()
                     let score = got.columns.len() - 1
-                    let row = [artery.core.Columns.float_at(got, score.to_u32(), r) for r in 0..got.rows]
+                    let row = [spike.core.Columns.float_at(got, score.to_u32(), r) for r in 0..got.rows]
                     for id in ids(got) { row.push(id.to_f64()) }
                     if round == 0 { first.push(row) } else { later.push(row) }
                 }
@@ -469,18 +469,18 @@ test "the first searches of a reopened table answer like the later ones" { provi
     }
  } }}
 
-priv fn kind_links(t: Table) -> u32 fails { artery.core.Error } {
+priv fn kind_links(t: Table) -> u32 fails { spike.core.Error } {
     let segments = t.store.segments()
     let last = segments[segments.len() - 1]
     std.bytes.load_u32_le(last.head.bytes(last.bytes(), .Graph, 1)?, 60)
 }
 
-priv fn write_kinds(db: Database) needs { std.sys.Fs, std.tasks.Tasks, artery.storage.StoreOps } fails { artery.core.Error } {
+priv fn write_kinds(db: Database) needs { std.sys.Fs, std.tasks.Tasks, spike.storage.StoreOps } fails { spike.core.Error } {
     let rows = noise(2800)
     rows.schema.fields.push(field("kind", .Str))
     rows.schema.fields[2].nullable = true
     let kinds = strings(["k${i % 5}" for i in 0..2800u64])
-    let valid = artery.core.DocBits.all(2800)
+    let valid = spike.core.DocBits.all(2800)
     for doc in 0..2800u32 { if doc % 5 == 4 { valid.remove(doc) } }
     kinds.valid = .Some(move valid)
     rows.columns.push(move kinds)
@@ -496,9 +496,9 @@ priv fn write_kinds(db: Database) needs { std.sys.Fs, std.tasks.Tasks, artery.st
     assert kind_links(t)? > 0
 }
 
-test "a filter column is linked, remembered, and can be taken away" { provide { artery.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+test "a filter column is linked, remembered, and can be taken away" { provide { spike.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
     provide { std.sys.Host, std.tasks.PoolTasks } {
-        let dir = std.r#test.TempDir.with_prefix("artery")?
+        let dir = std.r#test.TempDir.with_prefix("spike")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let db = connect(dir.join("db"))?
         write_kinds(db)?
@@ -507,7 +507,7 @@ test "a filter column is linked, remembered, and can be taken away" { provide { 
         again.create_index(.Some("vector"), .None, .Some(.F16), .None)?
         assert kind_links(again)? > 0
         for filter in ["kind = 'k1'", "kind IN ('k1')", "id >= 0 AND kind = 'k1'", "kind = 'k1' AND id < 500", "kind = 'k1' OR kind = 'k2'", "kind != 'k1'", "kind IS NULL"] {
-            let query = artery.core.Query { vector: .Some(Vec.filled(256, 0.1)), filter: .Some(filter.clone()), limit: 5, ef: 50 }
+            let query = spike.core.Query { vector: .Some(Vec.filled(256, 0.1)), filter: .Some(filter.clone()), limit: 5, ef: 50 }
             let got = ids(again.search(query)?)
             assert got.len() == 5
             for id in got {
@@ -526,24 +526,24 @@ test "a filter column is linked, remembered, and can be taken away" { provide { 
     }
  } }}
 
-priv fn damage(dir: str, kind: artery.format.SectionKind, field: u32) needs { std.sys.Fs } fails { artery.core.Error, std.sys.IoError } {
+priv fn damage(dir: str, kind: spike.format.SectionKind, field: u32) needs { std.sys.Fs } fails { spike.core.Error, std.sys.IoError } {
     let path = "$dir/seg-0.art"
     let file = std.sys.Fs.read(path)?
-    let .Some(s) = artery.format.Segment.open(file)?.find(kind, field) else { fail .NotFound { what: "section" } }
+    let .Some(s) = spike.format.Segment.open(file)?.find(kind, field) else { fail .NotFound { what: "section" } }
     file[s.offset + s.len / 2] ^= 0x10
     std.sys.Fs.write(path, file)?
 }
 
-test "rows that were damaged on disk are not copied into a new segment" { provide { artery.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+test "rows that were damaged on disk are not copied into a new segment" { provide { spike.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
     for (kind, field, rows) in [
-        (artery.format.SectionKind.ColumnData, 2u32, true)
+        (spike.format.SectionKind.ColumnData, 2u32, true)
         (.Vectors, 3, true)
         (.VectorSide, 3, true)
         (.TextPostings, 2, false)
         (.ColumnIndex, 0, false)
     ] {
         provide { std.sys.Host, std.tasks.PoolTasks } {
-            let tmp = std.r#test.TempDir.with_prefix("artery")?
+            let tmp = std.r#test.TempDir.with_prefix("spike")?
             defer std.r#test.TempDir.close_quiet(move tmp)
             let db = connect(tmp.join("db"))?
             {
@@ -569,9 +569,9 @@ test "rows that were damaged on disk are not copied into a new segment" { provid
     }
  } }}
 
-test "no table gets a name that Windows keeps for a device" { provide { artery.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+test "no table gets a name that Windows keeps for a device" { provide { spike.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
     provide { std.sys.Host, std.tasks.PoolTasks } {
-        let dir = std.r#test.TempDir.with_prefix("artery")?
+        let dir = std.r#test.TempDir.with_prefix("spike")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let db = connect(dir.join("db")?)?
         for name in ["CON", "nul", "aux.txt", "Com1", "lpt9.a.b"] {
@@ -586,9 +586,9 @@ test "no table gets a name that Windows keeps for a device" { provide { artery.s
     }
  } }}
 
-test "postfilter keeps only matches from the unfiltered top results" { provide { artery.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+test "postfilter keeps only matches from the unfiltered top results" { provide { spike.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
     provide { std.sys.Host, std.tasks.PoolTasks } {
-        let dir = std.r#test.TempDir.with_prefix("artery")?
+        let dir = std.r#test.TempDir.with_prefix("spike")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let db = connect(dir.join("db"))?
         let (vals, tags, texts, vecs): (Vec<i64>, Vec<str>, Vec<str>, Vec<f32>) = ([], [], [], [])
@@ -598,60 +598,60 @@ test "postfilter keeps only matches from the unfiltered top results" { provide {
             texts.push("common ${if i < 5 { "early" } else { "late" }}")
             for x in [i.to_f32(), 0.0f32, 0.0f32, 0.0f32] { vecs.push(x) }
         }
-        let batch = artery.core.Batch {
+        let batch = spike.core.Batch {
             schema: sample_schema()
             rows: 20
             columns: [
-                artery.core.Column { data: .I64(vals) }
+                spike.core.Column { data: .I64(vals) }
                 strings(tags)
                 strings(texts)
-                artery.core.Column { data: .Vector { dim: 4, values: vecs } }
+                spike.core.Column { data: .Vector { dim: 4, values: vecs } }
             ]
         }
         let t = db.create_table("pf", move batch)?
         defer t.close()?
         t.optimize()?
-        let v_part = t.search(artery.core.Query { vector: .Some([0.0, 0.0, 0.0, 0.0]), filter: .Some("tag = 'odd'"), limit: 5, postfilter: true })?
+        let v_part = t.search(spike.core.Query { vector: .Some([0.0, 0.0, 0.0, 0.0]), filter: .Some("tag = 'odd'"), limit: 5, postfilter: true })?
         assert ids(v_part) == [1, 3]
-        let v_none = t.search(artery.core.Query { vector: .Some([0.0, 0.0, 0.0, 0.0]), filter: .Some("id >= 10"), limit: 5, postfilter: true })?
+        let v_none = t.search(spike.core.Query { vector: .Some([0.0, 0.0, 0.0, 0.0]), filter: .Some("id >= 10"), limit: 5, postfilter: true })?
         assert v_none.rows == 0
-        let t_part = t.search(artery.core.Query { text: .Some(artery.core.Words.any("early")), text_column: .Some("text"), filter: .Some("tag = 'odd'"), limit: 5, postfilter: true })?
+        let t_part = t.search(spike.core.Query { text: .Some(spike.core.Words.any("early")), text_column: .Some("text"), filter: .Some("tag = 'odd'"), limit: 5, postfilter: true })?
         assert t_part.rows == 2
         for id in ids(t_part) { assert id < 5 && id % 2 == 1 }
-        let t_none = t.search(artery.core.Query { text: .Some(artery.core.Words.any("early")), text_column: .Some("text"), filter: .Some("id >= 10"), limit: 5, postfilter: true })?
+        let t_none = t.search(spike.core.Query { text: .Some(spike.core.Words.any("early")), text_column: .Some("text"), filter: .Some("id >= 10"), limit: 5, postfilter: true })?
         assert t_none.rows == 0
-        let h_part = t.search(artery.core.Query { vector: .Some([0.0, 0.0, 0.0, 0.0]), text: .Some(artery.core.Words.any("early")), text_column: .Some("text"), filter: .Some("tag = 'odd'"), limit: 5, ef: 5, postfilter: true })?
+        let h_part = t.search(spike.core.Query { vector: .Some([0.0, 0.0, 0.0, 0.0]), text: .Some(spike.core.Words.any("early")), text_column: .Some("text"), filter: .Some("tag = 'odd'"), limit: 5, ef: 5, postfilter: true })?
         assert h_part.rows == 2
         for id in ids(h_part) { assert id < 5 && id % 2 == 1 }
-        let h_none = t.search(artery.core.Query { vector: .Some([0.0, 0.0, 0.0, 0.0]), text: .Some(artery.core.Words.any("early")), text_column: .Some("text"), filter: .Some("id >= 10"), limit: 5, ef: 5, postfilter: true })?
+        let h_none = t.search(spike.core.Query { vector: .Some([0.0, 0.0, 0.0, 0.0]), text: .Some(spike.core.Words.any("early")), text_column: .Some("text"), filter: .Some("id >= 10"), limit: 5, ef: 5, postfilter: true })?
         assert h_none.rows == 0
-        let ha_part = t.search(artery.core.Query { vector: .Some([0.0, 0.0, 0.0, 0.0]), text: .Some(artery.core.Words.any("early")), text_column: .Some("text"), filter: .Some("tag = 'odd'"), limit: 5, ef: 5, postfilter: true, all_scores: true })?
+        let ha_part = t.search(spike.core.Query { vector: .Some([0.0, 0.0, 0.0, 0.0]), text: .Some(spike.core.Words.any("early")), text_column: .Some("text"), filter: .Some("tag = 'odd'"), limit: 5, ef: 5, postfilter: true, all_scores: true })?
         assert ha_part.rows == 2
         assert ha_part.schema.index_of("_distance") is .Some(_) && ha_part.schema.index_of("_score") is .Some(_) && ha_part.schema.index_of("_relevance_score") is .Some(_)
     }
  } }}
 
-test "hybrid all_scores emits nullable _distance and _score alongside _relevance_score and supports compute" { provide { artery.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+test "hybrid all_scores emits nullable _distance and _score alongside _relevance_score and supports compute" { provide { spike.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
     provide { std.sys.Host, std.tasks.PoolTasks } {
-        let dir = std.r#test.TempDir.with_prefix("artery")?
+        let dir = std.r#test.TempDir.with_prefix("spike")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let db = connect(dir.join("db"))?
-        let batch = artery.core.Batch {
+        let batch = spike.core.Batch {
             schema: sample_schema()
             rows: 3
             columns: [
-                artery.core.Column { data: .I64([1, 2, 3]) }
+                spike.core.Column { data: .I64([1, 2, 3]) }
                 strings(["a", "b", "c"])
                 strings(["alpha", "beta", "gamma"])
-                artery.core.Column { data: .Vector { dim: 4, values: [0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 5.0, 0.0, 0.0, 0.0] } }
+                spike.core.Column { data: .Vector { dim: 4, values: [0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 5.0, 0.0, 0.0, 0.0] } }
             ]
         }
         let t = db.create_table("hs", move batch)?
         defer t.close()?
         t.optimize()?
-        let res = t.search(artery.core.Query {
+        let res = t.search(spike.core.Query {
             vector: .Some([0.0, 0.0, 0.0, 0.0])
-            text: .Some(artery.core.Words.any("gamma"))
+            text: .Some(spike.core.Words.any("gamma"))
             text_column: .Some("text")
             select: .Some(["id"])
             compute: [made("has_dist", "coalesce(_distance, -1.0)"), made("has_score", "coalesce(_score, -1.0)"), made("rel", "_relevance_score * 2.0")]
@@ -665,13 +665,13 @@ test "hybrid all_scores emits nullable _distance and _score alongside _relevance
         assert res.rows == 2
         let (saw_vec_only, saw_text_only) = (false, false)
         for row in 0..res.rows {
-            let id = artery.core.Columns.int_at(res, 0, row)
-            let d_null = artery.core.Columns.is_null(res, 5, row)
-            let s_null = artery.core.Columns.is_null(res, 6, row)
-            let hd = artery.core.Columns.float_at(res, 1, row)
-            let hs = artery.core.Columns.float_at(res, 2, row)
-            let rel = artery.core.Columns.float_at(res, 7, row)
-            assert artery.core.Columns.float_at(res, 3, row) == rel * 2.0
+            let id = spike.core.Columns.int_at(res, 0, row)
+            let d_null = spike.core.Columns.is_null(res, 5, row)
+            let s_null = spike.core.Columns.is_null(res, 6, row)
+            let hd = spike.core.Columns.float_at(res, 1, row)
+            let hs = spike.core.Columns.float_at(res, 2, row)
+            let rel = spike.core.Columns.float_at(res, 7, row)
+            assert spike.core.Columns.float_at(res, 3, row) == rel * 2.0
             if id == 1 {
                 assert !d_null && s_null && hd == 0.0 && hs == -1.0
                 saw_vec_only = true
@@ -693,17 +693,17 @@ priv fn dec128(lo: u64, hi: u64) -> [u8; 16] {
     out
 }
 
-priv fn bytes_col(items: [[u8; 16]]) -> artery.core.Column {
+priv fn bytes_col(items: [[u8; 16]]) -> spike.core.Column {
     let ends: Vec<u32> = []
     let bytes: Vec<u8> = []
     for item in items {
         bytes.push_bytes(item)
         ends.push(bytes.len().to_u32())
     }
-    artery.core.Column { data: .Str { ends, bytes } }
+    spike.core.Column { data: .Str { ends, bytes } }
 }
 
-priv fn make_list_str_col(rows: [Vec<str>]) -> artery.core.Column {
+priv fn make_list_str_col(rows: [Vec<str>]) -> spike.core.Column {
     let ends: Vec<u32> = []
     let bytes: Vec<u8> = []
     for list in rows {
@@ -715,10 +715,10 @@ priv fn make_list_str_col(rows: [Vec<str>]) -> artery.core.Column {
         }
         ends.push(bytes.len().to_u32())
     }
-    artery.core.Column { data: .Str { ends, bytes } }
+    spike.core.Column { data: .Str { ends, bytes } }
 }
 
-priv fn idx_test_batch(schema: artery.core.Schema, start: i64, count: u32) -> artery.core.Batch {
+priv fn idx_test_batch(schema: spike.core.Schema, start: i64, count: u32) -> spike.core.Batch {
     let ids_v: Vec<i64> = [start + i.to_i64() for i in 0..count]
     let texts_v: Vec<str> = ["doc $i" for i in 0..count]
     let vecs_v: Vec<f32> = []
@@ -734,86 +734,86 @@ priv fn idx_test_batch(schema: artery.core.Schema, start: i64, count: u32) -> ar
     let fx_bytes: Vec<u8> = []
     for _ in 0..count { fx_bytes.push_byte(1); fx_bytes.push_byte(2); fx_ends.push(fx_bytes.len().to_u32()) }
     let dec_v: Vec<[u8; 16]> = [dec128(1, 0) for _ in 0..count]
-    artery.core.Batch {
+    spike.core.Batch {
         schema: schema.clone()
         rows: count
         columns: [
-            artery.core.Column { data: .I64(ids_v) }
+            spike.core.Column { data: .I64(ids_v) }
             strings(texts_v)
-            artery.core.Column { data: .Vector { dim: 2, values: vecs_v } }
+            spike.core.Column { data: .Vector { dim: 2, values: vecs_v } }
             make_list_str_col(tags_v)
-            artery.core.Column { data: .Str { ends: f_ends, bytes: f_bytes } }
-            artery.core.Column { data: .Str { ends: r_ends, bytes: r_bytes } }
-            artery.core.Column { data: .Str { ends: fx_ends, bytes: fx_bytes } }
+            spike.core.Column { data: .Str { ends: f_ends, bytes: f_bytes } }
+            spike.core.Column { data: .Str { ends: r_ends, bytes: r_bytes } }
+            spike.core.Column { data: .Str { ends: fx_ends, bytes: fx_bytes } }
             bytes_col(dec_v)
-            artery.core.Column { data: .Bool(Vec.filled(count.to_u64(), false)), valid: .Some(artery.core.DocBits.none(count)) }
-            artery.core.Column { data: .Bool(Vec.filled(count.to_u64(), true)) }
-            artery.core.Column { data: .I64(Vec.filled(count.to_u64(), 7)) }
+            spike.core.Column { data: .Bool(Vec.filled(count.to_u64(), false)), valid: .Some(spike.core.DocBits.none(count)) }
+            spike.core.Column { data: .Bool(Vec.filled(count.to_u64(), true)) }
+            spike.core.Column { data: .I64(Vec.filled(count.to_u64(), 7)) }
         ]
     }
 }
 
-test "index_stats classifies columns and tracks indexed vs unindexed live rows" { provide { artery.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+test "index_stats classifies columns and tracks indexed vs unindexed live rows" { provide { spike.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
     provide { std.sys.Host, std.tasks.PoolTasks } {
-        let dir = std.r#test.TempDir.with_prefix("artery")?
+        let dir = std.r#test.TempDir.with_prefix("spike")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let db = connect(dir.join("db"))?
-        let schema = artery.core.Schema {
+        let schema = spike.core.Schema {
             fields: [
-                artery.core.Field { name: "id", kind: .I64 }
-                artery.core.Field { name: "text", kind: .Str }
-                artery.core.Field { name: "v", kind: .Vector { dim: 2, encoding: .I8, metric: .Cosine } }
-                artery.core.Field { name: "tags", kind: .Bytes, meaning: .Some(.List { size: 0, items: [artery.core.Field { name: "item", kind: .Str }] }) }
-                artery.core.Field { name: "floats", kind: .Bytes, meaning: .Some(.List { size: 0, items: [artery.core.Field { name: "item", kind: .F64 }] }) }
-                artery.core.Field { name: "raw", kind: .Bytes }
-                artery.core.Field { name: "fix", kind: .Bytes, meaning: .Some(.Fixed { size: 2 }) }
-                artery.core.Field { name: "dec", kind: .Bytes, meaning: .Some(.Decimal { bits: 128, precision: 10, scale: 2 }) }
-                artery.core.Field { name: "nil", kind: .Bool, nullable: true, meaning: .Some(.Null) }
-                artery.core.Field { name: "st", kind: .Bool, meaning: .Some(.Struct { fields: 1 }) }
-                artery.core.Field { name: "st.a", kind: .I64 }
+                spike.core.Field { name: "id", kind: .I64 }
+                spike.core.Field { name: "text", kind: .Str }
+                spike.core.Field { name: "v", kind: .Vector { dim: 2, encoding: .I8, metric: .Cosine } }
+                spike.core.Field { name: "tags", kind: .Bytes, meaning: .Some(.List { size: 0, items: [spike.core.Field { name: "item", kind: .Str }] }) }
+                spike.core.Field { name: "floats", kind: .Bytes, meaning: .Some(.List { size: 0, items: [spike.core.Field { name: "item", kind: .F64 }] }) }
+                spike.core.Field { name: "raw", kind: .Bytes }
+                spike.core.Field { name: "fix", kind: .Bytes, meaning: .Some(.Fixed { size: 2 }) }
+                spike.core.Field { name: "dec", kind: .Bytes, meaning: .Some(.Decimal { bits: 128, precision: 10, scale: 2 }) }
+                spike.core.Field { name: "nil", kind: .Bool, nullable: true, meaning: .Some(.Null) }
+                spike.core.Field { name: "st", kind: .Bool, meaning: .Some(.Struct { fields: 1 }) }
+                spike.core.Field { name: "st.a", kind: .I64 }
             ]
         }
         let t = db.create_table("idx", idx_test_batch(schema, 0, 4))?
         defer t.close()?
         let before = t.index_stats("v")?
         assert before.is_some()
-        let b = before ?? fail artery.core.Error.Poisoned
+        let b = before ?? fail spike.core.Error.Poisoned
         assert b.name == "v_idx" && b.column == "v" && b.index_type == "Graph"
         assert b.distance_type == .Some("cosine") && b.encoding == .Some("i8")
         assert b.num_indexed_rows == 0 && b.num_unindexed_rows == 4 && b.num_indices == 0
         t.optimize()?
         t.add(idx_test_batch(schema, 10, 2))?
         assert t.delete("id = 0")? == 1
-        let vs = t.index_stats("v_idx")? ?? fail artery.core.Error.Poisoned
+        let vs = t.index_stats("v_idx")? ?? fail spike.core.Error.Poisoned
         assert vs.num_indexed_rows == 3 && vs.num_unindexed_rows == 2 && vs.num_indices == 1
         assert vs.num_indexed_rows + vs.num_unindexed_rows == t.count_rows(.None)?
-        assert (t.index_stats("id")? ?? fail artery.core.Error.Poisoned).index_type == "BTree"
-        assert (t.index_stats("id")? ?? fail artery.core.Error.Poisoned).distance_type is .None
-        assert (t.index_stats("text_idx")? ?? fail artery.core.Error.Poisoned).index_type == "FTS"
-        assert (t.index_stats("tags")? ?? fail artery.core.Error.Poisoned).index_type == "LabelList"
-        assert (t.index_stats("st.a")? ?? fail artery.core.Error.Poisoned).index_type == "BTree"
+        assert (t.index_stats("id")? ?? fail spike.core.Error.Poisoned).index_type == "BTree"
+        assert (t.index_stats("id")? ?? fail spike.core.Error.Poisoned).distance_type is .None
+        assert (t.index_stats("text_idx")? ?? fail spike.core.Error.Poisoned).index_type == "FTS"
+        assert (t.index_stats("tags")? ?? fail spike.core.Error.Poisoned).index_type == "LabelList"
+        assert (t.index_stats("st.a")? ?? fail spike.core.Error.Poisoned).index_type == "BTree"
         for unindexed in ["missing", "floats", "raw", "fix", "dec", "nil", "st"] {
             assert t.index_stats(unindexed)? is .None
         }
     }
  } }}
 
-test "order_by sorts scans, hidden columns, nulls, NaN, decimal, and ranked results" { provide { artery.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+test "order_by sorts scans, hidden columns, nulls, NaN, decimal, and ranked results" { provide { spike.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
     provide { std.sys.Host, std.tasks.PoolTasks } {
-        let dir = std.r#test.TempDir.with_prefix("artery")?
+        let dir = std.r#test.TempDir.with_prefix("spike")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let db = connect(dir.join("db"))?
-        let schema = artery.core.Schema {
+        let schema = spike.core.Schema {
             fields: [
-                artery.core.Field { name: "id", kind: .I64 }
-                artery.core.Field { name: "grp", kind: .I64 }
-                artery.core.Field { name: "val", kind: .F64, nullable: true }
-                artery.core.Field { name: "dec", kind: .Bytes, meaning: .Some(.Decimal { bits: 128, precision: 18, scale: 2 }) }
-                artery.core.Field { name: "v", kind: .Vector { dim: 2, encoding: .F32, metric: .L2 } }
+                spike.core.Field { name: "id", kind: .I64 }
+                spike.core.Field { name: "grp", kind: .I64 }
+                spike.core.Field { name: "val", kind: .F64, nullable: true }
+                spike.core.Field { name: "dec", kind: .Bytes, meaning: .Some(.Decimal { bits: 128, precision: 18, scale: 2 }) }
+                spike.core.Field { name: "v", kind: .Vector { dim: 2, encoding: .F32, metric: .L2 } }
             ]
         }
         let nan = 0.0 / 0.0
-        let valid = artery.core.DocBits.all(12)
+        let valid = spike.core.DocBits.all(12)
         valid.remove(2)
         let vals: Vec<f64> = [10.0, 30.0, 0.0, nan, 20.0, 5.0, 15.0, 25.0, 35.0, 1.0, 2.0, 3.0]
         let grps: Vec<i64> = [2, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2]
@@ -824,81 +824,81 @@ test "order_by sorts scans, hidden columns, nulls, NaN, decimal, and ranked resu
         ]
         let vecs: Vec<f32> = []
         for i in 0..12u32 { vecs.push(i.to_f32()); vecs.push(0.0) }
-        let batch = artery.core.Batch {
+        let batch = spike.core.Batch {
             schema
             rows: 12
             columns: [
-                artery.core.Column { data: .I64([i.to_i64() for i in 0..12u32]) }
-                artery.core.Column { data: .I64(grps) }
-                artery.core.Column { data: .F64(vals), valid: .Some(move valid) }
+                spike.core.Column { data: .I64([i.to_i64() for i in 0..12u32]) }
+                spike.core.Column { data: .I64(grps) }
+                spike.core.Column { data: .F64(vals), valid: .Some(move valid) }
                 bytes_col(decs)
-                artery.core.Column { data: .Vector { dim: 2, values: vecs } }
+                spike.core.Column { data: .Vector { dim: 2, values: vecs } }
             ]
         }
         let t = db.create_table("ord", move batch)?
         defer t.close()?
         t.optimize()?
-        let top3 = t.search(artery.core.Query {
+        let top3 = t.search(spike.core.Query {
             select: .Some(["id"])
             limit: 3
-            order_by: [artery.core.OrderTerm { sql: "val", ascending: false, nulls_first: false }]
+            order_by: [spike.core.OrderTerm { sql: "val", ascending: false, nulls_first: false }]
         })?
         assert [f.name.clone() for f in top3.schema.fields] == ["id", "_rowid"]
         assert ids(top3) == [8, 1, 7]
-        let g1 = t.search(artery.core.Query {
+        let g1 = t.search(spike.core.Query {
             filter: .Some("grp = 1")
             limit: 10
             order_by: [
-                artery.core.OrderTerm { sql: "grp", ascending: true }
-                artery.core.OrderTerm { sql: "val", ascending: false, nulls_first: true }
+                spike.core.OrderTerm { sql: "grp", ascending: true }
+                spike.core.OrderTerm { sql: "val", ascending: false, nulls_first: true }
             ]
         })?
         assert ids(g1) == [2, 1, 4, 3]
-        let g1_last = t.search(artery.core.Query {
+        let g1_last = t.search(spike.core.Query {
             filter: .Some("grp = 1")
             limit: 10
-            order_by: [artery.core.OrderTerm { sql: "val", ascending: true, nulls_first: false }]
+            order_by: [spike.core.OrderTerm { sql: "val", ascending: true, nulls_first: false }]
         })?
         assert ids(g1_last) == [4, 1, 3, 2]
-        let d_res = t.search(artery.core.Query {
+        let d_res = t.search(spike.core.Query {
             select: .Some(["id"])
             limit: 3
-            order_by: [artery.core.OrderTerm { sql: "dec", ascending: true }]
+            order_by: [spike.core.OrderTerm { sql: "dec", ascending: true }]
         })?
         assert ids(d_res) == [1, 4, 2]
-        let r_res = t.search(artery.core.Query {
+        let r_res = t.search(spike.core.Query {
             vector: .Some([0.0, 0.0])
             limit: 4
-            order_by: [artery.core.OrderTerm { sql: "_distance", ascending: false }]
+            order_by: [spike.core.OrderTerm { sql: "_distance", ascending: false }]
         })?
         assert ids(r_res) == [3, 2, 1, 0]
-        let expr_res = t.search(artery.core.Query {
+        let expr_res = t.search(spike.core.Query {
             vector: .Some([0.0, 0.0])
             limit: 3
-            order_by: [artery.core.OrderTerm { sql: "id * -1", ascending: true }]
+            order_by: [spike.core.OrderTerm { sql: "id * -1", ascending: true }]
         })?
         assert ids(expr_res) == [2, 1, 0]
-        assert (try t.search(artery.core.Query { limit: 0, order_by: [artery.core.OrderTerm { sql: "v" }] })) is .Err(.Invalid { .. })
+        assert (try t.search(spike.core.Query { limit: 0, order_by: [spike.core.OrderTerm { sql: "v" }] })) is .Err(.Invalid { .. })
     }
  } }}
 
-test "combined text query matches LanceDB BM25F scores across boosts, AND, nulls, and segments" { provide { artery.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+test "combined text query matches LanceDB BM25F scores across boosts, AND, nulls, and segments" { provide { spike.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
     provide { std.sys.Host, std.tasks.PoolTasks } {
-        let dir = std.r#test.TempDir.with_prefix("artery")?
+        let dir = std.r#test.TempDir.with_prefix("spike")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let db = connect(dir.join("db"))?
-        let schema = artery.core.Schema {
+        let schema = spike.core.Schema {
             fields: [
-                artery.core.Field { name: "id", kind: .I64 }
-                artery.core.Field { name: "title", kind: .Str, nullable: true }
-                artery.core.Field { name: "body", kind: .Str, nullable: true }
+                spike.core.Field { name: "id", kind: .I64 }
+                spike.core.Field { name: "title", kind: .Str, nullable: true }
+                spike.core.Field { name: "body", kind: .Str, nullable: true }
             ]
         }
-        let batch = artery.core.Batch {
+        let batch = spike.core.Batch {
             schema: schema.clone()
             rows: 4
             columns: [
-                artery.core.Column { data: .I64([0, 1, 2, 3]) }
+                spike.core.Column { data: .I64([0, 1, 2, 3]) }
                 strings(["alpha beta", "alpha", "beta", "unrelated"])
                 strings(["gamma delta", "alpha alpha beta", "alpha", "nothing here"])
             ]
@@ -906,105 +906,105 @@ test "combined text query matches LanceDB BM25F scores across boosts, AND, nulls
         let t = db.create_table("bm25f", move batch)?
         defer t.close()?
         t.optimize()?
-        let res_def = t.search(artery.core.Query {
+        let res_def = t.search(spike.core.Query {
             text: .Some(.Combined { text: "alpha beta", columns: ["title", "body"], boosts: [], all: false })
             limit: 10
         })?
         assert ids(res_def) == [1, 2, 0]
         let sc_def = res_def.schema.index_of("_score") ?? 0
-        assert approx(artery.core.Columns.float_at(res_def, sc_def, 0), 1.626585)
-        assert approx(artery.core.Columns.float_at(res_def, sc_def, 1), 1.605183)
-        assert approx(artery.core.Columns.float_at(res_def, sc_def, 2), 1.219939)
-        let res_b = t.search(artery.core.Query {
+        assert approx(spike.core.Columns.float_at(res_def, sc_def, 0), 1.626585)
+        assert approx(spike.core.Columns.float_at(res_def, sc_def, 1), 1.605183)
+        assert approx(spike.core.Columns.float_at(res_def, sc_def, 2), 1.219939)
+        let res_b = t.search(spike.core.Query {
             text: .Some(.Combined { text: "alpha beta", columns: ["title", "body"], boosts: [2.0, 1.0], all: false })
             limit: 10
         })?
         assert ids(res_b) == [2, 1, 0]
-        assert approx(artery.core.Columns.float_at(res_b, sc_def, 0), 1.826981)
-        assert approx(artery.core.Columns.float_at(res_b, sc_def, 1), 1.784729)
-        assert approx(artery.core.Columns.float_at(res_b, sc_def, 2), 1.708317)
-        let res_and = t.search(artery.core.Query {
+        assert approx(spike.core.Columns.float_at(res_b, sc_def, 0), 1.826981)
+        assert approx(spike.core.Columns.float_at(res_b, sc_def, 1), 1.784729)
+        assert approx(spike.core.Columns.float_at(res_b, sc_def, 2), 1.708317)
+        let res_and = t.search(spike.core.Query {
             text: .Some(.Combined { text: "alpha beta", columns: ["title", "body"], boosts: [1.0, 1.0], all: true })
             limit: 10
         })?
         assert ids(res_and) == [1, 2, 0]
-        let extra = artery.core.Batch {
+        let extra = spike.core.Batch {
             schema: schema.clone()
             rows: 1
             columns: [
-                artery.core.Column { data: .I64([4]) }
+                spike.core.Column { data: .I64([4]) }
                 strings(["alpha"])
                 strings(["beta"])
             ]
         }
         t.add(move extra)?
-        let res_mix = t.search(artery.core.Query {
+        let res_mix = t.search(spike.core.Query {
             text: .Some(.Combined { text: "alpha beta", columns: ["title", "body"], boosts: [1.0, 1.0], all: true })
             limit: 10
         })?
         assert res_mix.rows == 4
-        assert (try t.search(artery.core.Query { text: .Some(.Combined { text: "a", columns: ["id"], boosts: [], all: false }) })) is .Err(.Invalid { .. })
-        assert (try t.search(artery.core.Query { text: .Some(.Combined { text: "a", columns: [], boosts: [], all: false }) })) is .Err(.Invalid { .. })
-        assert (try t.search(artery.core.Query { text: .Some(.Combined { text: "a", columns: ["title", "body"], boosts: [0.5, 1.0], all: false }) })) is .Err(.Invalid { .. })
-        t.create_text_index("title", artery.core.TextRules { stem: false })?
-        assert (try t.search(artery.core.Query { text: .Some(.Combined { text: "a", columns: ["title", "body"], boosts: [], all: false }) })) is .Err(.Invalid { .. })
+        assert (try t.search(spike.core.Query { text: .Some(.Combined { text: "a", columns: ["id"], boosts: [], all: false }) })) is .Err(.Invalid { .. })
+        assert (try t.search(spike.core.Query { text: .Some(.Combined { text: "a", columns: [], boosts: [], all: false }) })) is .Err(.Invalid { .. })
+        assert (try t.search(spike.core.Query { text: .Some(.Combined { text: "a", columns: ["title", "body"], boosts: [0.5, 1.0], all: false }) })) is .Err(.Invalid { .. })
+        t.create_text_index("title", spike.core.TextRules { stem: false })?
+        assert (try t.search(spike.core.Query { text: .Some(.Combined { text: "a", columns: ["title", "body"], boosts: [], all: false }) })) is .Err(.Invalid { .. })
     }
  } }}
 
-test "update with divide-by-zero expression succeeds lazily when 0 rows match and fails when rows match" { provide { artery.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+test "update with divide-by-zero expression succeeds lazily when 0 rows match and fails when rows match" { provide { spike.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
     provide { std.sys.Host, std.tasks.PoolTasks } {
-        let dir = std.r#test.TempDir.with_prefix("artery")?
+        let dir = std.r#test.TempDir.with_prefix("spike")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let db = connect(dir.join("db"))?
-        let batch = artery.core.Batch {
-            schema: artery.core.Schema {
+        let batch = spike.core.Batch {
+            schema: spike.core.Schema {
                 fields: [
-                    artery.core.Field { name: "id", kind: .I64 }
-                    artery.core.Field { name: "n", kind: .I64 }
+                    spike.core.Field { name: "id", kind: .I64 }
+                    spike.core.Field { name: "n", kind: .I64 }
                 ]
             }
             rows: 2
             columns: [
-                artery.core.Column { data: .I64([1, 2]) }
-                artery.core.Column { data: .I64([10, 20]) }
+                spike.core.Column { data: .I64([1, 2]) }
+                spike.core.Column { data: .I64([10, 20]) }
             ]
         }
         let t = db.create_table("lazy", move batch)?
         defer t.close()?
         let v_before = t.version()
-        let empty = artery.core.Batch { schema: artery.core.Schema { fields: [] }, rows: 0, columns: [] }
-        let updated = t.update(.Some("id = 999"), move empty, [artery.core.Expression { name: "n", sql: "1 / 0" }])?
+        let empty = spike.core.Batch { schema: spike.core.Schema { fields: [] }, rows: 0, columns: [] }
+        let updated = t.update(.Some("id = 999"), move empty, [spike.core.Expression { name: "n", sql: "1 / 0" }])?
         assert updated == 0 && t.version() == v_before
-        let empty2 = artery.core.Batch { schema: artery.core.Schema { fields: [] }, rows: 0, columns: [] }
-        assert (try t.update(.Some("id = 1"), move empty2, [artery.core.Expression { name: "n", sql: "1 / 0" }])) is .Err(.Invalid { .. })
+        let empty2 = spike.core.Batch { schema: spike.core.Schema { fields: [] }, rows: 0, columns: [] }
+        assert (try t.update(.Some("id = 1"), move empty2, [spike.core.Expression { name: "n", sql: "1 / 0" }])) is .Err(.Invalid { .. })
         assert t.version() == v_before
     }
  } }}
 
-test "UInt64 orders unsigned, skips ColumnIndex, and UInt64/Map have no index_stats" { provide { artery.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+test "UInt64 orders unsigned, skips ColumnIndex, and UInt64/Map have no index_stats" { provide { spike.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
     provide { std.sys.Host, std.tasks.PoolTasks } {
-        let dir = std.r#test.TempDir.with_prefix("artery")?
+        let dir = std.r#test.TempDir.with_prefix("spike")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let db = connect(dir.join("db"))?
-        let map_items: Vec<artery.core.Field> = [
-            artery.core.Field { name: "entries", kind: .Bool, nullable: false, meaning: .Some(.Struct { fields: 2 }) }
-            artery.core.Field { name: "entries.key", kind: .Str, nullable: false }
-            artery.core.Field { name: "entries.value", kind: .I64, nullable: true }
+        let map_items: Vec<spike.core.Field> = [
+            spike.core.Field { name: "entries", kind: .Bool, nullable: false, meaning: .Some(.Struct { fields: 2 }) }
+            spike.core.Field { name: "entries.key", kind: .Str, nullable: false }
+            spike.core.Field { name: "entries.value", kind: .I64, nullable: true }
         ]
         let u_vals: Vec<u64> = [18446744073709551615, 0, 9223372036854788153, 9223372036854775807]
-        let batch = artery.core.Batch {
-            schema: artery.core.Schema {
+        let batch = spike.core.Batch {
+            schema: spike.core.Schema {
                 fields: [
-                    artery.core.Field { name: "id", kind: .I64 }
-                    artery.core.Field { name: "u", kind: .I64, meaning: .Some(.Int { bits: 64, signed: false }) }
-                    artery.core.Field { name: "m", kind: .Bytes, nullable: true, meaning: .Some(.Map { sorted: false, items: map_items }) }
+                    spike.core.Field { name: "id", kind: .I64 }
+                    spike.core.Field { name: "u", kind: .I64, meaning: .Some(.Int { bits: 64, signed: false }) }
+                    spike.core.Field { name: "m", kind: .Bytes, nullable: true, meaning: .Some(.Map { sorted: false, items: map_items }) }
                 ]
             }
             rows: 4
             columns: [
-                artery.core.Column { data: .I64([0, 1, 2, 3]) }
-                artery.core.Column { data: .I64([x.cast_signed() for x in u_vals]) }
-                artery.core.Column { data: .Str { ends: [0, 0, 0, 0], bytes: [] }, valid: .Some(artery.core.DocBits.none(4)) }
+                spike.core.Column { data: .I64([0, 1, 2, 3]) }
+                spike.core.Column { data: .I64([x.cast_signed() for x in u_vals]) }
+                spike.core.Column { data: .Str { ends: [0, 0, 0, 0], bytes: [] }, valid: .Some(spike.core.DocBits.none(4)) }
             ]
         }
         let t = db.create_table("u64_map", move batch)?
@@ -1013,18 +1013,18 @@ test "UInt64 orders unsigned, skips ColumnIndex, and UInt64/Map have no index_st
         assert !t.store.segments()[0].has(.ColumnIndex, 1)
         assert t.index_stats("u")?.is_none()
         assert t.index_stats("m")?.is_none()
-        let asc = t.search(artery.core.Query { limit: 10, order_by: [artery.core.OrderTerm { sql: "u", ascending: true }] })?
+        let asc = t.search(spike.core.Query { limit: 10, order_by: [spike.core.OrderTerm { sql: "u", ascending: true }] })?
         assert ids(asc) == [1, 3, 2, 0]
-        let desc = t.search(artery.core.Query { limit: 10, order_by: [artery.core.OrderTerm { sql: "u", ascending: false }] })?
+        let desc = t.search(spike.core.Query { limit: 10, order_by: [spike.core.OrderTerm { sql: "u", ascending: false }] })?
         assert ids(desc) == [0, 2, 3, 1]
-        assert (try t.search(artery.core.Query { limit: 10, order_by: [artery.core.OrderTerm { sql: "m" }] })) is .Err(.Invalid { .. })
+        assert (try t.search(spike.core.Query { limit: 10, order_by: [spike.core.OrderTerm { sql: "m" }] })) is .Err(.Invalid { .. })
     }
  } }}
 
 test "verify_on_open catches damaged rows while default open does not" {
-    provide { artery.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+    provide { spike.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
     provide { std.sys.Host, std.tasks.PoolTasks } {
-        let tmp = std.r#test.TempDir.with_prefix("artery")?
+        let tmp = std.r#test.TempDir.with_prefix("spike")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let dir = tmp.join("db")?
         let db = connect(dir)?
@@ -1053,9 +1053,9 @@ test "verify_on_open catches damaged rows while default open does not" {
 }
 
 test "verify_on_open accepts a valid multi-segment table" {
-    provide { artery.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+    provide { spike.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
     provide { std.sys.Host, std.tasks.PoolTasks } {
-        let tmp = std.r#test.TempDir.with_prefix("artery")?
+        let tmp = std.r#test.TempDir.with_prefix("spike")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let db = connect(tmp.join("db"))?
         {

@@ -1,32 +1,32 @@
-namespace artery.capi
+namespace spike.capi
 
 /// Goes up whenever an exported signature, a status code or the meaning of either changes.
 /// Bindings refuse to load a library that reports another number.
 pub const ABI_VERSION: u32 = 1
 
 priv shareable extern service Shim {
-    fn set_error(text: [u8]) = "artery_shim_set_error"
-    fn get_error(out: Option<std.ffi.MutPtr<u8>>, cap: std.ffi.CSize) -> std.ffi.CSize = "artery_shim_get_error"
-    fn address(bytes: [u8]) -> std.ffi.Ptr<u8> = "artery_shim_address"
-    fn call(op: u32, handle: u64, a: [u8], b: [u8], vector: [f32], mut out: u64) -> i32 = "artery_shim_call"
-    fn note_lock(fd: i32) -> i32 = "artery_shim_note_lock"
-    fn forget_lock(fd: i32) = "artery_shim_forget_lock"
-    fn release_locks() = "artery_shim_release_locks"
-    fn note_lane(lane: u32) = "artery_shim_note_lane"
-    fn take_lane() -> u32 = "artery_shim_take_lane"
-    fn wait_for_build() = "artery_shim_wait_for_build"
-    fn end_wait() = "artery_shim_end_wait"
-    fn waiting() -> u32 = "artery_shim_waiting"
-    fn start_tidy(handle: u64) -> i32 = "artery_shim_start_tidy"
-    fn note_version(version: u64) = "artery_shim_note_version"
-    fn last_version() -> u64 = "artery_shim_last_version"
-    fn set_u64(at: std.ffi.MutPtr<u64>, value: u64) = "artery_shim_set_u64"
-    fn can_run() -> i32 = "artery_shim_can_run"
-    fn array(bytes: [u8], columns: Option<std.ffi.Ptr<u8>>, columns_len: std.ffi.CSize, out: u64) -> i32 = "artery_shim_array"
-    fn enter(most: u64) = "artery_shim_enter"
-    fn take_turn() = "artery_shim_take_turn"
-    fn end_turn() = "artery_shim_end_turn"
-    fn library_dir(mut out: [u8]) -> std.ffi.CSize = "artery_shim_library_dir"
+    fn set_error(text: [u8]) = "spike_shim_set_error"
+    fn get_error(out: Option<std.ffi.MutPtr<u8>>, cap: std.ffi.CSize) -> std.ffi.CSize = "spike_shim_get_error"
+    fn address(bytes: [u8]) -> std.ffi.Ptr<u8> = "spike_shim_address"
+    fn call(op: u32, handle: u64, a: [u8], b: [u8], vector: [f32], mut out: u64) -> i32 = "spike_shim_call"
+    fn note_lock(fd: i32) -> i32 = "spike_shim_note_lock"
+    fn forget_lock(fd: i32) = "spike_shim_forget_lock"
+    fn release_locks() = "spike_shim_release_locks"
+    fn note_lane(lane: u32) = "spike_shim_note_lane"
+    fn take_lane() -> u32 = "spike_shim_take_lane"
+    fn wait_for_build() = "spike_shim_wait_for_build"
+    fn end_wait() = "spike_shim_end_wait"
+    fn waiting() -> u32 = "spike_shim_waiting"
+    fn start_tidy(handle: u64) -> i32 = "spike_shim_start_tidy"
+    fn note_version(version: u64) = "spike_shim_note_version"
+    fn last_version() -> u64 = "spike_shim_last_version"
+    fn set_u64(at: std.ffi.MutPtr<u64>, value: u64) = "spike_shim_set_u64"
+    fn can_run() -> i32 = "spike_shim_can_run"
+    fn array(bytes: [u8], columns: Option<std.ffi.Ptr<u8>>, columns_len: std.ffi.CSize, out: u64) -> i32 = "spike_shim_array"
+    fn enter(most: u64) = "spike_shim_enter"
+    fn take_turn() = "spike_shim_take_turn"
+    fn end_turn() = "spike_shim_end_turn"
+    fn library_dir(mut out: [u8]) -> std.ffi.CSize = "spike_shim_library_dir"
 }
 
 priv const BAD_HANDLE: i32 = 100
@@ -39,7 +39,7 @@ priv enum ResultKind { Json, Arrow }
 
 priv struct ResultBytes { bytes: std.bytes.Bytes, kind: ResultKind }
 
-priv struct Connection { db: artery.engine.Database, tidies: bool }
+priv struct Connection { db: spike.engine.Database, tidies: bool }
 
 priv const DATABASE: std.hot.BoxKey<Connection> = std.hot.box_key<Connection>()
 priv const TABLE: std.hot.BoxKey<Pool> = std.hot.box_key<Pool>()
@@ -53,7 +53,7 @@ priv fn remember(text: str) needs { Shim } {
     Shim.set_error(cut)
 }
 
-priv fn failed(e: artery.core.Error) -> i32 needs { Shim } {
+priv fn failed(e: spike.core.Error) -> i32 needs { Shim } {
     remember(message(e))
     e.code()
 }
@@ -68,7 +68,7 @@ priv fn unsupported() -> i32 needs { Shim } {
     UNSUPPORTED
 }
 
-priv fn message(e: artery.core.Error) -> str {
+priv fn message(e: spike.core.Error) -> str {
     match e {
         .Invalid { what } => what.clone()
         .Dimension { want, got } => "the vector has $got dimensions, but the column has $want"
@@ -84,13 +84,13 @@ priv fn message(e: artery.core.Error) -> str {
     }
 }
 
-priv fn text(bytes: [u8], what: str) -> str fails { artery.core.Error } {
+priv fn text(bytes: [u8], what: str) -> str fails { spike.core.Error } {
     std.text.from_utf8_slice(bytes) catch { std.Malformed { .. } => fail .Invalid { what: "the $what is not UTF-8" } }
 }
 
-priv fn full() -> artery.core.Error { .Invalid { what: "too many open handles" } }
+priv fn full() -> spike.core.Error { .Invalid { what: "too many open handles" } }
 
-priv fn new_result(move bytes: std.bytes.Bytes, kind: ResultKind) -> u64 fails { artery.core.Error } {
+priv fn new_result(move bytes: std.bytes.Bytes, kind: ResultKind) -> u64 fails { spike.core.Error } {
     match std.hot.try_box_new_shared_with_key(ResultBytes { bytes: move bytes, kind }, RESULT) {
         .Ok(h) => h
         .Err(_) => fail full()
@@ -103,7 +103,7 @@ priv fn bytes_of(text: str) -> std.bytes.Bytes {
     out
 }
 
-priv fn database(h: u64) -> artery.engine.Database needs { std.tasks.Tasks } fails { BadHandle } { connection(h)?.db.clone() }
+priv fn database(h: u64) -> spike.engine.Database needs { std.tasks.Tasks } fails { BadHandle } { connection(h)?.db.clone() }
 
 priv fn connection(h: u64) -> Connection needs { std.tasks.Tasks } fails { BadHandle } {
     let (lease, c) = claim(h, DATABASE)?
@@ -145,9 +145,9 @@ priv bundle NativeFiles = {
     std.sys.Random.Live,
     std.sys.TlsRoots.Live,
     http.DnsLookup,
-    artery.storage.StoreOps.Live,
+    spike.storage.StoreOps.Live,
 }
-priv bundle WebFiles = { artery.webfs.Host, artery.webfs.WebFs, std.tasks.PoolTasks, std.sys.Clock.Fixed, artery.storage.StoreOps.Off }
+priv bundle WebFiles = { spike.webfs.Host, spike.webfs.WebFs, std.tasks.PoolTasks, std.sys.Clock.Fixed, spike.storage.StoreOps.Off }
 
 priv fn guarded(op: Op, handle: u64, a: [u8], b: [u8], vector: [f32], mut out: u64) -> i32 needs { std.tasks.Tasks, Shim } {
     let status = Shim.call((OPS.find_index({ o => o == op }) ?? 0).to_u32(), handle, a, b, vector, mut out)
@@ -166,7 +166,7 @@ priv fn eight(n: u64) -> [u8; 8] {
     out
 }
 
-priv fn run(call: Call, mut out: u64) -> i32 needs { std.sys.Fs, artery.storage.StoreOps, std.sys.Clock, std.tasks.Tasks, Shim } {
+priv fn run(call: Call, mut out: u64) -> i32 needs { std.sys.Fs, spike.storage.StoreOps, std.sys.Clock, std.tasks.Tasks, Shim } {
     try {
         out = perform(call)?
         0
@@ -187,16 +187,16 @@ priv fn library_dir() -> str needs { Shim } {
     match (try std.text.from_utf8_slice(out[0..len])) { .Ok(dir) => dir.clone(), .Err(_) => "" }
 }
 
-priv fn perform(call: Call) -> u64 needs { std.sys.Fs, artery.storage.StoreOps, std.sys.Clock, std.tasks.Tasks, Shim } fails { artery.core.Error, BadHandle } {
+priv fn perform(call: Call) -> u64 needs { std.sys.Fs, spike.storage.StoreOps, std.sys.Clock, std.tasks.Tasks, Shim } fails { spike.core.Error, BadHandle } {
     let h = call.handle
     if call.op is .ReplaceTable | .Update | .Merge | .Optimize | .OptimizeOnly | .CreateIndex | .Columns | .DropTable | .IndexStats
         | .CurrentBranch | .Branches | .CreateBranch | .CheckoutBranch | .DeleteBranch | .BranchDiff | .BranchCherryPick {
-        artery.core.need_extras()?
+        spike.core.need_extras()?
         return perform_extra(call)?
     }
     match call.op {
         .Connect => {
-            let opened = artery.engine.connect(text(call.a, "path")?)?.with_data(library_dir())
+            let opened = spike.engine.connect(text(call.a, "path")?)?.with_data(library_dir())
             match std.hot.try_box_new_shared_with_key(Connection { db: opened, tidies: true }, DATABASE) {
                 .Ok(h) => h
                 .Err(_) => fail full()
@@ -205,7 +205,7 @@ priv fn perform(call: Call) -> u64 needs { std.sys.Fs, artery.storage.StoreOps, 
         .ConnectWith => if std.os.target() is .Wasm { fail .Unsupported { what: "" } } else {
             let uri = text(call.a, "uri")?
             let options = if call.b.len == 0 { "" } else { text(call.b, "storage options")? }
-            let opened = artery.engine.open_with(uri, options)?.with_data(library_dir())
+            let opened = spike.engine.open_with(uri, options)?.with_data(library_dir())
             match std.hot.try_box_new_shared_with_key(Connection { db: opened, tidies: true }, DATABASE) {
                 .Ok(h) => h
                 .Err(_) => fail full()
@@ -261,7 +261,7 @@ priv fn perform(call: Call) -> u64 needs { std.sys.Fs, artery.storage.StoreOps, 
     }
 }
 
-@inline(never) priv fn perform_branch(call: Call) -> u64 needs { std.sys.Fs, artery.storage.StoreOps, std.sys.Clock, std.tasks.Tasks, Shim } fails { artery.core.Error, BadHandle } {
+@inline(never) priv fn perform_branch(call: Call) -> u64 needs { std.sys.Fs, spike.storage.StoreOps, std.sys.Clock, std.tasks.Tasks, Shim } fails { spike.core.Error, BadHandle } {
     let h = call.handle
     match call.op {
         .CurrentBranch => with_branch_table(h, .Read, .CurrentBranch)?,
@@ -308,7 +308,7 @@ priv fn perform(call: Call) -> u64 needs { std.sys.Fs, artery.storage.StoreOps, 
     }
 }
 
-@inline(never) priv fn perform_extra(call: Call) -> u64 needs { std.sys.Fs, artery.storage.StoreOps, std.sys.Clock, std.tasks.Tasks, Shim } fails { artery.core.Error, BadHandle } {
+@inline(never) priv fn perform_extra(call: Call) -> u64 needs { std.sys.Fs, spike.storage.StoreOps, std.sys.Clock, std.tasks.Tasks, Shim } fails { spike.core.Error, BadHandle } {
     let h = call.handle
     if call.op is .CurrentBranch | .Branches | .CreateBranch | .CheckoutBranch | .DeleteBranch | .BranchDiff | .BranchCherryPick {
         if ONE_THREAD { fail .Unsupported { what: "" } } else { return perform_branch(call)? }
@@ -341,10 +341,10 @@ priv fn perform(call: Call) -> u64 needs { std.sys.Fs, artery.storage.StoreOps, 
 }
 
 priv enum TableCall {
-    Add(artery.core.Batch)
+    Add(spike.core.Batch)
     Delete(str)
-    Update { filter: Option<str>, values: artery.core.Batch, sets: Vec<artery.core.Expression> }
-    Merge { how: artery.engine.Merge, rows: artery.core.Batch }
+    Update { filter: Option<str>, values: spike.core.Batch, sets: Vec<spike.core.Expression> }
+    Merge { how: spike.engine.Merge, rows: spike.core.Batch }
     Columns(ColumnsCall)
     Version
     Versions
@@ -353,8 +353,8 @@ priv enum TableCall {
     Clean(u64)
     Count(Option<str>)
     Schema
-    Search(artery.core.Query)
-    SearchMany { query: artery.core.Query, vectors: Vec<f32>, dim: u64 }
+    Search(spike.core.Query)
+    SearchMany { query: spike.core.Query, vectors: Vec<f32>, dim: u64 }
     Optimize
     OptimizeOnly
     Tidy
@@ -374,22 +374,22 @@ pub enum BranchCall {
     BranchCherryPick { branch: str, dry_run: bool }
 }
 
-priv enum ColumnsCall { Add(Vec<artery.core.Expression>), AddNulls(Vec<artery.core.Field>), Drop(Vec<str>), Alter(Vec<artery.engine.ColumnChange>) }
+priv enum ColumnsCall { Add(Vec<spike.core.Expression>), AddNulls(Vec<spike.core.Field>), Drop(Vec<str>), Alter(Vec<spike.engine.ColumnChange>) }
 
-@inline(never) priv fn read_columns(options: [u8], arrow: [u8]) -> ColumnsCall fails { artery.core.Error } {
-    let given = if arrow.len() == 0 { artery.core.Schema { fields: [] } } else { read_arrow(arrow)?.schema.clone() }
+@inline(never) priv fn read_columns(options: [u8], arrow: [u8]) -> ColumnsCall fails { spike.core.Error } {
+    let given = if arrow.len() == 0 { spike.core.Schema { fields: [] } } else { read_arrow(arrow)?.schema.clone() }
     if options.len() > 0 { return read_column_options(options, given)? }
     if given.fields.is_empty() { fail .Invalid { what: "there are no columns to add" } }
     .AddNulls([f.clone() for f in given.fields])
 }
 
-priv fn read_update(options: [u8], arrow: [u8]) -> TableCall fails { artery.core.Error } {
+priv fn read_update(options: [u8], arrow: [u8]) -> TableCall fails { spike.core.Error } {
     let (filter, sets) = read_update_options(options)?
-    let values = if arrow.len() == 0 { artery.core.Batch { schema: artery.core.Schema { fields: [] }, rows: 0, columns: [] } } else { read_arrow(arrow)? }
+    let values = if arrow.len() == 0 { spike.core.Batch { schema: spike.core.Schema { fields: [] }, rows: 0, columns: [] } } else { read_arrow(arrow)? }
     .Update { filter, values, sets }
 }
 
-@inline(never) priv fn change_columns(mut t: artery.engine.Table, change: ColumnsCall) needs { std.sys.Fs, std.tasks.Tasks, artery.storage.StoreOps } fails { artery.core.Error } {
+@inline(never) priv fn change_columns(mut t: spike.engine.Table, change: ColumnsCall) needs { std.sys.Fs, std.tasks.Tasks, spike.storage.StoreOps } fails { spike.core.Error } {
     match change {
         .Add(sets) => t.add_columns(sets)?
         .AddNulls(fields) => t.add_null_columns(fields)?
@@ -398,7 +398,7 @@ priv fn read_update(options: [u8], arrow: [u8]) -> TableCall fails { artery.core
     }
 }
 
-priv fn run_on(mut t: artery.engine.Table, move call: TableCall) -> u64 needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, artery.storage.StoreOps } fails { artery.core.Error } {
+priv fn run_on(mut t: spike.engine.Table, move call: TableCall) -> u64 needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, spike.storage.StoreOps } fails { spike.core.Error } {
     t.set_time(time())
     if call is .Update { .. } | .Merge { .. } | .Columns(_) | .Optimize | .OptimizeOnly | .Index(_) | .IndexStats(_) {
         return run_on_extra(mut t, move call)?
@@ -459,7 +459,7 @@ priv fn run_on(mut t: artery.engine.Table, move call: TableCall) -> u64 needs { 
     }
 }
 
-@inline(never) priv fn run_on_extra(mut t: artery.engine.Table, move call: TableCall) -> u64 needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, artery.storage.StoreOps } fails { artery.core.Error } {
+@inline(never) priv fn run_on_extra(mut t: spike.engine.Table, move call: TableCall) -> u64 needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, spike.storage.StoreOps } fails { spike.core.Error } {
     match move call {
         .Update { filter, values, sets } => {
             let updated = t.update(filter, move values, sets)?
@@ -494,7 +494,7 @@ priv fn run_on(mut t: artery.engine.Table, move call: TableCall) -> u64 needs { 
     }
 }
 
-priv fn run_on_branch(mut t: artery.engine.Table, move call: BranchCall) -> u64 needs { std.sys.Fs, artery.storage.StoreOps, std.sys.Clock, std.tasks.Tasks } fails { artery.core.Error } {
+priv fn run_on_branch(mut t: spike.engine.Table, move call: BranchCall) -> u64 needs { std.sys.Fs, spike.storage.StoreOps, std.sys.Clock, std.tasks.Tasks } fails { spike.core.Error } {
     t.set_time(time())
     match move call {
         .CurrentBranch => {
@@ -518,7 +518,7 @@ priv fn run_on_branch(mut t: artery.engine.Table, move call: BranchCall) -> u64 
     }
 }
 
-priv fn search_many(mut t: artery.engine.Table, move query: artery.core.Query, vectors: [f32], dim: u64) -> std.bytes.Bytes needs { std.sys.Fs, std.tasks.Tasks } fails { artery.core.Error } {
+priv fn search_many(mut t: spike.engine.Table, move query: spike.core.Query, vectors: [f32], dim: u64) -> std.bytes.Bytes needs { std.sys.Fs, std.tasks.Tasks } fails { spike.core.Error } {
     let out = std.bytes.Bytes.new()
     let at: u64 = 0
     while at < vectors.len() {

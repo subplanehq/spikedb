@@ -1,6 +1,6 @@
 import type { Data } from "./data.js";
 import type { Changes } from "./driver.js";
-import { ArteryError } from "./errors.js";
+import { SpikeError } from "./errors.js";
 
 export interface MergeResult {
   version: number;
@@ -37,9 +37,9 @@ export class MergeInsertBuilder {
   }
 
   async execute(data: Data): Promise<MergeResult> {
-    if (this.on.length === 0) throw new ArteryError("Invalid", "mergeInsert needs at least one column to match rows by");
+    if (this.on.length === 0) throw new SpikeError("Invalid", "mergeInsert needs at least one column to match rows by");
     if (Object.keys(this.options).length === 0) {
-      throw new ArteryError("Invalid", "mergeInsert needs at least one of its when methods, or it changes nothing");
+      throw new SpikeError("Invalid", "mergeInsert needs at least one of its when methods, or it changes nothing");
     }
     const { version, updated, inserted, deleted } = await this.run(JSON.stringify({ on: this.on, ...this.options }), data);
     return { version, numUpdatedRows: updated, numInsertedRows: inserted, numDeletedRows: deleted };

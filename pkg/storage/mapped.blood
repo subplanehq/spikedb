@@ -1,18 +1,18 @@
-namespace artery.storage
+namespace spike.storage
 
 /// A published segment, mapped. `bytes()` lives as long as the table is open.
 pub linear struct Mapped {
     pub id: u32
-    pub head: artery.format.Segment
-    pub deleted: Option<artery.core.DocBits>
+    pub head: spike.format.Segment
+    pub deleted: Option<spike.core.DocBits>
     priv map: std.ReadMap
     priv file: std.os.Fd
     priv places: Vec<FieldPlace>
     priv extras: Vec<MappedExtra>
-    priv layout: Result<Vec<ColumnPlace>, artery.core.Error>
+    priv layout: Result<Vec<ColumnPlace>, spike.core.Error>
 }
 
-priv linear struct MappedExtra { id: u32, head: artery.format.Segment, map: std.ReadMap, file: std.os.Fd }
+priv linear struct MappedExtra { id: u32, head: spike.format.Segment, map: std.ReadMap, file: std.os.Fd }
 
 /// The segment's own file. Of a segment that [[Mapped.is_pieced]] this is not all, and may be more than
 /// the table still has: use [[Mapped.part]].
@@ -22,7 +22,7 @@ pub fn Mapped.bytes(m: Mapped) -> [u8] { m.map.view_of() }
 /// the ones in its file.
 pub fn Mapped.is_pieced(m: Mapped) -> bool { !m.places.is_empty() }
 
-priv fn Mapped.find(m: Mapped, kind: artery.format.SectionKind, field: u32) -> Option<(artery.format.Section, u32)> {
+priv fn Mapped.find(m: Mapped, kind: spike.format.SectionKind, field: u32) -> Option<(spike.format.Section, u32)> {
     let place = place_in(m.places, field)
     let found = if place.file == 0 { m.head.find(kind, place.field) } else { m.extras.view_linear()[place.file.to_u64() - 1].head.find(kind, place.field) }
     match found { .Some(s) => .Some((s, place.file)), .None => .None }
@@ -32,10 +32,10 @@ priv fn Mapped.file_bytes(m: Mapped, which: u32) -> [u8] from { m } {
     if which == 0 { m.map.view_of() } else { m.extras.view_linear()[which.to_u64() - 1].map.view_of() }
 }
 
-pub fn Mapped.has(m: Mapped, kind: artery.format.SectionKind, field: u32) -> bool { m.find(kind, field) is .Some(_) }
+pub fn Mapped.has(m: Mapped, kind: spike.format.SectionKind, field: u32) -> bool { m.find(kind, field) is .Some(_) }
 
 /// What is stored of this kind for the table's column `field`.
-pub fn Mapped.part(m: Mapped, kind: artery.format.SectionKind, field: u32) -> [u8] from { m } fails { artery.core.Error } {
+pub fn Mapped.part(m: Mapped, kind: spike.format.SectionKind, field: u32) -> [u8] from { m } fails { spike.core.Error } {
     let .Some((s, which)) = m.find(kind, field) else { fail .NotFound { what: "$kind section for field $field" } }
     m.file_bytes(which)[s.offset..s.offset + s.len]
 }
@@ -67,7 +67,7 @@ priv const READ_AHEAD: u64 = 131_072
 /// for bytes in memory, which takes a fraction of a microsecond.
 ///
 /// This is for the section of this kind for the table's column `field`, if there is one.
-pub fn Mapped.read_part_ahead(m: Mapped, kind: artery.format.SectionKind, field: u32, at: u64, len: u64) needs { std.sys.Fs } {
+pub fn Mapped.read_part_ahead(m: Mapped, kind: spike.format.SectionKind, field: u32, at: u64, len: u64) needs { std.sys.Fs } {
     if m.find(kind, field) is .Some((s, which)) && at < s.len { m.read_ahead(which, s.offset + at, std.num.min(len, s.len - at)) }
 }
 
@@ -116,7 +116,7 @@ pub fn Mapped.read_values_ahead(m: Mapped, field: u32, docs: [u32]) needs { std.
 }
 
 /// The segment's scalar columns, read in place. Cheap enough to call for every search.
-pub fn Mapped.columns(m: Mapped) -> SegmentColumns fails { artery.core.Error } {
+pub fn Mapped.columns(m: Mapped) -> SegmentColumns fails { spike.core.Error } {
     match m.layout {
         .Ok(places) => {
             let columns: Vec<StoredColumn> = Vec.with_capacity(places.len())
@@ -127,14 +127,14 @@ pub fn Mapped.columns(m: Mapped) -> SegmentColumns fails { artery.core.Error } {
     }
 }
 
-priv fn map_segments(dir: str, m: Manifest) -> Vec<Mapped> needs { std.sys.Fs } fails { artery.core.Error } {
+priv fn map_segments(dir: str, m: Manifest) -> Vec<Mapped> needs { std.sys.Fs } fails { spike.core.Error } {
     let out: Vec<Mapped> = Vec.new_linear()
     errdefer { let _ = unmap_all(move out) }
     for entry in m.segments { out.push_linear(map_segment(dir, entry, m.schema)?) }
     out
 }
 
-priv fn map_segment(dir: str, entry: Entry, schema: artery.core.Schema) -> Mapped needs { std.sys.Fs } fails { artery.core.Error } {
+priv fn map_segment(dir: str, entry: Entry, schema: spike.core.Schema) -> Mapped needs { std.sys.Fs } fails { spike.core.Error } {
     let own = map_piece(dir, Extra { id: entry.id, file_len: entry.file_len, head: entry.head }, entry.docs)?
     let extras: Vec<MappedExtra> = Vec.new_linear()
     for x in entry.extras {
@@ -163,7 +163,7 @@ priv fn map_segment(dir: str, entry: Entry, schema: artery.core.Schema) -> Mappe
     }
 }
 
-priv fn map_piece(dir: str, entry: Extra, docs: u32) -> MappedExtra needs { std.sys.Fs } fails { artery.core.Error } {
+priv fn map_piece(dir: str, entry: Extra, docs: u32) -> MappedExtra needs { std.sys.Fs } fails { spike.core.Error } {
     let path = segment_path(dir, entry.id)
     let file = open_file(path, .Read)?
     errdefer std.sys.Fs.close_quiet(move file)
@@ -185,8 +185,8 @@ priv fn unmap_pieces(move extras: Vec<MappedExtra>) -> bool needs { std.sys.Fs }
     ok
 }
 
-priv fn check_segment(file: [u8], entry: Extra, docs: u32) -> artery.format.Segment fails { artery.core.Error } {
-    let head = artery.format.Segment.open(file)?
+priv fn check_segment(file: [u8], entry: Extra, docs: u32) -> spike.format.Segment fails { spike.core.Error } {
+    let head = spike.format.Segment.open(file)?
     if segment_checksum(file) != entry.head || head.docs != docs || head.file_len != entry.file_len {
         fail corrupt("segment ${entry.id} is not the file that was published")
     }
@@ -195,7 +195,7 @@ priv fn check_segment(file: [u8], entry: Extra, docs: u32) -> artery.format.Segm
 
 /// Checks the checksums of everything the rows are made of. Indexes are left out: they can be made
 /// again from the rows, and so are columns the table no longer has. Reads all it checks.
-pub fn Mapped.verify_rows(m: Mapped) fails { artery.core.Error } {
+pub fn Mapped.verify_rows(m: Mapped) fails { spike.core.Error } {
     for s in m.head.sections {
         if s.kind is .Schema || (has_rows(s) && (m.places.is_empty() || m.places.any({ p => p.file == 0 && p.field == s.field }))) {
             s.verify(m.bytes())?
@@ -208,11 +208,11 @@ pub fn Mapped.verify_rows(m: Mapped) fails { artery.core.Error } {
     }
 }
 
-priv fn has_rows(s: artery.format.Section) -> bool { s.kind is .ColumnData | .ColumnValid | .Vectors | .VectorSide }
+priv fn has_rows(s: spike.format.Section) -> bool { s.kind is .ColumnData | .ColumnValid | .Vectors | .VectorSide }
 
 /// The same for the table's column `field` alone.
-pub fn Mapped.verify_column(m: Mapped, field: u32) fails { artery.core.Error } {
-    for kind in [artery.format.SectionKind.ColumnData, .ColumnValid, .Vectors, .VectorSide] {
+pub fn Mapped.verify_column(m: Mapped, field: u32) fails { spike.core.Error } {
+    for kind in [spike.format.SectionKind.ColumnData, .ColumnValid, .Vectors, .VectorSide] {
         if m.find(kind, field) is .Some((s, which)) { s.verify(m.file_bytes(which))? }
     }
 }

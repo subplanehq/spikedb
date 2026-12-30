@@ -1,20 +1,20 @@
 /// Bytes for schemas and rows. The log and segment files share the column layouts of
 /// `docs/format.md`, except that the log keeps vectors as plain `f32`.
-namespace artery.storage
+namespace spike.storage
 
-priv fn corrupt(what: str) -> artery.core.Error { .Corrupt { what: what.clone(), at: 0 } }
+priv fn corrupt(what: str) -> spike.core.Error { .Corrupt { what: what.clone(), at: 0 } }
 
-@inline(never) priv fn need_u32(mut r: std.bytes.Reader, what: str) -> u32 fails { artery.core.Error } {
+@inline(never) priv fn need_u32(mut r: std.bytes.Reader, what: str) -> u32 fails { spike.core.Error } {
     let .Some(x) = r.u32_le() else { fail corrupt("$what is cut short") }
     x
 }
 
-@inline(never) priv fn need_u64(mut r: std.bytes.Reader, what: str) -> u64 fails { artery.core.Error } {
+@inline(never) priv fn need_u64(mut r: std.bytes.Reader, what: str) -> u64 fails { spike.core.Error } {
     let .Some(x) = r.u64_le() else { fail corrupt("$what is cut short") }
     x
 }
 
-@inline(never) priv fn need_bytes(mut r: std.bytes.Reader, len: u64, what: str) -> [u8] from { r } fails { artery.core.Error } {
+@inline(never) priv fn need_bytes(mut r: std.bytes.Reader, len: u64, what: str) -> [u8] from { r } fails { spike.core.Error } {
     let .Some(x) = r.take(len) else { fail corrupt("$what is cut short") }
     x
 }
@@ -27,13 +27,13 @@ priv const TYPE_VECTOR: u32 = 4
 priv const TYPE_BYTES: u32 = 5
 priv const DETAILED: u32 = 256
 
-priv fn encode_schema(schema: artery.core.Schema) -> std.bytes.Bytes {
+priv fn encode_schema(schema: spike.core.Schema) -> std.bytes.Bytes {
     let out = std.bytes.Bytes.new()
     push_fields(mut out, schema.fields, false)
     out
 }
 
-priv fn push_fields(mut out: std.bytes.Bytes, fields: [artery.core.Field], in_list: bool) {
+priv fn push_fields(mut out: std.bytes.Bytes, fields: [spike.core.Field], in_list: bool) {
     out.push_u32_le(fields.len().to_u32())
     for field in fields {
         let (tag, dim, encoding, metric) = match field.kind {
@@ -59,7 +59,7 @@ priv fn push_fields(mut out: std.bytes.Bytes, fields: [artery.core.Field], in_li
     }
 }
 
-priv fn push_details(mut out: std.bytes.Bytes, field: artery.core.Field) {
+priv fn push_details(mut out: std.bytes.Bytes, field: spike.core.Field) {
     match field.meaning {
         .None => out.push_u32_le(0)
         .Some(.Int { bits, signed }) => push_numbers(mut out, [1, bits, if signed { 1 } else { 0 }])
@@ -98,31 +98,31 @@ priv fn push_name(mut out: std.bytes.Bytes, name: str) {
     out.push_str(name)
 }
 
-priv fn need_name(mut r: std.bytes.Reader) -> str fails { artery.core.Error } {
+priv fn need_name(mut r: std.bytes.Reader) -> str fails { spike.core.Error } {
     let len = need_u32(mut r, "schema")?
     let .Ok(name) = (try std.bytes.to_str(need_bytes(mut r, len.to_u64(), "schema")?)) else { fail corrupt("a name is not UTF-8") }
     name.clone()
 }
 
-priv fn need_unit(mut r: std.bytes.Reader) -> artery.core.TimeUnit fails { artery.core.Error } {
-    let .Some(unit) = artery.core.TimeUnit.from_tag(need_u32(mut r, "schema")?) else { fail corrupt("unknown unit of time") }
+priv fn need_unit(mut r: std.bytes.Reader) -> spike.core.TimeUnit fails { spike.core.Error } {
+    let .Some(unit) = spike.core.TimeUnit.from_tag(need_u32(mut r, "schema")?) else { fail corrupt("unknown unit of time") }
     unit
 }
 
-priv fn read_meaning(mut r: std.bytes.Reader, depth: u32) -> Option<artery.core.Meaning> fails { artery.core.Error } {
+priv fn read_meaning(mut r: std.bytes.Reader, depth: u32) -> Option<spike.core.Meaning> fails { spike.core.Error } {
     let tag = need_u32(mut r, "schema")?
     match tag {
         0 => .None
         1 => .Some(.Int { bits: need_u32(mut r, "schema")?, signed: need_u32(mut r, "schema")? != 0 })
         2 => .Some(.Float { bits: need_u32(mut r, "schema")? })
         _ => {
-            artery.core.need_extras()?
+            spike.core.need_extras()?
             .Some(read_rare_meaning(mut r, tag, depth)?)
         }
     }
 }
 
-@inline(never) priv fn read_rare_meaning(mut r: std.bytes.Reader, tag: u32, depth: u32) -> artery.core.Meaning fails { artery.core.Error } {
+@inline(never) priv fn read_rare_meaning(mut r: std.bytes.Reader, tag: u32, depth: u32) -> spike.core.Meaning fails { spike.core.Error } {
     match tag {
         3 => .Date { bits: need_u32(mut r, "schema")? }
         4 => .Time { unit: need_unit(mut r)? }
@@ -138,19 +138,19 @@ priv fn read_meaning(mut r: std.bytes.Reader, depth: u32) -> Option<artery.core.
     }
 }
 
-priv fn decode_schema(bytes: [u8]) -> artery.core.Schema fails { artery.core.Error } {
+priv fn decode_schema(bytes: [u8]) -> spike.core.Schema fails { spike.core.Error } {
     let r = std.bytes.Reader.new(bytes)
     let fields = read_fields(mut r, 0)?
     if !r.is_empty() { fail corrupt("schema has bytes after its end") }
-    let schema = artery.core.Schema { fields }
+    let schema = spike.core.Schema { fields }
     if (try schema.validate()) is .Err(_) { fail corrupt("schema is not valid") }
     schema
 }
 
-priv fn read_fields(mut r: std.bytes.Reader, depth: u32) -> Vec<artery.core.Field> fails { artery.core.Error } {
-    if depth > artery.core.MAX_NESTING { fail corrupt("schema is nested too deep") }
+priv fn read_fields(mut r: std.bytes.Reader, depth: u32) -> Vec<spike.core.Field> fails { spike.core.Error } {
+    if depth > spike.core.MAX_NESTING { fail corrupt("schema is nested too deep") }
     let count = need_u32(mut r, "schema")?
-    let fields: Vec<artery.core.Field> = []
+    let fields: Vec<spike.core.Field> = []
     for _ in 0..count {
         let tag = need_u32(mut r, "schema")?
         let nullable = need_u32(mut r, "schema")? != 0
@@ -161,22 +161,22 @@ priv fn read_fields(mut r: std.bytes.Reader, depth: u32) -> Vec<artery.core.Fiel
         let raw = need_bytes(mut r, len.to_u64(), "schema")?
         let name = std.bytes.to_str(raw) ?? ""
         let name = name.clone()
-        let kind: artery.core.ColumnType = match tag & ~DETAILED {
+        let kind: spike.core.ColumnType = match tag & ~DETAILED {
             0 => .Bool
             1 => .I64
             2 => .F64
             3 => .Str
             4 => {
-                let .Some(encoding) = artery.core.Encoding.from_tag(encoding) else { fail corrupt("unknown vector encoding") }
-                let .Some(metric) = artery.core.Metric.from_tag(metric) else { fail corrupt("unknown vector metric") }
+                let .Some(encoding) = spike.core.Encoding.from_tag(encoding) else { fail corrupt("unknown vector encoding") }
+                let .Some(metric) = spike.core.Metric.from_tag(metric) else { fail corrupt("unknown vector metric") }
                 .Vector { dim, encoding, metric }
             }
             5 => .Bytes
             _ => fail corrupt("unknown column type $tag")
         }
-        let field = artery.core.Field { name, kind, nullable }
+        let field = spike.core.Field { name, kind, nullable }
         if kind is .Str && depth == 0 {
-            field.text = artery.core.TextRules.from_tag(dim, encoding) ?? fail corrupt("unknown text rules $dim")
+            field.text = spike.core.TextRules.from_tag(dim, encoding) ?? fail corrupt("unknown text rules $dim")
             if metric > 0 {
                 let words: Vec<str> = []
                 for _ in 1..metric { words.push(need_name(mut r)?) }
@@ -192,7 +192,7 @@ priv fn read_fields(mut r: std.bytes.Reader, depth: u32) -> Vec<artery.core.Fiel
     fields
 }
 
-priv fn push_data(mut out: std.bytes.Bytes, data: artery.core.ColumnData) {
+priv fn push_data(mut out: std.bytes.Bytes, data: spike.core.ColumnData) {
     match data {
         .Bool(v) => {
             out.reserve(v.len())
@@ -285,7 +285,7 @@ priv fn read_doubles(from: [u8]) -> Vec<f64> {
     out
 }
 
-priv fn data_len(kind: artery.core.ColumnType, rows: u32) -> Option<u64> {
+priv fn data_len(kind: spike.core.ColumnType, rows: u32) -> Option<u64> {
     let n = rows.to_u64()
     match kind {
         .Bool => .Some(n)
@@ -295,7 +295,7 @@ priv fn data_len(kind: artery.core.ColumnType, rows: u32) -> Option<u64> {
     }
 }
 
-priv fn read_data(raw: [u8], kind: artery.core.ColumnType, rows: u32) -> artery.core.ColumnData fails { artery.core.Error } {
+priv fn read_data(raw: [u8], kind: spike.core.ColumnType, rows: u32) -> spike.core.ColumnData fails { spike.core.Error } {
     let n = rows.to_u64()
     if data_len(kind, rows) is .Some(want) {
         if raw.len() != want { fail corrupt("column is ${raw.len()} bytes, expected $want") }
@@ -312,21 +312,21 @@ priv fn read_data(raw: [u8], kind: artery.core.ColumnType, rows: u32) -> artery.
     }
 }
 
-priv fn push_bits(mut out: std.bytes.Bytes, bits: artery.core.DocBits) {
+priv fn push_bits(mut out: std.bytes.Bytes, bits: spike.core.DocBits) {
     out.reserve(bits.words().len() * 8)
     for word in bits.words() { out.push_u64_le(word) }
 }
 
 priv fn bits_len(n: u32) -> u64 { (n.to_u64() + 63) / 64 * 8 }
 
-priv fn read_bits(raw: [u8], n: u32) -> artery.core.DocBits fails { artery.core.Error } {
+priv fn read_bits(raw: [u8], n: u32) -> spike.core.DocBits fails { spike.core.Error } {
     if raw.len() != bits_len(n) { fail corrupt("bitmap is ${raw.len()} bytes for $n rows") }
     let words = [std.bytes.load_u64_le(raw, w * 8) for w in 0..raw.len() / 8]
     if n % 64 != 0 && words[words.len() - 1] >> (n % 64) != 0 { fail corrupt("bitmap marks a row past the end") }
-    artery.core.DocBits.from_words(move words, n)
+    spike.core.DocBits.from_words(move words, n)
 }
 
-priv fn push_batch(mut out: std.bytes.Bytes, batch: artery.core.Batch) {
+priv fn push_batch(mut out: std.bytes.Bytes, batch: spike.core.Batch) {
     out.push_u32_le(batch.rows)
     for column in batch.columns {
         match column.valid {
@@ -344,18 +344,18 @@ priv fn push_batch(mut out: std.bytes.Bytes, batch: artery.core.Batch) {
     }
 }
 
-priv fn read_batch(mut r: std.bytes.Reader, schema: artery.core.Schema) -> artery.core.Batch fails { artery.core.Error } {
+priv fn read_batch(mut r: std.bytes.Reader, schema: spike.core.Schema) -> spike.core.Batch fails { spike.core.Error } {
     let rows = need_u32(mut r, "logged rows")?
-    let columns: Vec<artery.core.Column> = []
+    let columns: Vec<spike.core.Column> = []
     for field in schema.fields {
-        let valid: Option<artery.core.DocBits> = if need_u32(mut r, "logged rows")? == 0 { .None } else {
+        let valid: Option<spike.core.DocBits> = if need_u32(mut r, "logged rows")? == 0 { .None } else {
             .Some(read_bits(need_bytes(mut r, bits_len(rows), "logged rows")?, rows)?)
         }
         let len = need_u64(mut r, "logged rows")?
         let data = read_data(need_bytes(mut r, len, "logged rows")?, field.kind, rows)?
-        columns.push(artery.core.Column { data, valid })
+        columns.push(spike.core.Column { data, valid })
     }
-    let batch = artery.core.Batch { schema: schema.clone(), rows, columns }
+    let batch = spike.core.Batch { schema: schema.clone(), rows, columns }
     if (try batch.validate()) is .Err(_) { fail corrupt("logged rows are not valid") }
     batch
 }

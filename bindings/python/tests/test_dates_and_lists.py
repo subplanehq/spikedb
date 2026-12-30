@@ -5,7 +5,7 @@ import datetime as dt
 import pyarrow as pa
 import pytest
 
-import arterydb
+import spikedb
 
 lancedb = pytest.importorskip("lancedb")
 
@@ -369,7 +369,7 @@ date_part('eon', us) = 1
 @pytest.fixture(scope="module")
 def tables(tmp_path_factory):
     theirs = lancedb.connect(tmp_path_factory.mktemp("lance")).create_table("t", ROWS)
-    db = arterydb.connect(tmp_path_factory.mktemp("artery"))
+    db = spikedb.connect(tmp_path_factory.mktemp("spike"))
     logged, stored = db.create_table("logged", ROWS), db.create_table("stored", ROWS)
     stored.optimize()
     return theirs, logged, stored
@@ -418,5 +418,5 @@ def test_the_type_of_a_column_that_was_cast(tables):
 def test_lists_of_a_fixed_length(tmp_path):
     """LanceDB does not store these."""
     rows = pa.table({"pair": pa.array([["a", "b"], ["b", "b"], None, ["c", None]], pa.list_(pa.string(), 2))})
-    found = arterydb.connect(tmp_path).create_table("t", rows).search().select({"n": "array_length(pair)", "b": "array_has(pair, 'b')", "last": "pair[-1]"})
+    found = spikedb.connect(tmp_path).create_table("t", rows).search().select({"n": "array_length(pair)", "b": "array_has(pair, 'b')", "last": "pair[-1]"})
     assert found.to_arrow().to_pydict() == {"n": [2, 2, None, 2], "b": [True, True, None, False], "last": ["b", "b", None, None]}

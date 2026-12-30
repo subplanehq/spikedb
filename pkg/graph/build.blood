@@ -1,4 +1,4 @@
-namespace artery.graph
+namespace spike.graph
 
 /// How the graph is shaped. Both are searched the same way.
 @derive(Copy, Eq, Show)
@@ -24,7 +24,7 @@ pub struct BuildOptions {
 /// Builds an index over every point and returns the bytes of its `Graph` section, using as many
 /// threads as `Tasks` offers. The same points and options always give the same bytes, however many
 /// that is. Every document can be reached from where a search starts.
-pub fn build<P: artery.core.Points + std.Shareable>(points: P, options: BuildOptions) -> std.bytes.Bytes needs { std.tasks.Tasks } fails { artery.core.Error } {
+pub fn build<P: spike.core.Points + std.Shareable>(points: P, options: BuildOptions) -> std.bytes.Bytes needs { std.tasks.Tasks } fails { spike.core.Error } {
     let lent: view P = points
     build_coarse(points, Exact { points: lent }, options)?
 }
@@ -38,13 +38,13 @@ pub trait Probes<S> {
 @derive(Copy)
 priv struct Exact<P> { points: view P }
 
-impl<P: artery.core.Points> Probes<FromDoc<P>> for Exact<P> {
+impl<P: spike.core.Points> Probes<FromDoc<P>> for Exact<P> {
     fn probe(s: Self, doc: u32) -> FromDoc<P> { FromDoc { points: s.points, doc } }
 }
 
 /// `build`, but searching with `probes`, which is several times faster when those are much cheaper
 /// than the distances of `points`.
-pub fn build_coarse<P: artery.core.Points + std.Shareable, S: artery.core.Scorer, Q: Probes<S> + std.Shareable>(points: P, probes: Q, options: BuildOptions) -> std.bytes.Bytes needs { std.tasks.Tasks } fails { artery.core.Error } {
+pub fn build_coarse<P: spike.core.Points + std.Shareable, S: spike.core.Scorer, Q: Probes<S> + std.Shareable>(points: P, probes: Q, options: BuildOptions) -> std.bytes.Bytes needs { std.tasks.Tasks } fails { spike.core.Error } {
     check(points.len(), options)?
     let b = Builder.new(points, options)
     b.run<P, S, Q>(points, probes)
@@ -65,7 +65,7 @@ priv const ALIKE_MIN_DOCS: u64 = 512
 /// if there are no groups. The links take about 60 bytes a document, and most of the build's time again. There are
 /// none when no group could use them, because all are small, or hold so much that a search may as well
 /// go through the rest.
-pub fn build_grouped<P: artery.core.Points + std.Shareable, S: artery.core.Scorer, Q: Probes<S> + std.Shareable>(points: P, probes: Q, groups: [u32], options: BuildOptions) -> std.bytes.Bytes needs { std.tasks.Tasks } fails { artery.core.Error } {
+pub fn build_grouped<P: spike.core.Points + std.Shareable, S: spike.core.Scorer, Q: Probes<S> + std.Shareable>(points: P, probes: Q, groups: [u32], options: BuildOptions) -> std.bytes.Bytes needs { std.tasks.Tasks } fails { spike.core.Error } {
     let n = points.len()
     check(n, options)?
     if !groups.is_empty() && groups.len() != n.to_u64() { fail .Invalid { what: "${groups.len()} groups for $n documents" } }
@@ -75,7 +75,7 @@ pub fn build_grouped<P: artery.core.Points + std.Shareable, S: artery.core.Score
     for doc in 0..groups.len().to_u32() {
         if groups[doc.to_u64()] != NO_GROUP { order.push((groups[doc.to_u64()].to_u64() << 32) | doc.to_u64()) }
     }
-    artery.core.sort(mut order)
+    spike.core.sort(mut order)
     let more: Vec<u32> = []
     let from: u64 = 0
     while from < order.len() {
@@ -100,7 +100,7 @@ pub fn build_grouped<P: artery.core.Points + std.Shareable, S: artery.core.Score
 
 priv const ALIKE_EF: u32 = 100
 
-priv fn check(docs: u32, options: BuildOptions) fails { artery.core.Error } {
+priv fn check(docs: u32, options: BuildOptions) fails { spike.core.Error } {
     if options.m < 2 || options.m > MAX_M { fail .Invalid { what: "graph m must be 2 to $MAX_M" } }
     if options.ef == 0 { fail .Invalid { what: "graph ef must be at least 1" } }
     if !(options.alpha >= 1.0 && options.alpha < 1.0e6) { fail .Invalid { what: "graph alpha must be at least 1" } }
@@ -142,7 +142,7 @@ impl Links for Layer {
 @derive(Copy)
 priv struct FromDoc<P> { points: view P, doc: u32 }
 
-impl<P: artery.core.Points> artery.core.Scorer for FromDoc<P> {
+impl<P: spike.core.Points> spike.core.Scorer for FromDoc<P> {
     fn len(s: Self) -> u32 { P.len(s.points) }
     fn dist(s: Self, doc: u32) -> f32 { P.dist_between(s.points, s.doc, doc) }
     fn dist_many(s: Self, docs: [u32], mut out: [f32]) { P.dist_from(s.points, s.doc, docs, mut out) }
@@ -176,7 +176,7 @@ priv fn upper_layers(seed: u64, doc: u32, m: u32) -> u32 {
     n
 }
 
-priv fn Builder.new<P: artery.core.Points>(points: P, options: BuildOptions) -> Builder {
+priv fn Builder.new<P: spike.core.Points>(points: P, options: BuildOptions) -> Builder {
     let entry: u32 = if points.len() > 0 && options.layout is .Vamana { medoid(points, options.seed) } else { 0 }
     let b = Builder.over([], points.len(), options)
     b.entry = entry
@@ -209,7 +209,7 @@ priv fn Layer.new(count: u32, width: u64, move docs: Vec<u32>, move down: Vec<u3
     Layer { width, room, count, cells: Vec.filled(count.to_u64() * room, FREE), docs, down }
 }
 
-priv fn medoid<P: artery.core.Points>(points: P, seed: u64) -> u32 {
+priv fn medoid<P: spike.core.Points>(points: P, seed: u64) -> u32 {
     let sample = shuffled(points.len(), seed)
     sample.truncate(256)
     let dists: Vec<f32> = Vec.filled(sample.len(), 0.0)
@@ -232,7 +232,7 @@ priv fn shuffled(n: u32, seed: u64) -> Vec<u32> {
 
 priv fn new_worker() -> Worker { Worker { scratch: Scratch.new(), found: [], chosen: [], docs: [], dists: [], links: [] } }
 
-priv fn Builder.run<P: artery.core.Points + std.Shareable, S: artery.core.Scorer, Q: Probes<S> + std.Shareable>(mut b: Builder, points: P, probes: Q) needs { std.tasks.Tasks } {
+priv fn Builder.run<P: spike.core.Points + std.Shareable, S: spike.core.Scorer, Q: Probes<S> + std.Shareable>(mut b: Builder, points: P, probes: Q) needs { std.tasks.Tasks } {
     if b.layers[0].count == 0 { return }
     let workers: Vec<Worker> = [new_worker()]
     let at = b.layers.len()
@@ -293,7 +293,7 @@ priv const BATCH_SHARE: u64 = 200
 
 priv const GRAIN: u64 = 16
 
-priv fn Builder.insert_all<P: artery.core.Points + std.Shareable, S: artery.core.Scorer, Q: Probes<S> + std.Shareable>(mut b: Builder, points: P, probes: Q, at: u64, order: [u32], linked: u64, alpha: f32, mut workers: Vec<Worker>) needs { std.tasks.Tasks } {
+priv fn Builder.insert_all<P: spike.core.Points + std.Shareable, S: spike.core.Scorer, Q: Probes<S> + std.Shareable>(mut b: Builder, points: P, probes: Q, at: u64, order: [u32], linked: u64, alpha: f32, mut workers: Vec<Worker>) needs { std.tasks.Tasks } {
     let (from, held): (u64, u64) = (0, linked)
     let links: Vec<Link> = []
     while from < order.len() {
@@ -317,7 +317,7 @@ priv fn Builder.insert_all<P: artery.core.Points + std.Shareable, S: artery.core
             links.append_copy(w.links)
             w.links.clear()
         }
-        artery.core.sort(mut links)
+        spike.core.sort(mut links)
         if b.options.layout is .Vamana {
             let room = b.layers[at].room
             for slot in batch { fill_row(mut b.layers[at].cells[slot.to_u64() * room..(slot.to_u64() + 1) * room], []) }
@@ -329,7 +329,7 @@ priv fn Builder.insert_all<P: artery.core.Points + std.Shareable, S: artery.core
     }
 }
 
-priv fn Builder.find_links<P: artery.core.Points, S: artery.core.Scorer>(b: Builder, points: P, from: S, at: u64, slot: u32, alpha: f32, mut w: Worker) {
+priv fn Builder.find_links<P: spike.core.Points, S: spike.core.Scorer>(b: Builder, points: P, from: S, at: u64, slot: u32, alpha: f32, mut w: Worker) {
     let layer = b.layers[at]
     let start = b.entry
     let above = b.layers.len() - 1
@@ -349,7 +349,7 @@ priv fn Builder.find_links<P: artery.core.Points, S: artery.core.Scorer>(b: Buil
     w.found.retain { key => key_slot(key) != slot }
     if b.options.layout is .Vamana {
         for key in layer.row(slot) { w.found.push(key) }
-        artery.core.sort(mut w.found)
+        spike.core.sort(mut w.found)
         w.found.dedup()
     }
     choose(points, layer.docs, w.found, keep, alpha, mut w.chosen)
@@ -359,22 +359,22 @@ priv fn Builder.find_links<P: artery.core.Points, S: artery.core.Scorer>(b: Buil
     }
 }
 
-priv fn Worker.measure<P: artery.core.Points>(mut w: Worker, points: P, layer: Layer, slot: u32) {
+priv fn Worker.measure<P: spike.core.Points>(mut w: Worker, points: P, layer: Layer, slot: u32) {
     w.docs.clear()
     for key in w.found { w.docs.push(layer.doc(key_slot(key))) }
     if w.dists.len() < w.docs.len() { w.dists = Vec.filled(w.docs.len(), 0.0) }
     points.dist_from(layer.doc(slot), w.docs, mut w.dists)
     for i in 0..w.found.len() { w.found[i] = pack(w.dists[i], key_slot(w.found[i])) }
-    artery.core.sort(mut w.found)
+    spike.core.sort(mut w.found)
 }
 
-priv fn walk_built<S: artery.core.Scorer>(from: S, layer: Layer, start: u32, ef: u64, mut scratch: Scratch) {
+priv fn walk_built<S: spike.core.Scorer>(from: S, layer: Layer, start: u32, ef: u64, mut scratch: Scratch) {
     try { walk_all(from, layer, from.len(), start, ef, mut scratch)? } catch { _ => { assert false } }
 }
 
 @inline priv fn doc_at(docs: [u32], slot: u32) -> u32 { if docs.is_empty() { slot } else { docs[slot.to_u64()] } }
 
-priv fn choose<P: artery.core.Points>(points: P, docs: [u32], found: [u64], keep: u64, alpha: f32, mut out: Vec<u64>) {
+priv fn choose<P: spike.core.Points>(points: P, docs: [u32], found: [u64], keep: u64, alpha: f32, mut out: Vec<u64>) {
     out.clear()
     for key in found {
         if out.len() >= keep { break }
@@ -413,7 +413,7 @@ priv fn Layer.row(l: Layer, slot: u32) -> [u64] {
 
 priv const ROWS: u64 = 256
 
-priv fn Layer.add_links<P: artery.core.Points + std.Shareable>(mut l: Layer, points: P, links: [Link], most: u64, alpha: f32) needs { std.tasks.Tasks } {
+priv fn Layer.add_links<P: spike.core.Points + std.Shareable>(mut l: Layer, points: P, links: [Link], most: u64, alpha: f32) needs { std.tasks.Tasks } {
     let (room, width) = (l.room, l.width)
     let docs: [u32] = l.docs
     in_chunks(mut l.cells, ROWS * room) { (chunk: u64, mut cells: [u64]) -> () =>
@@ -452,8 +452,8 @@ priv fn Layer.add_links<P: artery.core.Points + std.Shareable>(mut l: Layer, poi
     }
 }
 
-priv fn prune<P: artery.core.Points>(points: P, docs: [u32], mut found: Vec<u64>, width: u64, alpha: f32, mut kept: Vec<u64>) {
-    artery.core.sort(mut found)
+priv fn prune<P: spike.core.Points>(points: P, docs: [u32], mut found: Vec<u64>, width: u64, alpha: f32, mut kept: Vec<u64>) {
+    spike.core.sort(mut found)
     choose(points, docs, found, width, alpha, mut kept)
 }
 
@@ -461,7 +461,7 @@ priv fn fill_row(mut row: [u64], keys: [u64]) {
     for i in 0..row.len() { row[i] = if i < keys.len() { keys[i] } else { FREE } }
 }
 
-priv fn Builder.connect<P: artery.core.Points>(mut b: Builder, points: P, mut w: Worker) {
+priv fn Builder.connect<P: spike.core.Points>(mut b: Builder, points: P, mut w: Worker) {
     let entry = b.entry
     for at in 1..b.layers.len() { entry = b.layers[b.layers.len() - at].down[entry.to_u64()] }
     let parent: Vec<u32> = Vec.filled(b.layers[0].count.to_u64(), NONE)
@@ -492,7 +492,7 @@ priv fn Builder.connect<P: artery.core.Points>(mut b: Builder, points: P, mut w:
     }
 }
 
-priv fn Builder.lead_to_rare<P: artery.core.Points + std.Shareable>(mut b: Builder, points: P) needs { std.tasks.Tasks } {
+priv fn Builder.lead_to_rare<P: spike.core.Points + std.Shareable>(mut b: Builder, points: P) needs { std.tasks.Tasks } {
     let sought = b.options.m.to_u64()
     let links: Vec<u32> = Vec.filled(b.layers[0].count.to_u64(), 0)
     for slot in 0..b.layers[0].count { for key in b.layers[0].row(slot) { links[key_slot(key).to_u64()] += 1 } }
@@ -515,7 +515,7 @@ priv fn Builder.lead_to_rare<P: artery.core.Points + std.Shareable>(mut b: Build
     }
 }
 
-priv fn Layer.offer_all<P: artery.core.Points>(l: Layer, points: P, rare: [u32], sought: u64, mut out: [u64]) {
+priv fn Layer.offer_all<P: spike.core.Points>(l: Layer, points: P, rare: [u32], sought: u64, mut out: [u64]) {
     let w = new_worker()
     for r in 0..out.len() / sought {
         l.offers(points, rare[r], mut w)
@@ -523,13 +523,13 @@ priv fn Layer.offer_all<P: artery.core.Points>(l: Layer, points: P, rare: [u32],
     }
 }
 
-priv fn Layer.offers<P: artery.core.Points>(l: Layer, points: P, slot: u32, mut w: Worker) {
+priv fn Layer.offers<P: spike.core.Points>(l: Layer, points: P, slot: u32, mut w: Worker) {
     w.found.clear()
     for key in l.row(slot) {
         w.found.push(key_slot(key).to_u64())
         for next in l.row(key_slot(key)) { w.found.push(key_slot(next).to_u64()) }
     }
-    artery.core.sort(mut w.found)
+    spike.core.sort(mut w.found)
     w.found.dedup()
     w.found.retain { from => from != slot.to_u64() && l.takes(from.to_u32(), slot) }
     w.measure(points, l, slot)

@@ -35,7 +35,7 @@
 /// each block, or for each 256 documents of a dense list, where they are in the order of the codes. Those
 /// follow a `u64` for each chunk, its width in the low byte and in the rest where it starts, counting from
 /// the first of these, and after the last chunk a `u64` says where in the postings of the term that is.
-namespace artery.text
+namespace spike.text
 
 priv const BLOCK_ENTRY: u64 = 16
 priv const POSTINGS_PAD: u64 = 8
@@ -132,7 +132,7 @@ priv fn Dictionary.empty() -> Dictionary {
 }
 
 @overflow(wrap)
-priv fn Dictionary.ids_of(mut d: Dictionary, row: Row, mut keys: Vec<Key>, mut ids: Vec<u64>) fails { artery.core.Error } {
+priv fn Dictionary.ids_of(mut d: Dictionary, row: Row, mut keys: Vec<Key>, mut ids: Vec<u64>) fails { spike.core.Error } {
     keys.clear()
     ids.clear()
     let mask = d.slots.len() - 1
@@ -155,7 +155,7 @@ priv fn Dictionary.is_at(d: Dictionary, id: u64, key: Key, word: [u8]) -> bool {
 }
 
 @overflow(wrap)
-priv fn Dictionary.id_of(mut d: Dictionary, key: Key, word: [u8]) -> u64 fails { artery.core.Error } {
+priv fn Dictionary.id_of(mut d: Dictionary, key: Key, word: [u8]) -> u64 fails { spike.core.Error } {
     let mask = d.slots.len() - 1
     let at = (key.hash >> 32) & mask
     while d.slots[at] != 0 {
@@ -202,7 +202,7 @@ priv fn Dictionary.sorted(d: Dictionary) -> Vec<u64> {
         }
         keys.push((key, id))
     }
-    artery.core.sort_by(mut keys, { (a: (u64, u64), b: (u64, u64)) -> Ordering =>
+    spike.core.sort_by(mut keys, { (a: (u64, u64), b: (u64, u64)) -> Ordering =>
         if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { std.bytes.cmp(d.word(a.1), d.word(b.1)) }
     })
     [key.1 for key in keys]
@@ -241,7 +241,7 @@ priv fn doc_of(posting: u64) -> u32 { (posting >> 32).to_u32() }
 priv fn tf_of(posting: u64) -> u32 { (posting & 0xffff_ffff).to_u32() }
 
 /// Indexes a column. `data` is as for [[tokenize]]. `text.bytes_at(field, doc)` must be UTF-8; nulls index as empty.
-pub fn build<C: artery.core.Columns>(text: C, field: u32, rules: artery.core.TextRules, data: [u8]) -> Encoded fails { artery.core.Error } {
+pub fn build<C: spike.core.Columns>(text: C, field: u32, rules: spike.core.TextRules, data: [u8]) -> Encoded fails { spike.core.Error } {
     check_data(rules, data)?
     let docs = text.len()
     let words = Dictionary.new()
@@ -403,7 +403,7 @@ priv fn push_dense(list: [u64], norms: [u8], mut out: std.bytes.Bytes) {
     }
 }
 
-fn push_list(list: [u64], norms: [u8], mut out: std.bytes.Bytes) fails { artery.core.Error } {
+fn push_list(list: [u64], norms: [u8], mut out: std.bytes.Bytes) fails { spike.core.Error } {
     let n = list.len()
     let gaps: [u32; 128] = [0; 128]
     let counts: [u32; 128] = [0; 128]

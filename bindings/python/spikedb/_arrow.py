@@ -90,7 +90,7 @@ def stored_type(kind: pa.DataType, name: str) -> pa.DataType:
         or types.is_fixed_size_binary(kind)
     ):
         return kind
-    raise InvalidInputError(f"column '{name}' has type {kind}, which ArteryDB does not store")
+    raise InvalidInputError(f"column '{name}' has type {kind}, which SpikeDB does not store")
 
 
 def _stored_field(field: pa.Field) -> pa.Field:
@@ -423,9 +423,9 @@ def altered(schema: pa.Schema, path: str, field: pa.Field) -> pa.Field:
         meta = dict(schema.field(path).metadata or {}) if path in schema.names else {}
         meta.update(field.metadata or {})
         if half:
-            meta[b"artery.encoding"] = b"f16"
+            meta[b"spike.encoding"] = b"f16"
         elif pa.types.is_fixed_size_list(stored.type) and pa.types.is_float32(stored.type.value_type):
-            meta[b"artery.encoding"] = b"f32"
+            meta[b"spike.encoding"] = b"f32"
         return stored.with_metadata(meta or None)
     return stored
 

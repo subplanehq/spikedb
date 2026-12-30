@@ -1,17 +1,17 @@
 /// Tables that earlier versions wrote, kept in `samples/` and opened by this one. Each directory is one
 /// writer, and every one of them must keep passing: see "Changing the format" in `docs/format.md`.
-namespace artery.engine
+namespace spike.engine
 
 priv const SAMPLES: str = "pkg/engine/samples"
 priv const SAMPLE_ROWS: u32 = 1100
 
 priv fn mixed(i: u32, j: u32) -> f32 { ((i * 7919 + j * j * 104_729 + i * j * 31) % 100_003).to_f32() / 100_003.0 }
 
-priv fn sample_rows(from: u32, to: u32) -> artery.core.Batch {
+priv fn sample_rows(from: u32, to: u32) -> spike.core.Batch {
     let words = ["Straße", "ÉCOLE", "東京", "МОСКВА", "e\u{301}te\u{301}", "plain"]
     let (ids, ranks, weights, flags): (Vec<i64>, Vec<i64>, Vec<f64>, Vec<bool>) = ([], [], [], [])
     let (tags, texts, near, wide): (Vec<str>, Vec<str>, Vec<f32>, Vec<f32>) = ([], [], [], [])
-    let tagged = artery.core.DocBits.all(to - from)
+    let tagged = spike.core.DocBits.all(to - from)
     for i in from..to {
         ids.push(i.to_i64())
         ranks.push((i * 7919 % 100_003).to_i64())
@@ -23,34 +23,34 @@ priv fn sample_rows(from: u32, to: u32) -> artery.core.Batch {
         for j in 0..8u32 { near.push(8.0 + mixed(i, j)) }
         for j in 0..192u32 { wide.push(if j % 64 == i % 64 { 1.0 + mixed(i, j) } else { 0.0 }) }
     }
-    artery.core.Batch {
-        schema: artery.core.Schema {
+    spike.core.Batch {
+        schema: spike.core.Schema {
             fields: [
-                artery.core.Field { name: "id", kind: .I64 }
-                artery.core.Field { name: "rank", kind: .I64 }
-                artery.core.Field { name: "weight", kind: .F64 }
-                artery.core.Field { name: "flag", kind: .Bool }
-                artery.core.Field { name: "tag", kind: .Str, nullable: true }
-                artery.core.Field { name: "text", kind: .Str }
-                artery.core.Field { name: "near", kind: .Vector { dim: 8, encoding: .I8, metric: .L2 } }
-                artery.core.Field { name: "wide", kind: .Vector { dim: 192, encoding: .F32, metric: .Cosine } }
+                spike.core.Field { name: "id", kind: .I64 }
+                spike.core.Field { name: "rank", kind: .I64 }
+                spike.core.Field { name: "weight", kind: .F64 }
+                spike.core.Field { name: "flag", kind: .Bool }
+                spike.core.Field { name: "tag", kind: .Str, nullable: true }
+                spike.core.Field { name: "text", kind: .Str }
+                spike.core.Field { name: "near", kind: .Vector { dim: 8, encoding: .I8, metric: .L2 } }
+                spike.core.Field { name: "wide", kind: .Vector { dim: 192, encoding: .F32, metric: .Cosine } }
             ]
         }
         rows: to - from
         columns: [
-            artery.core.Column { data: .I64(ids) }
-            artery.core.Column { data: .I64(ranks) }
-            artery.core.Column { data: .F64(weights) }
-            artery.core.Column { data: .Bool(flags) }
-            artery.core.Column { data: sample_strings(tags), valid: .Some(move tagged) }
-            artery.core.Column { data: sample_strings(texts) }
-            artery.core.Column { data: .Vector { dim: 8, values: near } }
-            artery.core.Column { data: .Vector { dim: 192, values: wide } }
+            spike.core.Column { data: .I64(ids) }
+            spike.core.Column { data: .I64(ranks) }
+            spike.core.Column { data: .F64(weights) }
+            spike.core.Column { data: .Bool(flags) }
+            spike.core.Column { data: sample_strings(tags), valid: .Some(move tagged) }
+            spike.core.Column { data: sample_strings(texts) }
+            spike.core.Column { data: .Vector { dim: 8, values: near } }
+            spike.core.Column { data: .Vector { dim: 192, values: wide } }
         ]
     }
 }
 
-priv fn sample_strings(words: [str]) -> artery.core.ColumnData {
+priv fn sample_strings(words: [str]) -> spike.core.ColumnData {
     let (ends, bytes): (Vec<u32>, Vec<u8>) = ([], [])
     for w in words {
         bytes.push_bytes(std.bytes.of_str(w))
@@ -59,7 +59,7 @@ priv fn sample_strings(words: [str]) -> artery.core.ColumnData {
     .Str { ends, bytes }
 }
 
-priv fn write_sample(db: Database) needs { std.sys.Fs, std.tasks.Tasks, artery.storage.StoreOps } fails { artery.core.Error } {
+priv fn write_sample(db: Database) needs { std.sys.Fs, std.tasks.Tasks, spike.storage.StoreOps } fails { spike.core.Error } {
     let t = db.create_table("sample", sample_rows(0, SAMPLE_ROWS))?
     defer t.close()?
     t.optimize()?
@@ -74,25 +74,25 @@ priv fn sample_ids() -> Vec<u32> {
     [i for i in 0..SAMPLE_ROWS + 40 if i != 5 && (i < 100 || i >= 110) && i != SAMPLE_ROWS + 1 && i != SAMPLE_ROWS + 21]
 }
 
-priv fn sample_found(b: artery.core.Batch) -> Vec<u32> {
-    let seen = artery.core.DocBits.none(SAMPLE_ROWS + 40)
-    for row in 0..b.rows { seen.insert(artery.core.Columns.int_at(b, 0, row).to_u32()) }
+priv fn sample_found(b: spike.core.Batch) -> Vec<u32> {
+    let seen = spike.core.DocBits.none(SAMPLE_ROWS + 40)
+    for row in 0..b.rows { seen.insert(spike.core.Columns.int_at(b, 0, row).to_u32()) }
     docs_of(seen)
 }
 
-priv fn check_sample(mut t: Table) needs { std.sys.Fs, std.tasks.Tasks } fails { artery.core.Error } {
+priv fn check_sample(mut t: Table) needs { std.sys.Fs, std.tasks.Tasks } fails { spike.core.Error } {
     let kept = sample_ids()
-    let all = t.search(artery.core.Query { limit: 10_000 })?
+    let all = t.search(spike.core.Query { limit: 10_000 })?
     assert sample_found(all) == kept
     for row in 0..all.rows {
-        let id = artery.core.Columns.int_at(all, 0, row).to_u32()
+        let id = spike.core.Columns.int_at(all, 0, row).to_u32()
         let want = sample_rows(id, id + 1)
-        assert artery.core.Columns.int_at(all, 1, row) == artery.core.Columns.int_at(want, 1, 0)
-        assert artery.core.Columns.float_at(all, 2, row) == artery.core.Columns.float_at(want, 2, 0)
-        assert artery.core.Columns.bool_at(all, 3, row) == artery.core.Columns.bool_at(want, 3, 0)
-        assert artery.core.Columns.is_null(all, 4, row) == (id % 13 == 0)
-        if id % 13 != 0 { assert artery.core.Columns.bytes_at(all, 4, row) == artery.core.Columns.bytes_at(want, 4, 0) }
-        assert artery.core.Columns.bytes_at(all, 5, row) == artery.core.Columns.bytes_at(want, 5, 0)
+        assert spike.core.Columns.int_at(all, 1, row) == spike.core.Columns.int_at(want, 1, 0)
+        assert spike.core.Columns.float_at(all, 2, row) == spike.core.Columns.float_at(want, 2, 0)
+        assert spike.core.Columns.bool_at(all, 3, row) == spike.core.Columns.bool_at(want, 3, 0)
+        assert spike.core.Columns.is_null(all, 4, row) == (id % 13 == 0)
+        if id % 13 != 0 { assert spike.core.Columns.bytes_at(all, 4, row) == spike.core.Columns.bytes_at(want, 4, 0) }
+        assert spike.core.Columns.bytes_at(all, 5, row) == spike.core.Columns.bytes_at(want, 5, 0)
         assert sample_vector(all, 7, row) == sample_vector(want, 7, 0)
         let (got, near) = (sample_vector(all, 6, row), sample_vector(want, 6, 0))
         for j in 0..8u64 { assert (got[j] - near[j]).abs() < 0.04 }
@@ -106,10 +106,10 @@ priv fn check_sample(mut t: Table) needs { std.sys.Fs, std.tasks.Tasks } fails {
 
     let words = ["straße", "école", "京", "москва", "e\u{301}te\u{301}", "plain"]
     for w in 0..6u32 {
-        let found = t.search(artery.core.Query { text: .Some(artery.core.Words.any(words[w.to_u64()])), limit: 10_000 })?
+        let found = t.search(spike.core.Query { text: .Some(spike.core.Words.any(words[w.to_u64()])), limit: 10_000 })?
         assert sample_found(found) == [i for i in kept if i % 6 == w]
     }
-    assert sample_found(t.search(artery.core.Query { text: .Some(artery.core.Words.any("common")), limit: 10_000 })?) == kept
+    assert sample_found(t.search(spike.core.Query { text: .Some(spike.core.Words.any("common")), limit: 10_000 })?) == kept
 
     for at in [0u32, 77, 333, 640, 1050, SAMPLE_ROWS + 5, SAMPLE_ROWS + 30] {
         let query = sample_vector(sample_rows(at, at + 1), 6, 0)
@@ -119,33 +119,33 @@ priv fn check_sample(mut t: Table) needs { std.sys.Fs, std.tasks.Tasks } fails {
         let held = [(x / scale).round() * scale for x in query]
         let filters: [Option<str>; 2] = [.None, .Some("flag = true")]
         for by in filters {
-            let near = t.search(artery.core.Query { vector: .Some(query.clone()), vector_column: .Some("near"), limit: 5, filter: by.clone() })?
+            let near = t.search(spike.core.Query { vector: .Some(query.clone()), vector_column: .Some("near"), limit: 5, filter: by.clone() })?
             assert near.rows == 5
-            let ids = [artery.core.Columns.int_at(near, 0, row) for row in 0..5u32]
+            let ids = [spike.core.Columns.int_at(near, 0, row) for row in 0..5u32]
             assert by is .Some(_) || ids.contains(at.to_i64())
             for row in 0..5u32 {
-                if artery.core.Columns.int_at(near, 0, row) >= (SAMPLE_ROWS + 20).to_i64() { continue }
+                if spike.core.Columns.int_at(near, 0, row) >= (SAMPLE_ROWS + 20).to_i64() { continue }
                 let (exact, stored): (f32, Vec<f32>) = (0.0, sample_vector(near, 6, row))
                 for j in 0..8u64 { exact += (stored[j] - held[j]) * (stored[j] - held[j]) }
-                assert (artery.core.Columns.float_at(near, 9, row) - exact.to_f64()).abs() < 0.001
+                assert (spike.core.Columns.float_at(near, 9, row) - exact.to_f64()).abs() < 0.001
             }
         }
-        let wide = t.search(artery.core.Query { vector: .Some(sample_vector(sample_rows(at, at + 1), 7, 0)), vector_column: .Some("wide"), text: .Some(artery.core.Words.any("row$at")), limit: 1 })?
-        assert artery.core.Columns.int_at(wide, 0, 0) == at.to_i64()
+        let wide = t.search(spike.core.Query { vector: .Some(sample_vector(sample_rows(at, at + 1), 7, 0)), vector_column: .Some("wide"), text: .Some(spike.core.Words.any("row$at")), limit: 1 })?
+        assert spike.core.Columns.int_at(wide, 0, 0) == at.to_i64()
     }
 }
 
-priv fn sample_vector(b: artery.core.Batch, column: u64, row: u32) -> Vec<f32> {
+priv fn sample_vector(b: spike.core.Batch, column: u64, row: u32) -> Vec<f32> {
     let .Vector { dim, values } = b.columns[column].data else { return [] }
     let at = row.to_u64() * dim.to_u64()
     values[at..at + dim.to_u64()].to_vec()
 }
 
-test "a new table passes the checks that saved ones have to" { provide { artery.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+test "a new table passes the checks that saved ones have to" { provide { spike.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
     provide { std.sys.Host, std.tasks.PoolTasks } {
-        let dir = std.r#test.TempDir.with_prefix("artery")?
+        let dir = std.r#test.TempDir.with_prefix("spike")?
         defer std.r#test.TempDir.close_quiet(move dir)
-        let db = connect(std.sys.Env.var_non_empty("ARTERY_SAMPLE") ?? dir.join("db")?)?
+        let db = connect(std.sys.Env.var_non_empty("SPIKE_SAMPLE") ?? dir.join("db")?)?
         write_sample(db)?
         let t = db.open_table("sample")?
         defer t.close()?
@@ -157,29 +157,29 @@ priv const LINKED_ROWS: u32 = 2400
 
 priv fn linked_vector(i: u32) -> Vec<f32> { [mixed(i, j) for j in 0..8u32] }
 
-priv fn write_linked(db: Database) needs { std.sys.Fs, std.tasks.Tasks, artery.storage.StoreOps } fails { artery.core.Error } {
+priv fn write_linked(db: Database) needs { std.sys.Fs, std.tasks.Tasks, spike.storage.StoreOps } fails { spike.core.Error } {
     let values: Vec<f32> = []
     for i in 0..LINKED_ROWS { values.append_copy(linked_vector(i)) }
-    let t = db.create_table("linked", artery.core.Batch {
-        schema: artery.core.Schema {
+    let t = db.create_table("linked", spike.core.Batch {
+        schema: spike.core.Schema {
             fields: [
-                artery.core.Field { name: "id", kind: .I64 }
-                artery.core.Field { name: "tag", kind: .Str }
-                artery.core.Field { name: "vector", kind: .Vector { dim: 8, encoding: .I8, metric: .L2 } }
+                spike.core.Field { name: "id", kind: .I64 }
+                spike.core.Field { name: "tag", kind: .Str }
+                spike.core.Field { name: "vector", kind: .Vector { dim: 8, encoding: .I8, metric: .L2 } }
             ]
         }
         rows: LINKED_ROWS
         columns: [
-            artery.core.Column { data: .I64([i.to_i64() for i in 0..LINKED_ROWS]) }
-            artery.core.Column { data: sample_strings(["t${i % 4}" for i in 0..LINKED_ROWS]) }
-            artery.core.Column { data: .Vector { dim: 8, values } }
+            spike.core.Column { data: .I64([i.to_i64() for i in 0..LINKED_ROWS]) }
+            spike.core.Column { data: sample_strings(["t${i % 4}" for i in 0..LINKED_ROWS]) }
+            spike.core.Column { data: .Vector { dim: 8, values } }
         ]
     })?
     defer t.close()?
     t.create_index(.None, .None, .None, .Some("tag"))?
 }
 
-priv fn check_linked(mut t: Table) needs { std.sys.Fs, std.tasks.Tasks } fails { artery.core.Error } {
+priv fn check_linked(mut t: Table) needs { std.sys.Fs, std.tasks.Tasks } fails { spike.core.Error } {
     assert t.filter_fields[2] == .Some(1)
     for m in t.store.segments() { assert std.bytes.load_u32_le(m.head.bytes(m.bytes(), .Graph, 2)?, 60) > 0 }
     let hits: u64 = 0
@@ -187,18 +187,18 @@ priv fn check_linked(mut t: Table) needs { std.sys.Fs, std.tasks.Tasks } fails {
         let at = i * 23
         let filters: [Option<str>; 2] = [.None, .Some("tag = 't${at % 4}'")]
         for by in filters {
-            let got = t.search(artery.core.Query { vector: .Some(linked_vector(at)), limit: 1, ef: 32, filter: by.clone() })?
-            if got.rows == 1 && artery.core.Columns.int_at(got, 0, 0) == at.to_i64() { hits += 1 }
+            let got = t.search(spike.core.Query { vector: .Some(linked_vector(at)), limit: 1, ef: 32, filter: by.clone() })?
+            if got.rows == 1 && spike.core.Columns.int_at(got, 0, 0) == at.to_i64() { hits += 1 }
         }
     }
     assert hits >= 195
 }
 
-test "a table with links by tag passes the check that saved ones have to" { provide { artery.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+test "a table with links by tag passes the check that saved ones have to" { provide { spike.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
     provide { std.sys.Host, std.tasks.PoolTasks } {
-        let dir = std.r#test.TempDir.with_prefix("artery")?
+        let dir = std.r#test.TempDir.with_prefix("spike")?
         defer std.r#test.TempDir.close_quiet(move dir)
-        let db = connect(std.sys.Env.var_non_empty("ARTERY_LINKED_SAMPLE") ?? dir.join("db")?)?
+        let db = connect(std.sys.Env.var_non_empty("SPIKE_LINKED_SAMPLE") ?? dir.join("db")?)?
         write_linked(db)?
         let t = db.open_table("linked")?
         defer t.close()?
@@ -206,13 +206,13 @@ test "a table with links by tag passes the check that saved ones have to" { prov
     }
  } }}
 
-test "saved tables with links by tag still pass" { provide { artery.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+test "saved tables with links by tag still pass" { provide { spike.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let seen: u32 = 0
         for writer in std.sys.Fs.list(SAMPLES)? {
             if !writer.name.starts_with("links-") { continue }
             seen += 1
-            let dir = std.r#test.TempDir.with_prefix("artery")?
+            let dir = std.r#test.TempDir.with_prefix("spike")?
             defer std.r#test.TempDir.close_quiet(move dir)
             copy_table("$SAMPLES/${writer.name}/linked.artery", dir.join("linked.artery")?)?
             let t = connect(dir.path())?.open_table("linked")?
@@ -230,13 +230,13 @@ priv fn copy_table(from: str, to: str) needs { std.sys.Fs } fails { std.sys.IoEr
     for file in std.sys.Fs.list(from)? { std.sys.Fs.write_atomic("$to/${file.name}", std.sys.Fs.read("$from/${file.name}")?)? }
 }
 
-priv fn field_of(name: str, kind: artery.core.ColumnType, meaning: artery.core.Meaning) -> artery.core.Field {
-    artery.core.Field { name: name.clone(), kind, nullable: true, meaning: .Some(meaning.clone()) }
+priv fn field_of(name: str, kind: spike.core.ColumnType, meaning: spike.core.Meaning) -> spike.core.Field {
+    spike.core.Field { name: name.clone(), kind, nullable: true, meaning: .Some(meaning.clone()) }
 }
 
-priv fn typed_rows(from: u32, to: u32) -> artery.core.Batch {
-    let fields: Vec<artery.core.Field> = [
-        artery.core.Field { name: "id", kind: .I64, notes: [("unit", "row")] }
+priv fn typed_rows(from: u32, to: u32) -> spike.core.Batch {
+    let fields: Vec<spike.core.Field> = [
+        spike.core.Field { name: "id", kind: .I64, notes: [("unit", "row")] }
         field_of("small", .I64, .Int { bits: 16, signed: true })
         field_of("half", .F64, .Float { bits: 32 })
         field_of("day", .I64, .Date { bits: 32 })
@@ -246,17 +246,17 @@ priv fn typed_rows(from: u32, to: u32) -> artery.core.Batch {
         field_of("price", .Bytes, .Decimal { bits: 128, precision: 10, scale: 2 })
         field_of("hash", .Bytes, .Fixed { size: 3 })
         field_of("nothing", .Bool, .Null)
-        artery.core.Field { name: "blob", kind: .Bytes, nullable: true }
+        spike.core.Field { name: "blob", kind: .Bytes, nullable: true }
         field_of("who", .Bool, .Struct { fields: 2 })
-        artery.core.Field { name: "who.name", kind: .Str, nullable: true }
-        artery.core.Field { name: "who.age", kind: .I64, nullable: true }
-        field_of("tags", .Bytes, .List { size: 0, items: [artery.core.Field { name: "item", kind: .Str, nullable: true }] })
+        spike.core.Field { name: "who.name", kind: .Str, nullable: true }
+        spike.core.Field { name: "who.age", kind: .I64, nullable: true }
+        field_of("tags", .Bytes, .List { size: 0, items: [spike.core.Field { name: "item", kind: .Str, nullable: true }] })
     ]
-    let columns: Vec<artery.core.Column> = []
+    let columns: Vec<spike.core.Column> = []
     for f in fields {
-        let valid = artery.core.DocBits.all(to - from)
+        let valid = spike.core.DocBits.all(to - from)
         for i in from..to { if f.nullable && (i % 5 == 0 || f.name == "nothing") { valid.remove(i - from) } }
-        let data: artery.core.ColumnData = match f.kind {
+        let data: spike.core.ColumnData = match f.kind {
             .Bool => .Bool([f.name == "who" for _ in from..to])
             .I64 => .I64([i.to_i64() for i in from..to])
             .F64 => .F64([i.to_f64() / 4.0 for i in from..to])
@@ -269,9 +269,9 @@ priv fn typed_rows(from: u32, to: u32) -> artery.core.Batch {
                 .Str { ends, bytes }
             }
         }
-        columns.push(artery.core.Column { data, valid: .Some(move valid) })
+        columns.push(spike.core.Column { data, valid: .Some(move valid) })
     }
-    artery.core.Batch { schema: artery.core.Schema { fields }, rows: to - from, columns }
+    spike.core.Batch { schema: spike.core.Schema { fields }, rows: to - from, columns }
 }
 
 priv fn typed_bytes(name: str, i: u32) -> Vec<u8> {
@@ -285,7 +285,7 @@ priv fn typed_bytes(name: str, i: u32) -> Vec<u8> {
 
 priv const TYPED_ROWS: u32 = 60
 
-priv fn write_typed(db: Database) needs { std.sys.Fs, std.tasks.Tasks, artery.storage.StoreOps } fails { artery.core.Error } {
+priv fn write_typed(db: Database) needs { std.sys.Fs, std.tasks.Tasks, spike.storage.StoreOps } fails { spike.core.Error } {
     let t = db.create_table("typed", typed_rows(0, TYPED_ROWS - 10))?
     defer t.close()?
     t.optimize()?
@@ -293,23 +293,23 @@ priv fn write_typed(db: Database) needs { std.sys.Fs, std.tasks.Tasks, artery.st
     t.add(typed_rows(TYPED_ROWS - 10, TYPED_ROWS))?
 }
 
-priv fn check_typed(mut t: Table) needs { std.sys.Fs, std.tasks.Tasks } fails { artery.core.Error } {
+priv fn check_typed(mut t: Table) needs { std.sys.Fs, std.tasks.Tasks } fails { spike.core.Error } {
     let want = typed_rows(0, TYPED_ROWS)
     for i in 0..want.schema.fields.len() { want.schema.fields[i].text = t.schema().fields[i].text.clone() }
     assert t.schema() == want.schema
-    let all = t.search(artery.core.Query { limit: 1000 })?
+    let all = t.search(spike.core.Query { limit: 1000 })?
     assert all.rows == TYPED_ROWS - 1
     for row in 0..all.rows {
-        let id = artery.core.Columns.int_at(all, 0, row).to_u32()
+        let id = spike.core.Columns.int_at(all, 0, row).to_u32()
         assert id != 3
         for f in 0..want.schema.fields.len().to_u32() {
-            assert artery.core.Columns.is_null(all, f, row) == artery.core.Columns.is_null(want, f, id)
-            if artery.core.Columns.is_null(want, f, id) { continue }
+            assert spike.core.Columns.is_null(all, f, row) == spike.core.Columns.is_null(want, f, id)
+            if spike.core.Columns.is_null(want, f, id) { continue }
             match want.schema.fields[f.to_u64()].kind {
-                .Bool => { assert artery.core.Columns.bool_at(all, f, row) == artery.core.Columns.bool_at(want, f, id) }
-                .I64 => { assert artery.core.Columns.int_at(all, f, row) == artery.core.Columns.int_at(want, f, id) }
-                .F64 => { assert artery.core.Columns.float_at(all, f, row) == artery.core.Columns.float_at(want, f, id) }
-                _ => { assert artery.core.Columns.bytes_at(all, f, row) == artery.core.Columns.bytes_at(want, f, id) }
+                .Bool => { assert spike.core.Columns.bool_at(all, f, row) == spike.core.Columns.bool_at(want, f, id) }
+                .I64 => { assert spike.core.Columns.int_at(all, f, row) == spike.core.Columns.int_at(want, f, id) }
+                .F64 => { assert spike.core.Columns.float_at(all, f, row) == spike.core.Columns.float_at(want, f, id) }
+                _ => { assert spike.core.Columns.bytes_at(all, f, row) == spike.core.Columns.bytes_at(want, f, id) }
             }
         }
     }
@@ -322,17 +322,17 @@ priv fn check_typed(mut t: Table) needs { std.sys.Fs, std.tasks.Tasks } fails { 
     ] { assert t.count_rows(.Some(text.clone()))? == n }
     assert t.count_rows(.Some("who.age >= 50"))? == 8 && t.count_rows(.Some("small = 7 AND half = 1.75"))? == 1
 
-    let picked = t.search(artery.core.Query { limit: 1, select: .Some(["who.age", "who", "who.name"]) })?
+    let picked = t.search(spike.core.Query { limit: 1, select: .Some(["who.age", "who", "who.name"]) })?
     assert [f.name.clone() for f in picked.schema.fields] == ["who", "who.name", "who.age", "_rowid"]
-    let part = t.search(artery.core.Query { limit: 1, select: .Some(["who.name"]) })?
+    let part = t.search(spike.core.Query { limit: 1, select: .Some(["who.name"]) })?
     assert part.schema.fields[0].name == "who.name"
 }
 
-test "a table of every type passes the check that saved ones have to" { provide { artery.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+test "a table of every type passes the check that saved ones have to" { provide { spike.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
     provide { std.sys.Host, std.tasks.PoolTasks } {
-        let dir = std.r#test.TempDir.with_prefix("artery")?
+        let dir = std.r#test.TempDir.with_prefix("spike")?
         defer std.r#test.TempDir.close_quiet(move dir)
-        let db = connect(std.sys.Env.var_non_empty("ARTERY_TYPED_SAMPLE") ?? dir.join("db")?)?
+        let db = connect(std.sys.Env.var_non_empty("SPIKE_TYPED_SAMPLE") ?? dir.join("db")?)?
         write_typed(db)?
         let t = db.open_table("typed")?
         defer t.close()?
@@ -340,13 +340,13 @@ test "a table of every type passes the check that saved ones have to" { provide 
     }
  } }}
 
-test "saved tables of every type still pass" { provide { artery.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+test "saved tables of every type still pass" { provide { spike.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let seen: u32 = 0
         for writer in std.sys.Fs.list(SAMPLES)? {
             if !writer.name.starts_with("types-") || writer.name.starts_with("types-3-extra") { continue }
             seen += 1
-            let dir = std.r#test.TempDir.with_prefix("artery")?
+            let dir = std.r#test.TempDir.with_prefix("spike")?
             defer std.r#test.TempDir.close_quiet(move dir)
             copy_table("$SAMPLES/${writer.name}/typed.artery", dir.join("typed.artery")?)?
             let t = connect(dir.path())?.open_table("typed")?
@@ -360,7 +360,7 @@ test "saved tables of every type still pass" { provide { artery.storage.StoreOps
     }
  } }}
 
-priv fn write_changed(db: Database) needs { std.sys.Fs, std.tasks.Tasks, artery.storage.StoreOps } fails { artery.core.Error } {
+priv fn write_changed(db: Database) needs { std.sys.Fs, std.tasks.Tasks, spike.storage.StoreOps } fails { spike.core.Error } {
     let t = db.create_table("changed", plain_batch(changed_start(), ALL_PLAIN))?
     defer t.close()?
     t.optimize()?
@@ -374,16 +374,16 @@ priv fn changed_row(id: i64, mark: i64) -> Plain { Plain { id: .Some(id), mark: 
 
 priv fn changed_start() -> Vec<Plain> { [changed_row(i, 0) for i in 0i64..20] }
 
-priv fn check_changed(mut t: Table) needs { std.sys.Fs, std.tasks.Tasks, artery.storage.StoreOps } fails { artery.core.Error } {
+priv fn check_changed(mut t: Table) needs { std.sys.Fs, std.tasks.Tasks, spike.storage.StoreOps } fails { spike.core.Error } {
     let want = [if i >= 30 { Plain { id: .Some(i), mark: .Some(200), kept: 0 } } else { changed_row(i, if i >= 27 { 200 } else if i < 5 || i >= 25 { 100 } else { 0 }) } for i in 0i64..33 if i != 12]
     assert read_plain(mut t)? == want
 }
 
-test "a table with changed rows passes the check that saved ones have to" { provide { artery.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+test "a table with changed rows passes the check that saved ones have to" { provide { spike.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
     provide { std.sys.Host, std.tasks.PoolTasks } {
-        let dir = std.r#test.TempDir.with_prefix("artery")?
+        let dir = std.r#test.TempDir.with_prefix("spike")?
         defer std.r#test.TempDir.close_quiet(move dir)
-        let db = connect(std.sys.Env.var_non_empty("ARTERY_CHANGED_SAMPLE") ?? dir.join("db")?)?
+        let db = connect(std.sys.Env.var_non_empty("SPIKE_CHANGED_SAMPLE") ?? dir.join("db")?)?
         write_changed(db)?
         let t = db.open_table("changed")?
         defer t.close()?
@@ -391,13 +391,13 @@ test "a table with changed rows passes the check that saved ones have to" { prov
     }
  } }}
 
-test "saved tables with changed rows still pass" { provide { artery.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+test "saved tables with changed rows still pass" { provide { spike.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let seen: u32 = 0
         for writer in std.sys.Fs.list(SAMPLES)? {
             if !writer.name.starts_with("changes-") { continue }
             seen += 1
-            let dir = std.r#test.TempDir.with_prefix("artery")?
+            let dir = std.r#test.TempDir.with_prefix("spike")?
             defer std.r#test.TempDir.close_quiet(move dir)
             copy_table("$SAMPLES/${writer.name}/changed.artery", dir.join("changed.artery")?)?
             let t = connect(dir.path())?.open_table("changed")?
@@ -410,68 +410,68 @@ test "saved tables with changed rows still pass" { provide { artery.storage.Stor
     }
  } }}
 
-priv fn write_columns(db: Database) needs { std.sys.Fs, std.tasks.Tasks, artery.storage.StoreOps } fails { artery.core.Error } {
+priv fn write_columns(db: Database) needs { std.sys.Fs, std.tasks.Tasks, spike.storage.StoreOps } fails { spike.core.Error } {
     let t = db.create_table("columns", plain_batch(changed_start(), ALL_PLAIN))?
     defer t.close()?
     t.optimize()?
     let _ = t.delete("id = 3")?
     t.add_columns([
-        artery.core.Expression { name: "twice", sql: "id * 2" }
-        artery.core.Expression { name: "name", sql: "concat('row', cast(id as string))" }
-        artery.core.Expression { name: "same", sql: "vector" }
+        spike.core.Expression { name: "twice", sql: "id * 2" }
+        spike.core.Expression { name: "name", sql: "concat('row', cast(id as string))" }
+        spike.core.Expression { name: "same", sql: "vector" }
     ])?
-    t.add_null_columns([artery.core.Field { name: "later", kind: .Vector { dim: 3, encoding: .F16, metric: .Cosine }, nullable: true }])?
+    t.add_null_columns([spike.core.Field { name: "later", kind: .Vector { dim: 3, encoding: .F16, metric: .Cosine }, nullable: true }])?
     t.alter_columns([
         ColumnChange { path: "id", rename: .Some("key"), to: .Some(field_of("", .I64, .Int { bits: 16, signed: true })) }
-        ColumnChange { path: "same", to: .Some(artery.core.Field { name: "", kind: .Vector { dim: 4, encoding: .F16, metric: .L2 }, nullable: true }) }
+        ColumnChange { path: "same", to: .Some(spike.core.Field { name: "", kind: .Vector { dim: 4, encoding: .F16, metric: .L2 }, nullable: true }) }
     ])?
     t.drop_columns(["mark"])?
     t.add(ints_and_text(20, "row20"))?
 }
 
-priv fn ints_and_text(key: i64, name: str) -> artery.core.Batch {
+priv fn ints_and_text(key: i64, name: str) -> spike.core.Batch {
     let (ends, bytes): (Vec<u32>, Vec<u8>) = ([name.len().to_u32()], std.bytes.of_str(name))
-    artery.core.Batch {
-        schema: artery.core.Schema { fields: [
-            artery.core.Field { name: "key", kind: .I64, nullable: true }
-            artery.core.Field { name: "twice", kind: .I64, nullable: true }
-            artery.core.Field { name: "name", kind: .Str, nullable: true }
+    spike.core.Batch {
+        schema: spike.core.Schema { fields: [
+            spike.core.Field { name: "key", kind: .I64, nullable: true }
+            spike.core.Field { name: "twice", kind: .I64, nullable: true }
+            spike.core.Field { name: "name", kind: .Str, nullable: true }
         ] }
         rows: 1
         columns: [
-            artery.core.Column { data: .I64([key]) }
-            artery.core.Column { data: .I64([key * 2]) }
-            artery.core.Column { data: .Str { ends, bytes } }
+            spike.core.Column { data: .I64([key]) }
+            spike.core.Column { data: .I64([key * 2]) }
+            spike.core.Column { data: .Str { ends, bytes } }
         ]
     }
 }
 
-priv fn check_columns(mut t: Table) needs { std.sys.Fs, std.tasks.Tasks } fails { artery.core.Error } {
+priv fn check_columns(mut t: Table) needs { std.sys.Fs, std.tasks.Tasks } fails { spike.core.Error } {
     let names = [f.name.clone() for f in t.schema().fields]
     assert !names.contains("mark") && !names.contains("id")
     assert t.schema().fields[0].name == "key" && t.schema().fields[0].meaning is .Some(.Int { bits: 16, signed: true })
-    let rows = t.search(artery.core.Query { select: .Some(["key", "twice", "name", "same", "vector", "later"]), limit: 100 })?
+    let rows = t.search(spike.core.Query { select: .Some(["key", "twice", "name", "same", "vector", "later"]), limit: 100 })?
     assert rows.rows == 20
     for row in 0..rows.rows {
-        let key = artery.core.Columns.int_at(rows, 0, row)
-        assert key != 3 && artery.core.Columns.int_at(rows, 1, row) == key * 2
-        assert artery.core.Columns.bytes_at(rows, 2, row) == std.bytes.of_str("row$key")
-        assert !artery.core.Columns.is_null(rows, 3, row) == !artery.core.Columns.is_null(rows, 4, row)
-        assert artery.core.Columns.is_null(rows, 5, row)
+        let key = spike.core.Columns.int_at(rows, 0, row)
+        assert key != 3 && spike.core.Columns.int_at(rows, 1, row) == key * 2
+        assert spike.core.Columns.bytes_at(rows, 2, row) == std.bytes.of_str("row$key")
+        assert !spike.core.Columns.is_null(rows, 3, row) == !spike.core.Columns.is_null(rows, 4, row)
+        assert spike.core.Columns.is_null(rows, 5, row)
         if key == 20 { continue }
         let (half, full) = (sample_vector(rows, 3, row), sample_vector(rows, 4, row))
         for j in 0..4u64 { assert (half[j] - full[j]).abs() < 0.001 }
     }
-    assert t.search(artery.core.Query { filter: .Some("name = 'row7' AND twice = 14") })?.rows == 1
-    let found = t.search(artery.core.Query { text: .Some(artery.core.Words.any("row20")), limit: 3 })?
+    assert t.search(spike.core.Query { filter: .Some("name = 'row7' AND twice = 14") })?.rows == 1
+    let found = t.search(spike.core.Query { text: .Some(spike.core.Words.any("row20")), limit: 3 })?
     assert found.rows == 1
 }
 
-test "a table with changed columns passes the check that saved ones have to" { provide { artery.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+test "a table with changed columns passes the check that saved ones have to" { provide { spike.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
     provide { std.sys.Host, std.tasks.PoolTasks } {
-        let dir = std.r#test.TempDir.with_prefix("artery")?
+        let dir = std.r#test.TempDir.with_prefix("spike")?
         defer std.r#test.TempDir.close_quiet(move dir)
-        let db = connect(std.sys.Env.var_non_empty("ARTERY_COLUMNS_SAMPLE") ?? dir.join("db")?)?
+        let db = connect(std.sys.Env.var_non_empty("SPIKE_COLUMNS_SAMPLE") ?? dir.join("db")?)?
         write_columns(db)?
         let t = db.open_table("columns")?
         defer t.close()?
@@ -479,13 +479,13 @@ test "a table with changed columns passes the check that saved ones have to" { p
     }
  } }}
 
-test "saved tables with changed columns still pass" { provide { artery.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+test "saved tables with changed columns still pass" { provide { spike.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let seen: u32 = 0
         for writer in std.sys.Fs.list(SAMPLES)? {
             if !writer.name.starts_with("columns-") { continue }
             seen += 1
-            let dir = std.r#test.TempDir.with_prefix("artery")?
+            let dir = std.r#test.TempDir.with_prefix("spike")?
             defer std.r#test.TempDir.close_quiet(move dir)
             copy_table("$SAMPLES/${writer.name}/columns.artery", dir.join("columns.artery")?)?
             let t = connect(dir.path())?.open_table("columns")?
@@ -501,20 +501,20 @@ test "saved tables with changed columns still pass" { provide { artery.storage.S
     }
  } }}
 
-priv fn ints(n: i64, move meaning: Option<artery.core.Meaning>) -> artery.core.Batch {
-    artery.core.Batch {
-        schema: artery.core.Schema { fields: [artery.core.Field { name: "n", kind: .I64, nullable: true, meaning }] }
+priv fn ints(n: i64, move meaning: Option<spike.core.Meaning>) -> spike.core.Batch {
+    spike.core.Batch {
+        schema: spike.core.Schema { fields: [spike.core.Field { name: "n", kind: .I64, nullable: true, meaning }] }
         rows: 1
-        columns: [artery.core.Column { data: .I64([n]) }]
+        columns: [spike.core.Column { data: .I64([n]) }]
     }
 }
 
-priv fn goes_into(move b: artery.core.Batch, kind: artery.core.ColumnType, move meaning: Option<artery.core.Meaning>) -> bool {
-    let schema = artery.core.Schema { fields: [artery.core.Field { name: "n", kind, nullable: true, meaning }] }
+priv fn goes_into(move b: spike.core.Batch, kind: spike.core.ColumnType, move meaning: Option<spike.core.Meaning>) -> bool {
+    let schema = spike.core.Schema { fields: [spike.core.Field { name: "n", kind, nullable: true, meaning }] }
     (try conform(move b, schema)) is .Ok(_)
 }
 
-test "only values of a column's type, or numbers that fit it, go in" { provide { artery.storage.StoreOps.Off } { provide { std.sys.Clock.Live, std.sys.Env.Empty, http.Client.Stub(http.ClientStubConfig.empty()) } {
+test "only values of a column's type, or numbers that fit it, go in" { provide { spike.storage.StoreOps.Off } { provide { std.sys.Clock.Live, std.sys.Env.Empty, http.Client.Stub(http.ClientStubConfig.empty()) } {
     assert goes_into(ints(127, .None), .I64, .Some(.Int { bits: 8, signed: true }))
     assert !goes_into(ints(128, .None), .I64, .Some(.Int { bits: 8, signed: true }))
     assert goes_into(ints(255, .None), .I64, .Some(.Int { bits: 8, signed: false }))
@@ -529,46 +529,46 @@ priv const HASHED_ROWS: u32 = 1500
 
 priv fn hashed_vector(i: u32) -> Vec<f32> { [((i * 40_503 + j * 7919) * (2 * j + 1) / 7 % 256).to_f32() for j in 0..8u32] }
 
-priv fn hashed_rows(from: u32, to: u32) -> artery.core.Batch {
+priv fn hashed_rows(from: u32, to: u32) -> spike.core.Batch {
     let values: Vec<f32> = []
     for i in from..to { values.append_copy(hashed_vector(i)) }
-    artery.core.Batch {
-        schema: artery.core.Schema {
+    spike.core.Batch {
+        schema: spike.core.Schema {
             fields: [
-                artery.core.Field { name: "id", kind: .I64 }
-                artery.core.Field { name: "hash", kind: .Vector { dim: 8, encoding: .U8, metric: .Hamming } }
+                spike.core.Field { name: "id", kind: .I64 }
+                spike.core.Field { name: "hash", kind: .Vector { dim: 8, encoding: .U8, metric: .Hamming } }
             ]
         }
         rows: to - from
         columns: [
-            artery.core.Column { data: .I64([i.to_i64() for i in from..to]) }
-            artery.core.Column { data: .Vector { dim: 8, values } }
+            spike.core.Column { data: .I64([i.to_i64() for i in from..to]) }
+            spike.core.Column { data: .Vector { dim: 8, values } }
         ]
     }
 }
 
-priv fn write_hashed(db: Database) needs { std.sys.Fs, std.tasks.Tasks, artery.storage.StoreOps } fails { artery.core.Error } {
+priv fn write_hashed(db: Database) needs { std.sys.Fs, std.tasks.Tasks, spike.storage.StoreOps } fails { spike.core.Error } {
     let t = db.create_table("hashed", hashed_rows(0, HASHED_ROWS - 100))?
     defer t.close()?
     t.optimize()?
     t.add(hashed_rows(HASHED_ROWS - 100, HASHED_ROWS))?
 }
 
-priv fn check_hashed(mut t: Table) needs { std.sys.Fs, std.tasks.Tasks } fails { artery.core.Error } {
+priv fn check_hashed(mut t: Table) needs { std.sys.Fs, std.tasks.Tasks } fails { spike.core.Error } {
     assert t.schema() == hashed_rows(0, 1).schema
-    let all = t.search(artery.core.Query { limit: 10_000 })?
+    let all = t.search(spike.core.Query { limit: 10_000 })?
     assert all.rows == HASHED_ROWS
-    for row in 0..all.rows { assert sample_vector(all, 1, row) == hashed_vector(artery.core.Columns.int_at(all, 0, row).to_u32()) }
+    for row in 0..all.rows { assert sample_vector(all, 1, row) == hashed_vector(spike.core.Columns.int_at(all, 0, row).to_u32()) }
     let (right, asked): (u64, u64) = (0, 0)
     for at in [0u32, 77, 640, 1390, 1450] {
         let query = hashed_vector(at)
         query[0] = (query[0].to_u8() ^ 5).to_f32()
         let exact = [bits_apart(query, hashed_vector(i)) for i in 0..HASHED_ROWS]
         exact.sort()
-        let got = t.search(artery.core.Query { vector: .Some(query.clone()), limit: 10, ef: 200 })?
+        let got = t.search(spike.core.Query { vector: .Some(query.clone()), limit: 10, ef: 200 })?
         assert got.rows == 10
         for row in 0..10u32 {
-            let far = artery.core.Columns.float_at(got, 3, row)
+            let far = spike.core.Columns.float_at(got, 3, row)
             assert far == bits_apart(query, sample_vector(got, 1, row)).to_f64()
             asked += 1
             if far == exact[row.to_u64()].to_f64() { right += 1 }
@@ -583,11 +583,11 @@ priv fn bits_apart(a: [f32], b: [f32]) -> u32 {
     n
 }
 
-test "a table with vectors of bytes passes the check that saved ones have to" { provide { artery.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+test "a table with vectors of bytes passes the check that saved ones have to" { provide { spike.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
     provide { std.sys.Host, std.tasks.PoolTasks } {
-        let dir = std.r#test.TempDir.with_prefix("artery")?
+        let dir = std.r#test.TempDir.with_prefix("spike")?
         defer std.r#test.TempDir.close_quiet(move dir)
-        let db = connect(std.sys.Env.var_non_empty("ARTERY_HASHED_SAMPLE") ?? dir.join("db")?)?
+        let db = connect(std.sys.Env.var_non_empty("SPIKE_HASHED_SAMPLE") ?? dir.join("db")?)?
         write_hashed(db)?
         let t = db.open_table("hashed")?
         defer t.close()?
@@ -595,9 +595,9 @@ test "a table with vectors of bytes passes the check that saved ones have to" { 
     }
  } }}
 
-test "only bytes go into a vector of bytes, and only hamming distance compares them" { provide { artery.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+test "only bytes go into a vector of bytes, and only hamming distance compares them" { provide { spike.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
     provide { std.sys.Host, std.tasks.PoolTasks } {
-        let dir = std.r#test.TempDir.with_prefix("artery")?
+        let dir = std.r#test.TempDir.with_prefix("spike")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let db = connect(dir.path())?
         write_hashed(db)?
@@ -606,8 +606,8 @@ test "only bytes go into a vector of bytes, and only hamming distance compares t
         let bad = hashed_rows(0, 1)
         bad.columns[1].data = .Vector { dim: 8, values: Vec.filled(8, 256.0f32) }
         assert (try t.add(move bad)) is .Err(.Invalid { .. })
-        assert (try t.search(artery.core.Query { vector: .Some(hashed_vector(0)), metric: .Some(.L2) })) is .Err(.Invalid { .. })
-        assert (try t.search(artery.core.Query { vector: .Some(Vec.filled(8, 0.5f32)) })) is .Err(.Invalid { .. })
+        assert (try t.search(spike.core.Query { vector: .Some(hashed_vector(0)), metric: .Some(.L2) })) is .Err(.Invalid { .. })
+        assert (try t.search(spike.core.Query { vector: .Some(Vec.filled(8, 0.5f32)) })) is .Err(.Invalid { .. })
         assert (try t.create_index(.None, .Some(.Cosine), .None, .None)) is .Err(.Invalid { .. })
         assert (try t.create_index(.None, .None, .Some(.I8), .None)) is .Err(.Invalid { .. })
         t.create_index(.None, .Some(.Hamming), .Some(.U8), .None)?
@@ -615,13 +615,13 @@ test "only bytes go into a vector of bytes, and only hamming distance compares t
     }
  } }}
 
-test "saved tables with vectors of bytes still pass" { provide { artery.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+test "saved tables with vectors of bytes still pass" { provide { spike.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let seen: u32 = 0
         for writer in std.sys.Fs.list(SAMPLES)? {
             if !writer.name.starts_with("bytes-") { continue }
             seen += 1
-            let dir = std.r#test.TempDir.with_prefix("artery")?
+            let dir = std.r#test.TempDir.with_prefix("spike")?
             defer std.r#test.TempDir.close_quiet(move dir)
             copy_table("$SAMPLES/${writer.name}/hashed.artery", dir.join("hashed.artery")?)?
             let t = connect(dir.path())?.open_table("hashed")?
@@ -656,20 +656,20 @@ priv fn extra_map_cell(i: u32) -> Vec<u8> {
 
 priv const EXTRA_TYPED_ROWS: u32 = 60
 
-priv fn extra_typed_rows(from: u32, to: u32) -> artery.core.Batch {
-    let map_items: Vec<artery.core.Field> = [
-        artery.core.Field { name: "entries", kind: .Bool, nullable: false, meaning: .Some(.Struct { fields: 2 }) }
-        artery.core.Field { name: "entries.key", kind: .Str, nullable: false }
-        artery.core.Field { name: "entries.value", kind: .I64, nullable: true }
+priv fn extra_typed_rows(from: u32, to: u32) -> spike.core.Batch {
+    let map_items: Vec<spike.core.Field> = [
+        spike.core.Field { name: "entries", kind: .Bool, nullable: false, meaning: .Some(.Struct { fields: 2 }) }
+        spike.core.Field { name: "entries.key", kind: .Str, nullable: false }
+        spike.core.Field { name: "entries.value", kind: .I64, nullable: true }
     ]
-    let fields: Vec<artery.core.Field> = [
-        artery.core.Field { name: "id", kind: .I64 }
-        artery.core.Field { name: "u", kind: .I64, nullable: true, meaning: .Some(.Int { bits: 64, signed: false }) }
-        artery.core.Field { name: "m", kind: .Bytes, nullable: true, meaning: .Some(.Map { sorted: false, items: map_items }) }
-        artery.core.Field { name: "price", kind: .Bytes, nullable: true, meaning: .Some(.Decimal { bits: 128, precision: 10, scale: 2 }) }
-        artery.core.Field { name: "raw", kind: .Bytes, nullable: true }
+    let fields: Vec<spike.core.Field> = [
+        spike.core.Field { name: "id", kind: .I64 }
+        spike.core.Field { name: "u", kind: .I64, nullable: true, meaning: .Some(.Int { bits: 64, signed: false }) }
+        spike.core.Field { name: "m", kind: .Bytes, nullable: true, meaning: .Some(.Map { sorted: false, items: map_items }) }
+        spike.core.Field { name: "price", kind: .Bytes, nullable: true, meaning: .Some(.Decimal { bits: 128, precision: 10, scale: 2 }) }
+        spike.core.Field { name: "raw", kind: .Bytes, nullable: true }
     ]
-    let valid = artery.core.DocBits.all(to - from)
+    let valid = spike.core.DocBits.all(to - from)
     let u_vals: Vec<i64> = []
     let (m_ends, m_bytes): (Vec<u32>, Vec<u8>) = ([], [])
     let (p_ends, p_bytes): (Vec<u32>, Vec<u8>) = ([], [])
@@ -694,20 +694,20 @@ priv fn extra_typed_rows(from: u32, to: u32) -> artery.core.Batch {
         p_ends.push(p_bytes.len().to_u32())
         r_ends.push(r_bytes.len().to_u32())
     }
-    artery.core.Batch {
-        schema: artery.core.Schema { fields }
+    spike.core.Batch {
+        schema: spike.core.Schema { fields }
         rows: to - from
         columns: [
-            artery.core.Column { data: .I64([i.to_i64() for i in from..to]) }
-            artery.core.Column { data: .I64(u_vals), valid: .Some(valid.clone()) }
-            artery.core.Column { data: .Str { ends: m_ends, bytes: m_bytes }, valid: .Some(valid.clone()) }
-            artery.core.Column { data: .Str { ends: p_ends, bytes: p_bytes }, valid: .Some(valid.clone()) }
-            artery.core.Column { data: .Str { ends: r_ends, bytes: r_bytes }, valid: .Some(valid) }
+            spike.core.Column { data: .I64([i.to_i64() for i in from..to]) }
+            spike.core.Column { data: .I64(u_vals), valid: .Some(valid.clone()) }
+            spike.core.Column { data: .Str { ends: m_ends, bytes: m_bytes }, valid: .Some(valid.clone()) }
+            spike.core.Column { data: .Str { ends: p_ends, bytes: p_bytes }, valid: .Some(valid.clone()) }
+            spike.core.Column { data: .Str { ends: r_ends, bytes: r_bytes }, valid: .Some(valid) }
         ]
     }
 }
 
-priv fn write_extra_typed(db: Database) needs { std.sys.Fs, std.tasks.Tasks, artery.storage.StoreOps } fails { artery.core.Error } {
+priv fn write_extra_typed(db: Database) needs { std.sys.Fs, std.tasks.Tasks, spike.storage.StoreOps } fails { spike.core.Error } {
     let t = db.create_table("extra", extra_typed_rows(0, EXTRA_TYPED_ROWS - 10))?
     defer t.close()?
     t.optimize()?
@@ -715,21 +715,21 @@ priv fn write_extra_typed(db: Database) needs { std.sys.Fs, std.tasks.Tasks, art
     t.add(extra_typed_rows(EXTRA_TYPED_ROWS - 10, EXTRA_TYPED_ROWS))?
 }
 
-priv fn check_extra_typed(mut t: Table) needs { std.sys.Fs, std.tasks.Tasks } fails { artery.core.Error } {
+priv fn check_extra_typed(mut t: Table) needs { std.sys.Fs, std.tasks.Tasks } fails { spike.core.Error } {
     let want = extra_typed_rows(0, EXTRA_TYPED_ROWS)
     assert t.schema() == want.schema
-    let all = t.search(artery.core.Query { limit: 1000 })?
+    let all = t.search(spike.core.Query { limit: 1000 })?
     assert all.rows == EXTRA_TYPED_ROWS - 1
     for row in 0..all.rows {
-        let id = artery.core.Columns.int_at(all, 0, row).to_u32()
+        let id = spike.core.Columns.int_at(all, 0, row).to_u32()
         assert id != 3
         for f in 1..5u32 {
-            assert artery.core.Columns.is_null(all, f, row) == artery.core.Columns.is_null(want, f, id)
-            if artery.core.Columns.is_null(want, f, id) { continue }
+            assert spike.core.Columns.is_null(all, f, row) == spike.core.Columns.is_null(want, f, id)
+            if spike.core.Columns.is_null(want, f, id) { continue }
             if f == 1 {
-                assert artery.core.Columns.int_at(all, f, row).cast_unsigned() == artery.core.Columns.int_at(want, f, id).cast_unsigned()
+                assert spike.core.Columns.int_at(all, f, row).cast_unsigned() == spike.core.Columns.int_at(want, f, id).cast_unsigned()
             } else {
-                assert artery.core.Columns.bytes_at(all, f, row) == artery.core.Columns.bytes_at(want, f, id)
+                assert spike.core.Columns.bytes_at(all, f, row) == spike.core.Columns.bytes_at(want, f, id)
             }
         }
     }
@@ -743,16 +743,16 @@ priv fn check_extra_typed(mut t: Table) needs { std.sys.Fs, std.tasks.Tasks } fa
     assert t.count_rows(.Some("raw = X'00ff02'"))? == 1
     assert t.count_rows(.Some("element_at(m, 'a')[1] = 4"))? == 1
     assert t.count_rows(.Some("array_element(element_at(m, 'a'), 1) = 100"))? == 1
-    let top = t.search(artery.core.Query { limit: 2, order_by: [artery.core.OrderTerm { sql: "u", ascending: false, nulls_first: false }] })?
-    assert artery.core.Columns.int_at(top, 0, 0) == 2 && artery.core.Columns.int_at(top, 0, 1) == 1
+    let top = t.search(spike.core.Query { limit: 2, order_by: [spike.core.OrderTerm { sql: "u", ascending: false, nulls_first: false }] })?
+    assert spike.core.Columns.int_at(top, 0, 0) == 2 && spike.core.Columns.int_at(top, 0, 1) == 1
     assert !t.store.segments()[0].has(.ColumnIndex, 1)
 }
 
-test "a table of extra v8 types passes the check that saved ones have to" { provide { artery.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+test "a table of extra v8 types passes the check that saved ones have to" { provide { spike.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
     provide { std.sys.Host, std.tasks.PoolTasks } {
-        let dir = std.r#test.TempDir.with_prefix("artery")?
+        let dir = std.r#test.TempDir.with_prefix("spike")?
         defer std.r#test.TempDir.close_quiet(move dir)
-        let db = connect(std.sys.Env.var_non_empty("ARTERY_SAMPLE") ?? dir.join("db")?)?
+        let db = connect(std.sys.Env.var_non_empty("SPIKE_SAMPLE") ?? dir.join("db")?)?
         write_extra_typed(db)?
         let t = db.open_table("extra")?
         defer t.close()?
@@ -760,13 +760,13 @@ test "a table of extra v8 types passes the check that saved ones have to" { prov
     }
  } }}
 
-test "saved tables of extra v8 types still pass" { provide { artery.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+test "saved tables of extra v8 types still pass" { provide { spike.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let seen: u32 = 0
         for writer in std.sys.Fs.list(SAMPLES)? {
             if !writer.name.starts_with("types-3-extra") { continue }
             seen += 1
-            let dir = std.r#test.TempDir.with_prefix("artery")?
+            let dir = std.r#test.TempDir.with_prefix("spike")?
             defer std.r#test.TempDir.close_quiet(move dir)
             copy_table("$SAMPLES/${writer.name}/extra.artery", dir.join("extra.artery")?)?
             let t = connect(dir.path())?.open_table("extra")?
@@ -783,7 +783,7 @@ test "saved tables of extra v8 types still pass" { provide { artery.storage.Stor
 
 
 
-priv fn branch_rows(from: i64, to: i64) -> artery.core.Batch {
+priv fn branch_rows(from: i64, to: i64) -> spike.core.Batch {
   let (ends, bytes): (Vec<u32>, Vec<u8>) = ([], [])
   for i in from..to {
     bytes.push_str("branch row $i")
@@ -793,22 +793,22 @@ priv fn branch_rows(from: i64, to: i64) -> artery.core.Batch {
   for i in from..to {
     for j in 0..4i64 { values.push((i + j).to_f32()) }
   }
-  artery.core.Batch {
-    schema: artery.core.Schema { fields: [
-      artery.core.Field { name: "id", kind: .I64 }
-      artery.core.Field { name: "text", kind: .Str }
-      artery.core.Field { name: "vector", kind: .Vector { dim: 4, encoding: .F32 } }
+  spike.core.Batch {
+    schema: spike.core.Schema { fields: [
+      spike.core.Field { name: "id", kind: .I64 }
+      spike.core.Field { name: "text", kind: .Str }
+      spike.core.Field { name: "vector", kind: .Vector { dim: 4, encoding: .F32 } }
     ] }
     rows: (to - from).to_u32()
     columns: [
-      artery.core.Column { data: .I64([i for i in from..to]) }
-      artery.core.Column { data: .Str { ends, bytes } }
-      artery.core.Column { data: .Vector { dim: 4, values } }
+      spike.core.Column { data: .I64([i for i in from..to]) }
+      spike.core.Column { data: .Str { ends, bytes } }
+      spike.core.Column { data: .Vector { dim: 4, values } }
     ]
   }
 }
 
-priv fn branch_write_sample(db: Database) needs { std.sys.Fs, std.tasks.Tasks, artery.storage.StoreOps } fails { artery.core.Error } {
+priv fn branch_write_sample(db: Database) needs { std.sys.Fs, std.tasks.Tasks, spike.storage.StoreOps } fails { spike.core.Error } {
   let t = db.create_table("sample", branch_rows(0, 12))?
   defer t.close()?
   t.optimize()?
@@ -823,12 +823,12 @@ priv fn branch_write_sample(db: Database) needs { std.sys.Fs, std.tasks.Tasks, a
   t.add(branch_rows(20, 22))?
 }
 
-priv fn branch_ids(mut t: Table) -> Vec<i64> needs { std.sys.Fs, std.tasks.Tasks } fails { artery.core.Error } {
-  let all = t.search(artery.core.Query { limit: 1000 })?
-  [artery.core.Columns.int_at(all, 0, row) for row in 0..all.rows]
+priv fn branch_ids(mut t: Table) -> Vec<i64> needs { std.sys.Fs, std.tasks.Tasks } fails { spike.core.Error } {
+  let all = t.search(spike.core.Query { limit: 1000 })?
+  [spike.core.Columns.int_at(all, 0, row) for row in 0..all.rows]
 }
 
-priv fn check_branches(db: Database) needs { std.sys.Fs, std.tasks.Tasks, artery.storage.StoreOps } fails { artery.core.Error } {
+priv fn check_branches(db: Database) needs { std.sys.Fs, std.tasks.Tasks, spike.storage.StoreOps } fails { spike.core.Error } {
   let t = db.open_table("sample")?
   defer t.close()?
   let infos = t.list_branches()?
@@ -856,23 +856,23 @@ priv fn check_branches(db: Database) needs { std.sys.Fs, std.tasks.Tasks, artery
   dev.store.verify()?
 }
 
-test "a table with branches passes the check that saved ones have to" { provide { artery.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+test "a table with branches passes the check that saved ones have to" { provide { spike.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
   provide { std.sys.Host, std.tasks.PoolTasks } {
-    let dir = std.r#test.TempDir.with_prefix("artery")?
+    let dir = std.r#test.TempDir.with_prefix("spike")?
     defer std.r#test.TempDir.close_quiet(move dir)
-    let db = connect(std.sys.Env.var_non_empty("ARTERY_BRANCHES_SAMPLE") ?? dir.join("db")?)?
+    let db = connect(std.sys.Env.var_non_empty("SPIKE_BRANCHES_SAMPLE") ?? dir.join("db")?)?
     branch_write_sample(db)?
     check_branches(db)?
   }
  } }}
 
-test "saved tables with branches still pass" { provide { artery.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+test "saved tables with branches still pass" { provide { spike.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
   provide { std.sys.Host, std.tasks.PoolTasks } {
     let seen: u32 = 0
     for writer in std.sys.Fs.list(SAMPLES)? {
       if !writer.name.starts_with("branches-") { continue }
       seen += 1
-      let dir = std.r#test.TempDir.with_prefix("artery")?
+      let dir = std.r#test.TempDir.with_prefix("spike")?
       defer std.r#test.TempDir.close_quiet(move dir)
       copy_table("$SAMPLES/${writer.name}/sample.artery", dir.join("sample.artery")?)?
       let db = connect(dir.path())?
@@ -893,7 +893,7 @@ test "saved tables with branches still pass" { provide { artery.storage.StoreOps
   }
  } }}
 
-priv fn check_branches_after(db: Database) needs { std.sys.Fs, std.tasks.Tasks, artery.storage.StoreOps } fails { artery.core.Error } {
+priv fn check_branches_after(db: Database) needs { std.sys.Fs, std.tasks.Tasks, spike.storage.StoreOps } fails { spike.core.Error } {
   let t = db.open_table("sample")?
   defer t.close()?
   assert t.version() == 4

@@ -1,12 +1,12 @@
-# artery.core
+# spike.core
 
-Shared types, traits, and pure helpers used by every other ArteryDB package: errors, schemas,
+Shared types, traits, and pure helpers used by every other SpikeDB package: errors, schemas,
 vector metadata, cell layouts, document bitmaps, ranking, and query definitions. This package does
 no I/O and has no dependencies (`caps: []`); kernels, indexes, storage, and bindings build on it.
 
 ## Entry points
 
-- `package.blood` — declares `artery.core` and its zero-capability boundary.
+- `package.blood` — declares `spike.core` and its zero-capability boundary.
 - `error.blood` — the shared `Error` enum and stable numeric C ABI codes.
 - `types.blood` — `Metric`, `Encoding`, vector validation/tags, and `RowId`.
 - `schema.blood` — column schemas, `ColumnType`, `Meaning`, text rules, and expressions.

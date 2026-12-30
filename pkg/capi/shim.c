@@ -13,7 +13,7 @@ typedef long long int64_t;
 static _Thread_local uint8_t message[MESSAGE_MAX];
 static _Thread_local size_t message_len;
 
-HIDDEN void artery_shim_set_error(const uint8_t *text, size_t len) {
+HIDDEN void spike_shim_set_error(const uint8_t *text, size_t len) {
     if (!text) {
         message_len = 0;
         return;
@@ -23,29 +23,29 @@ HIDDEN void artery_shim_set_error(const uint8_t *text, size_t len) {
     message_len = len;
 }
 
-HIDDEN size_t artery_shim_get_error(uint8_t *out, size_t cap) {
+HIDDEN size_t spike_shim_get_error(uint8_t *out, size_t cap) {
     if (!out || cap == 0) return message_len;
     size_t n = message_len < cap ? message_len : cap;
     for (size_t i = 0; i < n; i++) ((volatile uint8_t *)out)[i] = message[i];
     return message_len;
 }
 
-HIDDEN void artery_shim_set_u64(uint64_t *at, uint64_t value) {
+HIDDEN void spike_shim_set_u64(uint64_t *at, uint64_t value) {
     if (at) *at = value;
 }
 
-HIDDEN const uint8_t *artery_shim_address(const uint8_t *bytes, size_t len) {
+HIDDEN const uint8_t *spike_shim_address(const uint8_t *bytes, size_t len) {
     (void)len;
     return bytes;
 }
 
-extern int32_t artery_internal_run(uint32_t op, uint64_t handle, const uint8_t *a, size_t a_len, const uint8_t *b,
+extern int32_t spike_internal_run(uint32_t op, uint64_t handle, const uint8_t *a, size_t a_len, const uint8_t *b,
                                    size_t b_len, const float *vector, size_t dim, uint64_t *out);
 
 #ifdef __wasm__
-HIDDEN int32_t artery_shim_call(uint32_t op, uint64_t handle, const uint8_t *a, size_t a_len, const uint8_t *b,
+HIDDEN int32_t spike_shim_call(uint32_t op, uint64_t handle, const uint8_t *a, size_t a_len, const uint8_t *b,
                                 size_t b_len, const float *vector, size_t dim, uint64_t *out) {
-    return artery_internal_run(op, handle, a, a_len, b, b_len, vector, dim, out);
+    return spike_internal_run(op, handle, a, a_len, b, b_len, vector, dim, out);
 }
 #else
 #define STOPPED 101
@@ -63,9 +63,9 @@ extern int32_t blood_last_trap_code(void);
 extern const char *blood_last_trap_msg(void);
 #endif
 
-HIDDEN int32_t artery_shim_call(uint32_t op, uint64_t handle, const uint8_t *a, size_t a_len, const uint8_t *b,
+HIDDEN int32_t spike_shim_call(uint32_t op, uint64_t handle, const uint8_t *a, size_t a_len, const uint8_t *b,
                                 size_t b_len, const float *vector, size_t dim, uint64_t *out) {
-    int32_t status = artery_internal_run(op, handle, a, a_len, b, b_len, vector, dim, out);
+    int32_t status = spike_internal_run(op, handle, a, a_len, b, b_len, vector, dim, out);
     if (status != 0) return status;
 #if defined(__linux__) || defined(__APPLE__)
     if (!blood_last_trap_code) return status;
@@ -87,7 +87,7 @@ static _Thread_local uint64_t version;
 extern void *realloc(void *, size_t);
 extern void free(void *);
 
-HIDDEN int32_t artery_shim_note_lock(int32_t fd) {
+HIDDEN int32_t spike_shim_note_lock(int32_t fd) {
     if (lock_count == lock_cap) {
         if (lock_cap >= 1048576) return 0;
         int next = lock_cap ? lock_cap * 2 : 16;
@@ -106,17 +106,17 @@ HIDDEN int32_t artery_shim_note_lock(int32_t fd) {
     return 1;
 }
 
-HIDDEN void artery_shim_forget_lock(int32_t fd) {
+HIDDEN void spike_shim_forget_lock(int32_t fd) {
     for (int i = 0; i < lock_count; i++) {
         if (locks[i] == fd) locks[i--] = locks[--lock_count];
     }
 }
 
-HIDDEN void artery_shim_note_version(uint64_t number) { version = number; }
+HIDDEN void spike_shim_note_version(uint64_t number) { version = number; }
 
-HIDDEN uint64_t artery_shim_last_version(void) { return version; }
+HIDDEN uint64_t spike_shim_last_version(void) { return version; }
 
-HIDDEN void artery_shim_release_locks(void) {
+HIDDEN void spike_shim_release_locks(void) {
 #ifndef _WIN32
     extern int flock(int fd, int how);
     extern int close(int fd);
@@ -130,28 +130,28 @@ HIDDEN void artery_shim_release_locks(void) {
 
 static uint32_t waiting;
 
-HIDDEN void artery_shim_wait_for_build(void) { __atomic_add_fetch(&waiting, 1, __ATOMIC_RELAXED); }
-HIDDEN void artery_shim_end_wait(void) { __atomic_sub_fetch(&waiting, 1, __ATOMIC_RELAXED); }
-HIDDEN uint32_t artery_shim_waiting(void) { return __atomic_load_n(&waiting, __ATOMIC_RELAXED); }
+HIDDEN void spike_shim_wait_for_build(void) { __atomic_add_fetch(&waiting, 1, __ATOMIC_RELAXED); }
+HIDDEN void spike_shim_end_wait(void) { __atomic_sub_fetch(&waiting, 1, __ATOMIC_RELAXED); }
+HIDDEN uint32_t spike_shim_waiting(void) { return __atomic_load_n(&waiting, __ATOMIC_RELAXED); }
 
-HIDDEN void artery_shim_note_lane(uint32_t number) { lane = number; }
+HIDDEN void spike_shim_note_lane(uint32_t number) { lane = number; }
 
-HIDDEN uint32_t artery_shim_take_lane(void) {
+HIDDEN uint32_t spike_shim_take_lane(void) {
     uint32_t number = lane;
     lane = 0;
     return number;
 }
 
 #ifndef _WIN32
-extern int32_t artery_internal_tidy(uint64_t handle);
+extern int32_t spike_internal_tidy(uint64_t handle);
 
 static void *tidy(void *handle) {
-    artery_internal_tidy((uint64_t)(size_t)handle);
+    spike_internal_tidy((uint64_t)(size_t)handle);
     return NULL;
 }
 #endif
 
-HIDDEN int32_t artery_shim_start_tidy(uint64_t handle) {
+HIDDEN int32_t spike_shim_start_tidy(uint64_t handle) {
 #ifdef _WIN32
     (void)handle;
     return 0;
@@ -181,13 +181,13 @@ HIDDEN int32_t artery_shim_start_tidy(uint64_t handle) {
 #endif
 
 #ifdef __wasm__
-HIDDEN int32_t artery_shim_array(const uint8_t *bytes, size_t len, const uint8_t *columns, size_t count, uint64_t out) {
+HIDDEN int32_t spike_shim_array(const uint8_t *bytes, size_t len, const uint8_t *columns, size_t count, uint64_t out) {
     (void)bytes, (void)len, (void)columns, (void)count, (void)out;
     return 0;
 }
-HIDDEN void artery_shim_enter(uint64_t most) { (void)most; }
-HIDDEN void artery_shim_take_turn(void) {}
-HIDDEN void artery_shim_end_turn(void) {}
+HIDDEN void spike_shim_enter(uint64_t most) { (void)most; }
+HIDDEN void spike_shim_take_turn(void) {}
+HIDDEN void spike_shim_end_turn(void) {}
 #else
 #ifdef _WIN32
 __declspec(dllimport) int __stdcall QueryPerformanceCounter(long long *);
@@ -232,7 +232,7 @@ static uint64_t turn;
 static _Thread_local uint64_t my_turn;
 
 #ifdef _WIN32
-HIDDEN void artery_shim_enter(uint64_t most) { (void)most; }
+HIDDEN void spike_shim_enter(uint64_t most) { (void)most; }
 static void step_out(void) {}
 #else
 #define PLACES_MAX 256
@@ -302,7 +302,7 @@ static void settle(int i, uint64_t t) {
     changed = t;
 }
 
-HIDDEN void artery_shim_enter(uint64_t most) {
+HIDDEN void spike_shim_enter(uint64_t most) {
     pthread_once(&gate_once, start_gate);
     int count = most < PLACES_MAX ? (int)most : PLACES_MAX;
     pthread_mutex_lock(&gate);
@@ -384,14 +384,14 @@ static void step_out(void) {
 }
 #endif
 
-HIDDEN void artery_shim_end_turn(void) {
+HIDDEN void spike_shim_end_turn(void) {
     uint64_t held = my_turn;
     my_turn = 0;
     if (held) __atomic_compare_exchange_n(&turn, &held, 0, 0, __ATOMIC_RELEASE, __ATOMIC_RELAXED);
     step_out();
 }
 
-HIDDEN void artery_shim_take_turn(void) {
+HIDDEN void spike_shim_take_turn(void) {
     my_turn = 0;
     for (uint64_t start = now(), t = start; t - start < TURN_WAIT; t = now()) {
         uint64_t held = __atomic_load_n(&turn, __ATOMIC_RELAXED);
@@ -626,7 +626,7 @@ static int columns_valid(const uint8_t *columns, size_t columns_len, uint64_t wi
     return ok;
 }
 
-HIDDEN int32_t artery_shim_array(const uint8_t *bytes, size_t len, const uint8_t *columns, size_t columns_len, uint64_t out) {
+HIDDEN int32_t spike_shim_array(const uint8_t *bytes, size_t len, const uint8_t *columns, size_t columns_len, uint64_t out) {
     if (!bytes || !out || len < 8 || (columns_len % 4) != 0 || (columns_len != 0 && !columns)) return 0;
     struct view whole = {bytes, len};
     uint32_t schema_size;
@@ -730,7 +730,7 @@ HIDDEN int32_t artery_shim_array(const uint8_t *bytes, size_t len, const uint8_t
 }
 #endif
 
-HIDDEN size_t artery_shim_library_dir(uint8_t *out, size_t cap) {
+HIDDEN size_t spike_shim_library_dir(uint8_t *out, size_t cap) {
     size_t len = 0;
 #if defined(__wasm__)
     (void)out, (void)cap;
@@ -783,11 +783,11 @@ static const char *lacking(void) {
     return NULL;
 }
 
-HIDDEN int32_t artery_shim_can_run(void) {
+HIDDEN int32_t spike_shim_can_run(void) {
     const char *what = lacking();
     if (!what) return 1;
     static const char *const parts[] = {
-        "not supported: this processor lacks the ", 0, " instructions this build of ArteryDB needs"};
+        "not supported: this processor lacks the ", 0, " instructions this build of SpikeDB needs"};
     message_len = 0;
     for (int i = 0; i < 3; i++) {
         for (const char *c = parts[i] ? parts[i] : what; *c; c++) {

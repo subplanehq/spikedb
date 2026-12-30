@@ -1,4 +1,4 @@
-namespace artery.storage
+namespace spike.storage
 
 /// Atomically adds `add` (whole segment files) and drops the segments in `drop`, replaces the
 /// deleted-row bitmaps, and trims the log up to and including `through`. After a crash the table
@@ -11,10 +11,10 @@ pub fn Table.publish(
     mut t: Table,
     add: [std.bytes.Bytes],
     drop: [u32],
-    deleted: [(u32, artery.core.DocBits)],
+    deleted: [(u32, spike.core.DocBits)],
     through: u64,
 
-) needs { std.sys.Fs, StoreOps } fails { artery.core.Error } {
+) needs { std.sys.Fs, StoreOps } fails { spike.core.Error } {
     t.publish_moved(add, drop, deleted, through, [], t.schema.clone())?
 }
 
@@ -27,11 +27,11 @@ pub fn Table.publish_moved(
     mut t: Table,
     add: [std.bytes.Bytes],
     drop: [u32],
-    deleted: [(u32, artery.core.DocBits)],
+    deleted: [(u32, spike.core.DocBits)],
     through: u64,
-    moved: [(u64, Vec<artery.core.RowId>)],
-    schema: artery.core.Schema,
-) needs { std.sys.Fs, StoreOps } fails { artery.core.Error } {
+    moved: [(u64, Vec<spike.core.RowId>)],
+    schema: spike.core.Schema,
+) needs { std.sys.Fs, StoreOps } fails { spike.core.Error } {
     if !differs_in_text(t.schema, schema) { fail .Invalid { what: "a publish cannot change the table's columns" } }
     let m = plan(t, add, drop, deleted, through, schema, false, add.len().to_u32())?
     let _ = commit(mut t, m, add, [], moved, Turn { counts: true })?
@@ -41,7 +41,7 @@ pub fn Table.publish_moved(
 /// bitmaps as [[Table.publish]] does. `ops` must insert whatever logged rows are to stay, and delete
 /// nothing. For a log that is mostly rows deleted again. The new operations are numbered on from the last
 /// one. `counts` is whether the rows are others than before, so that it makes a version. Fails as `publish` does.
-pub fn Table.replace_log(mut t: Table, ops: [Op], drop: [u32], deleted: [(u32, artery.core.DocBits)], counts: bool) needs { std.sys.Fs, StoreOps } fails { artery.core.Error } {
+pub fn Table.replace_log(mut t: Table, ops: [Op], drop: [u32], deleted: [(u32, spike.core.DocBits)], counts: bool) needs { std.sys.Fs, StoreOps } fails { spike.core.Error } {
     for op in ops { check_op(t.schema, op)? }
     let m = plan(t, [], drop, deleted, t.last_seq(), t.schema, true, 0)?
     let _ = commit(mut t, m, [], ops, [], Turn { counts })?
@@ -51,7 +51,7 @@ pub fn Table.replace_log(mut t: Table, ops: [Op], drop: [u32], deleted: [(u32, a
 /// holds only what `ops` insert. Its files, operations and segments are numbered on from the old
 /// ones, so other open tables find it as they find any publish. `counts` is as in [[Table.replace_log]].
 /// Fails as [[Table.publish]] does.
-pub fn Table.replace_all(mut t: Table, schema: artery.core.Schema, ops: [Op], counts: bool) needs { std.sys.Fs, StoreOps } fails { artery.core.Error } {
+pub fn Table.replace_all(mut t: Table, schema: spike.core.Schema, ops: [Op], counts: bool) needs { std.sys.Fs, StoreOps } fails { spike.core.Error } {
     check_writable(t)?
     schema.validate()?
     for op in ops { check_op(schema, op)? }
@@ -78,7 +78,7 @@ pub fn Table.replace_all(mut t: Table, schema: artery.core.Schema, ops: [Op], co
 
 /// What [[Table.change_columns]] makes of a table's columns.
 pub struct NewColumns {
-    pub schema: artery.core.Schema
+    pub schema: spike.core.Schema
     /// For each of its columns, which of the table's it was, stored the same way, or `.None` if it is
     /// a new one. Two may be the same one.
     pub from: Vec<Option<u32>>
@@ -89,12 +89,12 @@ pub struct NewColumns {
 
 /// Atomically changes which columns the table has, without writing its segments again. `ops` replace
 /// everything logged and `drop` and `deleted` are as in [[Table.replace_log]]. Fails as `publish` does.
-pub fn Table.change_columns(mut t: Table, to: NewColumns, ops: [Op], drop: [u32], deleted: [(u32, artery.core.DocBits)]) needs { std.sys.Fs, StoreOps } fails { artery.core.Error } {
+pub fn Table.change_columns(mut t: Table, to: NewColumns, ops: [Op], drop: [u32], deleted: [(u32, spike.core.DocBits)]) needs { std.sys.Fs, StoreOps } fails { spike.core.Error } {
     let schema = to.schema
     schema.validate()?
     let old = t.schema.fields.len()
     if to.from.len() != schema.fields.len() { fail .Invalid { what: "${to.from.len()} sources for ${schema.fields.len()} columns" } }
-    let fresh: Vec<artery.core.Field> = []
+    let fresh: Vec<spike.core.Field> = []
     for i in 0..to.from.len() {
         match to.from[i] {
             .Some(f) => if f.to_u64() >= old || !same_layout(t.schema.fields[f.to_u64()].kind, schema.fields[i].kind) { fail .Invalid { what: "'${schema.fields[i].name}' is not stored as column $f is" } }
@@ -112,7 +112,7 @@ pub fn Table.change_columns(mut t: Table, to: NewColumns, ops: [Op], drop: [u32]
         for i in 0..m.segments.len() {
             let s = m.segments[i].clone()
             if !fresh.is_empty() {
-                let head = try { artery.format.Segment.open(to.add[i])? } catch { _ => fail .Invalid { what: "not a segment" } }
+                let head = try { spike.format.Segment.open(to.add[i])? } catch { _ => fail .Invalid { what: "not a segment" } }
                 let own = try { decode_schema(head.bytes(to.add[i], .Schema, 0)?)? } catch { _ => fail .Invalid { what: "the segment's schema does not read back" } }
                 if own.fields != fresh || head.docs != s.docs { fail .Invalid { what: "the file does not have the new columns of segment ${s.id}" } }
                 s.extras.push(Extra { id: next_extra, file_len: head.file_len, head: segment_checksum(to.add[i]) })
@@ -151,16 +151,16 @@ priv fn commit(
     m: Manifest,
     add: [std.bytes.Bytes],
     ops: [Op],
-    moved: [(u64, Vec<artery.core.RowId>)],
+    moved: [(u64, Vec<spike.core.RowId>)],
     turn: Turn,
-) -> u64 needs { std.sys.Fs, StoreOps } fails { artery.core.Error } {
+) -> u64 needs { std.sys.Fs, StoreOps } fails { spike.core.Error } {
     t.opened = .None
     t.flush()?
     let (line, cut) = next_line(t, m, ops.len(), turn)?
     swap_in(mut t, Manifest { line, ..m.clone() }, cut, add, ops, moved)?
 }
 
-priv fn Table.write_head(t: Table, m: Manifest) needs { std.sys.Fs } fails { artery.core.Error } {
+priv fn Table.write_head(t: Table, m: Manifest) needs { std.sys.Fs } fails { spike.core.Error } {
     if CAN_BRANCH && t.branch is .Some(name) {
         let old = read_branch_head(t.dir, name)?
         let head = encode_branch_head(BranchInfo { name: name.clone(), parent_branch: old.parent_branch, parent_version: old.parent_version, manifest: m.number, manifest_size: encode_manifest(m).len() })
@@ -182,7 +182,7 @@ priv fn Table.head_is(t: Table) -> bool needs { std.sys.Fs } {
     }
 }
 
-priv fn swap_in(mut t: Table, m: Manifest, cut: bool, add: [std.bytes.Bytes], ops: [Op], moved: [(u64, Vec<artery.core.RowId>)]) -> u64 needs { std.sys.Fs, StoreOps } fails { artery.core.Error } {
+priv fn swap_in(mut t: Table, m: Manifest, cut: bool, add: [std.bytes.Bytes], ops: [Op], moved: [(u64, Vec<spike.core.RowId>)]) -> u64 needs { std.sys.Fs, StoreOps } fails { spike.core.Error } {
     let head_bytes = if CAN_BRANCH && t.branch is .Some(name) {
         let old = read_branch_head(t.dir, name)?
         encode_branch_head(BranchInfo { name: name.clone(), parent_branch: old.parent_branch, parent_version: old.parent_version, manifest: m.number, manifest_size: encode_manifest(m).len() })
@@ -195,7 +195,7 @@ priv fn swap_in(mut t: Table, m: Manifest, cut: bool, add: [std.bytes.Bytes], op
     match move staged {
         .Ok(staged) => {
             let marked = keeps(t.options) || (CAN_BRANCH && t.branch is .Some(_))
-            let committed: Result<(), artery.core.Error> = if !(std.os.target() is .Wasm) && t.remote != 0 {
+            let committed: Result<(), spike.core.Error> = if !(std.os.target() is .Wasm) && t.remote != 0 {
                 let r = match remote_copy(t) { .Some(r) => r, .None => { release(move staged); fail .Invalid { what: "not a remote table" } } }
                 match (try { StoreOps.swap_head(r, t.branch.clone(), head_bytes.view_of(), t.head_etag.clone())? }) {
                     .Err(e) => .Err(e),
@@ -259,7 +259,7 @@ priv fn swap_in(mut t: Table, m: Manifest, cut: bool, add: [std.bytes.Bytes], op
     }
 }
 
-priv fn differs_in_text(a: artery.core.Schema, b: artery.core.Schema) -> bool {
+priv fn differs_in_text(a: spike.core.Schema, b: spike.core.Schema) -> bool {
     if a.fields.len() != b.fields.len() { return false }
     for i in 0..a.fields.len() {
         let x = a.fields[i]
@@ -270,9 +270,9 @@ priv fn differs_in_text(a: artery.core.Schema, b: artery.core.Schema) -> bool {
 }
 
 priv fn plan(
-    t: Table, add: [std.bytes.Bytes], drop: [u32], deleted: [(u32, artery.core.DocBits)], through: u64,
-    schema: artery.core.Schema, relog: bool, reserve: u32,
-) -> Manifest needs { std.sys.Fs, StoreOps } fails { artery.core.Error } {
+    t: Table, add: [std.bytes.Bytes], drop: [u32], deleted: [(u32, spike.core.DocBits)], through: u64,
+    schema: spike.core.Schema, relog: bool, reserve: u32,
+) -> Manifest needs { std.sys.Fs, StoreOps } fails { spike.core.Error } {
     check_writable(t)?
     if through < t.published || through >= t.next_seq {
         fail .Invalid { what: "cannot publish through $through: the log holds ${t.published + 1} to ${t.next_seq - 1}" }
@@ -307,7 +307,7 @@ priv fn plan(
     }
     let next = got.seg_start
     for file in add {
-        let head = try { artery.format.Segment.open(file)? } catch { _ => fail .Invalid { what: "not a segment" } }
+        let head = try { spike.format.Segment.open(file)? } catch { _ => fail .Invalid { what: "not a segment" } }
         let own = try { decode_schema(head.bytes(file, .Schema, 0)?)? } catch { _ => fail .Invalid { what: "the segment's schema does not read back" } }
         if own != schema { fail .Invalid { what: "the segment does not have the table's schema" } }
         segments.push(Entry { id: next, docs: head.docs, file_len: head.file_len, head: segment_checksum(file), deleted: .None })
@@ -340,7 +340,7 @@ priv fn release(move s: Staged) needs { std.sys.Fs } {
     close_some(move log)
 }
 
-priv fn Table.stage(t: Table, m: Manifest, add: [std.bytes.Bytes], ops: [Op], moved: [(u64, Vec<artery.core.RowId>)]) -> Staged needs { std.sys.Fs, StoreOps } fails { artery.core.Error } {
+priv fn Table.stage(t: Table, m: Manifest, add: [std.bytes.Bytes], ops: [Op], moved: [(u64, Vec<spike.core.RowId>)]) -> Staged needs { std.sys.Fs, StoreOps } fails { spike.core.Error } {
     let segments: Vec<Mapped> = Vec.new_linear()
     errdefer { let _ = unmap_all(move segments) }
     let first_segment = if CAN_BRANCH { m.first_new_segment } else { t.next_segment }
@@ -381,7 +381,7 @@ priv fn Table.stage(t: Table, m: Manifest, add: [std.bytes.Bytes], ops: [Op], mo
     Staged { segments, log, log_end }
 }
 
-priv fn Table.new_log(t: Table, through: u64, ops: [Op], moved: [(u64, Vec<artery.core.RowId>)]) -> std.bytes.Bytes needs { std.sys.Fs } fails { artery.core.Error } {
+priv fn Table.new_log(t: Table, through: u64, ops: [Op], moved: [(u64, Vec<spike.core.RowId>)]) -> std.bytes.Bytes needs { std.sys.Fs } fails { spike.core.Error } {
     let last = t.next_seq - 1
     let out = log_header(through, last + ops.len())
     let frame = std.bytes.Bytes.new()
@@ -412,7 +412,7 @@ priv fn Table.new_log(t: Table, through: u64, ops: [Op], moved: [(u64, Vec<arter
     out
 }
 
-priv fn with_ids(move op: Op, move ids: Vec<artery.core.RowId>) -> Op {
+priv fn with_ids(move op: Op, move ids: Vec<spike.core.RowId>) -> Op {
     match move op {
         .Change { rows, .. } => .Change { gone: move ids, rows: move rows }
         .Delete(_) => .Delete(move ids)

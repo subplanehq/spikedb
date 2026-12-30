@@ -6,7 +6,7 @@
 /// how much of the log was durable when it was written, and ends in a mark no unwritten sector has. For
 /// the last frame, which has none after it, a note after the log's end says so, and once the log is
 /// closed a file beside it does too.
-namespace artery.storage
+namespace spike.storage
 
 priv const LOG_MAGIC: [u8; 8] = b"ARTERYW\0"
 priv const LOG_VERSION: u32 = 2
@@ -53,10 +53,10 @@ priv fn read_note(log: [u8], at: u64) -> u64 {
     std.bytes.load_u64_le(log, at + 8)
 }
 
-priv fn encode_op(mut out: std.bytes.Bytes, seq: u64, durable: u64, time: u64, op: Op) fails { artery.core.Error } {
+priv fn encode_op(mut out: std.bytes.Bytes, seq: u64, durable: u64, time: u64, op: Op) fails { spike.core.Error } {
     out.clear()
     out.reserve(op_size(op))
-    let at = artery.format.begin_frame(mut out)
+    let at = spike.format.begin_frame(mut out)
     out.push_u64_le(durable)
     out.push_u64_le(time)
     let kind = match op {
@@ -74,21 +74,21 @@ priv fn encode_op(mut out: std.bytes.Bytes, seq: u64, durable: u64, time: u64, o
             OP_CHANGE
         }
     }
-    out.resize(artery.format.align_up(out.len(), 8), 0)
+    out.resize(spike.format.align_up(out.len(), 8), 0)
     out.push_bytes(FRAME_MARK)
-    if out.len() - artery.format.FRAME_HEADER > 0xffff_ffff { fail .Invalid { what: "one write is over 4 GiB: split the batch" } }
-    artery.format.finish_frame(mut out, at, seq, kind)
+    if out.len() - spike.format.FRAME_HEADER > 0xffff_ffff { fail .Invalid { what: "one write is over 4 GiB: split the batch" } }
+    spike.format.finish_frame(mut out, at, seq, kind)
 }
 
-priv fn frame_time(log: [u8], at: u64) -> u64 { std.bytes.load_u64_le(log, at + artery.format.FRAME_HEADER + 8) }
+priv fn frame_time(log: [u8], at: u64) -> u64 { std.bytes.load_u64_le(log, at + spike.format.FRAME_HEADER + 8) }
 
-priv fn push_ids(mut out: std.bytes.Bytes, ids: [artery.core.RowId]) {
+priv fn push_ids(mut out: std.bytes.Bytes, ids: [spike.core.RowId]) {
     out.push_u64_le(ids.len())
     for id in ids { out.push_u64_le(id.to_u64()) }
 }
 
 priv fn op_size(op: Op) -> u64 {
-    let extra = artery.format.FRAME_HEADER + FRAME_EXTRA + 16
+    let extra = spike.format.FRAME_HEADER + FRAME_EXTRA + 16
     match op {
         .Insert(batch) => extra + batch_size(batch)
         .Delete(rows) => extra + rows.len() * 8
@@ -96,7 +96,7 @@ priv fn op_size(op: Op) -> u64 {
     }
 }
 
-priv fn batch_size(batch: artery.core.Batch) -> u64 {
+priv fn batch_size(batch: spike.core.Batch) -> u64 {
     let size: u64 = 0
     for c in batch.columns {
         size += 16 + bits_len(batch.rows) + (match c.data {
@@ -110,7 +110,7 @@ priv fn batch_size(batch: artery.core.Batch) -> u64 {
     size
 }
 
-priv fn decode_op(log: [u8], f: artery.format.Frame, version: u32, schema: artery.core.Schema) -> Op fails { artery.core.Error } {
+priv fn decode_op(log: [u8], f: spike.format.Frame, version: u32, schema: spike.core.Schema) -> Op fails { spike.core.Error } {
     let r = std.bytes.Reader.new(log[f.start + body_at(version)..f.end - 8])
     match f.kind {
         1 => .Insert(read_batch(mut r, schema)?)
@@ -123,23 +123,23 @@ priv fn decode_op(log: [u8], f: artery.format.Frame, version: u32, schema: arter
     }
 }
 
-priv fn read_ids(mut r: std.bytes.Reader) -> Vec<artery.core.RowId> fails { artery.core.Error } {
+priv fn read_ids(mut r: std.bytes.Reader) -> Vec<spike.core.RowId> fails { spike.core.Error } {
     let count = need_u64(mut r, "logged delete")?
     if count > r.remaining() / 8 { fail corrupt("logged delete is cut short") }
-    let ids: Vec<artery.core.RowId> = Vec.with_capacity(count)
-    for _ in 0..count { ids.push(artery.core.RowId.from_u64(need_u64(mut r, "logged delete")?)) }
+    let ids: Vec<spike.core.RowId> = Vec.with_capacity(count)
+    for _ in 0..count { ids.push(spike.core.RowId.from_u64(need_u64(mut r, "logged delete")?)) }
     ids
 }
 
-priv fn is_whole(log: [u8], f: artery.format.Frame, version: u32) -> bool {
+priv fn is_whole(log: [u8], f: spike.format.Frame, version: u32) -> bool {
     f.end - f.start >= body_at(version) + 8 && f.end % 8 == 0 && log[f.end - 8..f.end] == FRAME_MARK[..]
 }
 
 @derive(Copy, Eq, Show)
 priv struct LogScan { version: u32, base: u64, last: u64, tail: u64, end: u64 }
 
-priv fn scan_log(log: [u8]) -> LogScan fails { artery.core.Error } {
-    if log.len() < LOG_HEADER || log[0..8] != LOG_MAGIC[..] { fail .Corrupt { what: "not an ArteryDB log", at: 0 } }
+priv fn scan_log(log: [u8]) -> LogScan fails { spike.core.Error } {
+    if log.len() < LOG_HEADER || log[0..8] != LOG_MAGIC[..] { fail .Corrupt { what: "not a SpikeDB log", at: 0 } }
     let version = std.bytes.load_u32_le(log, 8)
     if version == 0 || version > LOG_VERSION { fail .Version { found: version, supported: LOG_VERSION } }
     if std.hash.xxh64(log[0..32], 0) != std.bytes.load_u64_le(log, 32) { fail .Corrupt { what: "log header checksum", at: 32 } }
@@ -147,7 +147,7 @@ priv fn scan_log(log: [u8]) -> LogScan fails { artery.core.Error } {
     let sealed = std.bytes.load_u64_le(log, 24)
     let (last, tail, at) = (base, LOG_HEADER, LOG_HEADER)
     loop {
-        match artery.format.read_frame(log, at) {
+        match spike.format.read_frame(log, at) {
             .Frame(f) => {
                 if f.seq != last + 1 || !is_whole(log, f, version) { fail .Corrupt { what: "log record out of order", at } }
                 last = f.seq
@@ -172,11 +172,11 @@ priv fn is_unfinished(log: [u8], at: u64, seq: u64, version: u32) -> bool {
         p += 8
     }
     p = at + 8
-    while p + artery.format.FRAME_HEADER <= log.len() {
+    while p + spike.format.FRAME_HEADER <= log.len() {
         let kind = std.bytes.load_u32_le(log, p + 4)
         let found = std.bytes.load_u64_le(log, p + 8)
         if kind >= OP_INSERT && kind <= OP_CHANGE && found > seq && found - seq <= log.len() {
-            if artery.format.read_frame(log, p) is .Frame(f) {
+            if spike.format.read_frame(log, p) is .Frame(f) {
                 if is_whole(log, f, version) && std.bytes.load_u64_le(log, f.start) >= seq { return false }
             }
         }
@@ -184,7 +184,7 @@ priv fn is_unfinished(log: [u8], at: u64, seq: u64, version: u32) -> bool {
     }
     if log.len() % 8 != 0 || log.len() - at < 8 || log[log.len() - 8..] != FRAME_MARK[..] { return true }
     if log[at..at + 8] == NOTE_MAGIC[..] { return true }
-    let end = artery.format.align_up(at + 1, SECTOR)
+    let end = spike.format.align_up(at + 1, SECTOR)
     while end < log.len() {
         if log[end - 1] == 0 { return true }
         end += SECTOR
@@ -198,12 +198,12 @@ pub struct LogReader {
     priv log: std.bytes.Bytes
     priv at: u64
     priv version: u32
-    priv schema: artery.core.Schema
+    priv schema: spike.core.Schema
     priv scanned: bool
 }
 
 /// The next operation, or `.None` after the last. Fails `Corrupt` if it is damaged.
-pub fn LogReader.next(mut r: LogReader) -> Option<Op> fails { artery.core.Error } {
+pub fn LogReader.next(mut r: LogReader) -> Option<Op> fails { spike.core.Error } {
     if r.at >= r.log.len() { return .None }
     let f = if r.scanned { scanned_frame(r.log, r.at) } else { logged_frame(r.log, r.at, r.version)? }
     let op = decode_op(r.log, f, r.version, r.schema)?
@@ -211,25 +211,25 @@ pub fn LogReader.next(mut r: LogReader) -> Option<Op> fails { artery.core.Error 
     .Some(move op)
 }
 
-priv fn logged_frame(log: [u8], at: u64, version: u32) -> artery.format.Frame fails { artery.core.Error } {
-    let .Frame(f) = artery.format.read_frame(log, at) else { fail .Corrupt { what: "damaged log record", at } }
+priv fn logged_frame(log: [u8], at: u64, version: u32) -> spike.format.Frame fails { spike.core.Error } {
+    let .Frame(f) = spike.format.read_frame(log, at) else { fail .Corrupt { what: "damaged log record", at } }
     if !is_whole(log, f, version) { fail .Corrupt { what: "damaged log record", at } }
     f
 }
 
-priv fn scanned_frame(log: [u8], at: u64) -> artery.format.Frame {
-    let start = at + artery.format.FRAME_HEADER
+priv fn scanned_frame(log: [u8], at: u64) -> spike.format.Frame {
+    let start = at + spike.format.FRAME_HEADER
     let end = start + std.bytes.load_u32_le(log, at).to_u64()
-    artery.format.Frame {
+    spike.format.Frame {
         seq: std.bytes.load_u64_le(log, at + 8)
         kind: std.bytes.load_u32_le(log, at + 4)
         start
         end
-        next: artery.format.align_up(end, 8)
+        next: spike.format.align_up(end, 8)
     }
 }
 
-priv fn recover_log(fd: std.os.Fd, m: Manifest, path: str, seal: str, read_only: bool, mut bytes: std.bytes.Bytes) -> LogScan needs { std.sys.Fs } fails { artery.core.Error } {
+priv fn recover_log(fd: std.os.Fd, m: Manifest, path: str, seal: str, read_only: bool, mut bytes: std.bytes.Bytes) -> LogScan needs { std.sys.Fs } fails { spike.core.Error } {
     let sealed = read_seal(seal)
     read_from(fd, 0, mut bytes, path)?
     let scan = scan_log(bytes)?

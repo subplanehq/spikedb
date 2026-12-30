@@ -29,7 +29,7 @@ const binaryen = (tool, from, to, ...passes) => execFileSync(process.execPath, [
 
 const whole = at("../dist/whole.wasm");
 const text = at("../dist/whole.wat");
-const { module: linked, ranges } = sorted(readFileSync(at("../../../target/arterydb.wasm")));
+const { module: linked, ranges } = sorted(readFileSync(at("../../../target/spikedb.wasm")));
 writeFileSync(whole, linked);
 binaryen(
   "wasm-opt", whole, whole, "-g",
@@ -39,7 +39,7 @@ binaryen(
 binaryen("wasm-dis", whole, text);
 const script = readFileSync(at("../src/engine.ts"), "utf8");
 const isUsed = (name) => new RegExp(`^  ${name}\\b`, "m").test(script);
-const files = { core: "arterydb.wasm", text: "arterydb-text.wasm", extras: "arterydb-extras.wasm", regex: "arterydb-regex.wasm" };
+const files = { core: "spikedb.wasm", text: "spikedb-text.wasm", extras: "spikedb-extras.wasm", regex: "spikedb-regex.wasm" };
 for (const [file, part] of Object.entries(split(readFileSync(text, "utf8"), ranges, isUsed))) {
   const module = at(`../dist/${files[file]}`);
   writeFileSync(text, part);

@@ -1,4 +1,4 @@
-namespace artery.format.tests
+namespace spike.format.tests
 
 priv fn flip(bytes: [u8], at: u64, mask: u8) -> Vec<u8> {
     let v = bytes.to_vec()
@@ -7,19 +7,19 @@ priv fn flip(bytes: [u8], at: u64, mask: u8) -> Vec<u8> {
 }
 
 priv fn sample() -> std.bytes.Bytes {
-    artery.format.encode_segment(3, [
-        artery.format.Part { kind: .Schema, field: 0, bytes: std.bytes.Bytes.from_vec(b"schema") }
-        artery.format.Part { kind: .Graph, field: 2, bytes: std.bytes.Bytes.from_vec(Vec.filled(100, 7)) }
-        artery.format.Part { kind: .TextTerms, field: 1, bytes: std.bytes.Bytes.new() }
+    spike.format.encode_segment(3, [
+        spike.format.Part { kind: .Schema, field: 0, bytes: std.bytes.Bytes.from_vec(b"schema") }
+        spike.format.Part { kind: .Graph, field: 2, bytes: std.bytes.Bytes.from_vec(Vec.filled(100, 7)) }
+        spike.format.Part { kind: .TextTerms, field: 1, bytes: std.bytes.Bytes.new() }
     ])
 }
 
 test "a segment gives back the sections it was built from" {
     let file = sample()
-    let s = artery.format.Segment.open(file)?
+    let s = spike.format.Segment.open(file)?
     s.verify(file)?
     assert s.docs == 3 && s.sections.len() == 3
-    for section in s.sections { assert section.offset % artery.format.SECTION_ALIGN == 0 }
+    for section in s.sections { assert section.offset % spike.format.SECTION_ALIGN == 0 }
     assert s.bytes(file, .Schema, 0)? == b"schema"[..]
     assert s.bytes(file, .Graph, 2)?.len() == 100
     assert s.bytes(file, .TextTerms, 1)?.len() == 0
@@ -28,10 +28,10 @@ test "a segment gives back the sections it was built from" {
 
 test "no flipped bit or truncation in a segment goes unnoticed" {
     let file = sample()
-    let s = artery.format.Segment.open(file)?
+    let s = spike.format.Segment.open(file)?
     for at in 0..file.len() {
         let bad = flip(file, at, 0x10)
-        let caught = match (try artery.format.Segment.open(bad)) {
+        let caught = match (try spike.format.Segment.open(bad)) {
             .Ok(opened) => (try opened.verify(bad)) is .Err(_)
             .Err(_) => true
         }
@@ -40,24 +40,24 @@ test "no flipped bit or truncation in a segment goes unnoticed" {
             if at >= section.offset && at < section.offset + section.len { covered = true }
         }
         assert caught == covered
-        assert (try artery.format.Segment.open(file.view_of()[0..at])) is .Err(_)
+        assert (try spike.format.Segment.open(file.view_of()[0..at])) is .Err(_)
     }
 }
 
 test "a segment version this build does not know says so, whatever else is in the file" {
     let file = sample()
-    let newer = artery.format.SEGMENT_VERSION + 1
+    let newer = spike.format.SEGMENT_VERSION + 1
     for version in [0u32, newer] {
         file.put_u32_le(8, version)
-        assert (try artery.format.Segment.open(file)) is .Err(.Version { found, .. }) && found == version
+        assert (try spike.format.Segment.open(file)) is .Err(.Version { found, .. }) && found == version
     }
 }
 
 test "every segment version ever released still opens" {
-    for version in artery.format.SEGMENT_OLDEST..artery.format.SEGMENT_VERSION + 1 {
-        let s = artery.format.Segment.plan(5, [])
+    for version in spike.format.SEGMENT_OLDEST..spike.format.SEGMENT_VERSION + 1 {
+        let s = spike.format.Segment.plan(5, [])
         s.version = version
-        let opened = artery.format.Segment.open(s.encode_head())?
+        let opened = spike.format.Segment.open(s.encode_head())?
         assert opened.version == version && opened.docs == 5
     }
 }
@@ -68,88 +68,88 @@ test "frames read back in order" (seed: u64) {
     let bodies: Vec<Vec<u8>> = []
     for seq in 0..20u64 {
         let body: Vec<u8> = Vec.filled(rng.pick(40), seq.to_u8())
-        artery.format.push_frame(mut log, seq, 9, body)
+        spike.format.push_frame(mut log, seq, 9, body)
         bodies.push(move body)
     }
     let at: u64 = 0
     for seq in 0..20u64 {
-        let .Frame(f) = artery.format.read_frame(log, at) else { fail std.NotFound {} }
+        let .Frame(f) = spike.format.read_frame(log, at) else { fail std.NotFound {} }
         assert f.seq == seq && f.kind == 9 && log.view_of()[f.start..f.end] == bodies[seq]
         at = f.next
     }
-    assert artery.format.read_frame(log, at) is .End
+    assert spike.format.read_frame(log, at) is .End
 }
 
 test "a frame built in place is the frame that was pushed" {
     let (pushed, built) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
     for seq in 0..20u64 {
         let body: Vec<u8> = Vec.filled(seq, 0x41)
-        artery.format.push_frame(mut pushed, seq, 7, body)
-        let at = artery.format.begin_frame(mut built)
+        spike.format.push_frame(mut pushed, seq, 7, body)
+        let at = spike.format.begin_frame(mut built)
         built.push_bytes(body)
-        artery.format.finish_frame(mut built, at, seq, 7)
+        spike.format.finish_frame(mut built, at, seq, 7)
     }
     assert pushed.view_of() == built.view_of()
 }
 
 test "a cut or damaged frame is bad, never a trap" {
     let log = std.bytes.Bytes.new()
-    artery.format.push_frame(mut log, 1, 2, b"hello")
-    for cut in 1..log.len() { assert artery.format.read_frame(log.view_of()[0..cut], 0) is .Bad }
+    spike.format.push_frame(mut log, 1, 2, b"hello")
+    for cut in 1..log.len() { assert spike.format.read_frame(log.view_of()[0..cut], 0) is .Bad }
     for at in 0..29u64 {
         let bad = flip(log, at, 0x80)
-        assert artery.format.read_frame(bad, 0) is .Bad
+        assert spike.format.read_frame(bad, 0) is .Bad
     }
-    assert artery.format.read_frame(log, log.len() + 8) is .Bad
+    assert spike.format.read_frame(log, log.len() + 8) is .Bad
 }
 
 test "vector headers round-trip and check the row count" {
-    let h = artery.format.VectorHeader.new(.I8, .Cosine, 768)
+    let h = spike.format.VectorHeader.new(.I8, .Cosine, 768)
     h.filter_field = .Some(0)
     assert h.stride == 768
     let out = std.bytes.Bytes.new()
     h.push(mut out)
     out.resize(64 + 2 * 768, 0)
-    assert artery.format.VectorHeader.open(out, 2)? == h
-    assert (try artery.format.VectorHeader.open(out, 3)) is .Err(.Corrupt { .. })
+    assert spike.format.VectorHeader.open(out, 2)? == h
+    assert (try spike.format.VectorHeader.open(out, 3)) is .Err(.Corrupt { .. })
 }
 
 test "only a file with turned vectors gets the version that older builds refuse" {
-    let h = artery.format.VectorHeader.new(.I8, .Cosine, 64)
+    let h = spike.format.VectorHeader.new(.I8, .Cosine, 64)
     for turned in [false, true] {
         h.turned = turned
         let rows = std.bytes.Bytes.new()
         h.push(mut rows)
         rows.resize(64 + 64, 0)
-        assert artery.format.VectorHeader.open(rows, 1)? == h
-        let file = artery.format.encode_segment(1, [artery.format.Part { kind: .Vectors, field: 0, bytes: rows.clone() }])
-        assert artery.format.Segment.open(file)?.version == if turned { 3u32 } else { 2 }
+        assert spike.format.VectorHeader.open(rows, 1)? == h
+        let file = spike.format.encode_segment(1, [spike.format.Part { kind: .Vectors, field: 0, bytes: rows.clone() }])
+        assert spike.format.Segment.open(file)?.version == if turned { 3u32 } else { 2 }
     }
     let odd = std.bytes.Bytes.new()
     h.push(mut odd)
     odd.put_u32_le(20, 2)
-    assert (try artery.format.VectorHeader.open(odd, 0)) is .Err(.Corrupt { .. })
+    assert (try spike.format.VectorHeader.open(odd, 0)) is .Err(.Corrupt { .. })
     odd.put_u32_le(20, 1)
     odd.put_u32_le(0, 0)
     odd.put_u32_le(12, 256)
-    assert (try artery.format.VectorHeader.open(odd, 0)) is .Err(.Corrupt { .. })
+    assert (try spike.format.VectorHeader.open(odd, 0)) is .Err(.Corrupt { .. })
 }
 
 test "row stride pads to a cache line only when it is cheap" {
-    assert artery.format.row_stride(.F32, 768) == 3072
-    assert artery.format.row_stride(.I8, 1000) == 1024
-    assert artery.format.row_stride(.I8, 100) == 100
-    assert artery.format.row_stride(.Bit, 9) == 4
+    assert spike.format.row_stride(.F32, 768) == 3072
+    assert spike.format.row_stride(.I8, 1000) == 1024
+    assert spike.format.row_stride(.I8, 100) == 100
+    assert spike.format.row_stride(.Bit, 9) == 4
 }
 
 test "a turned vector header needs a segment of version 3 or later" {
-    let h = artery.format.VectorHeader.new(.I8, .Cosine, 64)
+    let h = spike.format.VectorHeader.new(.I8, .Cosine, 64)
     h.turned = true
     let rows = std.bytes.Bytes.new()
     h.push(mut rows)
     rows.resize(64 + 64, 0)
-    let file = artery.format.encode_segment(1, [artery.format.Part { kind: .Vectors, field: 0, bytes: rows.clone() }])
-    let s = artery.format.Segment.open(file)?
+    let file = spike.format.encode_segment(1, [spike.format.Part { kind: .Vectors, field: 0, bytes: rows.clone() }])
+    let s = spike.format.Segment.open(file)?
     assert s.version == 3
     s.verify(file)?
     file.put_u32_le(8, 2)
@@ -157,21 +157,21 @@ test "a turned vector header needs a segment of version 3 or later" {
     h2.update(file.view_of()[0..32])
     h2.update(file.view_of()[40..64 + 40])
     file.put_u64_le(32, h2.finish())
-    assert (try artery.format.Segment.open(file)) is .Err(.Corrupt { .. })
-    assert (try artery.format.VectorHeader.open_versioned(2, rows, 1)) is .Err(.Corrupt { .. })
-    assert (try artery.format.VectorHeader.open_versioned(3, rows, 1)) is .Ok(_)
+    assert (try spike.format.Segment.open(file)) is .Err(.Corrupt { .. })
+    assert (try spike.format.VectorHeader.open_versioned(2, rows, 1)) is .Err(.Corrupt { .. })
+    assert (try spike.format.VectorHeader.open_versioned(3, rows, 1)) is .Ok(_)
 }
 
 test "section bounds and alignment checks never trap on impossible values" {
     let file = sample()
-    let bad = artery.format.Section { kind: .Graph, field: 2, offset: file.len() + 1, len: 1, checksum: 0 }
+    let bad = spike.format.Section { kind: .Graph, field: 2, offset: file.len() + 1, len: 1, checksum: 0 }
     assert (try bad.verify(file)) is .Err(.Corrupt { .. })
-    let bad2 = artery.format.Section { kind: .Graph, field: 2, offset: file.len(), len: 1, checksum: 0 }
+    let bad2 = spike.format.Section { kind: .Graph, field: 2, offset: file.len(), len: 1, checksum: 0 }
     assert (try bad2.verify(file)) is .Err(.Corrupt { .. })
-    let bad3 = artery.format.Section { kind: .Graph, field: 2, offset: std.u64.MAX, len: std.u64.MAX, checksum: 0 }
+    let bad3 = spike.format.Section { kind: .Graph, field: 2, offset: std.u64.MAX, len: std.u64.MAX, checksum: 0 }
     assert (try bad3.verify(file)) is .Err(.Corrupt { .. })
-    assert artery.format.align_up(5, 0) == 5
-    assert artery.format.align_up(std.u64.MAX, 8) == std.u64.MAX
-    assert artery.format.align_up(std.u64.MAX - 7, 8) == std.u64.MAX - 7
+    assert spike.format.align_up(5, 0) == 5
+    assert spike.format.align_up(std.u64.MAX, 8) == std.u64.MAX
+    assert spike.format.align_up(std.u64.MAX - 7, 8) == std.u64.MAX - 7
 }
 

@@ -1,6 +1,6 @@
-# artery.vector
+# spike.vector
 
-Pure vector encoding, rotation, rounding, short codes, and query scoring against borrowed stored rows. It does no I/O and depends only on `artery.core`, `artery.format`, and `artery.kernel`; approximate codes nominate candidates that are always rescored exactly.
+Pure vector encoding, rotation, rounding, short codes, and query scoring against borrowed stored rows. It does no I/O and depends only on `spike.core`, `spike.format`, and `spike.kernel`; approximate codes nominate candidates that are always rescored exactly.
 
 ## Entry points
 

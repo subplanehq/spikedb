@@ -1,10 +1,10 @@
-namespace artery.vector.tests
+namespace spike.vector.tests
 
 priv const POINTS: [f32; 6] = [1.0, 0.0, 0.0, 2.0, 3.0, 3.0]
 
-priv fn distances(metric: artery.core.Metric) -> Vec<f32> fails { artery.core.Error } {
-    let e = artery.vector.encode(POINTS, 2, .F32, metric)?
-    let v = artery.vector.Vectors.open(e.rows, e.side, 3)?
+priv fn distances(metric: spike.core.Metric) -> Vec<f32> fails { spike.core.Error } {
+    let e = spike.vector.encode(POINTS, 2, .F32, metric)?
+    let v = spike.vector.Vectors.open(e.rows, e.side, 3)?
     let s = v.query([1.0f32, 0.0], metric)?
     [s.dist(d) for d in 0..3u32]
 }
@@ -17,32 +17,32 @@ test "stored vectors score by each metric" {
 }
 
 test "a zero vector is at cosine distance one" {
-    let e = artery.vector.encode([0.0f32, 0.0], 2, .F32, .Cosine)?
-    let v = artery.vector.Vectors.open(e.rows, e.side, 1)?
+    let e = spike.vector.encode([0.0f32, 0.0], 2, .F32, .Cosine)?
+    let v = spike.vector.Vectors.open(e.rows, e.side, 1)?
     assert v.query([1.0f32, 0.0], .Cosine)?.dist(0) == 1.0
 }
 
 test "flat search runs over stored vectors" {
-    let e = artery.vector.encode(POINTS, 2, .F32, .L2)?
-    let v = artery.vector.Vectors.open(e.rows, e.side, 3)?
-    let hits = artery.core.flat_search(v.query([0.0f32, 1.5], .L2)?, artery.core.AllDocs { n: 3 }, 2)
+    let e = spike.vector.encode(POINTS, 2, .F32, .L2)?
+    let v = spike.vector.Vectors.open(e.rows, e.side, 3)?
+    let hits = spike.core.flat_search(v.query([0.0f32, 1.5], .L2)?, spike.core.AllDocs { n: 3 }, 2)
     assert [h.doc for h in hits] == [1u32, 0].to_vec()
 }
 
 test "a query of the wrong length is refused" {
-    let e = artery.vector.encode(POINTS, 2, .F32, .L2)?
-    let v = artery.vector.Vectors.open(e.rows, e.side, 3)?
+    let e = spike.vector.encode(POINTS, 2, .F32, .L2)?
+    let v = spike.vector.Vectors.open(e.rows, e.side, 3)?
     assert (try v.query([1.0f32], .L2)) is .Err(.Dimension { want: 2, got: 1 })
 }
 
-priv const ENCODINGS: [artery.core.Encoding; 4] = [.F32, .F16, .I8, .Bit]
-priv const METRICS: [artery.core.Metric; 3] = [.L2, .Cosine, .Dot]
+priv const ENCODINGS: [spike.core.Encoding; 4] = [.F32, .F16, .I8, .Bit]
+priv const METRICS: [spike.core.Metric; 3] = [.L2, .Cosine, .Dot]
 
 priv fn noise(mut rng: std.Tape, n: u64) -> Vec<f32> {
     [rng.pick(20_001).to_f32() / 10_000.0 - 1.0 for _ in 0..n]
 }
 
-priv fn exact(metric: artery.core.Metric, a: [f32], b: [f32]) -> f32 {
+priv fn exact(metric: spike.core.Metric, a: [f32], b: [f32]) -> f32 {
     let (dot, a2, b2, l2) = (0.0f64, 0.0f64, 0.0f64, 0.0f64)
     for i in 0..a.len() {
         let (x, y) = (a[i].to_f64(), b[i].to_f64())
@@ -58,7 +58,7 @@ priv fn exact(metric: artery.core.Metric, a: [f32], b: [f32]) -> f32 {
     }
 }
 
-priv fn slack(encoding: artery.core.Encoding) -> f32 {
+priv fn slack(encoding: spike.core.Encoding) -> f32 {
     match encoding { .F32 => 0.00001, .F16 => 0.002, .I8 => 0.02, .Bit | .U8 => 0.5 }
 }
 
@@ -71,8 +71,8 @@ test "every encoding scores near the exact distance, on one scale" (seed: u64) {
         for encoding in ENCODINGS {
             if encoding is .Bit && dim < 257 { continue }
             for metric in METRICS {
-                let e = artery.vector.encode(values, dim, encoding, metric)?
-                let v = artery.vector.Vectors.open(e.rows, e.side, 6)?
+                let e = spike.vector.encode(values, dim, encoding, metric)?
+                let v = spike.vector.Vectors.open(e.rows, e.side, 6)?
                 let s = v.query(query, metric)?
                 let room = slack(encoding) * (if metric is .Cosine { 1.0 } else { n.to_f32() })
                 for d in 0..6u32 {
@@ -94,8 +94,8 @@ test "dist_many, dist_from and dist_between give exactly what dist gives" (seed:
     let docs: Vec<u32> = [rng.pick(50).to_u32() for _ in 0..90u64]
     for encoding in ENCODINGS {
         for metric in METRICS {
-            let e = artery.vector.encode(values, dim, encoding, metric)?
-            let v = artery.vector.Vectors.open(e.rows, e.side, 50)?
+            let e = spike.vector.encode(values, dim, encoding, metric)?
+            let v = spike.vector.Vectors.open(e.rows, e.side, 50)?
             let s = v.query(values[70..140], metric)?
             let out: Vec<f32> = Vec.filled(90, 0.0)
             s.dist_many(docs, mut out)
@@ -114,15 +114,15 @@ test "dist_many, dist_from and dist_between give exactly what dist gives" (seed:
 test "a vector is at cosine distance zero from itself" (seed: u64) {
     let rng = std.tape.fresh(seed)
     let values = noise(mut rng, 384)
-    let e = artery.vector.encode(values, 384, .F32, .Cosine)?
-    let v = artery.vector.Vectors.open(e.rows, e.side, 1)?
+    let e = spike.vector.encode(values, 384, .F32, .Cosine)?
+    let v = spike.vector.Vectors.open(e.rows, e.side, 1)?
     assert v.query(values, .Cosine)?.dist(0) == 0.0 && v.dist_between(0, 0) == 0.0
 }
 
 test "cosine holds for vectors whose squared lengths multiply out of f32 range" {
     for size in [1.0e-15f32, 1.0e15] {
-        let e = artery.vector.encode([size, size], 2, .F32, .Cosine)?
-        let v = artery.vector.Vectors.open(e.rows, e.side, 1)?
+        let e = spike.vector.encode([size, size], 2, .F32, .Cosine)?
+        let v = spike.vector.Vectors.open(e.rows, e.side, 1)?
         assert (v.query([size, 0.0], .Cosine)?.dist(0) - 0.29289).abs() < 0.0001
     }
 }
@@ -135,10 +135,10 @@ test "every metric holds for vectors whose squares leave f32 range" (seed: u64) 
         let rows = [x * size for x in noise(mut rng, dim)]
         rows.append_copy(noise(mut rng, dim))
         rows.append_copy(query)
-        for encoding in [artery.core.Encoding.F32, .I8, .Bit] {
+        for encoding in [spike.core.Encoding.F32, .I8, .Bit] {
             for metric in METRICS {
-                let e = artery.vector.encode(rows, dim.to_u32(), encoding, metric)?
-                let v = artery.vector.Vectors.open(e.rows, e.side, 3)?
+                let e = spike.vector.encode(rows, dim.to_u32(), encoding, metric)?
+                let v = spike.vector.Vectors.open(e.rows, e.side, 3)?
                 let s = v.query(query, metric)?
                 let many: [f32; 3] = [0.0; 3]
                 v.dist_from(2, [0, 1, 2], mut many)
@@ -164,10 +164,10 @@ test "codes describe cosine for vectors of any length" (seed: u64) {
         for x in near { rows.push(x * size) }
         for x in noise(mut rng, dim) { rows.push(x * size) }
     }
-    let e = artery.vector.encode(rows, dim.to_u32(), .F32, .Cosine)?
-    let v = artery.vector.Vectors.open(e.rows, e.side, 8)?
-    let bytes = artery.vector.encode_codes(v)
-    let codes = artery.vector.Codes.open(bytes, dim.to_u32(), 8)?
+    let e = spike.vector.encode(rows, dim.to_u32(), .F32, .Cosine)?
+    let v = spike.vector.Vectors.open(e.rows, e.side, 8)?
+    let bytes = spike.vector.encode_codes(v)
+    let codes = spike.vector.Codes.open(bytes, dim.to_u32(), 8)?
     for size in [1.0f32, 3.0e38, 1.0e-25] {
         let s = codes.query([x * size for x in near])?
         for d in 0..4u32 { assert s.dist(d * 2) < 0.2 && s.dist(d * 2 + 1) > 0.5 }
@@ -176,18 +176,18 @@ test "codes describe cosine for vectors of any length" (seed: u64) {
 
 test "a zero vector scores as documented in every encoding" {
     for encoding in ENCODINGS {
-        let e = artery.vector.encode([0.0f32, 0.0], 2, encoding, .Cosine)?
-        let v = artery.vector.Vectors.open(e.rows, e.side, 1)?
+        let e = spike.vector.encode([0.0f32, 0.0], 2, encoding, .Cosine)?
+        let v = spike.vector.Vectors.open(e.rows, e.side, 1)?
         assert v.query([1.0f32, 0.0], .Cosine)?.dist(0) == 1.0
         assert (v.query([1.0f32, 0.0], .L2)?.dist(0) - 1.0).abs() < 0.000001
         assert v.query([1.0f32, 0.0], .Dot)?.dist(0) == 1.0
     }
 }
 
-priv fn decoded(values: [f32], dim: u32, encoding: artery.core.Encoding) -> Vec<f32> fails { artery.core.Error } {
-    let e = artery.vector.encode(values, dim, encoding, .L2)?
+priv fn decoded(values: [f32], dim: u32, encoding: spike.core.Encoding) -> Vec<f32> fails { spike.core.Error } {
+    let e = spike.vector.encode(values, dim, encoding, .L2)?
     let docs = (values.len() / dim.to_u64()).to_u32()
-    let v = artery.vector.Vectors.open(e.rows, e.side, docs)?
+    let v = spike.vector.Vectors.open(e.rows, e.side, docs)?
     let out: Vec<f32> = []
     for d in 0..docs { v.decode(d, mut out) }
     out
@@ -206,12 +206,12 @@ test "decode returns what each encoding kept" {
 }
 
 test "stored bytes match docs/format.md" {
-    let i8 = artery.vector.encode([1.0f32, -2.54, 0.03], 3, .I8, .Dot)?
+    let i8 = spike.vector.encode([1.0f32, -2.54, 0.03], 3, .I8, .Dot)?
     assert same(i8.rows.view_of()[64..67], [50u8, 129, 2]) && i8.rows.len() == 68
     assert (std.f32.from_bits(std.bytes.load_u32_le(i8.side, 0)) - 0.02).abs() < 0.000001
-    let bit = artery.vector.encode([1.0f32, -1.0, 0.0, -0.1, 5.0, 5.0, -5.0, 5.0, -1.0, 2.0], 10, .Bit, .Dot)?
+    let bit = spike.vector.encode([1.0f32, -1.0, 0.0, -0.1, 5.0, 5.0, -5.0, 5.0, -1.0, 2.0], 10, .Bit, .Dot)?
     assert same(bit.rows.view_of()[64..66], [0b1011_0101u8, 0b10])
-    let half = artery.vector.encode([1.0f32, -2.0], 2, .F16, .Dot)?
+    let half = spike.vector.encode([1.0f32, -2.0], 2, .F16, .Dot)?
     assert same(half.rows.view_of()[64..68], [0u8, 0x3c, 0, 0xc0])
 }
 
@@ -219,42 +219,42 @@ priv fn same(a: [u8], b: [u8]) -> bool { a == b }
 
 test "copied rows are identical, padding and side data included" {
     for encoding in ENCODINGS {
-        let from = artery.vector.encode(POINTS, 2, encoding, .L2)?
-        let v = artery.vector.Vectors.open(from.rows, from.side, 3)?
-        let to = artery.vector.Encoded.new(2, encoding, .L2)?
+        let from = spike.vector.encode(POINTS, 2, encoding, .L2)?
+        let v = spike.vector.Vectors.open(from.rows, from.side, 3)?
+        let to = spike.vector.Encoded.new(2, encoding, .L2)?
         for d in 0..3u32 { to.push_row(v, d)? }
         assert to.len() == 3 && same(to.rows, from.rows) && same(to.side, from.side)
-        let other = artery.vector.Encoded.new(3, encoding, .L2)?
+        let other = spike.vector.Encoded.new(3, encoding, .L2)?
         assert (try other.push_row(v, 0)) is .Err(.Invalid { .. })
     }
 }
 
 test "values an encoding cannot hold are refused and leave the column whole" {
     for bad in [std.f32.NAN, std.f32.INFINITY, 65_520.0] {
-        for encoding in [artery.core.Encoding.F16, .I8] {
+        for encoding in [spike.core.Encoding.F16, .I8] {
             if encoding is .I8 && bad.is_finite() { continue }
-            let e = artery.vector.encode(POINTS, 2, encoding, .L2)?
+            let e = spike.vector.encode(POINTS, 2, encoding, .L2)?
             assert (try e.push([1.0f32, bad])) is .Err(.Invalid { .. })
             assert e.len() == 3
-            let _ = artery.vector.Vectors.open(e.rows, e.side, 3)?
+            let _ = spike.vector.Vectors.open(e.rows, e.side, 3)?
         }
     }
-    let e = artery.vector.encode([1.0f32, 2.0], 2, .I8, .L2)?
-    let v = artery.vector.Vectors.open(e.rows, e.side, 1)?
+    let e = spike.vector.encode([1.0f32, 2.0], 2, .I8, .L2)?
+    let v = spike.vector.Vectors.open(e.rows, e.side, 1)?
     assert (try v.query([1.0f32, std.f32.NAN], .L2)) is .Err(.Invalid { .. })
 }
 
 test "bad shapes fail instead of trapping" {
-    assert (try artery.vector.encode([1.0f32], 0, .F32, .L2)) is .Err(.Invalid { .. })
-    assert (try artery.vector.encode([1.0f32, 2.0, 3.0], 2, .F32, .L2)) is .Err(.Invalid { .. })
-    let e = artery.vector.Encoded.new(2, .F32, .L2)?
+    assert (try spike.vector.encode([1.0f32], 0, .F32, .L2)) is .Err(.Invalid { .. })
+    assert (try spike.vector.encode([1.0f32, 2.0, 3.0], 2, .F32, .L2)) is .Err(.Invalid { .. })
+    let e = spike.vector.Encoded.new(2, .F32, .L2)?
     assert (try e.push([1.0f32])) is .Err(.Dimension { want: 2, got: 1 })
 }
 
 test "the smallest vectors survive int8" {
     let tiny = std.f32.from_bits(1)
-    let e = artery.vector.encode([tiny, -tiny, tiny * 200.0, 0.0], 2, .I8, .L2)?
-    let v = artery.vector.Vectors.open(e.rows, e.side, 2)?
+    let e = spike.vector.encode([tiny, -tiny, tiny * 200.0, 0.0], 2, .I8, .L2)?
+    let v = spike.vector.Vectors.open(e.rows, e.side, 2)?
     assert v.query([1.0f32, 0.0], .Cosine)?.dist(0).is_finite()
     assert std.f32.from_bits(std.bytes.load_u32_le(e.side, 0)) == tiny
     let row: Vec<f32> = []
@@ -263,29 +263,29 @@ test "the smallest vectors survive int8" {
 }
 
 test "vector columns refuse metrics that do not match their encoding" {
-    for encoding in [artery.core.Encoding.F32, .F16, .I8, .Bit] {
-        assert (try artery.vector.Encoded.new(2, encoding, .Hamming)) is .Err(.Invalid { .. })
+    for encoding in [spike.core.Encoding.F32, .F16, .I8, .Bit] {
+        assert (try spike.vector.Encoded.new(2, encoding, .Hamming)) is .Err(.Invalid { .. })
     }
-    for metric in [artery.core.Metric.L2, .Cosine, .Dot] {
-        assert (try artery.vector.Encoded.new(2, .U8, metric)) is .Err(.Invalid { .. })
+    for metric in [spike.core.Metric.L2, .Cosine, .Dot] {
+        assert (try spike.vector.Encoded.new(2, .U8, metric)) is .Err(.Invalid { .. })
     }
-    let good = artery.vector.encode([1.0f32, 2.0, 3.0, 4.0], 2, .F32, .L2)?
+    let good = spike.vector.encode([1.0f32, 2.0, 3.0, 4.0], 2, .F32, .L2)?
     let bad_metric = good.rows.clone()
-    bad_metric.put_u32_le(4, artery.core.Metric.Hamming.tag())
-    assert (try artery.vector.Vectors.open(bad_metric, good.side, 2)) is .Err(.Invalid { .. })
-    let bytes = artery.vector.encode([1.0f32, 2.0], 2, .U8, .Hamming)?
+    bad_metric.put_u32_le(4, spike.core.Metric.Hamming.tag())
+    assert (try spike.vector.Vectors.open(bad_metric, good.side, 2)) is .Err(.Invalid { .. })
+    let bytes = spike.vector.encode([1.0f32, 2.0], 2, .U8, .Hamming)?
     let bad_encoding = bytes.rows.clone()
-    bad_encoding.put_u32_le(4, artery.core.Metric.L2.tag())
-    assert (try artery.vector.Vectors.open(bad_encoding, bytes.side, 1)) is .Err(.Invalid { .. })
+    bad_encoding.put_u32_le(4, spike.core.Metric.L2.tag())
+    assert (try spike.vector.Vectors.open(bad_encoding, bytes.side, 1)) is .Err(.Invalid { .. })
 }
 
 test "damaged rows and side data never trap" (seed: u64) {
     let rng = std.tape.fresh(seed)
     for encoding in ENCODINGS {
-        let e = artery.vector.encode(noise(mut rng, 40), 10, encoding, .Cosine)?
+        let e = spike.vector.encode(noise(mut rng, 40), 10, encoding, .Cosine)?
         for i in 64..e.rows.len() { e.rows.set(i, rng.pick(256).to_u8()) }
         for i in 0..e.side.len() { e.side.set(i, if rng.pick(3) == 0 { 0xff } else { rng.pick(256).to_u8() }) }
-        let v = artery.vector.Vectors.open(e.rows, e.side, 4)?
+        let v = spike.vector.Vectors.open(e.rows, e.side, 4)?
         for metric in METRICS {
             let s = v.query(noise(mut rng, 10), metric)?
             let out: Vec<f32> = Vec.filled(4, 0.0)
@@ -298,23 +298,23 @@ test "damaged rows and side data never trap" (seed: u64) {
     }
 }
 
-priv fn recall(mut rng: std.Tape, encoding: artery.core.Encoding, keep: u64) -> f32 fails { artery.core.Error } {
+priv fn recall(mut rng: std.Tape, encoding: spike.core.Encoding, keep: u64) -> f32 fails { spike.core.Error } {
     let dim: u64 = 128
     let n: u64 = 1000
     let centers = noise(mut rng, dim * 20)
     let values = noise(mut rng, dim * n)
     for i in 0..n * dim { values[i] = values[i] * 0.7 + centers[(i / dim) % 20 * dim + i % dim] }
-    let truth = artery.vector.encode(values, dim.to_u32(), .F32, .Cosine)?
-    let coded = artery.vector.encode(values, dim.to_u32(), encoding, .Cosine)?
-    let t = artery.vector.Vectors.open(truth.rows, truth.side, n.to_u32())?
-    let c = artery.vector.Vectors.open(coded.rows, coded.side, n.to_u32())?
-    let all = artery.core.AllDocs { n: n.to_u32() }
+    let truth = spike.vector.encode(values, dim.to_u32(), .F32, .Cosine)?
+    let coded = spike.vector.encode(values, dim.to_u32(), encoding, .Cosine)?
+    let t = spike.vector.Vectors.open(truth.rows, truth.side, n.to_u32())?
+    let c = spike.vector.Vectors.open(coded.rows, coded.side, n.to_u32())?
+    let all = spike.core.AllDocs { n: n.to_u32() }
     let found: u64 = 0
     for q in 0..20u64 {
         let query = noise(mut rng, dim)
         for i in 0..dim { query[i] = query[i] * 0.7 + centers[q * dim + i] }
-        let want = artery.core.flat_search(t.query(query, .Cosine)?, all, 10)
-        let got = artery.core.flat_search(c.query(query, .Cosine)?, all, keep)
+        let want = spike.core.flat_search(t.query(query, .Cosine)?, all, 10)
+        let got = spike.core.flat_search(c.query(query, .Cosine)?, all, keep)
         for w in want { for g in got { if g.doc == w.doc { found += 1 } } }
     }
     found.to_f32() / 200.0
@@ -336,8 +336,8 @@ test "long vectors near each other keep their int8 distances" {
         values.push(-x / 2.0)
     }
     for metric in METRICS {
-        let e = artery.vector.encode(values, 3, .I8, metric)?
-        let v = artery.vector.Vectors.open(e.rows, e.side, 300)?
+        let e = spike.vector.encode(values, 3, .I8, metric)?
+        let v = spike.vector.Vectors.open(e.rows, e.side, 300)?
         for d in 0..300u32 {
             let at = d.to_u64() * 3
             let own = v.query(values[at..at + 3], metric)?
@@ -346,7 +346,7 @@ test "long vectors near each other keep their int8 distances" {
             if metric is .L2 {
                 let step = std.num.max(d, 1).to_f32() / 127.0
                 assert own.dist(d).sqrt() <= step
-                let best = artery.core.flat_search(own, artery.core.AllDocs { n: 300 }, 1)[0]
+                let best = spike.core.flat_search(own, spike.core.AllDocs { n: 300 }, 1)[0]
                 assert best.dist <= own.dist(d) && best.doc + 3 >= d && best.doc <= d + 3
                 let far = v.query(values[0..3], metric)?.dist(d).sqrt()
                 assert (far - exact(.L2, values[0..3], values[at..at + 3]).sqrt()).abs() <= step + 0.01
@@ -360,8 +360,8 @@ test "bytes come back whole and compare by how many bits differ" (seed: u64) {
     for dim in [1u32, 7, 8, 9, 32, 100] {
         let n = dim.to_u64()
         let values = [rng.below(256).to_f32() for _ in 0..n * 20]
-        let e = artery.vector.encode(values, dim, .U8, .Hamming)?
-        let v = artery.vector.Vectors.open(e.rows, e.side, 20)?
+        let e = spike.vector.encode(values, dim, .U8, .Hamming)?
+        let v = spike.vector.Vectors.open(e.rows, e.side, 20)?
         let back: Vec<f32> = []
         for doc in 0..20u32 { v.decode(doc, mut back) }
         assert back == values
@@ -373,17 +373,17 @@ test "bytes come back whole and compare by how many bits differ" (seed: u64) {
         }
         assert (try v.query(values[0..n], .L2)) is .Err(.Invalid { .. })
     }
-    for bad in [0.5f32, -1.0, 256.0, std.f32.NAN] { assert (try artery.vector.encode([bad], 1, .U8, .Hamming)) is .Err(.Invalid { .. }) }
-    let floats = artery.vector.encode([1.0], 1, .F32, .L2)?
-    assert (try artery.vector.Vectors.open(floats.rows, floats.side, 1)?.query([1.0], .Hamming)) is .Err(.Invalid { .. })
+    for bad in [0.5f32, -1.0, 256.0, std.f32.NAN] { assert (try spike.vector.encode([bad], 1, .U8, .Hamming)) is .Err(.Invalid { .. }) }
+    let floats = spike.vector.encode([1.0], 1, .F32, .L2)?
+    assert (try spike.vector.Vectors.open(floats.rows, floats.side, 1)?.query([1.0], .Hamming)) is .Err(.Invalid { .. })
 }
 
 test "an int8 query is rounded far less than the rows" (seed: u64) {
     let rng = std.tape.fresh(seed)
     let values = noise(mut rng, 256 * 50)
     let query = values[0..256]
-    let e = artery.vector.encode(values, 256, .I8, .Cosine)?
-    let v = artery.vector.Vectors.open(e.rows, e.side, 50)?
+    let e = spike.vector.encode(values, 256, .I8, .Cosine)?
+    let v = spike.vector.Vectors.open(e.rows, e.side, 50)?
     let s = v.query(query, .Cosine)?
     let (fine, coarse): (f32, f32) = (0.0, 0.0)
     for d in 1..50u32 {

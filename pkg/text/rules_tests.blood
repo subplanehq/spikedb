@@ -1,6 +1,6 @@
 /// What LanceDB 0.42.1 makes of words. The stems were compared with its stemmer's over 640,000 words, and
 /// what is here has one or more for each of its rules.
-namespace artery.text
+namespace spike.text
 
 priv fn stemmed(word: str) -> str {
     let out = std.bytes.Bytes.new()
@@ -45,7 +45,7 @@ test "accents go from letters that are ASCII without them" {
 }
 
 test "by default words are found by other forms, without accents, and without stop words" {
-    let rules = artery.core.TextRules {}
+    let rules = spike.core.TextRules {}
     assert tokenize("The cafés' REFUNDS are Processed, because of others", rules, [])? == ["cafe", "refund", "process", "becaus"]
     assert tokenize("résumés re\u{301}sume\u{301} resume", rules, [])? == ["resum", "resum", "resum"]
     assert tokenize("thé the", rules, [])? == ["the"]
@@ -56,29 +56,29 @@ test "by default words are found by other forms, without accents, and without st
 
 test "each rule can be turned off" {
     let text = "The Cafés"
-    let all = artery.core.TextRules {}
+    let all = spike.core.TextRules {}
     assert tokenize(text, all, [])? == ["cafe"]
-    assert tokenize(text, artery.core.TextRules { stem: false, ..all.clone() }, [])? == ["cafes"]
-    assert tokenize("won the", artery.core.TextRules {}, [])? == ["won"] && tokenize("won the", artery.core.TextRules { stops_won: true }, [])?.is_empty()
-    assert tokenize(text, artery.core.TextRules { drop_stop_words: false, ..all.clone() }, [])? == ["the", "cafe"]
-    assert tokenize(text, artery.core.TextRules { fold_accents: false, ..all.clone() }, [])? == ["café"]
-    assert tokenize(text, artery.core.TextRules { lower_case: false, ..all.clone() }, [])? == ["The", "Cafe"]
-    assert tokenize("École ABC ß", artery.core.TextRules { lower_case: false, fold_accents: false, ..all.clone() }, [])? == ["École", "ABC", "ß"]
-    assert tokenize("a bb ccc é éé", artery.core.TextRules { max_len: 3, ..artery.core.TextRules.plain() }, [])? == ["a", "bb", "é"]
-    assert tokenize("a", artery.core.TextRules { max_len: 1, ..all.clone() }, [])?.is_empty()
+    assert tokenize(text, spike.core.TextRules { stem: false, ..all.clone() }, [])? == ["cafes"]
+    assert tokenize("won the", spike.core.TextRules {}, [])? == ["won"] && tokenize("won the", spike.core.TextRules { stops_won: true }, [])?.is_empty()
+    assert tokenize(text, spike.core.TextRules { drop_stop_words: false, ..all.clone() }, [])? == ["the", "cafe"]
+    assert tokenize(text, spike.core.TextRules { fold_accents: false, ..all.clone() }, [])? == ["café"]
+    assert tokenize(text, spike.core.TextRules { lower_case: false, ..all.clone() }, [])? == ["The", "Cafe"]
+    assert tokenize("École ABC ß", spike.core.TextRules { lower_case: false, fold_accents: false, ..all.clone() }, [])? == ["École", "ABC", "ß"]
+    assert tokenize("a bb ccc é éé", spike.core.TextRules { max_len: 3, ..spike.core.TextRules.plain() }, [])? == ["a", "bb", "é"]
+    assert tokenize("a", spike.core.TextRules { max_len: 1, ..all.clone() }, [])?.is_empty()
 }
 
 test "words can be what stands between spaces, or the whole text" {
-    let spaces = artery.core.TextRules { words: .Spaces }
+    let spaces = spike.core.TextRules { words: .Spaces }
     assert tokenize("The  Running-dogs\trun\u{a0}café,now I'm", spaces, [])? == ["running-dog", "run", "cafe,now"]
     assert tokenize(" \n ", spaces, [])?.is_empty()
-    let whole = artery.core.TextRules { words: .Whole, stem: false }
+    let whole = spike.core.TextRules { words: .Whole, stem: false }
     assert tokenize("The Red-Dogs  Run", whole, [])? == ["the red-dogs  run"]
     assert tokenize("", whole, [])?.is_empty()
 }
 
-priv fn grams(min: u32, max: u32, prefix: bool) -> artery.core.TextRules {
-    artery.core.TextRules { words: .Grams { min, max, prefix }, stem: false, drop_stop_words: false }
+priv fn grams(min: u32, max: u32, prefix: bool) -> spike.core.TextRules {
+    spike.core.TextRules { words: .Grams { min, max, prefix }, stem: false, drop_stop_words: false }
 }
 
 test "words can be every run of a few characters" {
@@ -90,23 +90,23 @@ test "words can be every run of a few characters" {
     assert tokenize("ab", grams(3, 3, false), [])?.is_empty() && tokenize("", grams(1, 2, true), [])?.is_empty()
 }
 
-priv fn code(rules: artery.core.CodeRules) -> artery.core.TextRules {
-    artery.core.TextRules { words: .Code { rules }, stem: false, drop_stop_words: false }
+priv fn code(rules: spike.core.CodeRules) -> spike.core.TextRules {
+    spike.core.TextRules { words: .Code { rules }, stem: false, drop_stop_words: false }
 }
 
 test "words can be the names in a program" {
-    let split = artery.core.CodeRules { split: true }
-    assert tokenize("self.max_len->parseHTTP2(é)", code(artery.core.CodeRules {}), [])? == ["self", "max_len", "parsehttp2", "e"]
+    let split = spike.core.CodeRules { split: true }
+    assert tokenize("self.max_len->parseHTTP2(é)", code(spike.core.CodeRules {}), [])? == ["self", "max_len", "parsehttp2", "e"]
     assert tokenize("parseHTMLReply2x _a __ b__cD", code(split), [])? == ["parsehtmlreply2x", "parse", "html", "reply", "2", "x", "_a", "__", "b__cd", "b", "c", "d"]
-    let parts = artery.core.CodeRules { keep_whole: false, split_digits: false, ..split }
+    let parts = spike.core.CodeRules { keep_whole: false, split_digits: false, ..split }
     assert tokenize("parseHTML2JSON ÉcoleÉté 漢字Ab", code(parts), [])? == ["parse", "html2json", "ecole", "ete", "漢字ab"]
-    let all = artery.core.CodeRules { operators: true }
+    let all = spike.core.CodeRules { operators: true }
     assert tokenize("a<=>b>>>=c, x-->y", code(all), [])? == ["a", "<=>", "b", ">>>=", "c", "x", "--", ">", "y"]
 }
 
 test "a name and its first part count once for the length of a text" {
     let row = Row.new()
-    assert row.split(b"fooBar baz", code(artery.core.CodeRules { split: true }), [])
+    assert row.split(b"fooBar baz", code(spike.core.CodeRules { split: true }), [])
     assert row.len() == 4 && row.repeats == [1]
-    assert row.split(b"fooBar baz", artery.core.TextRules {}, []) && row.repeats.is_empty()
+    assert row.split(b"fooBar baz", spike.core.TextRules {}, []) && row.repeats.is_empty()
 }

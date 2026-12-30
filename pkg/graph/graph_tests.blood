@@ -1,4 +1,4 @@
-namespace artery.graph.tests
+namespace spike.graph.tests
 
 priv struct Cloud { rows: Vec<f32>, dim: u64 }
 
@@ -17,12 +17,12 @@ priv fn squared(a: [f32], b: [f32]) -> f32 {
 
 priv fn Cloud.row(c: Cloud, doc: u32) -> [f32] { c.rows[doc.to_u64() * c.dim..(doc.to_u64() + 1) * c.dim] }
 
-impl artery.core.Points for Cloud {
+impl spike.core.Points for Cloud {
     fn len(s: Self) -> u32 { s.count() }
     fn dist_between(s: Self, a: u32, b: u32) -> f32 { squared(s.row(a), s.row(b)) }
 }
 
-impl artery.core.Scorer for FromPoint {
+impl spike.core.Scorer for FromPoint {
     fn len(s: Self) -> u32 { s.cloud.count() }
     fn dist(s: Self, doc: u32) -> f32 { squared(s.query, s.cloud.row(doc)) }
 }
@@ -44,19 +44,19 @@ priv fn query_near(cloud: Cloud, mut rng: std.rand.Rng) -> Vec<f32> {
     [x + 0.5 * rng.normal_f32() for x in cloud.row(doc)]
 }
 
-priv fn recall<D: artery.core.DocSet>(cloud: Cloud, section: [u8], docs: D, ef: u32) -> f64 fails { artery.core.Error } {
-    recall_in(cloud, artery.graph.Graph.open(section, cloud.count())?, docs, ef)?
+priv fn recall<D: spike.core.DocSet>(cloud: Cloud, section: [u8], docs: D, ef: u32) -> f64 fails { spike.core.Error } {
+    recall_in(cloud, spike.graph.Graph.open(section, cloud.count())?, docs, ef)?
 }
 
-priv fn recall_in<D: artery.core.DocSet>(cloud: Cloud, g: artery.graph.Graph, docs: D, ef: u32) -> f64 fails { artery.core.Error } {
-    let scratch = artery.graph.Scratch.new()
+priv fn recall_in<D: spike.core.DocSet>(cloud: Cloud, g: spike.graph.Graph, docs: D, ef: u32) -> f64 fails { spike.core.Error } {
+    let scratch = spike.graph.Scratch.new()
     let rng = std.rand.seeded(99)
     let (hit, all): (u64, u64) = (0, 0)
     for _ in 0..50 {
         let lent: view Cloud = cloud
         let scorer = FromPoint { cloud: lent, query: query_near(cloud, mut rng) }
-        let want = artery.core.flat_search(scorer, docs, 10)
-        let got = artery.graph.search(g, scorer, docs, 10, ef, mut scratch)?
+        let want = spike.core.flat_search(scorer, docs, 10)
+        let got = spike.graph.search(g, scorer, docs, 10, ef, mut scratch)?
         assert got.len() == want.len()
         for near in got {
             assert docs.contains(near.doc)
@@ -68,12 +68,12 @@ priv fn recall_in<D: artery.core.DocSet>(cloud: Cloud, g: artery.graph.Graph, do
 }
 
 
-priv const LAYOUTS: [artery.graph.Layout; 2] = [.Hnsw, .Vamana]
+priv const LAYOUTS: [spike.graph.Layout; 2] = [.Hnsw, .Vamana]
 
 test "both layouts find over 95% of the true neighbors, filtered or not" {
     let cloud = clustered(1, 3000, 16, 20)
-    let every = artery.core.AllDocs { n: 3000 }
-    let (half, sixth, run, few) = (artery.core.DocBits.none(3000), artery.core.DocBits.none(3000), artery.core.DocBits.none(3000), artery.core.DocBits.none(3000))
+    let every = spike.core.AllDocs { n: 3000 }
+    let (half, sixth, run, few) = (spike.core.DocBits.none(3000), spike.core.DocBits.none(3000), spike.core.DocBits.none(3000), spike.core.DocBits.none(3000))
     for doc in 0..3000u32 {
         if doc % 2 == 0 { half.insert(doc) }
         if doc % 6 == 1 { sixth.insert(doc) }
@@ -81,7 +81,7 @@ test "both layouts find over 95% of the true neighbors, filtered or not" {
         if doc % 100 == 7 { few.insert(doc) }
     }
     for layout in LAYOUTS {
-        let section = provide { std.tasks.PoolTasks } { artery.graph.build(cloud, artery.graph.BuildOptions { m: 8, ef: 64, layout })? }
+        let section = provide { std.tasks.PoolTasks } { spike.graph.build(cloud, spike.graph.BuildOptions { m: 8, ef: 64, layout })? }
         for ef in [10u32, 32] {
             let floor = if ef == 10 { 0.8 } else { 0.95 }
             assert recall(cloud, section, every, ef)? > floor
@@ -95,15 +95,15 @@ test "both layouts find over 95% of the true neighbors, filtered or not" {
 
 test "a filter on the subject finds its nearest documents whatever the query is about" {
     let cloud = clustered(5, 20_000, 16, 1000)
-    let pass = artery.core.DocBits.none(20_000)
+    let pass = spike.core.DocBits.none(20_000)
     for doc in 0..20_000u32 { if (doc / 20) * 7919 % 1009 % 12 == 0 { pass.insert(doc) } }
-    let section = provide { std.tasks.PoolTasks } { artery.graph.build(cloud, artery.graph.BuildOptions { m: 8, ef: 64 })? }
+    let section = provide { std.tasks.PoolTasks } { spike.graph.build(cloud, spike.graph.BuildOptions { m: 8, ef: 64 })? }
     assert recall(cloud, section, pass, 16)? > 0.9
 }
 
 priv struct Rough { cloud: view Cloud, query: Vec<f32>, times: f32 = 1.0 }
 
-impl artery.core.Scorer for Rough {
+impl spike.core.Scorer for Rough {
     fn len(s: Self) -> u32 { s.cloud.count() }
     fn dist(s: Self, doc: u32) -> f32 {
         s.times * squared(s.query, s.cloud.row(doc)) * (0.9 + 0.2 * (std.rand.splitmix_word(3, doc.to_u64()) % 1000).to_f32() / 1000.0)
@@ -113,29 +113,29 @@ impl artery.core.Scorer for Rough {
 @derive(Copy)
 priv struct RoughProbes { cloud: view Cloud }
 
-impl artery.graph.Probes<Rough> for RoughProbes {
+impl spike.graph.Probes<Rough> for RoughProbes {
     fn probe(s: Self, doc: u32) -> Rough { Rough { cloud: s.cloud, query: s.cloud.row(doc).to_vec() } }
 }
 
 test "rough distances find the candidates and exact ones rank them" {
     let cloud = clustered(1, 3000, 16, 20)
     let lent: view Cloud = cloud
-    let scratch = artery.graph.Scratch.new()
+    let scratch = spike.graph.Scratch.new()
     for layout in LAYOUTS {
-        let options = artery.graph.BuildOptions { m: 8, ef: 64, layout }
-        let section = provide { std.tasks.PoolTasks } { artery.graph.build_coarse(cloud, RoughProbes { cloud: lent }, options)? }
+        let options = spike.graph.BuildOptions { m: 8, ef: 64, layout }
+        let section = provide { std.tasks.PoolTasks } { spike.graph.build_coarse(cloud, RoughProbes { cloud: lent }, options)? }
         assert reached(section, entry(section)) == 3000
-        let g = artery.graph.Graph.open(section, 3000)?
+        let g = spike.graph.Graph.open(section, 3000)?
         for step in [1u32, 2, 6, 100] {
-            let docs = artery.core.DocBits.none(3000)
+            let docs = spike.core.DocBits.none(3000)
             for doc in 0..3000u32 { if doc % step == 0 { docs.insert(doc) } }
             let rng = std.rand.seeded(99)
             let (hit, all): (u64, u64) = (0, 0)
             for _ in 0..50 {
                 let query = query_near(cloud, mut rng)
                 let exact = FromPoint { cloud: lent, query: query.clone() }
-                let want = artery.core.flat_search(exact, docs, 10)
-                let got = artery.graph.search_coarse(g, Rough { cloud: lent, query: move query }, exact, docs, 10, 40, mut scratch)?
+                let want = spike.core.flat_search(exact, docs, 10)
+                let got = spike.graph.search_coarse(g, Rough { cloud: lent, query: move query }, exact, docs, 10, 40, mut scratch)?
                 assert got.len() == want.len()
                 for i in 0..got.len() {
                     assert docs.contains(got[i].doc) && got[i].dist == exact.dist(got[i].doc)
@@ -148,22 +148,22 @@ test "rough distances find the candidates and exact ones rank them" {
         }
         let q = Rough { cloud: lent, query: [0.0f32 for _ in 0..16u64] }
         let exact = FromPoint { cloud: lent, query: [0.0f32 for _ in 0..16u64] }
-        assert artery.graph.search_coarse(g, q, exact, artery.core.AllDocs { n: 3000 }, 0, 10, mut scratch)?.is_empty()
-        assert artery.graph.search_coarse(g, q, exact, artery.core.DocBits.none(3000), 5, 10, mut scratch)?.is_empty()
+        assert spike.graph.search_coarse(g, q, exact, spike.core.AllDocs { n: 3000 }, 0, 10, mut scratch)?.is_empty()
+        assert spike.graph.search_coarse(g, q, exact, spike.core.DocBits.none(3000), 5, 10, mut scratch)?.is_empty()
     }
 }
 
-priv fn far_recall(cloud: Cloud, g: artery.graph.Graph, rough: Option<f32>) -> f64 fails { artery.core.Error } {
+priv fn far_recall(cloud: Cloud, g: spike.graph.Graph, rough: Option<f32>) -> f64 fails { spike.core.Error } {
     let lent: view Cloud = cloud
-    let every = artery.core.AllDocs { n: cloud.count() }
-    let scratch = artery.graph.Scratch.new()
+    let every = spike.core.AllDocs { n: cloud.count() }
+    let scratch = spike.graph.Scratch.new()
     let rng = std.rand.seeded(7)
     let hit: u64 = 0
     for _ in 0..50 {
         let query = [if i == 0 { 40.0 } else { rng.normal_f32() } for i in 0..cloud.dim]
         let exact = FromPoint { cloud: lent, query: query.clone() }
-        let want = artery.core.flat_search(exact, every, 10)
-        let got = if rough is .Some(times) { artery.graph.search_coarse(g, Rough { cloud: lent, query: move query, times }, exact, every, 10, 32, mut scratch)? } else { artery.graph.search(g, exact, every, 10, 32, mut scratch)? }
+        let want = spike.core.flat_search(exact, every, 10)
+        let got = if rough is .Some(times) { spike.graph.search_coarse(g, Rough { cloud: lent, query: move query, times }, exact, every, 10, 32, mut scratch)? } else { spike.graph.search(g, exact, every, 10, 32, mut scratch)? }
         for near in got { if want.contains(near) { hit += 1 } }
     }
     hit.to_f64() / 500.0
@@ -171,8 +171,8 @@ priv fn far_recall(cloud: Cloud, g: artery.graph.Graph, rough: Option<f32>) -> f
 
 test "queries far from every point find over 95% of their true neighbors too" {
     let cloud = clustered(5, 5000, 32, 50)
-    let section = provide { std.tasks.PoolTasks } { artery.graph.build(cloud, artery.graph.BuildOptions { m: 8, ef: 64 })? }
-    let g = artery.graph.Graph.open(section, 5000)?
+    let section = provide { std.tasks.PoolTasks } { spike.graph.build(cloud, spike.graph.BuildOptions { m: 8, ef: 64 })? }
+    let g = spike.graph.Graph.open(section, 5000)?
     assert far_recall(cloud, g, .None)? < 0.9
     assert far_recall(cloud, g.with_proportional(), .None)? > 0.95
     for times in [1.0f32, 1.5] { assert far_recall(cloud, g.with_proportional(), .Some(times))? > 0.95 }
@@ -191,14 +191,14 @@ priv fn cosine_dist(a: [f32], b: [f32]) -> f32 {
 @derive(Copy)
 priv struct CosineCloud { cloud: view Cloud }
 
-impl artery.core.Points for CosineCloud {
+impl spike.core.Points for CosineCloud {
     fn len(s: Self) -> u32 { s.cloud.count() }
     fn dist_between(s: Self, a: u32, b: u32) -> f32 { cosine_dist(s.cloud.row(a), s.cloud.row(b)) }
 }
 
 priv struct CosineCounted { cloud: view Cloud, query: Vec<f32>, asked: std.sync.Atomic<u64> }
 
-impl artery.core.Scorer for CosineCounted {
+impl spike.core.Scorer for CosineCounted {
     fn len(s: Self) -> u32 { s.cloud.count() }
     fn dist(s: Self, doc: u32) -> f32 {
         let _ = s.asked.fetch_add(1, .Relaxed)
@@ -209,22 +209,22 @@ impl artery.core.Scorer for CosineCounted {
 test "queries like what is stored do not widen though the nearest are about equally far" {
     let cloud = clustered(9, 6000, 128, 6)
     let lent: view Cloud = cloud
-    let section = provide { std.tasks.PoolTasks } { artery.graph.build(CosineCloud { cloud: lent }, artery.graph.BuildOptions {})? }
-    let g = artery.graph.Graph.open(section, 6000)?.with_proportional()
-    let every = artery.core.AllDocs { n: 6000 }
-    let scratch = artery.graph.Scratch.new()
+    let section = provide { std.tasks.PoolTasks } { spike.graph.build(CosineCloud { cloud: lent }, spike.graph.BuildOptions {})? }
+    let g = spike.graph.Graph.open(section, 6000)?.with_proportional()
+    let every = spike.core.AllDocs { n: 6000 }
+    let scratch = spike.graph.Scratch.new()
     let rng = std.rand.seeded(10)
     let (asked, wide_asked, crowded): (u64, u64, u64) = (0, 0, 0)
     for _ in 0..20 {
         let query = query_near(cloud, mut rng)
         let scorer = CosineCounted { cloud: lent, query, asked: std.sync.Atomic.new(0) }
-        let near = artery.core.flat_search(scorer, every, 64)
+        let near = spike.core.flat_search(scorer, every, 64)
         if near[63].dist < near[15].dist * 1.084 { crowded += 1 }
         scorer.asked.store(0, .Relaxed)
-        let _ = artery.graph.search(g, scorer, every, 10, 64, mut scratch)?
+        let _ = spike.graph.search(g, scorer, every, 10, 64, mut scratch)?
         asked += scorer.asked.load(.Relaxed)
         scorer.asked.store(0, .Relaxed)
-        let _ = artery.graph.search(g, scorer, every, 10, 256, mut scratch)?
+        let _ = spike.graph.search(g, scorer, every, 10, 256, mut scratch)?
         wide_asked += scorer.asked.load(.Relaxed)
     }
     assert crowded > 12
@@ -234,18 +234,18 @@ test "queries like what is stored do not widen though the nearest are about equa
 test "out-of-distribution 64d cosine queries widen at default ef while in-distribution queries do not" {
     let cloud = clustered(4, 5000, 64, 50)
     let lent: view Cloud = cloud
-    let section = provide { std.tasks.PoolTasks } { artery.graph.build(CosineCloud { cloud: lent }, artery.graph.BuildOptions {})? }
-    let g = artery.graph.Graph.open(section, 5000)?.with_proportional()
-    let every = artery.core.AllDocs { n: 5000 }
-    let scratch = artery.graph.Scratch.new()
+    let section = provide { std.tasks.PoolTasks } { spike.graph.build(CosineCloud { cloud: lent }, spike.graph.BuildOptions {})? }
+    let g = spike.graph.Graph.open(section, 5000)?.with_proportional()
+    let every = spike.core.AllDocs { n: 5000 }
+    let scratch = spike.graph.Scratch.new()
     let rng = std.rand.seeded(6)
     let (hit, ood_asked): (u64, u64) = (0, 0)
     for _ in 0..30 {
         let query = [rng.normal_f32() for _ in 0..64u64]
         let scorer = CosineCounted { cloud: lent, query, asked: std.sync.Atomic.new(0) }
-        let want = artery.core.flat_search(scorer, every, 10)
+        let want = spike.core.flat_search(scorer, every, 10)
         scorer.asked.store(0, .Relaxed)
-        let got = artery.graph.search(g, scorer, every, 10, 64, mut scratch)?
+        let got = spike.graph.search(g, scorer, every, 10, 64, mut scratch)?
         ood_asked += scorer.asked.load(.Relaxed)
         for near in got { if want.contains(near) { hit += 1 } }
     }
@@ -256,10 +256,10 @@ test "out-of-distribution 64d cosine queries widen at default ef while in-distri
         let doc = rng_in.below(5000).to_u32()
         let query = [x + 0.2 * rng_in.normal_f32() for x in cloud.row(doc)]
         let scorer = CosineCounted { cloud: lent, query, asked: std.sync.Atomic.new(0) }
-        let _ = artery.graph.search(g, scorer, every, 10, 64, mut scratch)?
+        let _ = spike.graph.search(g, scorer, every, 10, 64, mut scratch)?
         in_asked += scorer.asked.load(.Relaxed)
         scorer.asked.store(0, .Relaxed)
-        let _ = artery.graph.search(g, scorer, every, 10, 256, mut scratch)?
+        let _ = spike.graph.search(g, scorer, every, 10, 256, mut scratch)?
         wide_asked += scorer.asked.load(.Relaxed)
     }
     assert ood_asked > in_asked
@@ -268,7 +268,7 @@ test "out-of-distribution 64d cosine queries widen at default ef while in-distri
 
 priv struct Blurred { cloud: view Cloud, query: Vec<f32>, by: f32 }
 
-impl artery.core.Scorer for Blurred {
+impl spike.core.Scorer for Blurred {
     fn len(s: Self) -> u32 { s.cloud.count() }
     fn dist(s: Self, doc: u32) -> f32 {
         let noise = (std.rand.splitmix_word(9, doc.to_u64()) % 1000).to_f32() / 500.0 - 1.0
@@ -279,17 +279,17 @@ impl artery.core.Scorer for Blurred {
 test "more are kept when rough distances cannot tell which are the nearest" {
     let cloud = clustered(5, 5000, 32, 50)
     let lent: view Cloud = cloud
-    let section = provide { std.tasks.PoolTasks } { artery.graph.build(cloud, artery.graph.BuildOptions { m: 8, ef: 64 })? }
-    let g = artery.graph.Graph.open(section, 5000)?.with_proportional()
-    let every = artery.core.AllDocs { n: 5000 }
-    let scratch = artery.graph.Scratch.new()
+    let section = provide { std.tasks.PoolTasks } { spike.graph.build(cloud, spike.graph.BuildOptions { m: 8, ef: 64 })? }
+    let g = spike.graph.Graph.open(section, 5000)?.with_proportional()
+    let every = spike.core.AllDocs { n: 5000 }
+    let scratch = spike.graph.Scratch.new()
     let rng = std.rand.seeded(7)
     let hit: u64 = 0
     for _ in 0..50 {
         let query = [if i == 0 { 40.0 } else { rng.normal_f32() } for i in 0..cloud.dim]
         let exact = FromPoint { cloud: lent, query: query.clone() }
-        let want = artery.core.flat_search(exact, every, 10)
-        for near in artery.graph.search_coarse(g, Blurred { cloud: lent, query: move query, by: 0.015 }, exact, every, 10, 64, mut scratch)? { if want.contains(near) { hit += 1 } }
+        let want = spike.core.flat_search(exact, every, 10)
+        for near in spike.graph.search_coarse(g, Blurred { cloud: lent, query: move query, by: 0.015 }, exact, every, 10, 64, mut scratch)? { if want.contains(near) { hit += 1 } }
     }
     assert hit >= 475
 }
@@ -325,16 +325,16 @@ priv fn reached(section: [u8], entry: u32) -> u64 {
     n
 }
 
-priv fn exact_and_connected(cloud: Cloud, options: artery.graph.BuildOptions) -> bool needs { std.tasks.Tasks } fails { artery.core.Error } {
+priv fn exact_and_connected(cloud: Cloud, options: spike.graph.BuildOptions) -> bool needs { std.tasks.Tasks } fails { spike.core.Error } {
     let n = cloud.count()
-    let section = artery.graph.build(cloud, options)?
-    let g = artery.graph.Graph.open(section, n)?
-    let scratch = artery.graph.Scratch.new()
+    let section = spike.graph.build(cloud, options)?
+    let g = spike.graph.Graph.open(section, n)?
+    let scratch = spike.graph.Scratch.new()
     let lent: view Cloud = cloud
     let scorer = FromPoint { cloud: lent, query: [2.5f32, 1.0] }
-    let docs = artery.core.AllDocs { n }
-    let got = artery.graph.search(g, scorer, docs, n - 1, n - 1, mut scratch)?
-    reached(section, entry(section)) == n.to_u64() && got == artery.core.flat_search(scorer, docs, n.to_u64() - 1)
+    let docs = spike.core.AllDocs { n }
+    let got = spike.graph.search(g, scorer, docs, n - 1, n - 1, mut scratch)?
+    reached(section, entry(section)) == n.to_u64() && got == spike.core.flat_search(scorer, docs, n.to_u64() - 1)
 }
 
 test "every document can be reached, and a search that keeps enough is exact" {
@@ -343,7 +343,7 @@ test "every document can be reached, and a search that keeps enough is exact" {
         let rows: Vec<f32> = [t.pick(6).to_f32() for _ in 0..n.to_u64() * 2]
         let cloud = Cloud { rows, dim: 2 }
         let layout = LAYOUTS[t.pick(2)]
-        let options = artery.graph.BuildOptions { m: (2 + t.pick(4)).to_u32(), ef: (1 + t.pick(20)).to_u32(), seed: t.pick(100), layout }
+        let options = spike.graph.BuildOptions { m: (2 + t.pick(4)).to_u32(), ef: (1 + t.pick(20)).to_u32(), seed: t.pick(100), layout }
         provide { std.tasks.PoolTasks } { exact_and_connected(cloud, options) ?? false }
     }
 }
@@ -365,7 +365,7 @@ priv fn rarely_linked(section: [u8], few: u32) -> u64 {
 
 test "nearly every document has links from several others" {
     let cloud = clustered(12, 5000, 24, 5000)
-    let section = provide { std.tasks.PoolTasks } { artery.graph.build(cloud, artery.graph.BuildOptions { ef: 60 })? }
+    let section = provide { std.tasks.PoolTasks } { spike.graph.build(cloud, spike.graph.BuildOptions { ef: 60 })? }
     assert rarely_linked(section, 8) <= 50
 }
 
@@ -382,7 +382,7 @@ priv fn entry(section: [u8]) -> u32 {
 test "a thousand copies of one vector are all found" {
     let cloud = Cloud { rows: Vec.filled(2000, 1.0), dim: 2 }
     for layout in LAYOUTS {
-        let section = provide { std.tasks.PoolTasks } { artery.graph.build(cloud, artery.graph.BuildOptions { m: 4, ef: 16, layout })? }
+        let section = provide { std.tasks.PoolTasks } { spike.graph.build(cloud, spike.graph.BuildOptions { m: 4, ef: 16, layout })? }
         assert reached(section, entry(section)) == 1000
     }
 }
@@ -392,25 +392,25 @@ test "copies of one vector do not hide the others" {
     for doc in 0..6000u64 {
         if doc % 2 == 0 { for i in 0..24u64 { cloud.rows[doc * 24 + i] = cloud.rows[i] } }
     }
-    let g = provide { std.tasks.PoolTasks } { artery.graph.build(cloud, artery.graph.BuildOptions { m: 8, ef: 32 })? }
-    let (scratch, rng) = (artery.graph.Scratch.new(), std.rand.seeded(3))
+    let g = provide { std.tasks.PoolTasks } { spike.graph.build(cloud, spike.graph.BuildOptions { m: 8, ef: 32 })? }
+    let (scratch, rng) = (spike.graph.Scratch.new(), std.rand.seeded(3))
     let (close, all): (u64, u64) = (0, 0)
     for _ in 0..50 {
         let lent: view Cloud = cloud
         let scorer = FromPoint { cloud: lent, query: query_near(cloud, mut rng) }
-        let want = artery.core.flat_search(scorer, artery.core.AllDocs { n: 6000 }, 10)
-        let got = artery.graph.search(artery.graph.Graph.open(g, 6000)?, scorer, artery.core.AllDocs { n: 6000 }, 10, 64, mut scratch)?
+        let want = spike.core.flat_search(scorer, spike.core.AllDocs { n: 6000 }, 10)
+        let got = spike.graph.search(spike.graph.Graph.open(g, 6000)?, scorer, spike.core.AllDocs { n: 6000 }, 10, 64, mut scratch)?
         for near in got { if near.dist <= want[want.len() - 1].dist { close += 1 } }
         all += want.len()
     }
     assert close * 100 >= all * 95
 }
 
-priv fn group_of(doc: u32) -> u32 { if doc % 5 == 4 { artery.graph.NO_GROUP } else { doc % 5 } }
+priv fn group_of(doc: u32) -> u32 { if doc % 5 == 4 { spike.graph.NO_GROUP } else { doc % 5 } }
 
-priv fn build_groups(cloud: Cloud, groups: [u32]) -> std.bytes.Bytes needs { std.tasks.Tasks } fails { artery.core.Error } {
+priv fn build_groups(cloud: Cloud, groups: [u32]) -> std.bytes.Bytes needs { std.tasks.Tasks } fails { spike.core.Error } {
     let lent: view Cloud = cloud
-    artery.graph.build_grouped(cloud, RoughProbes { cloud: lent }, groups, artery.graph.BuildOptions { m: 8, ef: 64 })?
+    spike.graph.build_grouped(cloud, RoughProbes { cloud: lent }, groups, spike.graph.BuildOptions { m: 8, ef: 64 })?
 }
 
 test "links within groups serve a filter on one group and leave other searches alone" {
@@ -418,8 +418,8 @@ test "links within groups serve a filter on one group and leave other searches a
     let n: u32 = 8000
     let groups = [group_of(doc) for doc in 0..n]
     let section = provide { std.tasks.PoolTasks } { build_groups(cloud, groups)? }
-    let g = artery.graph.Graph.open(section, n)?
-    let (one, loose, two, part) = (artery.core.DocBits.none(n), artery.core.DocBits.none(n), artery.core.DocBits.none(n), artery.core.DocBits.none(n))
+    let g = spike.graph.Graph.open(section, n)?
+    let (one, loose, two, part) = (spike.core.DocBits.none(n), spike.core.DocBits.none(n), spike.core.DocBits.none(n), spike.core.DocBits.none(n))
     for doc in 0..n {
         if doc % 5 == 1 { one.insert(doc) }
         if doc % 5 == 4 { loose.insert(doc) }
@@ -431,18 +431,18 @@ test "links within groups serve a filter on one group and leave other searches a
     assert recall_in(cloud, g.in_one_group(), part, 10)? > 0.9
     assert recall_in(cloud, g, two, 32)? > 0.95
     let lent: view Cloud = cloud
-    let plain = provide { std.tasks.PoolTasks } { artery.graph.build_coarse(cloud, RoughProbes { cloud: lent }, artery.graph.BuildOptions { m: 8, ef: 64 })? }
-    let scratch = artery.graph.Scratch.new()
+    let plain = provide { std.tasks.PoolTasks } { spike.graph.build_coarse(cloud, RoughProbes { cloud: lent }, spike.graph.BuildOptions { m: 8, ef: 64 })? }
+    let scratch = spike.graph.Scratch.new()
     let scorer = FromPoint { cloud: lent, query: cloud.row(17).to_vec() }
-    let was = artery.graph.Graph.open(plain, n)?
-    assert artery.graph.search(g, scorer, one, 10, 12, mut scratch)? == artery.graph.search(was, scorer, one, 10, 12, mut scratch)?
-    assert artery.graph.search(g, scorer, artery.core.AllDocs { n }, 10, 12, mut scratch)? == artery.graph.search(was, scorer, artery.core.AllDocs { n }, 10, 12, mut scratch)?
+    let was = spike.graph.Graph.open(plain, n)?
+    assert spike.graph.search(g, scorer, one, 10, 12, mut scratch)? == spike.graph.search(was, scorer, one, 10, 12, mut scratch)?
+    assert spike.graph.search(g, scorer, spike.core.AllDocs { n }, 10, 12, mut scratch)? == spike.graph.search(was, scorer, spike.core.AllDocs { n }, 10, 12, mut scratch)?
     let rng = std.rand.seeded(12)
     for _ in 0..300 {
         let bad = section.clone()
         for _ in 0..200 { bad.set(64 + rng.below(section.len() - 64), 0xff) }
         for _ in 0..200 { bad.set(64 + rng.below(section.len() - 64), 0x01) }
-        let found = try { artery.graph.search(artery.graph.Graph.open(bad, n)?.in_one_group(), scorer, one, 10, 40, mut scratch)? }
+        let found = try { spike.graph.search(spike.graph.Graph.open(bad, n)?.in_one_group(), scorer, one, 10, 40, mut scratch)? }
         match found {
             .Ok(hits) => { for near in hits { assert one.contains(near.doc) } }
             .Err(e) => assert e is .Corrupt { .. }
@@ -452,7 +452,7 @@ test "links within groups serve a filter on one group and leave other searches a
 
 priv struct Counted { cloud: view Cloud, query: Vec<f32>, asked: std.sync.Atomic<u64> }
 
-impl artery.core.Scorer for Counted {
+impl spike.core.Scorer for Counted {
     fn len(s: Self) -> u32 { s.cloud.count() }
     fn dist(s: Self, doc: u32) -> f32 {
         let _ = s.asked.fetch_add(1, .Relaxed)
@@ -466,18 +466,18 @@ test "a search of one group for something unlike it does not score the whole gro
     let n: u32 = 20_000
     let groups = [doc / 2000 for doc in 0..n]
     let section = provide { std.tasks.PoolTasks } { build_groups(cloud, groups)? }
-    let g = artery.graph.Graph.open(section, n)?.in_one_group()
+    let g = spike.graph.Graph.open(section, n)?.in_one_group()
     let lent: view Cloud = cloud
-    let scratch = artery.graph.Scratch.new()
+    let scratch = spike.graph.Scratch.new()
     for group in 1..10u32 {
-        let docs = artery.core.DocBits.none(n)
+        let docs = spike.core.DocBits.none(n)
         for doc in group * 2000..(group + 1) * 2000 { docs.insert(doc) }
         let (hit, asked): (u64, u64) = (0, 0)
         for i in 0..20u32 {
             let query = cloud.row(i * 80).to_vec()
-            let want = artery.core.flat_search(FromPoint { cloud: lent, query: query.clone() }, docs, 10)
+            let want = spike.core.flat_search(FromPoint { cloud: lent, query: query.clone() }, docs, 10)
             let scorer = Counted { cloud: lent, query: move query, asked: std.sync.Atomic.new(0) }
-            for near in artery.graph.search(g, scorer, docs, 10, 32, mut scratch)? { if want.contains(near) { hit += 1 } }
+            for near in spike.graph.search(g, scorer, docs, 10, 32, mut scratch)? { if want.contains(near) { hit += 1 } }
             asked += scorer.asked.load(.Relaxed)
         }
         assert hit >= 180
@@ -487,7 +487,7 @@ test "a search of one group for something unlike it does not score the whole gro
 
 priv struct Picky { cloud: view Cloud, query: Vec<f32>, by_luck: bool, asked: std.sync.Atomic<u64> }
 
-impl artery.core.Scorer for Picky {
+impl spike.core.Scorer for Picky {
     fn len(s: Self) -> u32 { s.cloud.count() }
     fn dist(s: Self, doc: u32) -> f32 {
         let _ = s.asked.fetch_add(1, .Relaxed)
@@ -495,8 +495,8 @@ impl artery.core.Scorer for Picky {
     }
     fn likely(s: Self, docs: [u32], share: u64, mut out: Vec<u32>, mut sizes: [u64; 4]) -> bool {
         let rng = std.rand.seeded(docs.len())
-        let keys = [artery.core.Near { doc, dist: if s.by_luck { rng.normal_f32() } else { squared(s.query, s.cloud.row(doc)) } } for doc in docs]
-        artery.core.sort(mut keys)
+        let keys = [spike.core.Near { doc, dist: if s.by_luck { rng.normal_f32() } else { squared(s.query, s.cloud.row(doc)) } } for doc in docs]
+        spike.core.sort(mut keys)
         out.clear()
         let from: u64 = 0
         for part in 0..4u64 {
@@ -513,25 +513,25 @@ impl artery.core.Scorer for Picky {
 test "a filtered scan stops once going on brings little, if the scorer can tell which documents are likely" {
     let n: u32 = 100_000
     let cloud = clustered(23, n, 8, 10)
-    let section = provide { std.tasks.PoolTasks } { artery.graph.build(cloud, artery.graph.BuildOptions { m: 4, ef: 16 })? }
-    let g = artery.graph.Graph.open(section, n)?
-    let docs = artery.core.DocBits.none(n)
+    let section = provide { std.tasks.PoolTasks } { spike.graph.build(cloud, spike.graph.BuildOptions { m: 4, ef: 16 })? }
+    let g = spike.graph.Graph.open(section, n)?
+    let docs = spike.core.DocBits.none(n)
     for doc in 0..n { if doc % 20 == 3 { docs.insert(doc) } }
-    let few = artery.core.DocBits.none(n)
+    let few = spike.core.DocBits.none(n)
     for doc in 0..n { if doc % 50 == 3 { few.insert(doc) } }
     let lent: view Cloud = cloud
-    let scratch = artery.graph.Scratch.new()
+    let scratch = spike.graph.Scratch.new()
     for i in 0..20u32 {
         let query = cloud.row(i * 80).to_vec()
-        let want = artery.core.flat_search(FromPoint { cloud: lent, query: query.clone() }, docs, 10)
+        let want = spike.core.flat_search(FromPoint { cloud: lent, query: query.clone() }, docs, 10)
         for by_luck in [false, true] {
             let scorer = Picky { cloud: lent, query: query.clone(), by_luck, asked: std.sync.Atomic.new(0) }
-            assert artery.graph.search(g, scorer, docs, 10, 64, mut scratch)? == want
+            assert spike.graph.search(g, scorer, docs, 10, 64, mut scratch)? == want
             let asked = scorer.asked.load(.Relaxed)
             assert if by_luck { asked >= 5000 } else { asked < 2500 }
         }
         let scorer = Picky { cloud: lent, query: move query, by_luck: false, asked: std.sync.Atomic.new(0) }
-        let _ = artery.graph.search(g, scorer, few, 10, 64, mut scratch)?
+        let _ = spike.graph.search(g, scorer, few, 10, 64, mut scratch)?
         assert scorer.asked.load(.Relaxed) == 2000
     }
 }
@@ -542,7 +542,7 @@ test "groups that no search could use get no links, and must match the documents
     let halves = [doc % 2 for doc in 0..3000u32]
     provide { std.tasks.PoolTasks } {
         let lent: view Cloud = cloud
-        let plain = artery.graph.build_coarse(cloud, RoughProbes { cloud: lent }, artery.graph.BuildOptions { m: 8, ef: 64 })?
+        let plain = spike.graph.build_coarse(cloud, RoughProbes { cloud: lent }, spike.graph.BuildOptions { m: 8, ef: 64 })?
         let ids_built = build_groups(cloud, ids)?
         assert ids_built.view_range(0, ids_built.len()) == plain.view_range(0, plain.len())
         let halves_built = build_groups(cloud, halves)?
@@ -554,19 +554,19 @@ test "groups that no search could use get no links, and must match the documents
 test "the same points, options and seed give the same bytes on any number of threads" {
     let cloud = clustered(3, 3000, 4, 30)
     for layout in LAYOUTS {
-        let options = artery.graph.BuildOptions { m: 6, ef: 20, layout }
-        let first = provide { std.tasks.PoolTasks } { artery.graph.build(cloud, options)? }
-        let again = provide { std.tasks.PoolTasks } { artery.graph.build(cloud, options)? }
-        let alone = provide { std.tasks.Tasks.Deterministic } { artery.graph.build(cloud, options)? }
-        let other = provide { std.tasks.PoolTasks } { artery.graph.build(cloud, artery.graph.BuildOptions { seed: 1, ..options })? }
+        let options = spike.graph.BuildOptions { m: 6, ef: 20, layout }
+        let first = provide { std.tasks.PoolTasks } { spike.graph.build(cloud, options)? }
+        let again = provide { std.tasks.PoolTasks } { spike.graph.build(cloud, options)? }
+        let alone = provide { std.tasks.Tasks.Deterministic } { spike.graph.build(cloud, options)? }
+        let other = provide { std.tasks.PoolTasks } { spike.graph.build(cloud, spike.graph.BuildOptions { seed: 1, ..options })? }
         assert first.view_of() == again.view_of() && first.view_of() == alone.view_of()
         assert first.view_of() != other.view_of()
     }
 }
 
-priv fn explored<S: artery.core.Scorer>(g: artery.graph.Graph, scorer: S, ef: u32, section: u64) -> Vec<u32> fails { artery.core.Error } {
-    for part in artery.graph.Explorer.prelude(g) { assert part.0 + part.1 <= section }
-    let walk = artery.graph.Explorer.new(g, ef)
+priv fn explored<S: spike.core.Scorer>(g: spike.graph.Graph, scorer: S, ef: u32, section: u64) -> Vec<u32> fails { spike.core.Error } {
+    for part in spike.graph.Explorer.prelude(g) { assert part.0 + part.1 <= section }
+    let walk = spike.graph.Explorer.new(g, ef)
     loop {
         for doc in walk.documents(g)? { assert doc < scorer.len() }
         walk.score(g, scorer)?
@@ -582,15 +582,15 @@ priv fn explored<S: artery.core.Scorer>(g: artery.graph.Graph, scorer: S, ef: u3
 test "a walk in steps ends where a search does" {
     let cloud = clustered(1, 3000, 16, 20)
     let lent: view Cloud = cloud
-    let scratch = artery.graph.Scratch.new()
+    let scratch = spike.graph.Scratch.new()
     for layout in LAYOUTS {
-        let section = provide { std.tasks.PoolTasks } { artery.graph.build(cloud, artery.graph.BuildOptions { m: 8, ef: 64, layout })? }
-        let g = artery.graph.Graph.open(section, 3000)?
+        let section = provide { std.tasks.PoolTasks } { spike.graph.build(cloud, spike.graph.BuildOptions { m: 8, ef: 64, layout })? }
+        let g = spike.graph.Graph.open(section, 3000)?
         let rng = std.rand.seeded(99)
         for _ in 0..50 {
             let scorer = FromPoint { cloud: lent, query: query_near(cloud, mut rng) }
             for ef in [1u32, 10, 40] {
-                let want = [near.doc for near in artery.graph.search(g, scorer, artery.core.AllDocs { n: 6000 }, ef, ef, mut scratch)?]
+                let want = [near.doc for near in spike.graph.search(g, scorer, spike.core.AllDocs { n: 6000 }, ef, ef, mut scratch)?]
                 want.sort()
                 assert explored(g, scorer, ef, section.len())? == want
             }
@@ -600,14 +600,14 @@ test "a walk in steps ends where a search does" {
 
 test "a damaged section never traps" {
     let cloud = clustered(4, 60, 2, 3)
-    let docs = artery.core.AllDocs { n: 60 }
-    let third = artery.core.DocBits.none(60)
+    let docs = spike.core.AllDocs { n: 60 }
+    let third = spike.core.DocBits.none(60)
     for doc in 0..19u32 { third.insert(doc * 3) }
-    let scratch = artery.graph.Scratch.new()
+    let scratch = spike.graph.Scratch.new()
     for layout in LAYOUTS {
-        let section = provide { std.tasks.PoolTasks } { artery.graph.build(cloud, artery.graph.BuildOptions { m: 3, ef: 10, layout })? }
-        for len in 0..section.len() { assert (try artery.graph.Graph.open(section.view_range(0, len), 60)) is .Err(.Corrupt { .. }) }
-        assert (try artery.graph.Graph.open(section, 61)) is .Err(.Corrupt { .. })
+        let section = provide { std.tasks.PoolTasks } { spike.graph.build(cloud, spike.graph.BuildOptions { m: 3, ef: 10, layout })? }
+        for len in 0..section.len() { assert (try spike.graph.Graph.open(section.view_range(0, len), 60)) is .Err(.Corrupt { .. }) }
+        assert (try spike.graph.Graph.open(section, 61)) is .Err(.Corrupt { .. })
         let refused: u64 = 0
         for at in 0..section.len() {
             for flip in [0x01u8, 0x20, 0xff] {
@@ -616,9 +616,9 @@ test "a damaged section never traps" {
                 let lent: view Cloud = cloud
                 let scorer = FromPoint { cloud: lent, query: [0.0f32, 0.0] }
                 let found = try {
-                    let g = artery.graph.Graph.open(bad, 60)?
-                    let hits = artery.graph.search(g, scorer, docs, 5, 20, mut scratch)?
-                    hits.append_copy(artery.graph.search(g, scorer, third, 2, 2, mut scratch)?)
+                    let g = spike.graph.Graph.open(bad, 60)?
+                    let hits = spike.graph.search(g, scorer, docs, 5, 20, mut scratch)?
+                    hits.append_copy(spike.graph.search(g, scorer, third, 2, 2, mut scratch)?)
                     for doc in explored(g, scorer, 20, section.len())? { assert doc < 60 }
                     hits
                 }
@@ -638,37 +638,37 @@ test "a damaged section never traps" {
 test "options and arguments a graph cannot use are refused" {
     let cloud = clustered(5, 10, 2, 1)
     for bad in [
-        artery.graph.BuildOptions { m: 1 }
-        artery.graph.BuildOptions { m: 257 }
-        artery.graph.BuildOptions { ef: 0 }
-        artery.graph.BuildOptions { alpha: 0.9 }
-        artery.graph.BuildOptions { alpha: std.f32.NAN }
-    ] { assert (try { provide { std.tasks.PoolTasks } { artery.graph.build(cloud, bad)? } }) is .Err(.Invalid { .. }) }
-    let section = provide { std.tasks.PoolTasks } { artery.graph.build(cloud, artery.graph.BuildOptions { m: 2 })? }
+        spike.graph.BuildOptions { m: 1 }
+        spike.graph.BuildOptions { m: 257 }
+        spike.graph.BuildOptions { ef: 0 }
+        spike.graph.BuildOptions { alpha: 0.9 }
+        spike.graph.BuildOptions { alpha: std.f32.NAN }
+    ] { assert (try { provide { std.tasks.PoolTasks } { spike.graph.build(cloud, bad)? } }) is .Err(.Invalid { .. }) }
+    let section = provide { std.tasks.PoolTasks } { spike.graph.build(cloud, spike.graph.BuildOptions { m: 2 })? }
     let other = clustered(5, 11, 2, 1)
     let lent: view Cloud = other
-    let scratch = artery.graph.Scratch.new()
-    let got = try artery.graph.search(artery.graph.Graph.open(section, 10)?, FromPoint { cloud: lent, query: [0.0f32, 0.0] }, artery.core.AllDocs { n: 10 }, 1, 1, mut scratch)
+    let scratch = spike.graph.Scratch.new()
+    let got = try spike.graph.search(spike.graph.Graph.open(section, 10)?, FromPoint { cloud: lent, query: [0.0f32, 0.0] }, spike.core.AllDocs { n: 10 }, 1, 1, mut scratch)
     assert got is .Err(.Invalid { .. })
-    let none = try artery.graph.search(artery.graph.Graph.open(section, 10)?, FromPoint { cloud: lent, query: [0.0f32, 0.0] }, artery.core.AllDocs { n: 10 }, 0, 1, mut scratch)
+    let none = try spike.graph.search(spike.graph.Graph.open(section, 10)?, FromPoint { cloud: lent, query: [0.0f32, 0.0] }, spike.core.AllDocs { n: 10 }, 0, 1, mut scratch)
     assert none is .Err(.Invalid { .. })
 }
 
 test "empty and tiny graphs, and empty answers" {
-    let scratch = artery.graph.Scratch.new()
+    let scratch = spike.graph.Scratch.new()
     for layout in LAYOUTS {
         for n in 0..4u32 {
             let cloud = clustered(6, n, 2, 1)
-            let section = provide { std.tasks.PoolTasks } { artery.graph.build(cloud, artery.graph.BuildOptions { layout })? }
-            let g = artery.graph.Graph.open(section, n)?
+            let section = provide { std.tasks.PoolTasks } { spike.graph.build(cloud, spike.graph.BuildOptions { layout })? }
+            let g = spike.graph.Graph.open(section, n)?
             let lent: view Cloud = cloud
             let scorer = FromPoint { cloud: lent, query: [0.0f32, 0.0] }
-            let docs = artery.core.AllDocs { n }
-            assert artery.graph.search(g, scorer, docs, 10, 0, mut scratch)? == artery.core.flat_search(scorer, docs, 10)
-            assert artery.graph.search(g, scorer, docs, 1, 1, mut scratch)? == artery.core.flat_search(scorer, docs, 1)
-            assert artery.graph.search(g, scorer, docs, 0, 10, mut scratch)?.is_empty()
+            let docs = spike.core.AllDocs { n }
+            assert spike.graph.search(g, scorer, docs, 10, 0, mut scratch)? == spike.core.flat_search(scorer, docs, 10)
+            assert spike.graph.search(g, scorer, docs, 1, 1, mut scratch)? == spike.core.flat_search(scorer, docs, 1)
+            assert spike.graph.search(g, scorer, docs, 0, 10, mut scratch)?.is_empty()
             assert explored(g, scorer, 10, section.len())?.len() == n.to_u64()
-            assert artery.graph.search(g, scorer, artery.core.DocBits.none(n), 10, 10, mut scratch)?.is_empty()
+            assert spike.graph.search(g, scorer, spike.core.DocBits.none(n), 10, 10, mut scratch)?.is_empty()
         }
     }
 }
@@ -677,11 +677,11 @@ test "a vector of NaN neither breaks the build nor wins a search" {
     let cloud = clustered(8, 200, 2, 4)
     cloud.rows[100] = std.f32.NAN
     for layout in LAYOUTS {
-        let section = provide { std.tasks.PoolTasks } { artery.graph.build(cloud, artery.graph.BuildOptions { m: 4, ef: 20, layout })? }
+        let section = provide { std.tasks.PoolTasks } { spike.graph.build(cloud, spike.graph.BuildOptions { m: 4, ef: 20, layout })? }
         let lent: view Cloud = cloud
         let scorer = FromPoint { cloud: lent, query: [0.0f32, 0.0] }
-        let scratch = artery.graph.Scratch.new()
-        let got = artery.graph.search(artery.graph.Graph.open(section, 200)?, scorer, artery.core.AllDocs { n: 200 }, 20, 60, mut scratch)?
+        let scratch = spike.graph.Scratch.new()
+        let got = spike.graph.search(spike.graph.Graph.open(section, 200)?, scorer, spike.core.AllDocs { n: 200 }, 20, 60, mut scratch)?
         assert got.len() == 20
         for near in got { assert near.doc != 50 && !near.dist.is_nan() }
     }
@@ -689,14 +689,14 @@ test "a vector of NaN neither breaks the build nor wins a search" {
 
 test "a warm search allocates only its answer" {
     let cloud = clustered(9, 600, 4, 4)
-    let section = provide { std.tasks.PoolTasks } { artery.graph.build(cloud, artery.graph.BuildOptions { m: 6, ef: 30 })? }
-    let g = artery.graph.Graph.open(section, 600)?
+    let section = provide { std.tasks.PoolTasks } { spike.graph.build(cloud, spike.graph.BuildOptions { m: 6, ef: 30 })? }
+    let g = spike.graph.Graph.open(section, 600)?
     let lent: view Cloud = cloud
     let scorer = FromPoint { cloud: lent, query: [0.1f32, 0.2, 0.3, 0.4] }
-    let scratch = artery.graph.Scratch.new()
-    let docs = artery.core.AllDocs { n: 600 }
-    let _ = artery.graph.search(g, scorer, docs, 10, 40, mut scratch)?
+    let scratch = spike.graph.Scratch.new()
+    let docs = spike.core.AllDocs { n: 600 }
+    let _ = spike.graph.search(g, scorer, docs, 10, 40, mut scratch)?
     let before = std.perf.heap_allocs()
-    let got = artery.graph.search(g, scorer, docs, 10, 40, mut scratch)?
+    let got = spike.graph.search(g, scorer, docs, 10, 40, mut scratch)?
     assert std.perf.heap_allocs() - before <= 1 && got.len() == 10
 }

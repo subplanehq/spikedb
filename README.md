@@ -1,4 +1,4 @@
-<h1 align="center">ArteryDB</h1>
+<h1 align="center">SpikeDB</h1>
 
 <p align="center">
   <strong>Embedded vector, BM25 and metadata hybrid search in Blood.</strong><br>
@@ -17,12 +17,12 @@
 
 <hr>
 
-ArteryDB is an embedded vector, BM25 and metadata hybrid search engine written
+SpikeDB is an embedded vector, BM25 and metadata hybrid search engine written
 in [Blood](https://blood-lang.org). It queries zero-copy `mmap` segments inside
 your application process on local disk or S3, and the same core runs in the
 browser through WebAssembly.
 
-ArteryDB is drop-in compatible with LanceDB in Python and TypeScript: change
+SpikeDB is drop-in compatible with LanceDB in Python and TypeScript: change
 one import and keep your existing tables. Migrate existing data with
 `tools/migrate`, which writes a `.artery` table beside each `.lance` one.
 
@@ -51,7 +51,7 @@ the exact differences from LanceDB.
 # import lancedb
 
 # After:
-import arterydb as lancedb
+import spikedb as lancedb
 
 db = lancedb.connect("./my_local_db")
 
@@ -71,16 +71,16 @@ results = (
 )
 ```
 
-Install with `pip install arterydb`. Local paths, `file://` URIs and `s3://`
+Install with `pip install spikedb`. Local paths, `file://` URIs and `s3://`
 stores are supported, with branches, embedding functions, rerankers and
 `verify()`. [bindings/python](bindings/python/README.md) lists LanceDB parity.
 
 ### TypeScript
 
 ```typescript
-import * as arterydb from "arterydb";
+import * as spikedb from "spikedb";
 
-const db = await arterydb.connect("./my_local_db");
+const db = await spikedb.connect("./my_local_db");
 const table = await db.openTable("documents");
 
 const results = await table
@@ -90,7 +90,7 @@ const results = await table
   .toArray();
 ```
 
-Install with `npm install arterydb`. The native Node client covers the same
+Install with `npm install spikedb`. The native Node client covers the same
 storage, branch, reranker and verification surface. The WebAssembly build in
 [bindings/wasm](bindings/wasm/README.md) keeps the query and table API in memory
 or OPFS, without S3, branches or embedding functions. See
@@ -106,7 +106,7 @@ or OPFS, without S3, branches or embedding functions. See
 | **Memory Overhead** | `< 1.2x` raw quantized data | Compact Vamana/HNSW neighbor lists + binary quantization |
 | **Wasm Bundle Size (gzipped)** | `< 150 KB` | Zero-bloat Blood core, no heavy runtime dependencies |
 
-[benchmarks/README.md](benchmarks/README.md) measures ArteryDB against LanceDB,
+[benchmarks/README.md](benchmarks/README.md) measures SpikeDB against LanceDB,
 Qdrant Edge and USearch, reproducibly.
 
 ## Building
@@ -132,8 +132,8 @@ just check
 | [Node bindings](bindings/node/README.md) | TypeScript API and LanceDB differences |
 | [Wasm bindings](bindings/wasm/README.md) | Browser and edge build |
 | [Benchmarks](benchmarks/README.md) | Reproducible performance measurements |
-| [Rematch](benchmarks/results/rematch.md) | ArteryDB and Qdrant Edge side by side, wins and losses |
-| [Smoke tests](smoke/README.md) | Real use cases on LanceDB and ArteryDB |
+| [Rematch](benchmarks/results/rematch.md) | SpikeDB and Qdrant Edge side by side, wins and losses |
+| [Smoke tests](smoke/README.md) | Real use cases on LanceDB and SpikeDB |
 | [.github/SECURITY.md](.github/SECURITY.md) | Reporting a vulnerability privately |
 
 ## License

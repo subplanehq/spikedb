@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Runs mixed work on ArteryDB for hours, looking for leaks, wrong answers and slow decay.
+"""Runs mixed work on SpikeDB for hours, looking for leaks, wrong answers and slow decay.
 
     tools/build.sh
     python3 tools/soak.py --dir /tmp/soak --minutes 240      # every workload, side by side
@@ -14,7 +14,7 @@ Kill it whenever you like. The same command goes on where it stopped, after chec
 holds everything that was done, with the step that was cut short either whole or absent. A wrong
 answer stops the workload and ends its file with a `failed` line.
 
-`ARTERYDB_LIBRARY` picks another build of the library.
+`SPIKEDB_LIBRARY` picks another build of the library.
 """
 
 import argparse
@@ -162,7 +162,7 @@ class Model:
     def schema(self):
         import pyarrow as pa
 
-        how = {"artery.encoding": self.w.encoding, "artery.metric": self.w.metric}
+        how = {"spike.encoding": self.w.encoding, "spike.metric": self.w.metric}
         return pa.schema(
             [
                 pa.field("id", pa.int64()),
@@ -189,11 +189,11 @@ def help_out(root: str, inbox) -> None:
     """Another process with the table open. Does what it is told, and searches in between."""
     import ctypes
 
-    import arterydb
+    import spikedb
     import pyarrow as pa
 
     ctypes.CDLL(None).prctl(1, signal.SIGKILL)
-    table = arterydb.connect(root).open_table("t")
+    table = spikedb.connect(root).open_table("t")
     vector = table.schema.field("vector").type
     query = [0.1] * vector.list_size
     while True:
@@ -214,7 +214,7 @@ def help_out(root: str, inbox) -> None:
                 table.optimize(cleanup_older_than=KEEP)
             elif kind == "reopen":
                 table.close()
-                table = arterydb.connect(root).open_table("t")
+                table = spikedb.connect(root).open_table("t")
             inbox.send(None)
         except (EOFError, BrokenPipeError):
             return
@@ -279,7 +279,7 @@ class Soak:
         self.held = None
 
     def start(self) -> None:
-        import arterydb
+        import spikedb
 
         if self.state.exists():
             saved = json.loads(self.state.read_text())
@@ -290,7 +290,7 @@ class Soak:
         ops = []
         for line in self.journal_path.read_text().splitlines() if self.journal_path.exists() else []:
             ops.append(json.loads(line))
-        self.db = arterydb.connect(self.data)
+        self.db = spikedb.connect(self.data)
         for op in ops[:-1]:
             self.model.apply(op)
         exists = "t" in self.db.table_names()
@@ -402,7 +402,7 @@ class Soak:
 
     def old_versions(self) -> None:
         """Looks at the table as it was, and sometimes makes it that again."""
-        import arterydb
+        import spikedb
 
         m, turn = self.model, self.steps // VERSIONS_EVERY
         recent = [v for v in self.versions if time.time() - v[2] < KEEP.total_seconds() / 2]
@@ -428,7 +428,7 @@ class Soak:
             self.timed("tag", lambda: (tags.create if self.tagged is None else tags.update)("kept", now[0]))
             self.tagged = now[1]
         if turn % 25 == 0:
-            old = arterydb.connect(self.data).open_table("t")
+            old = spikedb.connect(self.data).open_table("t")
             old.checkout(now[0])
             self.held = (old, *now[:2])
 
@@ -549,11 +549,11 @@ class Soak:
         self.check_rows(found)
 
     def search_until(self, stop: threading.Event, trouble: list) -> None:
-        import arterydb
+        import spikedb
 
         while not stop.is_set():
             try:
-                threads = [threading.Thread(target=lambda: arterydb.connect(self.data).open_table("t").search(self.model.vectors[0]).limit(5).to_arrow()) for _ in range(2)]
+                threads = [threading.Thread(target=lambda: spikedb.connect(self.data).open_table("t").search(self.model.vectors[0]).limit(5).to_arrow()) for _ in range(2)]
                 for t in threads:
                     t.start()
                 self.table.search("w5", query_type="fts").where("score > 3").to_arrow()
@@ -594,10 +594,10 @@ class Soak:
             self.db.drop_table(name)
 
     def reopen(self) -> None:
-        import arterydb
+        import spikedb
 
         self.table.close()
-        self.db = arterydb.connect(self.data)
+        self.db = spikedb.connect(self.data)
         self.table = self.timed("open", lambda: self.db.open_table("t"))
         if self.helpers:
             self.helpers.ask(self.random.randrange(1, self.w.processes), "reopen")

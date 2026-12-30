@@ -1,4 +1,4 @@
-"""Versions, going back, tags and cleaning up, run against LanceDB itself and against ArteryDB."""
+"""Versions, going back, tags and cleaning up, run against LanceDB itself and against SpikeDB."""
 
 import datetime
 import importlib
@@ -12,7 +12,7 @@ NOW = datetime.timedelta(0)
 ERRORS = (ValueError, RuntimeError)
 
 
-@pytest.fixture(params=["lancedb", "arterydb"])
+@pytest.fixture(params=["lancedb", "spikedb"])
 def module(request):
     if request.param == "lancedb":
         pytest.importorskip("lancedb")
@@ -187,7 +187,7 @@ def test_cleaning_up(module, db, tmp_path):
     assert table.count_rows() == 40_000
     table.checkout_latest()
     before = table.version
-    if module.__name__ == "arterydb":
+    if module.__name__ == "spikedb":
         done = table.cleanup_old_versions(NOW)
         assert done.old_versions == before - 2 and done.bytes_removed > 0
     else:
@@ -225,7 +225,7 @@ def test_random_histories_are_the_same_in_both(tmp_path):
         rng = random.Random(seed)
         tables = [
             importlib.import_module(name).connect(tmp_path / f"{name}{seed}").create_table("t", rows(*range(5)))
-            for name in ("lancedb", "arterydb")
+            for name in ("lancedb", "spikedb")
         ]
         contents = [[list(range(5))], [list(range(5))]]
         at, new = 5, 0
@@ -272,13 +272,13 @@ def see(table, version):
 
 def test_others_read_old_versions_while_they_are_cleaned_up(tmp_path):
     """Whoever opens a version gets its rows or is told that it is gone, whatever happens meanwhile."""
-    import arterydb
+    import spikedb
 
-    table = arterydb.connect(tmp_path / "db").create_table("t", rows(0))
+    table = spikedb.connect(tmp_path / "db").create_table("t", rows(0))
     failed, stop = [], threading.Event()
 
     def read():
-        mine = arterydb.connect(tmp_path / "db").open_table("t")
+        mine = spikedb.connect(tmp_path / "db").open_table("t")
         try:
             while not stop.is_set():
                 for v in mine.list_versions()[-3:]:

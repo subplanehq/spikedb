@@ -1,4 +1,4 @@
-import { ArteryError } from "../../node/src/api/errors.js";
+import { SpikeError } from "../../node/src/api/errors.js";
 import { type Blob, FileError, NO_SPACE, type Store } from "./files.js";
 
 interface SyncHandle {
@@ -103,13 +103,13 @@ export class BrowserStorage implements Store {
 
   private constructor(private readonly dir: FileSystemDirectoryHandle) {}
 
-  static async open(name = "arterydb"): Promise<BrowserStorage> {
+  static async open(name = "spikedb"): Promise<BrowserStorage> {
     if (typeof name !== "string" || !/^[^\\/]+$/.test(name) || name === "." || name.includes("..")) {
-      throw new ArteryError("Invalid", "Bad storage name");
+      throw new SpikeError("Invalid", "Bad storage name");
     }
     const supported = typeof FileSystemFileHandle !== "undefined" && "createSyncAccessHandle" in FileSystemFileHandle.prototype;
     if (!supported) {
-      throw new ArteryError("Unsupported", "Browsers let only a dedicated worker keep a database: open it in one");
+      throw new SpikeError("Unsupported", "Browsers let only a dedicated worker keep a database: open it in one");
     }
     const root = await navigator.storage.getDirectory();
     const storage = new BrowserStorage(await root.getDirectoryHandle(name, { create: true }));
@@ -157,7 +157,7 @@ export class BrowserStorage implements Store {
       return new PoolFile(await open);
     } catch (error) {
       if ((error as Error).name !== "NoModificationAllowedError") throw error;
-      throw new ArteryError("Locked", "Another tab or worker has this storage open");
+      throw new SpikeError("Locked", "Another tab or worker has this storage open");
     }
   }
 

@@ -1,7 +1,7 @@
 /// Crash tests for whole sessions. A script runs against a table and a plain in-memory model of it,
 /// is stopped or made to fail at every write, sync and rename, and loses power. What the table opens
 /// as afterwards must be a state the model says was promised.
-namespace artery.storage.tests
+namespace spike.storage.tests
 
 @derive(Eq, Show)
 priv struct Model {
@@ -38,9 +38,9 @@ priv enum Step {
     Untag
 }
 
-priv struct World { now: Model, allowed: Vec<Option<Model>>, durability: artery.storage.Durability, errors: u64, bad: Vec<str> }
+priv struct World { now: Model, allowed: Vec<Option<Model>>, durability: spike.storage.Durability, errors: u64, bad: Vec<str> }
 
-priv fn World.new(durability: artery.storage.Durability, keep: bool) -> World {
+priv fn World.new(durability: spike.storage.Durability, keep: bool) -> World {
     World { now: Model { segments: [], log: [], published: 0, next: 0, keep }, allowed: [.None], durability, errors: 0, bad: [] }
 }
 
@@ -119,13 +119,13 @@ priv fn Model.back(m: Model, back: u64) -> Old {
     if back == 0 || m.old.is_empty() { m.as_old() } else { m.old[std.u64.saturating_sub(m.old.len(), back)].clone() }
 }
 
-priv fn read_model(mut t: artery.storage.Table, keep: bool) -> Model needs { std.sys.Fs, std.tasks.Tasks } fails { artery.core.Error } {
+priv fn read_model(mut t: spike.storage.Table, keep: bool) -> Model needs { std.sys.Fs, std.tasks.Tasks } fails { spike.core.Error } {
     let now = read_state(mut t)?
     let version = t.version()
     let old: Vec<Old> = []
     for (v, _) in t.versions()? {
         if v == version { continue }
-        let then = artery.storage.Table.open_version(DIR, v)?
+        let then = spike.storage.Table.open_version(DIR, v)?
         let found = try read_state(mut then)
         then.abandon()
         if found is .Ok(m) && m.version != v { fail .Invalid { what: "version $v opens as another" } }
@@ -134,7 +134,7 @@ priv fn read_model(mut t: artery.storage.Table, keep: bool) -> Model needs { std
     Model { old, tags: t.tags().to_vec(), keep, ..now }
 }
 
-priv fn read_state(mut t: artery.storage.Table) -> Model needs { std.sys.Fs, std.tasks.Tasks } fails { artery.core.Error } {
+priv fn read_state(mut t: spike.storage.Table) -> Model needs { std.sys.Fs, std.tasks.Tasks } fails { spike.core.Error } {
     t.verify()?
     let segments: Vec<(u32, i64, u32, u32)> = []
     for s in t.segments() {
@@ -146,36 +146,36 @@ priv fn read_state(mut t: artery.storage.Table) -> Model needs { std.sys.Fs, std
     Model { segments, log: log_of(mut t)?, published: t.published_seq(), next: t.next_segment_id(), max_len: t.schema().fields[1].text.max_len, version: t.version() }
 }
 
-priv fn limited(t: artery.storage.Table, max_len: u32) -> artery.core.Schema {
+priv fn limited(t: spike.storage.Table, max_len: u32) -> spike.core.Schema {
     let out = t.schema().to_owned()
     out.fields[1].text.max_len = max_len
     out
 }
 
-priv fn rows_as(schema: artery.core.Schema, start: i64, n: u32) -> artery.core.Batch {
+priv fn rows_as(schema: spike.core.Schema, start: i64, n: u32) -> spike.core.Batch {
     let out = rows(start, n)
     out.schema = schema.clone()
     out
 }
 
-priv fn segment_as(schema: artery.core.Schema, start: i64, n: u32) -> std.bytes.Bytes fails { artery.core.Error } {
-    artery.format.encode_segment(n, artery.storage.encode_columns(rows_as(schema, start, n))?)
+priv fn segment_as(schema: spike.core.Schema, start: i64, n: u32) -> std.bytes.Bytes fails { spike.core.Error } {
+    spike.format.encode_segment(n, spike.storage.encode_columns(rows_as(schema, start, n))?)
 }
 
-priv fn perform(mut t: artery.storage.Table, before: Model, step: Step) needs { std.sys.Fs, artery.storage.StoreOps, std.tasks.Tasks } fails { artery.core.Error } {
+priv fn perform(mut t: spike.storage.Table, before: Model, step: Step) needs { std.sys.Fs, spike.storage.StoreOps, std.tasks.Tasks } fails { spike.core.Error } {
     match step {
         .Insert { start, rows: n } => { let _ = t.append(.Insert(rows_as(t.schema(), start, n)))? }
-        .Delete { rows: n } => { let _ = t.append(.Delete([artery.core.RowId { segment: 0, doc: i } for i in 0..n]))? }
+        .Delete { rows: n } => { let _ = t.append(.Delete([spike.core.RowId { segment: 0, doc: i } for i in 0..n]))? }
         .Change { start, rows: n } => { let _ = t.append(change(t.schema(), start, n))? }
         .Several { start, rows: n } => { let _ = t.append_all([.Insert(rows_as(t.schema(), start, 1)), change(t.schema(), start, n)])? }
         .Publish { add, drop, .. } => {
             let after = before.after(step)
             let files: Vec<std.bytes.Bytes> = if add > 0 { [segment_as(t.schema(), before.next.to_i64() * 1000, add)?] } else { [] }
             let dropped: Vec<u32> = if drop && !before.segments.is_empty() { [before.segments[0].0] } else { [] }
-            let deleted: Vec<(u32, artery.core.DocBits)> = []
+            let deleted: Vec<(u32, spike.core.DocBits)> = []
             for s in after.segments {
                 if s.3 > 0 {
-                    let bits = artery.core.DocBits.none(s.2)
+                    let bits = spike.core.DocBits.none(s.2)
                     bits.insert(0)
                     deleted.push((s.0, move bits))
                 }
@@ -192,15 +192,15 @@ priv fn perform(mut t: artery.storage.Table, before: Model, step: Step) needs { 
             t.replace_log([.Insert(rows_as(t.schema(), start, n))], drop, [], false)?
         }
         .Replace { start, rows: n } => {
-            let ops: Vec<artery.storage.Op> = if n > 0 { [.Insert(rows(start, n))] } else { [] }
+            let ops: Vec<spike.storage.Op> = if n > 0 { [.Insert(rows(start, n))] } else { [] }
             t.replace_all(schema(), ops, true)?
         }
         .Columns { max_len, start, rows: n, drop } => {
             let wanted = limited(t, max_len)
             let kept = before.after(step).segments
-            let add = [artery.format.encode_segment(s.2, artery.storage.encode_columns(text_only(rows_as(wanted, s.1, s.2)))?) for s in kept]
+            let add = [spike.format.encode_segment(s.2, spike.storage.encode_columns(text_only(rows_as(wanted, s.1, s.2)))?) for s in kept]
             let dropped: Vec<u32> = if drop && !before.segments.is_empty() { [before.segments[0].0] } else { [] }
-            t.change_columns(artery.storage.NewColumns { schema: wanted.clone(), from: [.Some(0), .None, .Some(2), .Some(3), .Some(4)], add }, [.Insert(rows_as(wanted, start, n))], dropped, [])?
+            t.change_columns(spike.storage.NewColumns { schema: wanted.clone(), from: [.Some(0), .None, .Some(2), .Some(3), .Some(4)], add }, [.Insert(rows_as(wanted, start, n))], dropped, [])?
         }
         .Flush => t.flush()?
         .Forget => { let _ = t.forget(1)? }
@@ -211,15 +211,15 @@ priv fn perform(mut t: artery.storage.Table, before: Model, step: Step) needs { 
     }
 }
 
-priv fn text_only(b: artery.core.Batch) -> artery.core.Batch {
-    artery.core.Batch { schema: artery.core.Schema { fields: [b.schema.fields[1].clone()] }, rows: b.rows, columns: [artery.core.Column { data: b.columns[1].data.clone(), valid: b.columns[1].valid.clone() }] }
+priv fn text_only(b: spike.core.Batch) -> spike.core.Batch {
+    spike.core.Batch { schema: spike.core.Schema { fields: [b.schema.fields[1].clone()] }, rows: b.rows, columns: [spike.core.Column { data: b.columns[1].data.clone(), valid: b.columns[1].valid.clone() }] }
 }
 
-priv fn change(schema: artery.core.Schema, start: i64, n: u32) -> artery.storage.Op {
-    .Change { gone: [artery.core.RowId { segment: 0, doc: i } for i in 0..n], rows: rows_as(schema, start, n) }
+priv fn change(schema: spike.core.Schema, start: i64, n: u32) -> spike.storage.Op {
+    .Change { gone: [spike.core.RowId { segment: 0, doc: i } for i in 0..n], rows: rows_as(schema, start, n) }
 }
 
-priv fn World.step(mut w: World, mut t: artery.storage.Table, step: Step) -> bool needs { std.sys.Fs, std.tasks.Tasks, artery.storage.StoreOps } {
+priv fn World.step(mut w: World, mut t: spike.storage.Table, step: Step) -> bool needs { std.sys.Fs, std.tasks.Tasks, spike.storage.StoreOps } {
     let next = w.now.after(step)
     match (try perform(mut t, w.now, step)) {
         .Ok(_) => {
@@ -242,7 +242,7 @@ priv fn World.step(mut w: World, mut t: artery.storage.Table, step: Step) -> boo
     true
 }
 
-priv fn World.run(mut w: World, script: [Step], stop: bool) needs { std.sys.Fs, std.tasks.Tasks, artery.storage.StoreOps } {
+priv fn World.run(mut w: World, script: [Step], stop: bool) needs { std.sys.Fs, std.tasks.Tasks, spike.storage.StoreOps } {
     let at: u64 = 0
     for _ in 0..script.len() + 4 {
         match (try open_or_create(w.durability, w.now.keep)) {
@@ -272,11 +272,11 @@ priv fn World.run(mut w: World, script: [Step], stop: bool) needs { std.sys.Fs, 
     }
 }
 
-priv fn open_or_create(durability: artery.storage.Durability, keep_old: bool) -> artery.storage.Table needs { std.sys.Fs, std.tasks.Tasks, artery.storage.StoreOps } fails { artery.core.Error } {
+priv fn open_or_create(durability: spike.storage.Durability, keep_old: bool) -> spike.storage.Table needs { std.sys.Fs, std.tasks.Tasks, spike.storage.StoreOps } fails { spike.core.Error } {
     if std.sys.Fs.exists("$DIR/CURRENT") ?? false {
-        return artery.storage.Table.open(DIR, .{ durability, keep_old })?
+        return spike.storage.Table.open(DIR, .{ durability, keep_old })?
     }
-    artery.storage.Table.create(DIR, schema(), .{ durability, keep_old })?
+    spike.storage.Table.create(DIR, schema(), .{ durability, keep_old })?
 }
 
 priv fn World.first_bad(w: World) -> str { if w.bad.is_empty() { "" } else { w.bad[0].clone() } }
@@ -305,7 +305,7 @@ priv fn World.lose_power(mut w: World, seed: u64) needs { std.sys.Fs, std.sim.Di
     if !std.sys.Fs.exists("$DIR/CURRENT")? { w.settle(.None, "crash") }
 }
 
-priv fn World.crash(mut w: World, seed: u64) needs { std.sys.Fs, std.sim.Disk, std.tasks.Tasks, artery.storage.StoreOps } fails { std.sys.IoError } {
+priv fn World.crash(mut w: World, seed: u64) needs { std.sys.Fs, std.sim.Disk, std.tasks.Tasks, spike.storage.StoreOps } fails { std.sys.IoError } {
     std.sim.Disk.faults(.{ eio_at: 0, space: 0 })
     w.lose_power(seed)?
     w.run([.Insert { start: 77, rows: 1 }, .Reopen, .Publish { keep: 0, add: 1, drop: false, delete: false }, .Reopen], false)
@@ -358,7 +358,7 @@ priv const SCRIPT: [Step; 41] = [
 
 priv const CRASHES: u64 = 6
 
-priv fn cut_everywhere(durability: artery.storage.Durability, keep: bool, part: u64, parts: u64) -> (u64, Vec<str>) needs { std.sys.Fs, std.sim.Disk, std.tasks.Tasks, artery.storage.StoreOps } fails { std.sys.IoError } {
+priv fn cut_everywhere(durability: spike.storage.Durability, keep: bool, part: u64, parts: u64) -> (u64, Vec<str>) needs { std.sys.Fs, std.sim.Disk, std.tasks.Tasks, spike.storage.StoreOps } fails { std.sys.IoError } {
     let w = World.new(durability, keep)
     let _ = std.sim.Disk.run(.Cut { at: 0, before: false })?
     w.run(SCRIPT, true)
@@ -384,7 +384,7 @@ priv fn cut_everywhere(durability: artery.storage.Durability, keep: bool, part: 
     (edges, bad)
 }
 
-test "a power loss at any write leaves exactly what was promised" (seed: u64) { provide { std.sys.Env.Empty, artery.storage.StoreOps.Off } {
+test "a power loss at any write leaves exactly what was promised" (seed: u64) { provide { std.sys.Env.Empty, spike.storage.StoreOps.Off } {
     provide { std.sys.Clock.Live, http.Client.Stub(http.ClientStubConfig.empty()) } { provide { std.sim.SimDisk, std.sys.SimFs, std.tasks.PoolTasks } {
         let (edges, bad) = cut_everywhere(.Commit, seed % 16 < 8, seed % 8 * 2, 16)?
         assert edges > 25 && (if bad.is_empty() { "" } else { bad[0].clone() }) == ""
@@ -392,21 +392,21 @@ test "a power loss at any write leaves exactly what was promised" (seed: u64) { 
     }
  }}
 
-test "a power loss at any other write leaves exactly what was promised" (seed: u64) { provide { std.sys.Env.Empty, artery.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } { provide { std.sys.Clock.Live } {
+test "a power loss at any other write leaves exactly what was promised" (seed: u64) { provide { std.sys.Env.Empty, spike.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } { provide { std.sys.Clock.Live } {
     provide { std.sim.SimDisk, std.sys.SimFs, std.tasks.PoolTasks } {
         let (edges, bad) = cut_everywhere(.Commit, seed % 16 < 8, seed % 8 * 2 + 1, 16)?
         assert edges > 25 && (if bad.is_empty() { "" } else { bad[0].clone() }) == ""
     }
  } } }}
 
-test "a power loss at any write of a lazy table leaves a prefix" (seed: u64) { provide { std.sys.Env.Empty, artery.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } { provide { std.sys.Clock.Live } {
+test "a power loss at any write of a lazy table leaves a prefix" (seed: u64) { provide { std.sys.Env.Empty, spike.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } { provide { std.sys.Clock.Live } {
     provide { std.sim.SimDisk, std.sys.SimFs, std.tasks.PoolTasks } {
         let (edges, bad) = cut_everywhere(.Lazy, seed % 16 >= 8, seed % 8, 8)?
         assert edges > 50 && (if bad.is_empty() { "" } else { bad[0].clone() }) == ""
     }
  } } }}
 
-priv fn fail_everywhere(durability: artery.storage.Durability, keep: bool, short: bool, part: u64, parts: u64) -> (u64, Vec<str>) needs { std.sys.Fs, std.sim.Disk, std.tasks.Tasks, artery.storage.StoreOps } fails { std.sys.IoError } {
+priv fn fail_everywhere(durability: spike.storage.Durability, keep: bool, short: bool, part: u64, parts: u64) -> (u64, Vec<str>) needs { std.sys.Fs, std.sim.Disk, std.tasks.Tasks, spike.storage.StoreOps } fails { std.sys.IoError } {
     let bad: Vec<str> = []
     let (tried, silent) = (0u64, 0u64)
     let at = if part == 0 { parts } else { part }
@@ -433,9 +433,9 @@ priv fn fail_everywhere(durability: artery.storage.Durability, keep: bool, short
     (tried, bad)
 }
 
-test "every step works on a disk without errors" { provide { std.sys.Env.Empty, artery.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } { provide { std.sys.Clock.Live } {
+test "every step works on a disk without errors" { provide { std.sys.Env.Empty, spike.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } { provide { std.sys.Clock.Live } {
     provide { std.sim.SimDisk, std.sys.SimFs, std.tasks.PoolTasks } {
-        for (durability, keep) in [(artery.storage.Durability.Commit, true), (.Commit, false), (.Lazy, true), (.Lazy, false)] {
+        for (durability, keep) in [(spike.storage.Durability.Commit, true), (.Commit, false), (.Lazy, true), (.Lazy, false)] {
             let _ = std.sim.Disk.run(.Reset)?
             let w = World.new(durability, keep)
             w.run(SCRIPT, false)
@@ -444,9 +444,9 @@ test "every step works on a disk without errors" { provide { std.sys.Env.Empty, 
     }
  } } }}
 
-test "a disk error at any write is reported and loses nothing" (seed: u64) { provide { std.sys.Env.Empty, artery.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } { provide { std.sys.Clock.Live } {
+test "a disk error at any write is reported and loses nothing" (seed: u64) { provide { std.sys.Env.Empty, spike.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } { provide { std.sys.Clock.Live } {
     provide { std.sim.SimDisk, std.sys.SimFs, std.tasks.PoolTasks } {
-        for durability in [artery.storage.Durability.Commit, .Lazy] {
+        for durability in [spike.storage.Durability.Commit, .Lazy] {
             for short in [false, true] {
                 let (tried, bad) = fail_everywhere(durability, short == (seed % 16 < 8), short, seed % 8, 8)?
                 assert tried > 6 * CRASHES && (if bad.is_empty() { "" } else { bad[0].clone() }) == ""
@@ -474,7 +474,7 @@ priv fn random_step(mut rng: std.Tape, at: u64) -> Step {
     }
 }
 
-test "random sessions, crashes and disk errors never lose or invent anything" (seed: u64) { provide { std.sys.Env.Empty, artery.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } { provide { std.sys.Clock.Live } {
+test "random sessions, crashes and disk errors never lose or invent anything" (seed: u64) { provide { std.sys.Env.Empty, spike.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } { provide { std.sys.Clock.Live } {
     let rng = std.tape.fresh(seed)
     let (cuts, errors, at) = (0u64, 0u64, 0u64)
     for run in 0..12u64 {
@@ -515,7 +515,7 @@ test "random sessions, crashes and disk errors never lose or invent anything" (s
  } } }}
 
 
-priv fn live_rows(mut t: artery.storage.Table) -> u64 needs { std.sys.Fs } fails { artery.core.Error } {
+priv fn live_rows(mut t: spike.storage.Table) -> u64 needs { std.sys.Fs } fails { spike.core.Error } {
     let n: u64 = 0
     for s in t.segments() {
         n += s.head.docs.to_u64()
@@ -531,31 +531,31 @@ priv fn live_rows(mut t: artery.storage.Table) -> u64 needs { std.sys.Fs } fails
     n
 }
 
-priv fn main_is(rows_wanted: u64) -> bool needs { std.sys.Fs, std.tasks.Tasks, artery.storage.StoreOps } fails { artery.core.Error } {
-    let t = artery.storage.Table.open(DIR, .{ keep_old: true })?
+priv fn main_is(rows_wanted: u64) -> bool needs { std.sys.Fs, std.tasks.Tasks, spike.storage.StoreOps } fails { spike.core.Error } {
+    let t = spike.storage.Table.open(DIR, .{ keep_old: true })?
     defer t.close()?
     t.verify()?
     live_rows(mut t)? == rows_wanted
 }
 
-priv fn make_branch_base() needs { std.sys.Fs, artery.storage.StoreOps, std.tasks.Tasks } fails { artery.core.Error } {
-    let t = artery.storage.Table.create(DIR, schema(), .{ keep_old: true })?
+priv fn make_branch_base() needs { std.sys.Fs, spike.storage.StoreOps, std.tasks.Tasks } fails { spike.core.Error } {
+    let t = spike.storage.Table.create(DIR, schema(), .{ keep_old: true })?
     defer t.close()?
     let _ = t.append(.Insert(rows(0, 3)))?
     let _ = t.create_branch("dev", .None, .None, .None)?
 }
 
-priv layer BranchCreate(): std.sim.CutSweepTarget needs { std.sys.Fs, std.tasks.Tasks, artery.storage.StoreOps } {
+priv layer BranchCreate(): std.sim.CutSweepTarget needs { std.sys.Fs, std.tasks.Tasks, spike.storage.StoreOps } {
     fn setup() fails { std.sys.IoError } {
         try {
-            let t = artery.storage.Table.create(DIR, schema(), .{ keep_old: true })?
+            let t = spike.storage.Table.create(DIR, schema(), .{ keep_old: true })?
             defer t.close()?
             let _ = t.append(.Insert(rows(0, 3)))?
         } catch { _ => fail std.sys.io_of(std.os.EIO, DIR) }
     }
     fn run() fails { std.sys.IoError } {
         try {
-            let t = artery.storage.Table.open(DIR, .{ keep_old: true })?
+            let t = spike.storage.Table.open(DIR, .{ keep_old: true })?
             defer t.close()?
             let _ = t.create_branch("dev", .None, .None, .None)?
         } catch { _ => fail std.sys.io_of(std.os.EIO, DIR) }
@@ -563,7 +563,7 @@ priv layer BranchCreate(): std.sim.CutSweepTarget needs { std.sys.Fs, std.tasks.
     fn verify() -> bool fails { std.sys.IoError } {
         try {
             if !main_is(3)? { return false }
-            match (try artery.storage.Table.open_branch(DIR, "dev", .{ keep_old: true })) {
+            match (try spike.storage.Table.open_branch(DIR, "dev", .{ keep_old: true })) {
                 .Ok(dev) => {
                     defer dev.close()?
                     dev.verify()?
@@ -580,19 +580,19 @@ priv layer BranchCreate(): std.sim.CutSweepTarget needs { std.sys.Fs, std.tasks.
 }
 
 test "a branch create is whole or absent after a power loss at any write" { provide { std.sys.Env.Empty } {
-    let sweep = provide { artery.storage.StoreOps.Off, std.sys.Clock.Live, http.Client.Stub(http.ClientStubConfig.empty()), std.sim.SimDisk, std.sys.SimFs, BranchCreate, std.tasks.PoolTasks } { std.sim.sim_fs_cut_sweep()? }
+    let sweep = provide { spike.storage.StoreOps.Off, std.sys.Clock.Live, http.Client.Stub(http.ClientStubConfig.empty()), std.sim.SimDisk, std.sys.SimFs, BranchCreate, std.tasks.PoolTasks } { std.sim.sim_fs_cut_sweep()? }
     assert sweep.baseline()
     assert sweep.edges() > 5
     assert sweep.passed()
  }}
 
-priv layer BranchWrite(): std.sim.CutSweepTarget needs { std.sys.Fs, std.tasks.Tasks, artery.storage.StoreOps } {
+priv layer BranchWrite(): std.sim.CutSweepTarget needs { std.sys.Fs, std.tasks.Tasks, spike.storage.StoreOps } {
     fn setup() fails { std.sys.IoError } {
         try { make_branch_base()? } catch { _ => fail std.sys.io_of(std.os.EIO, DIR) }
     }
     fn run() fails { std.sys.IoError } {
         try {
-            let dev = artery.storage.Table.open_branch(DIR, "dev", .{ keep_old: true })?
+            let dev = spike.storage.Table.open_branch(DIR, "dev", .{ keep_old: true })?
             defer dev.close()?
             let _ = dev.append(.Insert(rows(3, 2)))?
         } catch { _ => fail std.sys.io_of(std.os.EIO, DIR) }
@@ -600,7 +600,7 @@ priv layer BranchWrite(): std.sim.CutSweepTarget needs { std.sys.Fs, std.tasks.T
     fn verify() -> bool fails { std.sys.IoError } {
         try {
             if !main_is(3)? { return false }
-            let dev = artery.storage.Table.open_branch(DIR, "dev", .{ keep_old: true })?
+            let dev = spike.storage.Table.open_branch(DIR, "dev", .{ keep_old: true })?
             defer dev.close()?
             dev.verify()?
             let n = live_rows(mut dev)?
@@ -610,24 +610,24 @@ priv layer BranchWrite(): std.sim.CutSweepTarget needs { std.sys.Fs, std.tasks.T
 }
 
 test "a write on a branch is the old rows or the new rows after a power loss at any write" { provide { std.sys.Env.Empty } {
-    let sweep = provide { artery.storage.StoreOps.Off, std.sys.Clock.Live, http.Client.Stub(http.ClientStubConfig.empty()), std.sim.SimDisk, std.sys.SimFs, BranchWrite, std.tasks.PoolTasks } { std.sim.sim_fs_cut_sweep()? }
+    let sweep = provide { spike.storage.StoreOps.Off, std.sys.Clock.Live, http.Client.Stub(http.ClientStubConfig.empty()), std.sim.SimDisk, std.sys.SimFs, BranchWrite, std.tasks.PoolTasks } { std.sim.sim_fs_cut_sweep()? }
     assert sweep.baseline()
     assert sweep.edges() > 5
     assert sweep.passed()
  }}
 
-priv layer BranchOptimize(): std.sim.CutSweepTarget needs { std.sys.Fs, std.tasks.Tasks, artery.storage.StoreOps } {
+priv layer BranchOptimize(): std.sim.CutSweepTarget needs { std.sys.Fs, std.tasks.Tasks, spike.storage.StoreOps } {
     fn setup() fails { std.sys.IoError } {
         try {
             make_branch_base()?
-            let dev = artery.storage.Table.open_branch(DIR, "dev", .{ keep_old: true })?
+            let dev = spike.storage.Table.open_branch(DIR, "dev", .{ keep_old: true })?
             defer dev.close()?
             let _ = dev.append(.Insert(rows(3, 2)))?
         } catch { _ => fail std.sys.io_of(std.os.EIO, DIR) }
     }
     fn run() fails { std.sys.IoError } {
         try {
-            let dev = artery.storage.Table.open_branch(DIR, "dev", .{ keep_old: true })?
+            let dev = spike.storage.Table.open_branch(DIR, "dev", .{ keep_old: true })?
             defer dev.close()?
             let seg = segment(0, 5)?
             dev.publish([seg], [], [], dev.last_seq())?
@@ -636,7 +636,7 @@ priv layer BranchOptimize(): std.sim.CutSweepTarget needs { std.sys.Fs, std.task
     fn verify() -> bool fails { std.sys.IoError } {
         try {
             if !main_is(3)? { return false }
-            let dev = artery.storage.Table.open_branch(DIR, "dev", .{ keep_old: true })?
+            let dev = spike.storage.Table.open_branch(DIR, "dev", .{ keep_old: true })?
             defer dev.close()?
             dev.verify()?
             let v = dev.version()
@@ -646,17 +646,17 @@ priv layer BranchOptimize(): std.sim.CutSweepTarget needs { std.sys.Fs, std.task
 }
 
 test "an optimize on a branch is whole after a power loss at any write" { provide { std.sys.Env.Empty } {
-    let sweep = provide { artery.storage.StoreOps.Off, std.sys.Clock.Live, http.Client.Stub(http.ClientStubConfig.empty()), std.sim.SimDisk, std.sys.SimFs, BranchOptimize, std.tasks.PoolTasks } { std.sim.sim_fs_cut_sweep()? }
+    let sweep = provide { spike.storage.StoreOps.Off, std.sys.Clock.Live, http.Client.Stub(http.ClientStubConfig.empty()), std.sim.SimDisk, std.sys.SimFs, BranchOptimize, std.tasks.PoolTasks } { std.sim.sim_fs_cut_sweep()? }
     assert sweep.baseline()
     assert sweep.edges() > 5
     assert sweep.passed()
  }}
 
-priv layer BranchDelete(): std.sim.CutSweepTarget needs { std.sys.Fs, std.tasks.Tasks, artery.storage.StoreOps } {
+priv layer BranchDelete(): std.sim.CutSweepTarget needs { std.sys.Fs, std.tasks.Tasks, spike.storage.StoreOps } {
     fn setup() fails { std.sys.IoError } {
         try {
             make_branch_base()?
-            let dev = artery.storage.Table.open_branch(DIR, "dev", .{ keep_old: true })?
+            let dev = spike.storage.Table.open_branch(DIR, "dev", .{ keep_old: true })?
             defer dev.close()?
             let _ = dev.append(.Insert(rows(3, 2)))?
             let seg = segment(0, 5)?
@@ -665,7 +665,7 @@ priv layer BranchDelete(): std.sim.CutSweepTarget needs { std.sys.Fs, std.tasks.
     }
     fn run() fails { std.sys.IoError } {
         try {
-            let t = artery.storage.Table.open(DIR, .{ keep_old: true })?
+            let t = spike.storage.Table.open(DIR, .{ keep_old: true })?
             defer t.close()?
             t.delete_branch("dev")?
         } catch { _ => fail std.sys.io_of(std.os.EIO, DIR) }
@@ -673,7 +673,7 @@ priv layer BranchDelete(): std.sim.CutSweepTarget needs { std.sys.Fs, std.tasks.
     fn verify() -> bool fails { std.sys.IoError } {
         try {
             if !main_is(3)? { return false }
-            match (try artery.storage.Table.open_branch(DIR, "dev", .{ keep_old: true })) {
+            match (try spike.storage.Table.open_branch(DIR, "dev", .{ keep_old: true })) {
                 .Ok(dev) => {
                     defer dev.close()?
                     dev.verify()?
@@ -690,41 +690,41 @@ priv layer BranchDelete(): std.sim.CutSweepTarget needs { std.sys.Fs, std.tasks.
 }
 
 test "deleting a branch is whole or absent after a power loss at any write" { provide { std.sys.Env.Empty } {
-    let sweep = provide { artery.storage.StoreOps.Off, std.sys.Clock.Live, http.Client.Stub(http.ClientStubConfig.empty()), std.sim.SimDisk, std.sys.SimFs, BranchDelete, std.tasks.PoolTasks } { std.sim.sim_fs_cut_sweep()? }
+    let sweep = provide { spike.storage.StoreOps.Off, std.sys.Clock.Live, http.Client.Stub(http.ClientStubConfig.empty()), std.sim.SimDisk, std.sys.SimFs, BranchDelete, std.tasks.PoolTasks } { std.sim.sim_fs_cut_sweep()? }
     assert sweep.baseline()
     assert sweep.edges() > 5
     assert sweep.passed()
  }}
 
-priv fn branch_gc_setup() needs { std.sys.Fs, std.tasks.Tasks, artery.storage.StoreOps } fails { artery.core.Error } {
+priv fn branch_gc_setup() needs { std.sys.Fs, std.tasks.Tasks, spike.storage.StoreOps } fails { spike.core.Error } {
     {
-        let t = artery.storage.Table.create(DIR, schema(), .{ keep_old: true })?
+        let t = spike.storage.Table.create(DIR, schema(), .{ keep_old: true })?
         defer t.close()?
         let _ = t.append(.Insert(rows(0, 3)))?
         let _ = t.publish([segment(0, 3)?], [], [], 1)?
         let _ = t.create_branch("dev", .None, .None, .None)?
     }
-    let dev = artery.storage.Table.open_branch(DIR, "dev", .{ keep_old: true })?
+    let dev = spike.storage.Table.open_branch(DIR, "dev", .{ keep_old: true })?
     defer dev.close()?
     let _ = dev.append(.Insert(rows(3, 2)))?
     let _ = dev.publish([segment(0, 5)?], [0], [], dev.last_seq())?
     let _ = dev.append(.Insert(rows(5, 2)))?
 }
 
-priv fn branch_is_open(rows_wanted: u64) -> bool needs { std.sys.Fs, std.tasks.Tasks, artery.storage.StoreOps } fails { artery.core.Error } {
-    let dev = artery.storage.Table.open_branch(DIR, "dev", .{ keep_old: true })?
+priv fn branch_is_open(rows_wanted: u64) -> bool needs { std.sys.Fs, std.tasks.Tasks, spike.storage.StoreOps } fails { spike.core.Error } {
+    let dev = spike.storage.Table.open_branch(DIR, "dev", .{ keep_old: true })?
     defer dev.close()?
     dev.verify()?
     live_rows(mut dev)? == rows_wanted
 }
 
-priv layer BranchGcBranch(): std.sim.CutSweepTarget needs { std.sys.Fs, std.tasks.Tasks, artery.storage.StoreOps } {
+priv layer BranchGcBranch(): std.sim.CutSweepTarget needs { std.sys.Fs, std.tasks.Tasks, spike.storage.StoreOps } {
     fn setup() fails { std.sys.IoError } {
         try { branch_gc_setup()? } catch { _ => fail std.sys.io_of(std.os.EIO, DIR) }
     }
     fn run() fails { std.sys.IoError } {
         try {
-            let dev = artery.storage.Table.open_branch(DIR, "dev", .{ keep_old: true })?
+            let dev = spike.storage.Table.open_branch(DIR, "dev", .{ keep_old: true })?
             defer dev.close()?
             let _ = dev.forget(1 << 62)?
         } catch { _ => fail std.sys.io_of(std.os.EIO, DIR) }
@@ -737,19 +737,19 @@ priv layer BranchGcBranch(): std.sim.CutSweepTarget needs { std.sys.Fs, std.task
 }
 
 test "cleaning a branch's old versions never deletes files that main or the branch uses" { provide { std.sys.Env.Empty } {
-    let sweep = provide { artery.storage.StoreOps.Off, std.sys.Clock.Live, http.Client.Stub(http.ClientStubConfig.empty()), std.sim.SimDisk, std.sys.SimFs, BranchGcBranch, std.tasks.PoolTasks } { std.sim.sim_fs_cut_sweep()? }
+    let sweep = provide { spike.storage.StoreOps.Off, std.sys.Clock.Live, http.Client.Stub(http.ClientStubConfig.empty()), std.sim.SimDisk, std.sys.SimFs, BranchGcBranch, std.tasks.PoolTasks } { std.sim.sim_fs_cut_sweep()? }
     assert sweep.baseline()
     assert sweep.edges() > 5
     assert sweep.passed()
  }}
 
-priv layer BranchGcMain(): std.sim.CutSweepTarget needs { std.sys.Fs, std.tasks.Tasks, artery.storage.StoreOps } {
+priv layer BranchGcMain(): std.sim.CutSweepTarget needs { std.sys.Fs, std.tasks.Tasks, spike.storage.StoreOps } {
     fn setup() fails { std.sys.IoError } {
         try { branch_gc_setup()? } catch { _ => fail std.sys.io_of(std.os.EIO, DIR) }
     }
     fn run() fails { std.sys.IoError } {
         try {
-            let t = artery.storage.Table.open(DIR, .{ keep_old: true })?
+            let t = spike.storage.Table.open(DIR, .{ keep_old: true })?
             defer t.close()?
             let _ = t.forget(1 << 62)?
         } catch { _ => fail std.sys.io_of(std.os.EIO, DIR) }
@@ -762,7 +762,7 @@ priv layer BranchGcMain(): std.sim.CutSweepTarget needs { std.sys.Fs, std.tasks.
 }
 
 test "cleaning main's old versions never deletes files that a branch uses" { provide { std.sys.Env.Empty } {
-    let sweep = provide { artery.storage.StoreOps.Off, std.sys.Clock.Live, http.Client.Stub(http.ClientStubConfig.empty()), std.sim.SimDisk, std.sys.SimFs, BranchGcMain, std.tasks.PoolTasks } { std.sim.sim_fs_cut_sweep()? }
+    let sweep = provide { spike.storage.StoreOps.Off, std.sys.Clock.Live, http.Client.Stub(http.ClientStubConfig.empty()), std.sim.SimDisk, std.sys.SimFs, BranchGcMain, std.tasks.PoolTasks } { std.sim.sim_fs_cut_sweep()? }
     assert sweep.baseline()
     assert sweep.edges() > 5
     assert sweep.passed()

@@ -20,7 +20,7 @@ def pictures():
 def fill(engine, db, vectors, name="images"):
     column = pa.FixedSizeListArray.from_arrays(pa.array(vectors.ravel()), vectors.shape[1])
     table = db.create_table(name, data=pa.table({"id": np.arange(len(vectors)), "vector": column}))
-    if engine == "arterydb":
+    if engine == "spikedb":
         table.create_index(metric="cosine")
     else:
         table.create_index(metric="cosine", index_type="IVF_HNSW_SQ", num_partitions=1, vector_column_name="vector")

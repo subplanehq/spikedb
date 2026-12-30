@@ -7,20 +7,20 @@ import { after, before, test } from "node:test";
 import { type Browser, type BrowserContext, chromium, type Page } from "playwright-core";
 
 const browserPath = [
-  process.env.ARTERYDB_CHROMIUM, "/opt/pw-browsers/chromium", "/usr/bin/chromium", "/usr/bin/google-chrome",
+  process.env.SPIKEDB_CHROMIUM, "/opt/pw-browsers/chromium", "/usr/bin/chromium", "/usr/bin/google-chrome",
   "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
 ].find((path) => path && existsSync(path));
-const skip = browserPath ? false : "no Chromium found; set ARTERYDB_CHROMIUM";
+const skip = browserPath ? false : "no Chromium found; set SPIKEDB_CHROMIUM";
 
 const WORKER = `
-import * as arterydb from "/dist/index.js";
+import * as spikedb from "/dist/index.js";
 let storage;
-globalThis.open = async (name) => arterydb.connect("db", { storage: (storage ??= await arterydb.BrowserStorage.open(name)) });
+globalThis.open = async (name) => spikedb.connect("db", { storage: (storage ??= await spikedb.BrowserStorage.open(name)) });
 globalThis.shut = () => { storage.close(); storage = undefined; };
 onmessage = async ({ data }) => {
   try {
-    const run = new (async () => {}).constructor("arterydb", data);
-    postMessage({ value: await run(arterydb) });
+    const run = new (async () => {}).constructor("spikedb", data);
+    postMessage({ value: await run(spikedb) });
   } catch (error) {
     postMessage({ error: String(error.kind ?? error.stack) });
   }
@@ -75,10 +75,10 @@ const ask = (page: Page, body: string) => page.evaluate((text) => (globalThis as
 test("searches in the page, in memory", { skip }, async () => {
   const page = await visit();
   const found = await page.evaluate(async () => {
-    const arterydb = await import("/dist/index.js" as string);
-    const db = await arterydb.connect("db");
+    const spikedb = await import("/dist/index.js" as string);
+    const db = await spikedb.connect("db");
     const table = await db.createTable("docs", [{ id: 1, vector: [1, 0] }, { id: 2, vector: [0, 1] }]);
-    const refused = await arterydb.BrowserStorage.open().catch((error: { kind: string }) => error.kind);
+    const refused = await spikedb.BrowserStorage.open().catch((error: { kind: string }) => error.kind);
     return { refused, ids: (await table.search([0, 1]).toArray()).map((row: { id: number }) => row.id) };
   });
   assert.deepEqual(found, { refused: "Unsupported", ids: [2, 1] });
@@ -87,17 +87,17 @@ test("searches in the page, in memory", { skip }, async () => {
 
 test("fetches the engine's other files when a call needs it, and says so if it cannot", { skip }, async () => {
   const page = await visit();
-  await page.route("**/arterydb-extras.wasm", (route) => route.abort());
+  await page.route("**/spikedb-extras.wasm", (route) => route.abort());
   const run = () => page.evaluate(async () => {
-    const arterydb = await import("/dist/index.js" as string);
-    const db = await arterydb.connect("db");
+    const spikedb = await import("/dist/index.js" as string);
+    const db = await spikedb.connect("db");
     const table = await db.createTable("docs", [{ id: 1, vector: [1, 0] }], { mode: "overwrite" }).catch((error: Error) => error);
     if (table instanceof Error) return table.message;
     await table.optimize();
     return table.countRows();
   });
-  assert.match(String(await run()), /arterydb-extras\.wasm, which could not be loaded/);
-  await page.unroute("**/arterydb-extras.wasm");
+  assert.match(String(await run()), /spikedb-extras\.wasm, which could not be loaded/);
+  await page.unroute("**/spikedb-extras.wasm");
   assert.equal(await run(), 1);
   await page.close();
 });
@@ -110,9 +110,9 @@ test("once every file is loaded, a page works offline", { skip }, async () => {
     await (await db.createTable("docs", [{ id: 1, vector: [1, 0] }])).search([1, 0]).toArray();
   });
   const wasm = async () => (await fetched()).filter((name) => name?.endsWith(".wasm")).sort();
-  assert.deepEqual(await wasm(), ["arterydb.wasm"]);
+  assert.deepEqual(await wasm(), ["spikedb.wasm"]);
   await page.evaluate(async () => (await import("/dist/index.js" as string)).preload());
-  assert.deepEqual(await wasm(), ["arterydb-extras.wasm", "arterydb-regex.wasm", "arterydb-text.wasm", "arterydb.wasm"]);
+  assert.deepEqual(await wasm(), ["spikedb-extras.wasm", "spikedb-regex.wasm", "spikedb-text.wasm", "spikedb.wasm"]);
   await context.setOffline(true);
   try {
     assert.equal(await page.evaluate(async () => {

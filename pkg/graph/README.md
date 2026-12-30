@@ -1,9 +1,9 @@
-# artery.graph
+# spike.graph
 
 Pure HNSW and Vamana graph index: builds the `Graph` section and searches it
 over document numbers and distances only. It does no I/O; searches take
-`artery.core.Scorer` and `DocSet` values and are tested against
-`artery.core.flat_search`.
+`spike.core.Scorer` and `DocSet` values and are tested against
+`spike.core.flat_search`.
 
 ## Entry points
 

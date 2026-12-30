@@ -1,4 +1,4 @@
-"""Loads the ArteryDB shared library. The rest of the package calls C only through this module."""
+"""Loads the SpikeDB shared library. The rest of the package calls C only through this module."""
 
 import ctypes
 import functools
@@ -11,12 +11,12 @@ from typing import Any
 
 import pyarrow as pa
 
-from .exceptions import BY_CODE, ArteryError
+from .exceptions import BY_CODE, SpikeError
 
 ABI_VERSION = 1
 BAD_HANDLE = 100
 
-_NAME = {"darwin": "libarterydb.dylib", "win32": "arterydb.dll"}.get(sys.platform, "libarterydb.so")
+_NAME = {"darwin": "libspikedb.dylib", "win32": "spikedb.dll"}.get(sys.platform, "libspikedb.so")
 
 _U64 = ctypes.c_uint64
 _SIZE = ctypes.c_size_t
@@ -26,82 +26,82 @@ _ROWS = (ctypes.c_void_p, _SIZE)
 _FLOATS = (ctypes.c_void_p, _SIZE)
 
 _STATUS_FUNCTIONS = {
-    "artery_connect": (*_TEXT, _OUT),
-    "artery_connect_with": (*_TEXT, *_TEXT, _OUT),
-    "artery_disconnect": (_U64,),
-    "artery_set_auto_optimize": (_U64, ctypes.c_uint32),
-    "artery_set_verify_on_open": (_U64, ctypes.c_uint32),
-    "artery_table_names": (_U64, _OUT),
-    "artery_create_table": (_U64, *_TEXT, *_ROWS, _OUT),
-    "artery_replace_table": (_U64, *_TEXT, *_ROWS, _OUT),
-    "artery_open_table": (_U64, *_TEXT, _OUT),
-    "artery_drop_table": (_U64, *_TEXT),
-    "artery_table_close": (_U64,),
-    "artery_table_schema": (_U64, _OUT),
-    "artery_table_add": (_U64, *_ROWS),
-    "artery_table_delete": (_U64, *_TEXT, _OUT),
-    "artery_table_update": (_U64, *_TEXT, *_ROWS, _OUT),
-    "artery_table_merge": (_U64, *_TEXT, *_ROWS, _OUT),
-    "artery_table_change_columns": (_U64, *_TEXT, *_ROWS),
-    "artery_table_count": (_U64, *_TEXT, _OUT),
-    "artery_table_optimize": (_U64,),
-    "artery_table_optimize_only": (_U64,),
-    "artery_table_clean": (_U64, _U64, _OUT),
-    "artery_table_version": (_U64, _OUT),
-    "artery_table_versions": (_U64, _OUT),
-    "artery_table_open_version": (_U64, _U64, _OUT),
-    "artery_table_restore": (_U64, _U64),
-    "artery_table_tag": (_U64, *_TEXT),
-    "artery_table_current_branch": (_U64, _OUT),
-    "artery_table_branches": (_U64, _OUT),
-    "artery_table_create_branch": (_U64, *_TEXT, _OUT),
-    "artery_table_checkout_branch": (_U64, *_TEXT, _OUT),
-    "artery_table_delete_branch": (_U64, *_TEXT),
-    "artery_table_branch_diff": (_U64, *_TEXT, _OUT),
-    "artery_table_branch_cherry_pick": (_U64, *_TEXT, _OUT),
-    "artery_table_verify": (_U64,),
-    "artery_table_create_index": (_U64, *_TEXT),
-    "artery_table_index_stats": (_U64, *_TEXT, _OUT),
-    "artery_table_search": (_U64, *_TEXT, _OUT),
-    "artery_table_search_vector": (_U64, *_TEXT, *_FLOATS, _OUT),
-    "artery_table_search_many": (_U64, *_TEXT, *_FLOATS, _U64, _OUT),
-    "artery_table_search_turn": (_U64, *_TEXT, *_FLOATS, _OUT),
-    "artery_result_array": (_U64, *_TEXT, _U64),
-    "artery_result_free": (_U64,),
+    "spike_connect": (*_TEXT, _OUT),
+    "spike_connect_with": (*_TEXT, *_TEXT, _OUT),
+    "spike_disconnect": (_U64,),
+    "spike_set_auto_optimize": (_U64, ctypes.c_uint32),
+    "spike_set_verify_on_open": (_U64, ctypes.c_uint32),
+    "spike_table_names": (_U64, _OUT),
+    "spike_create_table": (_U64, *_TEXT, *_ROWS, _OUT),
+    "spike_replace_table": (_U64, *_TEXT, *_ROWS, _OUT),
+    "spike_open_table": (_U64, *_TEXT, _OUT),
+    "spike_drop_table": (_U64, *_TEXT),
+    "spike_table_close": (_U64,),
+    "spike_table_schema": (_U64, _OUT),
+    "spike_table_add": (_U64, *_ROWS),
+    "spike_table_delete": (_U64, *_TEXT, _OUT),
+    "spike_table_update": (_U64, *_TEXT, *_ROWS, _OUT),
+    "spike_table_merge": (_U64, *_TEXT, *_ROWS, _OUT),
+    "spike_table_change_columns": (_U64, *_TEXT, *_ROWS),
+    "spike_table_count": (_U64, *_TEXT, _OUT),
+    "spike_table_optimize": (_U64,),
+    "spike_table_optimize_only": (_U64,),
+    "spike_table_clean": (_U64, _U64, _OUT),
+    "spike_table_version": (_U64, _OUT),
+    "spike_table_versions": (_U64, _OUT),
+    "spike_table_open_version": (_U64, _U64, _OUT),
+    "spike_table_restore": (_U64, _U64),
+    "spike_table_tag": (_U64, *_TEXT),
+    "spike_table_current_branch": (_U64, _OUT),
+    "spike_table_branches": (_U64, _OUT),
+    "spike_table_create_branch": (_U64, *_TEXT, _OUT),
+    "spike_table_checkout_branch": (_U64, *_TEXT, _OUT),
+    "spike_table_delete_branch": (_U64, *_TEXT),
+    "spike_table_branch_diff": (_U64, *_TEXT, _OUT),
+    "spike_table_branch_cherry_pick": (_U64, *_TEXT, _OUT),
+    "spike_table_verify": (_U64,),
+    "spike_table_create_index": (_U64, *_TEXT),
+    "spike_table_index_stats": (_U64, *_TEXT, _OUT),
+    "spike_table_search": (_U64, *_TEXT, _OUT),
+    "spike_table_search_vector": (_U64, *_TEXT, *_FLOATS, _OUT),
+    "spike_table_search_many": (_U64, *_TEXT, *_FLOATS, _U64, _OUT),
+    "spike_table_search_turn": (_U64, *_TEXT, *_FLOATS, _OUT),
+    "spike_result_array": (_U64, *_TEXT, _U64),
+    "spike_result_free": (_U64,),
 }
 
 
 def _find() -> Path:
-    if override := os.environ.get("ARTERYDB_LIBRARY"):
+    if override := os.environ.get("SPIKEDB_LIBRARY"):
         return Path(override)
     here = Path(__file__).resolve().parent
     candidates = [here / _NAME, here.parents[2] / "target" / _NAME]
     for path in candidates:
         if path.exists():
             return path
-    raise ImportError(f"{_NAME} not found; run tools/build.sh or set ARTERYDB_LIBRARY")
+    raise ImportError(f"{_NAME} not found; run tools/build.sh or set SPIKEDB_LIBRARY")
 
 
 def load(kind: type[ctypes.CDLL] = ctypes.CDLL) -> ctypes.CDLL:
     path = _find()
     lib = kind(str(path))
-    lib.artery_abi_version.restype = ctypes.c_uint32
-    lib.artery_abi_version.argtypes = []
-    found = lib.artery_abi_version()
+    lib.spike_abi_version.restype = ctypes.c_uint32
+    lib.spike_abi_version.argtypes = []
+    found = lib.spike_abi_version()
     if found != ABI_VERSION:
         raise ImportError(f"{path} has ABI version {found}, expected {ABI_VERSION}")
     for name, argtypes in _STATUS_FUNCTIONS.items():
         function = getattr(lib, name)
         function.restype = ctypes.c_int32
         function.argtypes = argtypes
-    lib.artery_last_version.restype = _U64
-    lib.artery_last_version.argtypes = []
-    lib.artery_last_error.restype = _SIZE
-    lib.artery_last_error.argtypes = [ctypes.c_char_p, _SIZE]
-    lib.artery_result_data.restype = ctypes.c_void_p
-    lib.artery_result_data.argtypes = [_U64, ctypes.POINTER(_SIZE)]
-    lib.artery_end_turn.restype = None
-    lib.artery_end_turn.argtypes = []
+    lib.spike_last_version.restype = _U64
+    lib.spike_last_version.argtypes = []
+    lib.spike_last_error.restype = _SIZE
+    lib.spike_last_error.argtypes = [ctypes.c_char_p, _SIZE]
+    lib.spike_result_data.restype = ctypes.c_void_p
+    lib.spike_result_data.argtypes = [_U64, ctypes.POINTER(_SIZE)]
+    lib.spike_end_turn.restype = None
+    lib.spike_end_turn.argtypes = []
     lib.blood_last_trap_code.restype = ctypes.c_int32
     lib.blood_last_trap_code.argtypes = []
     lib.blood_last_trap_msg.restype = ctypes.c_char_p
@@ -127,9 +127,9 @@ def preload() -> None:
 
 
 def _last_error(lib: ctypes.CDLL) -> str:
-    size = lib.artery_last_error(None, 0)
+    size = lib.spike_last_error(None, 0)
     buffer = ctypes.create_string_buffer(size)
-    lib.artery_last_error(buffer, size)
+    lib.spike_last_error(buffer, size)
     return buffer.raw[:size].decode("utf-8", "replace")
 
 
@@ -137,12 +137,12 @@ def _check_trap(lib: ctypes.CDLL, name: str) -> None:
     """A trap inside the library, such as running out of memory, returns zero as success does."""
     if code := lib.blood_last_trap_code():
         why = (lib.blood_last_trap_msg() or b"").decode("utf-8", "replace")
-        raise ArteryError(f"{name} stopped on an internal error ({code}): {why}")
+        raise SpikeError(f"{name} stopped on an internal error ({code}): {why}")
 
 
 def _check(lib: ctypes.CDLL, name: str, code: int) -> None:
     if code != 0:
-        raise BY_CODE.get(code, ArteryError)(_last_error(lib) or f"{name} failed with code {code}")
+        raise BY_CODE.get(code, SpikeError)(_last_error(lib) or f"{name} failed with code {code}")
 
 
 def call(name: str, *args) -> None:
@@ -161,7 +161,7 @@ def call_out(name: str, *args) -> int:
 
 def last_version() -> int:
     """The version this thread's last successful call on a table left it at."""
-    return library().artery_last_version()
+    return library().spike_last_version()
 
 
 def text(value: str) -> tuple[bytes, int]:
@@ -183,13 +183,13 @@ def take_result(result: int) -> bytes:
     lib = library()
     try:
         size = _SIZE(0)
-        address = lib.artery_result_data(result, ctypes.byref(size))
-        _check_trap(lib, "artery_result_data")
+        address = lib.spike_result_data(result, ctypes.byref(size))
+        _check_trap(lib, "spike_result_data")
         if not address and size.value:
-            raise ArteryError("artery_result_data returned no data for a non-empty result")
+            raise SpikeError("spike_result_data returned no data for a non-empty result")
         return ctypes.string_at(address, size.value) if address else b""
     finally:
-        lib.artery_result_free(result)
+        lib.spike_result_free(result)
 
 
 def take_json(result: int) -> Any:
@@ -217,28 +217,28 @@ _layouts: dict[tuple[bytes, bool], _Layout] = {}
 
 
 def search(table: int, query: bytes, vector: array | None, row_id: bool) -> pa.Table:
-    """The rows a search finds. Threads take turns, which `artery_end_turn` ends: see docs/abi.md."""
+    """The rows a search finds. Threads take turns, which `spike_end_turn` ends: see docs/abi.md."""
     lib, quick = library(), _quick()
     out = _U64(0)
     address, dim = (None, 0) if vector is None else vector.buffer_info()
     try:
-        code = lib.artery_table_search_turn(table, query, len(query), address, dim, ctypes.byref(out))
+        code = lib.spike_table_search_turn(table, query, len(query), address, dim, ctypes.byref(out))
         if code or not out.value:
-            _check(quick, "artery_table_search_turn", code)
-            _check_trap(quick, "artery_table_search_turn")
+            _check(quick, "spike_table_search_turn", code)
+            _check_trap(quick, "spike_table_search_turn")
         return _read(quick, out.value, row_id)
     finally:
-        quick.artery_end_turn()
+        quick.spike_end_turn()
 
 
 def _read(lib: ctypes.CDLL, result: int, row_id: bool) -> pa.Table:
     """Copies a result with one batch out and frees it. What `take_table` does takes twice as long, and lets
     go of Python's lock a dozen times, which with several threads takes longer still."""
     try:
-        start = lib.artery_result_data(result, ctypes.byref(_SIZE()))
-        _check_trap(lib, "artery_result_data")
+        start = lib.spike_result_data(result, ctypes.byref(_SIZE()))
+        _check_trap(lib, "spike_result_data")
         if not start:
-            _check(lib, "artery_result_data", BAD_HANDLE)
+            _check(lib, "spike_result_data", BAD_HANDLE)
         raw = ctypes.string_at(start, 8 + int.from_bytes(ctypes.string_at(start + 4, 4), "little"))
         layout = _layouts.get((raw, row_id))
         if layout is None:
@@ -247,14 +247,14 @@ def _read(lib: ctypes.CDLL, result: int, row_id: bool) -> pa.Table:
             layout = _layouts[raw, row_id] = _Layout(pa.ipc.read_schema(pa.py_buffer(raw)), row_id)
         rows = _ArrowArray()
         at = ctypes.addressof(rows)
-        _check(lib, "artery_result_array", lib.artery_result_array(result, layout.places, len(layout.places), at))
-        _check_trap(lib, "artery_result_array")
+        _check(lib, "spike_result_array", lib.spike_result_array(result, layout.places, len(layout.places), at))
+        _check_trap(lib, "spike_result_array")
         batch = pa.RecordBatch._import_from_c(at, layout.schema)
     finally:
-        lib.artery_result_free(result)
+        lib.spike_result_free(result)
     return pa.Table.from_batches([batch], layout.schema)
 
 
 def search_many(table: int, query: bytes, vectors: array, dim: int) -> pa.Table:
     """The rows found for each of the vectors, which lie one after another, as one chunk for each."""
-    return take_table(call_out("artery_table_search_many", table, query, len(query), *vectors.buffer_info(), dim))
+    return take_table(call_out("spike_table_search_many", table, query, len(query), *vectors.buffer_info(), dim))

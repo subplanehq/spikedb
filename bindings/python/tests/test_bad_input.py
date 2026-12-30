@@ -1,7 +1,7 @@
 """Bad input: every case gives a clear error or the right answer, and never a crash.
 
-The random tests are short here. Set ARTERYDB_FUZZ_SECONDS to run each for longer, and
-ARTERYDB_FUZZ_SEED to start elsewhere.
+The random tests are short here. Set SPIKEDB_FUZZ_SECONDS to run each for longer, and
+SPIKEDB_FUZZ_SEED to start elsewhere.
 """
 
 import ctypes
@@ -12,14 +12,14 @@ import random
 import struct
 import time
 
-import arterydb
+import spikedb
 import pyarrow as pa
 import pytest
-from arterydb import _native
-from arterydb.query import BooleanQuery, MatchQuery, Occur, PhraseQuery
+from spikedb import _native
+from spikedb.query import BooleanQuery, MatchQuery, Occur, PhraseQuery
 
-SECONDS = float(os.environ.get("ARTERYDB_FUZZ_SECONDS", "1"))
-SEED = int(os.environ.get("ARTERYDB_FUZZ_SEED", "1"))
+SECONDS = float(os.environ.get("SPIKEDB_FUZZ_SECONDS", "1"))
+SEED = int(os.environ.get("SPIKEDB_FUZZ_SEED", "1"))
 VECTOR = pa.list_(pa.float32(), 2)
 OK, INVALID, DIMENSION, FILTER, UNSUPPORTED, BAD_HANDLE = 0, 1, 2, 3, 11, 100
 
@@ -37,7 +37,7 @@ def raw(name: str, *args) -> int:
 
 @pytest.fixture
 def db(tmp_path):
-    return arterydb.connect(tmp_path)
+    return spikedb.connect(tmp_path)
 
 
 @pytest.fixture
@@ -72,7 +72,7 @@ def test_queries_that_are_not_what_they_should_be(table):
     with table._shared.use() as handle:
         for query, want in cases.items():
             result = ctypes.c_uint64()
-            assert raw("artery_table_search", handle, query, len(query), ctypes.byref(result)) == want, query[:60]
+            assert raw("spike_table_search", handle, query, len(query), ctypes.byref(result)) == want, query[:60]
             assert (result.value != 0) == (want == OK)
             if result.value:
                 _native.take_table(result.value).validate(full=True)
@@ -81,10 +81,10 @@ def test_queries_that_are_not_what_they_should_be(table):
 def test_handles_that_are_not_open(table):
     out = ctypes.c_uint64()
     for handle in (0, 1, 2**64 - 1):
-        assert raw("artery_table_count", handle, b"", 0, ctypes.byref(out)) == BAD_HANDLE
-        assert raw("artery_table_close", handle) == BAD_HANDLE
-        assert raw("artery_disconnect", handle) == BAD_HANDLE
-        assert raw("artery_result_free", handle) == BAD_HANDLE
+        assert raw("spike_table_count", handle, b"", 0, ctypes.byref(out)) == BAD_HANDLE
+        assert raw("spike_table_close", handle) == BAD_HANDLE
+        assert raw("spike_disconnect", handle) == BAD_HANDLE
+        assert raw("spike_result_free", handle) == BAD_HANDLE
 
 
 
@@ -185,17 +185,17 @@ def test_damaged_arrow_streams(db):
                     del data[at:]
             data = bytes(data)
             handle, result = ctypes.c_uint64(), ctypes.c_uint64()
-            code = raw("artery_create_table", db._db.raw, b"x", 1, data, len(data), out(handle))
+            code = raw("spike_create_table", db._db.raw, b"x", 1, data, len(data), out(handle))
             assert code in (OK, INVALID, UNSUPPORTED), (SEED, code)
             if code != OK:
                 continue
             accepted += 1
             for _ in range(2):
-                assert raw("artery_table_search", handle, b"", 0, out(result)) == OK
+                assert raw("spike_table_search", handle, b"", 0, out(result)) == OK
                 _native.take_table(result.value).validate(full=True)
-                assert raw("artery_table_optimize", handle) == OK, _native._last_error(_native.library())
-            assert raw("artery_table_close", handle) == OK
-            assert raw("artery_drop_table", db._db.raw, b"x", 1) == OK
+                assert raw("spike_table_optimize", handle) == OK, _native._last_error(_native.library())
+            assert raw("spike_table_close", handle) == OK
+            assert raw("spike_drop_table", db._db.raw, b"x", 1) == OK
     assert accepted > 0
 
 
@@ -322,7 +322,7 @@ def test_random_filters(tmp_path, db):
     def kept(table, text: str) -> list[int] | None:
         try:
             return sorted(table.search().where(text).select(["k"]).limit(n).to_arrow()["k"].to_pylist())
-        except (arterydb.exceptions.FilterError, arterydb.exceptions.InvalidInputError):
+        except (spikedb.exceptions.FilterError, spikedb.exceptions.InvalidInputError):
             return None
         finally:
             assert trapped() == 0, text

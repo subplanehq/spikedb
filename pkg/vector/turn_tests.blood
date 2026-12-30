@@ -1,4 +1,4 @@
-namespace artery.vector.tests
+namespace spike.vector.tests
 
 priv fn slow_turn(xs: [f32]) -> Vec<f32> {
     let n = xs.len()
@@ -22,20 +22,20 @@ test "turning does what the format says, keeps lengths and can be undone" (seed:
         let xs = noise(mut rng, n)
         xs[0] = 9.0
         let turned = xs.clone()
-        artery.vector.turn(mut turned)
+        spike.vector.turn(mut turned)
         let want = slow_turn(xs)
         for i in 0..n { assert (turned[i] - want[i]).abs() < 0.0001 }
-        let (a, b) = (artery.kernel.norm2(xs), artery.kernel.norm2(turned))
+        let (a, b) = (spike.kernel.norm2(xs), spike.kernel.norm2(turned))
         assert (a - b).abs() <= a * 0.00001
-        artery.vector.unturn(mut turned)
+        spike.vector.unturn(mut turned)
         for i in 0..n { assert (turned[i] - xs[i]).abs() < 0.0001 }
     }
     let none: Vec<f32> = []
-    artery.vector.turn(mut none)
+    spike.vector.turn(mut none)
 }
 
 test "a stored row is the same bytes in every build" {
-    let e = artery.vector.encode([((i * 37 % 101).to_f32() - 50.0) / 8.0 for i in 0..100u32], 100, .I8, .L2)?
+    let e = spike.vector.encode([((i * 37 % 101).to_f32() - 50.0) / 8.0 for i in 0..100u32], 100, .I8, .L2)?
     assert std.hash.xxh64(e.rows, 0) == 15979674650209634569 && std.hash.xxh64(e.side, 0) == 4321488119277446710
 }
 
@@ -49,8 +49,8 @@ test "a few large elements do not spoil int8 rows" (seed: u64) {
     let rng = std.tape.fresh(seed)
     for dim in [64u64, 100, 256] {
         let values = lopsided(mut rng, 40, dim)
-        let e = artery.vector.encode(values, dim.to_u32(), .I8, .Cosine)?
-        let v = artery.vector.Vectors.open(e.rows, e.side, 40)?
+        let e = spike.vector.encode(values, dim.to_u32(), .I8, .Cosine)?
+        let v = spike.vector.Vectors.open(e.rows, e.side, 40)?
         assert v.header.turned
         let (kept, turned): (Vec<f32>, Vec<f32>) = ([], [])
         for d in 0..40u32 {
@@ -63,14 +63,14 @@ test "a few large elements do not spoil int8 rows" (seed: u64) {
         assert miss * 3.0 < plain
         for d in 0..40u64 {
             let row = values[d * dim..(d + 1) * dim].to_vec()
-            artery.vector.turn(mut row)
+            spike.vector.turn(mut row)
             for i in 0..dim { assert (row[i] - turned[d * dim + i]).abs() < 0.2 }
         }
-        for metric in [artery.core.Metric.L2, .Cosine, .Dot] {
+        for metric in [spike.core.Metric.L2, .Cosine, .Dot] {
             let s = v.query(values[0..dim], metric)?
             for d in 0..40u32 {
                 let want = exact(metric, values[0..dim], values[d.to_u64() * dim..(d.to_u64() + 1) * dim])
-                assert (s.dist(d) - want).abs() <= 0.01 * (1.0 + want.abs()) + 0.0003 * artery.kernel.norm2(values[0..dim])
+                assert (s.dist(d) - want).abs() <= 0.01 * (1.0 + want.abs()) + 0.0003 * spike.kernel.norm2(values[0..dim])
             }
         }
     }
@@ -81,8 +81,8 @@ test "turned rows of any size keep their direction" (seed: u64) {
     let base = noise(mut rng, 128)
     for size in [1.0e-18f32, 1.0, 1.0e20, 1.0e36] {
         let values = [x * size for x in base]
-        let e = artery.vector.encode(values, 64, .I8, .Cosine)?
-        let v = artery.vector.Vectors.open(e.rows, e.side, 2)?
+        let e = spike.vector.encode(values, 64, .I8, .Cosine)?
+        let v = spike.vector.Vectors.open(e.rows, e.side, 2)?
         let s = v.query(values[0..64], .Cosine)?
         assert s.dist(0).abs() < 0.001
         assert (s.dist(1) - exact(.Cosine, base[0..64], base[64..128])).abs() < 0.01
@@ -91,35 +91,35 @@ test "turned rows of any size keep their direction" (seed: u64) {
         for i in 0..64u64 { assert (back[i] - values[64 + i]).abs() <= 0.1 * size }
     }
     for bad in [std.f32.NAN, std.f32.INFINITY] {
-        let e = artery.vector.Encoded.new(64, .I8, .Cosine)?
+        let e = spike.vector.Encoded.new(64, .I8, .Cosine)?
         let values: Vec<f32> = Vec.filled(64, 1.0)
         values[9] = bad
         assert (try e.push(values)) is .Err(.Invalid { .. }) && e.len() == 0
         let zeros: Vec<f32> = Vec.filled(64, 0.0)
         e.push(zeros)?
-        assert artery.vector.Vectors.open(e.rows, e.side, 1)?.query(base[0..64], .Cosine)?.dist(0) == 1.0
+        assert spike.vector.Vectors.open(e.rows, e.side, 1)?.query(base[0..64], .Cosine)?.dist(0) == 1.0
     }
 }
 
 test "rows that were not turned are read, and turned when merged" (seed: u64) {
     let rng = std.tape.fresh(seed)
     let values = lopsided(mut rng, 3, 64)
-    let header = artery.format.VectorHeader.new(.I8, .L2, 64)
+    let header = spike.format.VectorHeader.new(.I8, .L2, 64)
     let (rows, side) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
     header.push(mut rows)
     for d in 0..3u64 {
         let row = values[d * 64..(d + 1) * 64]
-        let scale = artery.kernel.largest(row) / 127.0
+        let scale = spike.kernel.largest(row) / 127.0
         let code: Vec<u8> = Vec.filled(64, 0)
-        artery.kernel.store_i8(row, scale, mut code)
+        spike.kernel.store_i8(row, scale, mut code)
         rows.push_bytes(code)
         side.push_u32_le(scale.to_bits())
-        side.push_u32_le((artery.kernel.dot_i8(code, code).to_f32() * scale * scale).to_bits())
+        side.push_u32_le((spike.kernel.dot_i8(code, code).to_f32() * scale * scale).to_bits())
     }
-    let old = artery.vector.Vectors.open(rows, side, 3)?
-    let to = artery.vector.Encoded.new(64, .I8, .L2)?
+    let old = spike.vector.Vectors.open(rows, side, 3)?
+    let to = spike.vector.Encoded.new(64, .I8, .L2)?
     for d in 0..3u32 { to.push_row(old, d)? }
-    let new = artery.vector.Vectors.open(to.rows, to.side, 3)?
+    let new = spike.vector.Vectors.open(to.rows, to.side, 3)?
     assert !old.header.turned && new.header.turned
     for v in [old, new] {
         for d in 0..3u32 {

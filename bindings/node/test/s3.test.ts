@@ -6,10 +6,10 @@ import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
 import { pathToFileURL } from "node:url";
-import * as arterydb from "arterydb";
+import * as spikedb from "spikedb";
 
 const s0 = join(homedir(), ".local", "bin", "s0");
-const root = mkdtempSync(join(tmpdir(), "arterydb-s3-"));
+const root = mkdtempSync(join(tmpdir(), "spikedb-s3-"));
 const data = join(root, "data");
 mkdirSync(data, { recursive: true });
 after(() => {
@@ -49,7 +49,7 @@ const hasS0 = existsSync(s0);
 
 test("S3 and file:// URIs work through the Node driver", { skip: !hasS0 && "s0 server not installed" }, async () => {
   const port = await freePort();
-  const env = { ...process.env, MINIO_ROOT_USER: "artery", MINIO_ROOT_PASSWORD: "artery-secret" };
+  const env = { ...process.env, MINIO_ROOT_USER: "spike", MINIO_ROOT_PASSWORD: "spike-secret" };
   const proc = spawn(s0, ["server", "--data", data, "--listen", `127.0.0.1:${port}`], {
     env,
     stdio: "ignore",
@@ -57,26 +57,26 @@ test("S3 and file:// URIs work through the Node driver", { skip: !hasS0 && "s0 s
   try {
     await waitPort(port);
     const endpoint = `http://127.0.0.1:${port}`;
-    const python = existsSync("/tmp/artery-venv/bin/python") ? "/tmp/artery-venv/bin/python" : "python3";
+    const python = existsSync("/tmp/spike-venv/bin/python") ? "/tmp/spike-venv/bin/python" : "python3";
     execFileSync(python, [
       "-c",
-      "import boto3,sys\ns3=boto3.client('s3',endpoint_url=sys.argv[1],aws_access_key_id='artery',aws_secret_access_key='artery-secret',region_name='us-east-1')\n" +
+      "import boto3,sys\ns3=boto3.client('s3',endpoint_url=sys.argv[1],aws_access_key_id='spike',aws_secret_access_key='spike-secret',region_name='us-east-1')\n" +
         "try: s3.create_bucket(Bucket=sys.argv[2])\n" +
         "except Exception: pass\n",
       endpoint,
-      "artery-node-test",
+      "spike-node-test",
     ]);
     const storageOptions: Record<string, string> = {
-      aws_access_key_id: "artery",
-      aws_secret_access_key: "artery-secret",
+      aws_access_key_id: "spike",
+      aws_secret_access_key: "spike-secret",
       aws_region: "us-east-1",
       aws_endpoint: endpoint,
       allow_http: "true",
       virtual_hosted_style_request: "false",
       cache_dir: join(root, "cache"),
     };
-    const uri = `s3://artery-node-test/db-${Date.now()}`;
-    const db = await arterydb.connect(uri, { storageOptions });
+    const uri = `s3://spike-node-test/db-${Date.now()}`;
+    const db = await spikedb.connect(uri, { storageOptions });
     const table = await db.createTable("docs", [
       { id: 1, text: "hello world", vector: [1, 2] },
       { id: 2, text: "other words", vector: [3, 4] },
@@ -87,7 +87,7 @@ test("S3 and file:// URIs work through the Node driver", { skip: !hasS0 && "s0 s
     await table.optimize();
     await table.close();
 
-    const reopened = await (await arterydb.connect(uri, { storageOptions })).openTable("docs");
+    const reopened = await (await spikedb.connect(uri, { storageOptions })).openTable("docs");
     assert.equal(await reopened.countRows(), 3);
     const text = await reopened.search("hello", "fts").toArray();
     assert.deepEqual(text.map((row) => row.id), [1]);
@@ -96,7 +96,7 @@ test("S3 and file:// URIs work through the Node driver", { skip: !hasS0 && "s0 s
     const local = join(root, "with space");
     mkdirSync(local);
     const fileUri = pathToFileURL(local).href;
-    const localTable = await (await arterydb.connect(fileUri)).createTable("t", [{ id: 7, vector: [1, 1] }]);
+    const localTable = await (await spikedb.connect(fileUri)).createTable("t", [{ id: 7, vector: [1, 1] }]);
     assert.equal(await localTable.countRows(), 1);
     await localTable.close();
   } finally {

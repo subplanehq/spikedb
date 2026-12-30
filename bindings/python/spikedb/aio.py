@@ -155,7 +155,7 @@ class AsyncTable:
         return AsyncBranches(self._table.branches)
 
     async def create_index(self, column: str, *, config: Any = None, **options: Any) -> None:
-        """Indexes one column, with a configuration from `arterydb.index` if given."""
+        """Indexes one column, with a configuration from `spikedb.index` if given."""
         await asyncio.to_thread(self._table.create_index, column, config=config, **options)
 
     async def embedding_functions(self) -> dict[str, Any]:

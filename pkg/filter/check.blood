@@ -1,4 +1,4 @@
-namespace artery.filter
+namespace spike.filter
 
 @derive(Copy, Eq)
 priv enum NumberKind { Bool, I64, F64 }
@@ -58,7 +58,7 @@ priv fn float_key(x: f64) -> i64 {
     if x < 0.0 { -magnitude } else { magnitude }
 }
 
-@inline priv fn key_at<C: artery.core.Columns>(columns: C, kind: NumberKind, field: u32, doc: u32) -> i64 {
+@inline priv fn key_at<C: spike.core.Columns>(columns: C, kind: NumberKind, field: u32, doc: u32) -> i64 {
     match kind {
         .Bool => if columns.bool_at(field, doc) { 1 } else { 0 }
         .I64 => columns.int_at(field, doc)
@@ -96,7 +96,7 @@ priv fn compare_leaf(op: Compare, field: u32, value: Literal, want: bool) -> Lea
     Leaf { field, check: .Range(range), want: want != (op is .Ne) }
 }
 
-priv fn in_leaf(field: u32, values: [Literal], want: bool) -> Leaf fails { artery.core.Error } {
+priv fn in_leaf(field: u32, values: [Literal], want: bool) -> Leaf fails { spike.core.Error } {
     if values.len() == 0 { return Leaf { field, check: .Never, want } }
     if literal_key(values[0]) is .Some((kind, _)) {
         let keys: Vec<i64> = []
@@ -105,7 +105,7 @@ priv fn in_leaf(field: u32, values: [Literal], want: bool) -> Leaf fails { arter
             if k != kind { fail .Invalid { what: "IN mixes types" } }
             keys.push(key)
         }
-        artery.core.sort(mut keys)
+        spike.core.sort(mut keys)
         keys.dedup()
         if keys.len() == 1 { return Leaf { field, check: .Range(Range { kind, lo: keys[0], hi: keys[0] }), want } }
         return Leaf { field, check: .Keys { kind, keys }, want }
@@ -115,7 +115,7 @@ priv fn in_leaf(field: u32, values: [Literal], want: bool) -> Leaf fails { arter
         let .Str(s) = value else { fail .Invalid { what: "IN mixes types" } }
         texts.push(std.bytes.of_str(s))
     }
-    artery.core.sort_by(mut texts) { a, b => std.bytes.cmp(a, b) }
+    spike.core.sort_by(mut texts) { a, b => std.bytes.cmp(a, b) }
     texts.dedup()
     Leaf { field, check: .Texts(texts), want }
 }
@@ -155,7 +155,7 @@ priv fn like(text: [u8], p: Pattern) -> bool {
     let (at, end) = (first.len(), text.len() - last.len())
     for i in 1..n - 1 {
         let part = p.parts[i].view_of()
-        let found = artery.core.find(text, at, end, part)
+        let found = spike.core.find(text, at, end, part)
         if found + part.len() > end { return false }
         at = found + part.len()
     }

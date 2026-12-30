@@ -1,18 +1,18 @@
 /// The JSON arguments, as `docs/abi.md` defines them. A key that is not listed there is refused, so a
 /// misspelt option cannot be silently ignored.
-namespace artery.capi
+namespace spike.capi
 
 priv struct Json { src: [u8], at: u64, what: str, null_value: bool = false }
 
 priv fn Json.new(src: [u8], what: str) -> Json from { src } { Json { src, at: 0, what: what.clone() } }
 
-priv fn seen_key(mut seen: u32, bit: u32, j: Json, key: str) fails { artery.core.Error } {
+priv fn seen_key(mut seen: u32, bit: u32, j: Json, key: str) fails { spike.core.Error } {
     let mask = 1u32 << bit
     if (seen & mask) != 0 { fail .Invalid { what: "the ${j.what} has the field '$key' more than once" } }
     seen |= mask
 }
 
-priv fn Json.expected(j: Json, what: str) -> artery.core.Error {
+priv fn Json.expected(j: Json, what: str) -> spike.core.Error {
     .Invalid { what: "the ${j.what} is not the JSON it should be: expected $what at byte ${j.at}" }
 }
 
@@ -31,7 +31,7 @@ priv fn Json.eat(mut j: Json, b: u8) -> bool {
     found
 }
 
-priv fn Json.more(mut j: Json, mut first: bool, open: u8, close: u8) -> bool fails { artery.core.Error } {
+priv fn Json.more(mut j: Json, mut first: bool, open: u8, close: u8) -> bool fails { spike.core.Error } {
     if first {
         if !j.eat(open) { fail j.expected(if open == '[' { "an array" } else { "an object" }) }
         first = false
@@ -42,7 +42,7 @@ priv fn Json.more(mut j: Json, mut first: bool, open: u8, close: u8) -> bool fai
     true
 }
 
-priv fn Json.key(mut j: Json, mut first: bool) -> Option<str> fails { artery.core.Error } {
+priv fn Json.key(mut j: Json, mut first: bool) -> Option<str> fails { spike.core.Error } {
     if !j.more(mut first, '{', '}')? { return .None }
     let key = j.text()?
     if !j.eat(':') { fail j.expected("a colon") }
@@ -55,12 +55,12 @@ priv fn Json.key(mut j: Json, mut first: bool) -> Option<str> fails { artery.cor
     .Some(key)
 }
 
-priv fn Json.end(mut j: Json) fails { artery.core.Error } {
+priv fn Json.end(mut j: Json) fails { spike.core.Error } {
     let _ = j.peek()
     if j.at < j.src.len() { fail j.expected("the end") }
 }
 
-priv fn Json.text(mut j: Json) -> str fails { artery.core.Error } {
+priv fn Json.text(mut j: Json) -> str fails { spike.core.Error } {
     if !j.eat('"') { fail j.expected("a string") }
     let out: Vec<u8> = []
     loop {
@@ -73,7 +73,7 @@ priv fn Json.text(mut j: Json) -> str fails { artery.core.Error } {
     std.text.from_utf8(out) catch { _ => fail j.expected("UTF-8") }
 }
 
-priv fn Json.escape(mut j: Json, mut out: Vec<u8>) fails { artery.core.Error } {
+priv fn Json.escape(mut j: Json, mut out: Vec<u8>) fails { spike.core.Error } {
     let b = if j.at < j.src.len() { j.src[j.at] } else { 0 }
     j.at += 1
     if b == 'u' {
@@ -99,7 +99,7 @@ priv fn Json.escape(mut j: Json, mut out: Vec<u8>) fails { artery.core.Error } {
     })
 }
 
-priv fn Json.hex4(mut j: Json) -> u32 fails { artery.core.Error } {
+priv fn Json.hex4(mut j: Json) -> u32 fails { spike.core.Error } {
     let out: u32 = 0
     for _ in 0..4 {
         let b = if j.at < j.src.len() { j.src[j.at] } else { 0 }
@@ -136,7 +136,7 @@ priv fn Json.skip(mut j: Json, b: u8) -> bool {
     found
 }
 
-priv fn Json.number(mut j: Json) -> f64 fails { artery.core.Error } {
+priv fn Json.number(mut j: Json) -> f64 fails { spike.core.Error } {
     let _ = j.peek()
     let from = j.at
     let _ = j.skip('-')
@@ -150,19 +150,19 @@ priv fn Json.number(mut j: Json) -> f64 fails { artery.core.Error } {
     }
     if !good { fail j.expected("a number") }
     let text = std.text.from_utf8_slice(j.src[from..j.at]) catch { _ => fail j.expected("a number") }
-    match artery.core.parse_f64(text) {
+    match spike.core.parse_f64(text) {
         .Some(x) => x
         .None => fail j.expected("a number")
     }
 }
 
-priv fn Json.whole(mut j: Json) -> u32 fails { artery.core.Error } {
+priv fn Json.whole(mut j: Json) -> u32 fails { spike.core.Error } {
     let x = j.number()?
     if !(x >= 0.0 && x <= 4294967295.0 && x == x.floor()) { fail .Invalid { what: "the ${j.what} needs a whole number from 0 to ${std.u32.MAX} at byte ${j.at}" } }
     x.to_u32()
 }
 
-priv fn Json.flag(mut j: Json) -> bool fails { artery.core.Error } {
+priv fn Json.flag(mut j: Json) -> bool fails { spike.core.Error } {
     let _ = j.peek()
     for (word, value) in [("true", true), ("false", false)] {
         if std.bytes.starts_with(j.src[j.at..], std.bytes.of_str(word)) {
@@ -175,25 +175,25 @@ priv fn Json.flag(mut j: Json) -> bool fails { artery.core.Error } {
 
 priv const MAX_WORDS_DEPTH: u32 = 32
 
-@inline(never) priv fn Json.words(mut j: Json, depth: u32) -> artery.core.Words fails { artery.core.Error } {
+@inline(never) priv fn Json.words(mut j: Json, depth: u32) -> spike.core.Words fails { spike.core.Error } {
     if j.peek() == '"' {
         let text = j.text()?
-        if text.len() < 2 || text.byte(0) != '"' || text.byte(text.len() - 1) != '"' { return artery.core.Words.any(text) }
+        if text.len() < 2 || text.byte(0) != '"' || text.byte(text.len() - 1) != '"' { return spike.core.Words.any(text) }
         return .Phrase { text: text[1..text.len() - 1].clone(), column: .None, slop: 0 }
     }
-    artery.core.need_extras()?
+    spike.core.need_extras()?
     j.words_object(depth)?
 }
 
-@inline(never) priv fn Json.words_object(mut j: Json, depth: u32) -> artery.core.Words fails { artery.core.Error } {
+@inline(never) priv fn Json.words_object(mut j: Json, depth: u32) -> spike.core.Words fails { spike.core.Error } {
     if depth == MAX_WORDS_DEPTH { fail .Invalid { what: "a text search nested more than $MAX_WORDS_DEPTH deep" } }
     let (match_text, phrase, column, combined_text): (Option<str>, Option<str>, Option<str>, Option<str>) = (.None, .None, .None, .None)
-    let fuzzy = artery.core.Fuzzy {}
+    let fuzzy = spike.core.Fuzzy {}
     let (boost, all, slop, by) = (1.0f32, false, 0u32, 0.5f32)
-    let best: Option<Vec<artery.core.Words>> = .None
+    let best: Option<Vec<spike.core.Words>> = .None
     let (columns, boosts): (Option<Vec<str>>, Option<Vec<f32>>) = (.None, .None)
-    let (yes, less): (Option<artery.core.Words>, Option<artery.core.Words>) = (.None, .None)
-    let (must, should, never): (Vec<artery.core.Words>, Vec<artery.core.Words>, Vec<artery.core.Words>) = ([], [], [])
+    let (yes, less): (Option<spike.core.Words>, Option<spike.core.Words>) = (.None, .None)
+    let (must, should, never): (Vec<spike.core.Words>, Vec<spike.core.Words>, Vec<spike.core.Words>) = ([], [], [])
     let kinds: u32 = 63
     let seen: u32 = 0
     let first = true
@@ -269,36 +269,36 @@ priv const MAX_WORDS_DEPTH: u32 = 32
     fail .Invalid { what: "a text search needs match, phrase, best_of, combined, both positive and negative, or must, should and must_not, and only what goes with that" }
 }
 
-priv fn Json.several_words(mut j: Json, depth: u32) -> Vec<artery.core.Words> fails { artery.core.Error } {
-    let out: Vec<artery.core.Words> = []
+priv fn Json.several_words(mut j: Json, depth: u32) -> Vec<spike.core.Words> fails { spike.core.Error } {
+    let out: Vec<spike.core.Words> = []
     let first = true
     while j.more(mut first, '[', ']')? { out.push(j.words(depth)?) }
     out
 }
 
-priv fn Json.numbers(mut j: Json) -> Vec<f32> fails { artery.core.Error } {
+priv fn Json.numbers(mut j: Json) -> Vec<f32> fails { spike.core.Error } {
     let out: Vec<f32> = []
     let first = true
     while j.more(mut first, '[', ']')? { out.push(j.number()?.to_f32()) }
     out
 }
 
-priv fn Json.texts(mut j: Json) -> Vec<str> fails { artery.core.Error } {
+priv fn Json.texts(mut j: Json) -> Vec<str> fails { spike.core.Error } {
     let out: Vec<str> = []
     let first = true
     while j.more(mut first, '[', ']')? { out.push(j.text()?) }
     out
 }
 
-priv fn Json.expressions(mut j: Json) -> Vec<artery.core.Expression> fails { artery.core.Error } {
-    let out: Vec<artery.core.Expression> = []
+priv fn Json.expressions(mut j: Json) -> Vec<spike.core.Expression> fails { spike.core.Error } {
+    let out: Vec<spike.core.Expression> = []
     let seen: Vec<str> = []
     let first = true
     while j.key(mut first)? is .Some(name) {
         if seen.contains(name) { fail .Invalid { what: "the ${j.what} has the field '$name' more than once" } }
         seen.push(name.clone())
         if j.null_value { continue }
-        out.push(artery.core.Expression { name, sql: j.text()? })
+        out.push(spike.core.Expression { name, sql: j.text()? })
     }
     out
 }
@@ -317,7 +317,7 @@ priv fn json_of_versions(versions: [(u64, u64)], tags: [(str, u64)]) -> std.byte
     out
 }
 
-priv fn read_tag_options(json: [u8]) -> TableCall fails { artery.core.Error } {
+priv fn read_tag_options(json: [u8]) -> TableCall fails { spike.core.Error } {
     let (name, version, move_it): (str, Option<u64>, bool) = ("", .None, false)
     let j = Json.new(json, "tag options")
     let (first, seen) = (true, 0u32)
@@ -351,7 +351,7 @@ priv fn push_json_opt_str(mut out: std.bytes.Bytes, s: Option<str>) {
     }
 }
 
-@inline(never) priv fn json_of_index_stats(stats: Option<artery.engine.IndexStats>) -> std.bytes.Bytes {
+@inline(never) priv fn json_of_index_stats(stats: Option<spike.engine.IndexStats>) -> std.bytes.Bytes {
     let out = std.bytes.Bytes.new()
     let .Some(s) = stats else {
         out.push_str("{\"found\":false}")
@@ -386,8 +386,8 @@ priv const QUERY_KEYS: [str; 10] = [
     "vector", "vector_column", "text", "text_column", "filter", "limit", "ef", "metric", "fusion", "select",
 ]
 
-priv fn read_query(json: [u8], move vector: Option<Vec<f32>>) -> artery.core.Query fails { artery.core.Error } {
-    let q = artery.core.Query { vector: move vector }
+priv fn read_query(json: [u8], move vector: Option<Vec<f32>>) -> spike.core.Query fails { spike.core.Error } {
+    let q = spike.core.Query { vector: move vector }
     if json.len() == 0 { return q }
     let j = Json.new(json, "query")
     let (first, seen) = (true, 0u32)
@@ -404,7 +404,7 @@ priv fn read_query(json: [u8], move vector: Option<Vec<f32>>) -> artery.core.Que
                 }
                 1 => q.vector_column = .Some(j.text()?)
                 2 => {
-                    artery.core.need_text()?
+                    spike.core.need_text()?
                     q.text = .Some(j.words(0)?)
                 }
                 3 => q.text_column = .Some(j.text()?)
@@ -413,13 +413,13 @@ priv fn read_query(json: [u8], move vector: Option<Vec<f32>>) -> artery.core.Que
                 6 => q.ef = j.whole()?
                 7 => q.metric = .Some(metric_named(j.text()?)?)
                 8 => {
-                    artery.core.need_text()?
+                    spike.core.need_text()?
                     q.fusion = read_fusion(mut j)?
                 }
                 _ => q.select = .Some(j.texts()?)
             }
         } else {
-            artery.core.need_extras()?
+            spike.core.need_extras()?
             read_query_extra(mut j, key, mut seen, mut q)?
         }
     }
@@ -427,7 +427,7 @@ priv fn read_query(json: [u8], move vector: Option<Vec<f32>>) -> artery.core.Que
     q
 }
 
-@inline(never) priv fn read_query_extra(mut j: Json, key: str, mut seen: u32, mut q: artery.core.Query) fails { artery.core.Error } {
+@inline(never) priv fn read_query_extra(mut j: Json, key: str, mut seen: u32, mut q: spike.core.Query) fails { spike.core.Error } {
     if key == "compute" { seen_key(mut seen, 10, j, key)?; if !j.null_value { q.compute = j.expressions()? }
     } else if key == "postfilter" { seen_key(mut seen, 11, j, key)?; if !j.null_value { q.postfilter = j.flag()? }
     } else if key == "return_score" {
@@ -441,11 +441,11 @@ priv fn read_query(json: [u8], move vector: Option<Vec<f32>>) -> artery.core.Que
     } else if key == "order_by" {
         seen_key(mut seen, 13, j, key)?
         if !j.null_value {
-            let terms: Vec<artery.core.OrderTerm> = []
+            let terms: Vec<spike.core.OrderTerm> = []
             let start = true
             while j.more(mut start, '[', ']')? {
                 if j.peek() == '"' {
-                    terms.push(artery.core.OrderTerm { sql: j.text()? })
+                    terms.push(spike.core.OrderTerm { sql: j.text()? })
                 } else {
                     let col: Option<str> = .None
                     let ascending = true
@@ -458,7 +458,7 @@ priv fn read_query(json: [u8], move vector: Option<Vec<f32>>) -> artery.core.Que
                         } else { fail unknown(j, k) }
                     }
                     let .Some(sql) = col else { fail .Invalid { what: "an order_by object needs a column" } }
-                    terms.push(artery.core.OrderTerm { sql, ascending, nulls_first })
+                    terms.push(spike.core.OrderTerm { sql, ascending, nulls_first })
                 }
             }
             q.order_by = move terms
@@ -466,8 +466,8 @@ priv fn read_query(json: [u8], move vector: Option<Vec<f32>>) -> artery.core.Que
     } else { fail unknown(j, key) }
 }
 
-@inline(never) priv fn read_update_options(json: [u8]) -> (Option<str>, Vec<artery.core.Expression>) fails { artery.core.Error } {
-    let (filter, sets): (Option<str>, Vec<artery.core.Expression>) = (.None, [])
+@inline(never) priv fn read_update_options(json: [u8]) -> (Option<str>, Vec<spike.core.Expression>) fails { spike.core.Error } {
+    let (filter, sets): (Option<str>, Vec<spike.core.Expression>) = (.None, [])
     if json.len() == 0 { return (move filter, move sets) }
     let j = Json.new(json, "update options")
     let (first, seen) = (true, 0u32)
@@ -480,7 +480,7 @@ priv fn read_query(json: [u8], move vector: Option<Vec<f32>>) -> artery.core.Que
     (unless_empty(move filter), move sets)
 }
 
-priv fn read_column_options(json: [u8], types: artery.core.Schema) -> ColumnsCall fails { artery.core.Error } {
+priv fn read_column_options(json: [u8], types: spike.core.Schema) -> ColumnsCall fails { spike.core.Error } {
     let out: Option<ColumnsCall> = .None
     let j = Json.new(json, "column options")
     let (first, seen) = (true, 0u32)
@@ -492,7 +492,7 @@ priv fn read_column_options(json: [u8], types: artery.core.Schema) -> ColumnsCal
             if key == "add" { out = .Some(.Add(j.expressions()?))
             } else if key == "drop" { out = .Some(.Drop(j.texts()?))
             } else {
-                let changes: Vec<artery.engine.ColumnChange> = []
+                let changes: Vec<spike.engine.ColumnChange> = []
                 let start = true
                 while j.more(mut start, '[', ']')? { changes.push(read_column_change(mut j, types)?) }
                 out = .Some(.Alter(move changes))
@@ -503,8 +503,8 @@ priv fn read_column_options(json: [u8], types: artery.core.Schema) -> ColumnsCal
     out ?? fail .Invalid { what: "the column options say nothing to do" }
 }
 
-priv fn read_column_change(mut j: Json, types: artery.core.Schema) -> artery.engine.ColumnChange fails { artery.core.Error } {
-    let c = artery.engine.ColumnChange { path: "" }
+priv fn read_column_change(mut j: Json, types: spike.core.Schema) -> spike.engine.ColumnChange fails { spike.core.Error } {
+    let c = spike.engine.ColumnChange { path: "" }
     let (first, seen) = (true, 0u32)
     while j.key(mut first)? is .Some(key) {
         if key == "path" { seen_key(mut seen, 0, j, key)?; if !j.null_value { c.path = j.text()? }
@@ -525,8 +525,8 @@ priv fn read_column_change(mut j: Json, types: artery.core.Schema) -> artery.eng
 
 priv fn unless_empty(move text: Option<str>) -> Option<str> { if text is .Some(t) && t.is_empty() { .None } else { text } }
 
-@inline(never) priv fn read_merge_options(json: [u8]) -> artery.engine.Merge fails { artery.core.Error } {
-    let m = artery.engine.Merge {}
+@inline(never) priv fn read_merge_options(json: [u8]) -> spike.engine.Merge fails { spike.core.Error } {
+    let m = spike.engine.Merge {}
     let j = Json.new(json, "merge options")
     let (first, seen) = (true, 0u32)
     while j.key(mut first)? is .Some(key) {
@@ -544,12 +544,12 @@ priv fn unless_empty(move text: Option<str>) -> Option<str> { if text is .Some(t
     m
 }
 
-priv fn Json.text_to(mut j: Json, mut out: Option<str>) fails { artery.core.Error } { if !j.null_value { out = .Some(j.text()?) } }
+priv fn Json.text_to(mut j: Json, mut out: Option<str>) fails { spike.core.Error } { if !j.null_value { out = .Some(j.text()?) } }
 
-priv fn unknown(j: Json, key: str) -> artery.core.Error { .Invalid { what: "unknown field '$key' in the ${j.what}" } }
+priv fn unknown(j: Json, key: str) -> spike.core.Error { .Invalid { what: "unknown field '$key' in the ${j.what}" } }
 
-@inline(never) priv fn read_fusion(mut j: Json) -> artery.core.Fusion fails { artery.core.Error } {
-    let out: Option<artery.core.Fusion> = .None
+@inline(never) priv fn read_fusion(mut j: Json) -> spike.core.Fusion fails { spike.core.Error } {
+    let out: Option<spike.core.Fusion> = .None
     let (first, seen) = (true, 0u32)
     while j.key(mut first)? is .Some(name) {
         if name == "rrf" || name == "linear" {
@@ -570,7 +570,7 @@ priv fn unknown(j: Json, key: str) -> artery.core.Error { .Invalid { what: "unkn
     out ?? fail .Invalid { what: "fusion must be rrf or linear" }
 }
 
-priv fn read_only(mut j: Json, key: str, fallback: f64) -> f64 fails { artery.core.Error } {
+priv fn read_only(mut j: Json, key: str, fallback: f64) -> f64 fails { spike.core.Error } {
     let out = fallback
     let (first, seen) = (true, 0u32)
     while j.key(mut first)? is .Some(k) {
@@ -584,13 +584,13 @@ priv fn read_only(mut j: Json, key: str, fallback: f64) -> f64 fails { artery.co
 
 priv struct IndexOptions {
     column: Option<str> = .None
-    metric: Option<artery.core.Metric> = .None
-    encoding: Option<artery.core.Encoding> = .None
+    metric: Option<spike.core.Metric> = .None
+    encoding: Option<spike.core.Encoding> = .None
     filter_column: Option<str> = .None
-    text: Option<artery.core.TextRules> = .None
+    text: Option<spike.core.TextRules> = .None
 }
 
-@inline(never) priv fn read_index_options(json: [u8]) -> IndexOptions fails { artery.core.Error } {
+@inline(never) priv fn read_index_options(json: [u8]) -> IndexOptions fails { spike.core.Error } {
     let o = IndexOptions {}
     if json.len() == 0 { return o }
     let j = Json.new(json, "index options")
@@ -618,11 +618,11 @@ priv const FLAGS: [str; 10] = [
     "positions",
 ]
 
-priv fn read_text_rules(mut j: Json) -> artery.core.TextRules fails { artery.core.Error } {
-    let r = artery.core.TextRules {}
+priv fn read_text_rules(mut j: Json) -> spike.core.TextRules fails { spike.core.Error } {
+    let r = spike.core.TextRules {}
     let words = "letters"
     let (min, max, prefix) = (3u32, 3u32, false)
-    let code = artery.core.CodeRules {}
+    let code = spike.core.CodeRules {}
     let stop_words: Option<Vec<str>> = .None
     let (grams, names) = (false, false)
     let (first, seen) = (true, 0u32)
@@ -632,7 +632,7 @@ priv fn read_text_rules(mut j: Json) -> artery.core.TextRules fails { artery.cor
             seen_key(mut seen, 1, j, key)?
             if !j.null_value {
                 let name = j.text()?
-                r.language = artery.core.Language.named(name) ?? fail .Invalid { what: "no stems or stop words for the language '$name'" }
+                r.language = spike.core.Language.named(name) ?? fail .Invalid { what: "no stems or stop words for the language '$name'" }
             }
         } else if key == "max_len" { seen_key(mut seen, 2, j, key)?; if !j.null_value { r.max_len = j.whole()? }
         } else if key == "stop_words" { seen_key(mut seen, 3, j, key)?; if !j.null_value { stop_words = .Some(j.texts()?) }
@@ -640,7 +640,7 @@ priv fn read_text_rules(mut j: Json) -> artery.core.TextRules fails { artery.cor
             seen_key(mut seen, if key == "min_gram" { 4 } else { 5 }, j, key)?
             if !j.null_value {
                 let n = j.whole()?
-                if key == "min_gram" { min = n } else { max = std.num.min(n, artery.core.MAX_GRAM) }
+                if key == "min_gram" { min = n } else { max = std.num.min(n, spike.core.MAX_GRAM) }
                 grams = true
             }
         } else {
@@ -677,18 +677,18 @@ priv fn read_text_rules(mut j: Json) -> artery.core.TextRules fails { artery.cor
     r
 }
 
-priv fn Json.uint(mut j: Json) -> u64 fails { artery.core.Error } {
+priv fn Json.uint(mut j: Json) -> u64 fails { spike.core.Error } {
     let _ = j.peek()
     let from = j.at
     let digits = j.digits()
     if digits == 0 || digits > 19 || (digits > 1 && j.src[from] == '0') { fail j.expected("a whole number") }
-    let .Some(n) = artery.core.parse_u64(j.src[from..j.at]) else { fail j.expected("a whole number") }
+    let .Some(n) = spike.core.parse_u64(j.src[from..j.at]) else { fail j.expected("a whole number") }
     n
 }
 
 priv struct BranchCreate { name: str, from_ref: Option<str>, from_version: Option<u64>, from_tag: Option<str> }
 
-priv fn read_branch_create(json: [u8]) -> BranchCreate fails { artery.core.Error } {
+priv fn read_branch_create(json: [u8]) -> BranchCreate fails { spike.core.Error } {
     let name: Option<str> = .None
     let from_ref: Option<str> = .None
     let from_version: Option<u64> = .None
@@ -709,7 +709,7 @@ priv fn read_branch_create(json: [u8]) -> BranchCreate fails { artery.core.Error
 
 priv struct BranchCheckout { name: str, version: Option<u64> }
 
-priv fn read_branch_checkout(json: [u8]) -> BranchCheckout fails { artery.core.Error } {
+priv fn read_branch_checkout(json: [u8]) -> BranchCheckout fails { spike.core.Error } {
     let name: Option<str> = .None
     let version: Option<u64> = .None
     let j = Json.new(json, "checkout options")
@@ -726,7 +726,7 @@ priv fn read_branch_checkout(json: [u8]) -> BranchCheckout fails { artery.core.E
 
 priv struct BranchPick { branch: str, dry_run: bool }
 
-priv fn read_branch_pick(json: [u8], allow_dry_run: bool) -> BranchPick fails { artery.core.Error } {
+priv fn read_branch_pick(json: [u8], allow_dry_run: bool) -> BranchPick fails { spike.core.Error } {
     let branch: Option<str> = .None
     let dry_run = false
     let j = Json.new(json, "branch options")
@@ -750,7 +750,7 @@ priv fn json_of_current_branch(branch: Option<str>) -> std.bytes.Bytes {
     out
 }
 
-priv fn json_of_branches(branches: [artery.storage.BranchInfo]) -> std.bytes.Bytes {
+priv fn json_of_branches(branches: [spike.storage.BranchInfo]) -> std.bytes.Bytes {
     let out = std.bytes.Bytes.new()
     out.push_str("{")
     for i in 0..branches.len() {
@@ -765,7 +765,7 @@ priv fn json_of_branches(branches: [artery.storage.BranchInfo]) -> std.bytes.Byt
     out
 }
 
-priv fn json_of_branch_diff(d: artery.engine.BranchDiff) -> std.bytes.Bytes {
+priv fn json_of_branch_diff(d: spike.engine.BranchDiff) -> std.bytes.Bytes {
     let out = std.bytes.Bytes.new()
     out.push_str("{\"branch\":")
     push_json_str(mut out, d.branch)
@@ -779,7 +779,7 @@ priv fn json_of_branch_diff(d: artery.engine.BranchDiff) -> std.bytes.Bytes {
     out
 }
 
-priv fn json_of_cherry_pick(r: artery.engine.CherryPickResult) -> std.bytes.Bytes {
+priv fn json_of_cherry_pick(r: spike.engine.CherryPickResult) -> std.bytes.Bytes {
     let out = std.bytes.Bytes.new()
     out.push_str("{\"status\":")
     push_json_str(mut out, r.status)

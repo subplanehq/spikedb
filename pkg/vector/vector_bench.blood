@@ -1,23 +1,23 @@
 /// `blood bench pkg/vector/`: encoding and scoring 768-element vectors.
-namespace artery.vector.bench
+namespace spike.vector.bench
 
 priv const DIM: u64 = 768
 priv const ROWS: u64 = 64
 
 priv fn floats(n: u64) -> Vec<f32> { [(i * 7919 % 2003).to_f32() / 1000.0 - 1.0 for i in 0..n] }
 
-priv fn encode_one(mut b: std.perf.Bencher, encoding: artery.core.Encoding) -> u64 {
+priv fn encode_one(mut b: std.perf.Bencher, encoding: spike.core.Encoding) -> u64 {
     let values = floats(DIM)
     while b.step() {
-        let e = try { artery.vector.encode(values, DIM.to_u32(), encoding, .Cosine)? } catch { _ => { assert false; return 0 } }
+        let e = try { spike.vector.encode(values, DIM.to_u32(), encoding, .Cosine)? } catch { _ => { assert false; return 0 } }
         let _ = e.rows.len().black_box()
     }
     DIM
 }
 
-priv fn score_list(mut b: std.perf.Bencher, encoding: artery.core.Encoding) -> u64 {
-    let e = try { artery.vector.encode(floats(DIM * ROWS), DIM.to_u32(), encoding, .Cosine)? } catch { _ => { assert false; return 0 } }
-    let v = try { artery.vector.Vectors.open(e.rows, e.side, ROWS.to_u32())? } catch { _ => { assert false; return 0 } }
+priv fn score_list(mut b: std.perf.Bencher, encoding: spike.core.Encoding) -> u64 {
+    let e = try { spike.vector.encode(floats(DIM * ROWS), DIM.to_u32(), encoding, .Cosine)? } catch { _ => { assert false; return 0 } }
+    let v = try { spike.vector.Vectors.open(e.rows, e.side, ROWS.to_u32())? } catch { _ => { assert false; return 0 } }
     let s = try { v.query(floats(DIM), .Cosine)? } catch { _ => { assert false; return 0 } }
     let docs: Vec<u32> = [(i * 37 % ROWS).to_u32() for i in 0..32u64]
     let out: Vec<f32> = Vec.filled(32, 0.0)
@@ -36,7 +36,7 @@ pub fn bench_encode_bit(mut b: std.perf.Bencher) -> u64 { encode_one(mut b, .Bit
 pub fn bench_turn(mut b: std.perf.Bencher) -> u64 {
     let xs = floats(DIM)
     while b.step() {
-        artery.vector.turn(mut xs)
+        spike.vector.turn(mut xs)
         let _ = xs[5].black_box()
     }
     DIM
@@ -48,10 +48,10 @@ pub fn bench_score_32_bit(mut b: std.perf.Bencher) -> u64 { score_list(mut b, .B
 
 /// The same list, scored from codes.
 pub fn bench_score_32_codes(mut b: std.perf.Bencher) -> u64 {
-    let e = try { artery.vector.encode(floats(DIM * ROWS), DIM.to_u32(), .F32, .Cosine)? } catch { _ => { assert false; return 0 } }
-    let v = try { artery.vector.Vectors.open(e.rows, e.side, ROWS.to_u32())? } catch { _ => { assert false; return 0 } }
-    let bytes = artery.vector.encode_codes(v)
-    let codes = try { artery.vector.Codes.open(bytes, DIM.to_u32(), ROWS.to_u32())? } catch { _ => { assert false; return 0 } }
+    let e = try { spike.vector.encode(floats(DIM * ROWS), DIM.to_u32(), .F32, .Cosine)? } catch { _ => { assert false; return 0 } }
+    let v = try { spike.vector.Vectors.open(e.rows, e.side, ROWS.to_u32())? } catch { _ => { assert false; return 0 } }
+    let bytes = spike.vector.encode_codes(v)
+    let codes = try { spike.vector.Codes.open(bytes, DIM.to_u32(), ROWS.to_u32())? } catch { _ => { assert false; return 0 } }
     let s = try { codes.query(floats(DIM))? } catch { _ => { assert false; return 0 } }
     let docs: Vec<u32> = [(i * 37 % ROWS).to_u32() for i in 0..32u64]
     let out: Vec<f32> = Vec.filled(32, 0.0)
@@ -64,10 +64,10 @@ pub fn bench_score_32_codes(mut b: std.perf.Bencher) -> u64 {
 
 /// Preparing a query for codes.
 pub fn bench_query_codes(mut b: std.perf.Bencher) -> u64 {
-    let e = try { artery.vector.encode(floats(DIM * ROWS), DIM.to_u32(), .F32, .Cosine)? } catch { _ => { assert false; return 0 } }
-    let v = try { artery.vector.Vectors.open(e.rows, e.side, ROWS.to_u32())? } catch { _ => { assert false; return 0 } }
-    let bytes = artery.vector.encode_codes(v)
-    let codes = try { artery.vector.Codes.open(bytes, DIM.to_u32(), ROWS.to_u32())? } catch { _ => { assert false; return 0 } }
+    let e = try { spike.vector.encode(floats(DIM * ROWS), DIM.to_u32(), .F32, .Cosine)? } catch { _ => { assert false; return 0 } }
+    let v = try { spike.vector.Vectors.open(e.rows, e.side, ROWS.to_u32())? } catch { _ => { assert false; return 0 } }
+    let bytes = spike.vector.encode_codes(v)
+    let codes = try { spike.vector.Codes.open(bytes, DIM.to_u32(), ROWS.to_u32())? } catch { _ => { assert false; return 0 } }
     while b.step() { let _ = codes.query_row(v, 3).len().black_box() }
     DIM
 }

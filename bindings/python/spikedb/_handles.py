@@ -14,7 +14,7 @@ import weakref
 from collections.abc import Iterator
 
 from . import _native
-from .exceptions import ArteryError, LockedError
+from .exceptions import SpikeError, LockedError
 
 
 class Database:
@@ -42,17 +42,17 @@ class Database:
         if self._storage_options is not None or self.path.startswith(("s3://", "file://")):
             options = json.dumps(self._storage_options or {})
             raw = _native.call_out(
-                "artery_connect_with", *_native.text(self.path), *_native.text(options)
+                "spike_connect_with", *_native.text(self.path), *_native.text(options)
             )
         else:
-            raw = _native.call_out("artery_connect", *_native.text(self.path))
+            raw = _native.call_out("spike_connect", *_native.text(self.path))
         self._raw = raw
-        self._finalizer = weakref.finalize(self, _native.call, "artery_disconnect", raw)
+        self._finalizer = weakref.finalize(self, _native.call, "spike_disconnect", raw)
         try:
             if not self._auto_optimize:
-                _native.call("artery_set_auto_optimize", raw, 0)
+                _native.call("spike_set_auto_optimize", raw, 0)
             if self._verify_on_open:
-                _native.call("artery_set_verify_on_open", raw, 1)
+                _native.call("spike_set_verify_on_open", raw, 1)
         except BaseException:
             self._raw = 0
             with contextlib.suppress(Exception):
@@ -83,7 +83,7 @@ class Database:
 
 def _close(key: "_Key", raw: int, released: threading.Event) -> None:
     try:
-        _native.call("artery_table_close", raw)
+        _native.call("spike_table_close", raw)
     finally:
         if _closing.get(key) is released:
             del _closing[key]
@@ -128,7 +128,7 @@ class OpenTable:
         self.closed = True
         self._calls = 0
         self._changed = threading.Condition()
-        with contextlib.suppress(ArteryError):
+        with contextlib.suppress(SpikeError):
             self._finalizer()
 
 
@@ -153,7 +153,7 @@ def _current(key: _Key) -> OpenTable | None:
 
 def create(db: Database, name: str, arguments: tuple[int, int]) -> OpenTable:
     with _registry:
-        raw = _native.call_out("artery_create_table", db.raw, *_native.text(name), *arguments)
+        raw = _native.call_out("spike_create_table", db.raw, *_native.text(name), *arguments)
         table = _open[db.key, name] = OpenTable((db.key, name), raw)
         return table
 
@@ -164,7 +164,7 @@ def replace(db: Database, name: str, arguments: tuple[int, int]) -> OpenTable:
     The table is the old one or the new one at any moment, whatever crashes.
     """
     key = (db.key, name)
-    make = functools.partial(_native.call_out, "artery_replace_table", db.raw, *_native.text(name), *arguments)
+    make = functools.partial(_native.call_out, "spike_replace_table", db.raw, *_native.text(name), *arguments)
     with _registry:
         table = _current(key)
         try:
@@ -175,7 +175,7 @@ def replace(db: Database, name: str, arguments: tuple[int, int]) -> OpenTable:
             table.close()
             table, raw = None, make()
         if table is not None and not table.closed:
-            _native.call("artery_table_close", raw)
+            _native.call("spike_table_close", raw)
             return table
         table = _open[key] = OpenTable(key, raw)
         return table
@@ -186,7 +186,7 @@ def open_table(db: Database, name: str) -> OpenTable:
     with _registry:
         table = _current(key)
         if table is None:
-            raw = _native.call_out("artery_open_table", db.raw, *_native.text(name))
+            raw = _native.call_out("spike_open_table", db.raw, *_native.text(name))
             table = _open[key] = OpenTable(key, raw)
         return table
 
@@ -196,7 +196,7 @@ def drop(db: Database, name: str) -> None:
         table = _current((db.key, name))
         if table is not None:
             table.close()
-        _native.call("artery_drop_table", db.raw, *_native.text(name))
+        _native.call("spike_drop_table", db.raw, *_native.text(name))
 
 
 def _after_fork_in_child() -> None:
@@ -229,7 +229,7 @@ def open_branch(db: Database, name: str, branch: str, version: int | None = None
         options["version"] = version
     raw, length = _json(options)
     with SharedTable(db, name, main).use() as handle:
-        opened = _native.call_out("artery_table_checkout_branch", handle, raw, length)
+        opened = _native.call_out("spike_table_checkout_branch", handle, raw, length)
     key = (db.key, name, branch, version, opened)
     return OpenTable(key, opened)
 
@@ -262,7 +262,7 @@ class SharedTable:
         if version is None:
             return table
         with SharedTable(self.db, self.name, table).use() as raw:
-            old = _native.call_out("artery_table_open_version", raw, version)
+            old = _native.call_out("spike_table_open_version", raw, version)
         return OpenTable((self.db.key, f"{self.name}/{old}"), old)
 
     @contextlib.contextmanager

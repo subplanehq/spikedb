@@ -1,6 +1,6 @@
 import type { DataType, Field, Schema, Table as ArrowTable } from "apache-arrow";
 import { createRequire } from "node:module";
-import { ArteryError } from "./api/errors.js";
+import { SpikeError } from "./api/errors.js";
 import type { ColumnField } from "./api/ipc.js";
 import type { EmbedHook } from "./api/table.js";
 
@@ -21,7 +21,7 @@ export interface VectorFieldOptions {
 }
 
 export interface EmbeddingFieldSpec {
-  readonly __arteryEmbedding: "source" | "vector";
+  readonly __spikeEmbedding: "source" | "vector";
   readonly fn: EmbeddingFunction<any, any>;
   readonly type?: DataType;
   readonly dims?: number;
@@ -34,7 +34,7 @@ function loadArrow(): typeof import("apache-arrow") {
   try {
     return require("apache-arrow") as typeof import("apache-arrow");
   } catch (cause) {
-    throw Object.assign(new ArteryError("Unsupported", "Needs apache-arrow"), { cause });
+    throw Object.assign(new SpikeError("Unsupported", "Needs apache-arrow"), { cause });
   }
 }
 
@@ -61,30 +61,30 @@ export abstract class EmbeddingFunction<T = string, K = Record<string, unknown>>
 
   async computeSourceEmbeddings(data: T[]): Promise<number[][] | Float32Array[]> {
     if (typeof this.embed === "function") return this.embed(data);
-    throw new ArteryError("Unsupported", "EmbeddingFunction must implement computeSourceEmbeddings or embed");
+    throw new SpikeError("Unsupported", "EmbeddingFunction must implement computeSourceEmbeddings or embed");
   }
 
   async computeQueryEmbeddings(data: T): Promise<number[] | Float32Array> {
     const [vec] = await this.computeSourceEmbeddings([data]);
-    if (!vec) throw new ArteryError("Invalid", "Embedding function returned no vector");
+    if (!vec) throw new SpikeError("Invalid", "Embedding function returned no vector");
     return vec;
   }
 
   sourceField(datatype?: DataType): EmbeddingFieldSpec {
-    return { __arteryEmbedding: "source", fn: this, type: datatype };
+    return { __spikeEmbedding: "source", fn: this, type: datatype };
   }
 
   vectorField(datatype?: DataType | VectorFieldOptions): EmbeddingFieldSpec {
     if (datatype && typeof datatype === "object" && !("typeId" in datatype)) {
       return {
-        __arteryEmbedding: "vector",
+        __spikeEmbedding: "vector",
         fn: this,
         type: datatype.datatype,
         dims: datatype.dims,
         nullable: datatype.nullable,
       };
     }
-    return { __arteryEmbedding: "vector", fn: this, type: datatype };
+    return { __spikeEmbedding: "vector", fn: this, type: datatype };
   }
 
   toJSON(): K {
@@ -114,7 +114,7 @@ export class EmbeddingFunctionRegistry {
   register(name?: string): <C extends EmbeddingFunctionConstructor>(ctor: C, context?: unknown) => C {
     return (ctor) => {
       const key = name ?? ctor.name;
-      if (!key) throw new ArteryError("Invalid", "Embedding function must have a name");
+      if (!key) throw new SpikeError("Invalid", "Embedding function must have a name");
       this.items.set(key, new FunctionFactory(key, ctor));
       return ctor;
     };
@@ -130,7 +130,7 @@ export class EmbeddingFunctionRegistry {
 
   functionToConfig(fn: EmbeddingFunction<any, any>, sourceColumn: string, vectorColumn: string): string {
     const name = fn.__name ?? this.findName(fn);
-    if (!name) throw new ArteryError("Invalid", "Embedding function is not registered; call register(name) first");
+    if (!name) throw new SpikeError("Invalid", "Embedding function is not registered; call register(name) first");
     const meta: EmbeddingFunctionMetadata = {
       name,
       sourceColumn,
@@ -143,11 +143,11 @@ export class EmbeddingFunctionRegistry {
   parseConfig(raw: string): EmbeddingFunctionMetadata & { fn: EmbeddingFunction<any, any> } {
     const parsed = JSON.parse(raw) as Partial<EmbeddingFunctionMetadata>;
     if (!parsed.name || !parsed.sourceColumn || !parsed.vectorColumn) {
-      throw new ArteryError("Invalid", `Invalid ${EMBEDDING_METADATA_KEY} metadata`);
+      throw new SpikeError("Invalid", `Invalid ${EMBEDDING_METADATA_KEY} metadata`);
     }
     const factory = this.get(parsed.name);
     if (!factory) {
-      throw new ArteryError("NotFound", `Embedding function '${parsed.name}' is not registered`);
+      throw new SpikeError("NotFound", `Embedding function '${parsed.name}' is not registered`);
     }
     return {
       name: parsed.name,
@@ -179,7 +179,7 @@ export function register(name?: string): <C extends EmbeddingFunctionConstructor
 }
 
 function isSpec(value: unknown): value is EmbeddingFieldSpec {
-  return typeof value === "object" && value !== null && "__arteryEmbedding" in value;
+  return typeof value === "object" && value !== null && "__spikeEmbedding" in value;
 }
 
 function isField(value: unknown): value is Field {
@@ -197,28 +197,28 @@ export function LanceSchema(fields: Record<string, DataType | Field | EmbeddingF
     if (!isSpec(def)) continue;
     let group = pairs.get(def.fn);
     if (!group) pairs.set(def.fn, (group = { sources: [], vectors: [] }));
-    (def.__arteryEmbedding === "source" ? group.sources : group.vectors).push(name);
+    (def.__spikeEmbedding === "source" ? group.sources : group.vectors).push(name);
   }
 
   const arrowFields = Object.entries(fields).map(([name, def]) => {
     if (isField(def)) return def.name === name ? def : new arrow.Field(name, def.type, def.nullable, def.metadata);
     if (!isSpec(def)) return new arrow.Field(name, def, true);
-    if (def.__arteryEmbedding === "source") {
+    if (def.__spikeEmbedding === "source") {
       return new arrow.Field(name, def.type ?? new arrow.Utf8(), def.nullable ?? true);
     }
     const group = pairs.get(def.fn)!;
     if (group.sources.length === 0) {
-      throw new ArteryError("Invalid", `vectorField '${name}' has no matching sourceField`);
+      throw new SpikeError("Invalid", `vectorField '${name}' has no matching sourceField`);
     }
     if (group.sources.length > 1) {
-      throw new ArteryError("Invalid", `Multiple sourceFields for embedding function on '${name}'`);
+      throw new SpikeError("Invalid", `Multiple sourceFields for embedding function on '${name}'`);
     }
     const sourceColumn = group.sources[0]!;
     let type = def.type;
     if (!type || (type as { typeId?: number }).typeId !== 16) {
       const dims = def.dims ?? def.fn.ndims();
       if (!dims || dims <= 0) {
-        throw new ArteryError("Invalid", `Embedding function must define ndims() for vectorField '${name}'`);
+        throw new SpikeError("Invalid", `Embedding function must define ndims() for vectorField '${name}'`);
       }
       const itemType = type ?? def.fn.embeddingDataType();
       type = new arrow.FixedSizeList(dims, new arrow.Field("item", itemType, true));
@@ -264,10 +264,10 @@ async function fillArrow(
     if (indices.length === 0) continue;
     const vecs = await cfg.fn.computeSourceEmbeddings(values);
     if (vecs.length !== indices.length) {
-      throw new ArteryError("Invalid", `Expected ${indices.length} embeddings, got ${vecs.length}`);
+      throw new SpikeError("Invalid", `Expected ${indices.length} embeddings, got ${vecs.length}`);
     }
     const dim = fieldDim ?? vecs[0]?.length ?? cfg.fn.ndims();
-    if (!dim || dim <= 0) throw new ArteryError("Invalid", `Cannot determine embedding dimension for '${column}'`);
+    if (!dim || dim <= 0) throw new SpikeError("Invalid", `Cannot determine embedding dimension for '${column}'`);
     const arrow = loadArrow();
     const flat = new Float32Array(out.numRows * dim);
     const hasNulls = indices.length < out.numRows;
@@ -275,7 +275,7 @@ async function fillArrow(
     for (let j = 0; j < indices.length; j++) {
       const row = indices[j]!;
       const vec = vecs[j]!;
-      if (vec.length !== dim) throw new ArteryError("Dimension", `${column}[${row}]: expected ${dim}, got ${vec.length}`);
+      if (vec.length !== dim) throw new SpikeError("Dimension", `${column}[${row}]: expected ${dim}, got ${vec.length}`);
       flat.set(vec, row * dim);
       if (bitmap) bitmap[row >> 3]! |= 1 << (row & 7);
     }
@@ -328,7 +328,7 @@ export const embedHook: EmbedHook = {
       for (const { column, indices, inputs, cfg } of jobs) {
         const vecs = await cfg.fn.computeSourceEmbeddings(inputs);
         if (vecs.length !== indices.length) {
-          throw new ArteryError("Invalid", `Expected ${indices.length} embeddings, got ${vecs.length}`);
+          throw new SpikeError("Invalid", `Expected ${indices.length} embeddings, got ${vecs.length}`);
         }
         for (let j = 0; j < indices.length; j++) {
           const idx = indices[j]!;

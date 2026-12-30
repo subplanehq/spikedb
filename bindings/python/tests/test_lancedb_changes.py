@@ -1,4 +1,4 @@
-"""Changing rows, run against LanceDB itself and against ArteryDB."""
+"""Changing rows, run against LanceDB itself and against SpikeDB."""
 
 import datetime
 import importlib
@@ -30,7 +30,7 @@ START = [
 ]
 
 
-@pytest.fixture(params=["lancedb", "arterydb"])
+@pytest.fixture(params=["lancedb", "spikedb"])
 def module(request):
     if request.param == "lancedb":
         pytest.importorskip("lancedb")

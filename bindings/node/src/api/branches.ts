@@ -1,5 +1,5 @@
 import type { Driver } from "./driver.js";
-import { ArteryError } from "./errors.js";
+import { SpikeError } from "./errors.js";
 import { Shared, Table } from "./table.js";
 import { Branches, type BranchDiff, type BranchMetadata, type CherryPickResult, type CreateBranchOptions } from "./table.js";
 
@@ -17,7 +17,7 @@ function internalsOf(table: Table): Internals {
 function driverFor(table: Table): Driver {
   const d = internalsOf(table).driver;
   if (!d.branches || !d.createBranch || !d.checkoutBranch || !d.deleteBranch || !d.branchDiff || !d.branchCherryPick) {
-    throw new ArteryError("Unsupported", "Branches are not supported here");
+    throw new SpikeError("Unsupported", "Branches are not supported here");
   }
   return d;
 }
@@ -69,12 +69,12 @@ Object.assign(Branches.prototype, {
       fromRef = fromRefOrOptions.fromRef;
       version = fromRefOrOptions.fromVersion ?? fromVersion;
       fromTag = fromRefOrOptions.fromTag;
-      if (typeof fromTag !== "string") throw new ArteryError("Invalid", "branch source options must include fromTag");
+      if (typeof fromTag !== "string") throw new SpikeError("Invalid", "branch source options must include fromTag");
     } else {
       fromRef = fromRefOrOptions;
     }
     if (fromTag !== undefined && (fromRef !== undefined || version !== undefined)) {
-      throw new ArteryError("Invalid", "fromTag cannot be combined with fromRef or fromVersion; pass only one source");
+      throw new SpikeError("Invalid", "fromTag cannot be combined with fromRef or fromVersion; pass only one source");
     }
     if (fromRef === "main") fromRef = undefined;
     const d = driverFor(tableOf(this));

@@ -1,7 +1,7 @@
 import type { Table as ArrowTable } from "apache-arrow";
 import { type Data, newTable, noRows, type SchemaLike } from "./data.js";
 import type { Driver } from "./driver.js";
-import { ArteryError } from "./errors.js";
+import { SpikeError } from "./errors.js";
 import { encode, type Rows } from "./ipc.js";
 import { type EmbedHook, Shared, Table } from "./table.js";
 
@@ -78,7 +78,7 @@ export class Connection implements AsyncDisposable {
   async tableNames(options: TableNamesOptions = {}): Promise<string[]> {
     const { startAfter, limit } = options;
     if (limit !== undefined && (!Number.isSafeInteger(limit) || limit < 0)) {
-      throw new ArteryError("Invalid", "limit");
+      throw new SpikeError("Invalid", "limit");
     }
     const names = (await this.driver.tableNames(this.live())).sort();
     const after = startAfter === undefined ? names : names.filter((name) => name > startAfter);
@@ -123,11 +123,11 @@ export class Connection implements AsyncDisposable {
     const db = this.live();
     const mode = options.mode ?? (options.existOk ? "exist_ok" : "create");
     if (!["create", "overwrite", "exist_ok"].includes(mode)) {
-      throw new ArteryError("Invalid", `mode must be create, overwrite or exist_ok, not ${mode}`);
+      throw new SpikeError("Invalid", `mode must be create, overwrite or exist_ok, not ${mode}`);
     }
     if (mode === "overwrite") return this.replace(db, name, encode(await make()));
     const exists = (await this.driver.tableNames(db)).includes(name);
-    if (exists && mode === "create") throw new ArteryError("Exists", `Table '${name}' already exists`);
+    if (exists && mode === "create") throw new SpikeError("Exists", `Table '${name}' already exists`);
     if (exists && mode === "exist_ok") return this.openTable(name);
     const arrow = encode(await make());
     return this.share(name, () => this.driver.createTable(db, name, arrow));
@@ -206,7 +206,7 @@ export class Connection implements AsyncDisposable {
   }
 
   private live(): bigint {
-    if (this.isClosed) throw new ArteryError("Closed", "Connection is closed");
+    if (this.isClosed) throw new SpikeError("Closed", "Connection is closed");
     return this.handle;
   }
 }

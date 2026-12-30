@@ -1,15 +1,15 @@
-namespace artery.storage
+namespace spike.storage
 
 /// Durably replaces the file at `path`: after a crash it holds the old bytes or `bytes`, whole.
 /// Publishing a manifest comes down to one of these.
-pub fn replace_file(path: str, bytes: [u8]) needs { std.sys.Fs } fails { artery.core.Error } {
+pub fn replace_file(path: str, bytes: [u8]) needs { std.sys.Fs } fails { spike.core.Error } {
     if std.os.target() is .Wasm { return small_replace(path, bytes)? }
     try { std.sys.Fs.write_durable(path, bytes, .Stable)? } catch {
         std.sys.IoError { kind, .. } => fail .Io { path: path.clone(), what: "$kind" }
     }
 }
 
-fn small_replace(path: str, bytes: [u8]) needs { std.sys.Fs } fails { artery.core.Error } {
+fn small_replace(path: str, bytes: [u8]) needs { std.sys.Fs } fails { spike.core.Error } {
     let leaf = leaf_at(path)
     let fresh = "${path[0..leaf]}.${path[leaf..path.len()]}.new"
     write_new(fresh, bytes)?

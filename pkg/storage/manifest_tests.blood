@@ -1,16 +1,16 @@
-namespace artery.storage
+namespace spike.storage
 
 priv const MDIR: str = "/db/manifest.artery"
 
-priv fn m_schema() -> artery.core.Schema {
-    artery.core.Schema { fields: [artery.core.Field { name: "id", kind: .I64 }] }
+priv fn m_schema() -> spike.core.Schema {
+    spike.core.Schema { fields: [spike.core.Field { name: "id", kind: .I64 }] }
 }
 
-priv fn m_rows(start: i64, n: u32) -> artery.core.Batch {
-    artery.core.Batch {
+priv fn m_rows(start: i64, n: u32) -> spike.core.Batch {
+    spike.core.Batch {
         schema: m_schema()
         rows: n
-        columns: [artery.core.Column { data: .I64([start + i.to_i64() for i in 0..n]) }]
+        columns: [spike.core.Column { data: .I64([start + i.to_i64() for i in 0..n]) }]
     }
 }
 
@@ -26,7 +26,7 @@ priv fn manifest_bytes(old: [OldVersions]) -> std.bytes.Bytes {
     })
 }
 
-test "manifests refuse invalid old version runs" { provide { std.sys.Clock.Live, std.sys.Env.Empty, http.Client.Stub(http.ClientStubConfig.empty()), artery.storage.StoreOps.Off } {
+test "manifests refuse invalid old version runs" { provide { std.sys.Clock.Live, std.sys.Env.Empty, http.Client.Stub(http.ClientStubConfig.empty()), spike.storage.StoreOps.Off } {
     let zero = manifest_bytes([OldVersions { manifest: 1, log: 1, first: 0, last: 2, time: 0 }])
     assert (try decode_manifest(zero.view_of())) is .Err(.Corrupt { .. })
     let reversed = manifest_bytes([OldVersions { manifest: 1, log: 1, first: 3, last: 2, time: 0 }])
@@ -48,35 +48,35 @@ test "manifests refuse invalid old version runs" { provide { std.sys.Clock.Live,
     let _ = decode_manifest(valid.view_of())?
 }}
 
-test "opening rejects a manifest whose head is past its log" { provide { std.sys.Env.Empty, artery.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } { provide { std.sys.Clock.Live } {
+test "opening rejects a manifest whose head is past its log" { provide { std.sys.Env.Empty, spike.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } { provide { std.sys.Clock.Live } {
     provide { std.sys.MemFs, std.tasks.PoolTasks } {
         {
-            let t = artery.storage.Table.create_with(MDIR, m_schema(), [.Insert(m_rows(1, 1))], .{})?
+            let t = spike.storage.Table.create_with(MDIR, m_schema(), [.Insert(m_rows(1, 1))], .{})?
             defer t.close()?
         }
         let m = read_manifest(MDIR)?
         m.line.head = 2
         replace_file(manifest_path(MDIR, m.number), encode_manifest(m).view_of())?
-        match try { artery.storage.Table.open(MDIR, .{})? } {
-            .Ok(t) => { artery.storage.Table.abandon(move t); assert false }
+        match try { spike.storage.Table.open(MDIR, .{})? } {
+            .Ok(t) => { spike.storage.Table.abandon(move t); assert false }
             .Err(e) => assert e is .Corrupt { .. }
         }
     }
  } } }}
 
-test "opening rejects a segment schema that disagrees with the manifest" { provide { std.sys.Env.Empty, artery.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } { provide { std.sys.Clock.Live } {
+test "opening rejects a segment schema that disagrees with the manifest" { provide { std.sys.Env.Empty, spike.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } { provide { std.sys.Clock.Live } {
     provide { std.sys.MemFs, std.tasks.PoolTasks } {
         {
-            let t = artery.storage.Table.create(MDIR, m_schema(), .{})?
+            let t = spike.storage.Table.create(MDIR, m_schema(), .{})?
             defer t.close()?
             let _ = t.append(.Insert(m_rows(1, 1)))?
-            let seg = artery.format.encode_segment(1, artery.storage.encode_columns(m_rows(1, 1))?)
+            let seg = spike.format.encode_segment(1, spike.storage.encode_columns(m_rows(1, 1))?)
             let _ = t.publish([seg], [], [], 1)?
         }
         let path = "$MDIR/seg-0.art"
         let file = std.sys.Fs.read(path)?
-        let head = artery.format.Segment.open(file)?
-        let .Some(section) = head.find(.Schema, 0) else { fail artery.core.Error.NotFound { what: "schema" } }
+        let head = spike.format.Segment.open(file)?
+        let .Some(section) = head.find(.Schema, 0) else { fail spike.core.Error.NotFound { what: "schema" } }
         let own = decode_schema(head.bytes(file, .Schema, 0)?)?
         own.fields[0].kind = .F64
         let fresh = encode_schema(own).into_vec()
@@ -99,11 +99,11 @@ test "opening rejects a segment schema that disagrees with the manifest" { provi
         m.segments[0].head = std.bytes.load_u64_le(file.view_of(), 32)
         replace_file(manifest_path(MDIR, m.number), encode_manifest(m).view_of())?
         let reread = std.sys.Fs.read(path)?
-        let new_head = artery.format.Segment.open(reread)?
+        let new_head = spike.format.Segment.open(reread)?
         assert decode_schema(new_head.bytes(reread, .Schema, 0)?)?.fields[0].kind == .F64
         assert read_manifest(MDIR)?.schema.fields[0].kind == .I64
-        match try { artery.storage.Table.open(MDIR, .{})? } {
-            .Ok(t) => { artery.storage.Table.abandon(move t); assert false }
+        match try { spike.storage.Table.open(MDIR, .{})? } {
+            .Ok(t) => { spike.storage.Table.abandon(move t); assert false }
             .Err(e) => assert e is .Corrupt { .. }
         }
     }

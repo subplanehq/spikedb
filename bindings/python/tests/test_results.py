@@ -17,9 +17,9 @@ import pyarrow as pa
 import pyarrow.compute as pc
 import pytest
 
-import arterydb
-from arterydb import _native
-from arterydb.exceptions import DimensionError, FilterError, InvalidInputError
+import spikedb
+from spikedb import _native
+from spikedb.exceptions import DimensionError, FilterError, InvalidInputError
 
 
 def _wide_rows(n):
@@ -55,12 +55,12 @@ def _table(db, n):
 
 def test_results_are_the_same_whichever_way_they_are_read(tmp_path):
     rows = _wide_rows(500)
-    table = _table(arterydb.connect(tmp_path), 500)
+    table = _table(spikedb.connect(tmp_path), 500)
     for limit, where in ((500, None), (7, None), (10, "id < 0"), (1, "id = 1")):
         query = json.dumps({"limit": limit} | ({"filter": where} if where else {})).encode()
         vector = array("f", [0.0, 1.0])
         with table._shared.use() as raw:
-            result = _native.call_out("artery_table_search_vector", raw, query, len(query), *vector.buffer_info())
+            result = _native.call_out("spike_table_search_vector", raw, query, len(query), *vector.buffer_info())
         streamed = _native.take_table(result)
         for row_id in (False, True):
             search = table.search([0.0, 1.0]).limit(limit).with_row_id(row_id)
@@ -75,7 +75,7 @@ def test_results_are_the_same_whichever_way_they_are_read(tmp_path):
 
 
 def test_a_result_outlives_its_table_and_can_be_taken_apart(tmp_path):
-    db = arterydb.connect(tmp_path)
+    db = spikedb.connect(tmp_path)
     table = _table(db, 50)
     found = table.search([0.0, 1.0]).limit(50).to_arrow()
     expected = found.to_pylist()
@@ -91,8 +91,8 @@ def test_a_result_outlives_its_table_and_can_be_taken_apart(tmp_path):
 
 
 LEAKS = """
-import resource, sys, arterydb
-table = arterydb.connect(sys.argv[1]).open_table("t")
+import resource, sys, spikedb
+table = spikedb.connect(sys.argv[1]).open_table("t")
 def most_memory(searches):
     for _ in range(searches):
         assert len(table.search([0.0, 1.0]).select(["text", "lists"]).limit(2000).to_arrow()) == 2000
@@ -105,13 +105,13 @@ assert grown < 20_000_000, grown  # one result has over 80 KB
 
 @pytest.mark.skipif(sys.platform == "win32", reason="needs resource")
 def test_reading_results_does_not_leak(tmp_path):
-    _table(arterydb.connect(tmp_path), 2000)
+    _table(spikedb.connect(tmp_path), 2000)
     environment = {**os.environ, "PYTHONPATH": os.pathsep.join(sys.path)}
     subprocess.run([sys.executable, "-c", LEAKS, tmp_path], env=environment, check=True, timeout=60)
 
 
 def test_a_list_of_vectors_finds_what_each_alone_does(tmp_path):
-    table = _table(arterydb.connect(tmp_path), 300)
+    table = _table(spikedb.connect(tmp_path), 300)
     vectors = [[float(i * 7 % 300), 1.0] for i in range(45)]
 
     def compare(make):
@@ -141,7 +141,7 @@ def test_a_list_of_vectors_finds_what_each_alone_does(tmp_path):
 
 
 def test_more_threads_than_cores_all_get_their_searches(tmp_path):
-    table = _table(arterydb.connect(tmp_path), 1000)
+    table = _table(spikedb.connect(tmp_path), 1000)
     counts = [0] * 40
     stop = time.monotonic() + 2
 
@@ -161,14 +161,14 @@ def test_more_threads_than_cores_all_get_their_searches(tmp_path):
 
 def test_a_turn_never_ended_holds_nobody_up(tmp_path):
     """As when a thread is interrupted right after its search."""
-    table = _table(arterydb.connect(tmp_path), 10)
+    table = _table(spikedb.connect(tmp_path), 10)
 
     def search_and_stop():
         out = ctypes.c_uint64()
         with table._shared.use() as raw:
             vector = array("f", [0.0, 1.0])
-            _native.library().artery_table_search_turn(raw, b"{}", 2, *vector.buffer_info(), ctypes.byref(out))
-        _native.library().artery_result_free(out.value)
+            _native.library().spike_table_search_turn(raw, b"{}", 2, *vector.buffer_info(), ctypes.byref(out))
+        _native.library().spike_result_free(out.value)
 
     threads = [threading.Thread(target=search_and_stop) for _ in range(300)]
     start = time.monotonic()
@@ -183,7 +183,7 @@ def test_a_turn_never_ended_holds_nobody_up(tmp_path):
 @pytest.mark.skipif(not hasattr(os, "fork"), reason="needs fork")
 @pytest.mark.filterwarnings("ignore::DeprecationWarning")
 def test_a_child_forked_while_threads_search_can_search(tmp_path):
-    table = _table(arterydb.connect(tmp_path), 1000)
+    table = _table(spikedb.connect(tmp_path), 1000)
     vectors = [[float(i), 1.0] for i in range(50)]
     done = threading.Event()
 
@@ -212,8 +212,8 @@ def test_a_child_forked_while_threads_search_can_search(tmp_path):
 
 
 INTERRUPTED = """
-import os, signal, sys, threading, time, arterydb
-table = arterydb.connect(sys.argv[1]).open_table("t")
+import os, signal, sys, threading, time, spikedb
+table = spikedb.connect(sys.argv[1]).open_table("t")
 stop = time.monotonic() + 3
 def search():
     while time.monotonic() < stop:
@@ -221,7 +221,7 @@ def search():
 threads = [threading.Thread(target=search) for _ in range(8)]
 [thread.start() for thread in threads]
 def stop_the_search(number, frame):
-    if "arterydb" in frame.f_code.co_filename:
+    if "spikedb" in frame.f_code.co_filename:
         raise KeyboardInterrupt
 signal.signal(signal.SIGINT, stop_the_search)
 def interrupt():
@@ -246,29 +246,29 @@ assert time.monotonic() - start < 2
 
 @pytest.mark.skipif(sys.platform == "win32", reason="needs signals")
 def test_searches_go_on_after_an_interrupt(tmp_path):
-    _table(arterydb.connect(tmp_path), 1000)
+    _table(spikedb.connect(tmp_path), 1000)
     environment = {**os.environ, "PYTHONPATH": os.pathsep.join(sys.path)}
     subprocess.run([sys.executable, "-c", INTERRUPTED, tmp_path], env=environment, check=True, timeout=60)
 
 
 def test_bad_arguments_are_refused(tmp_path):
-    table = _table(arterydb.connect(tmp_path), 10)
+    table = _table(spikedb.connect(tmp_path), 10)
     vectors = array("f", [0.0, 1.0, 2.0])
     with table._shared.use() as raw:
         for dim in (0, 2, 5, 2**63):
             with pytest.raises(InvalidInputError):
-                _native.call_out("artery_table_search_many", raw, b"{}", 2, *vectors.buffer_info(), dim)
-        result = _native.call_out("artery_table_search_turn", raw, b"{}", 2, None, 0)
-        schema = _native.call_out("artery_table_schema", raw)
-    _native.library().artery_end_turn()
-    _native.library().artery_end_turn()
+                _native.call_out("spike_table_search_many", raw, b"{}", 2, *vectors.buffer_info(), dim)
+        result = _native.call_out("spike_table_search_turn", raw, b"{}", 2, None, 0)
+        schema = _native.call_out("spike_table_schema", raw)
+    _native.library().spike_end_turn()
+    _native.library().spike_end_turn()
     out = (ctypes.c_uint64 * 10)()
     for handle, places in ((result, [99]), (result, [1, 1]), (schema, [0])):
         columns = array("I", places).tobytes()
         with pytest.raises(InvalidInputError):
-            _native.call("artery_result_array", handle, columns, len(columns), ctypes.addressof(out))
+            _native.call("spike_result_array", handle, columns, len(columns), ctypes.addressof(out))
     for handle in (result, schema):
-        _native.library().artery_result_free(handle)
-    with pytest.raises(arterydb.exceptions.ArteryError, match="handle"):
-        _native.call("artery_result_array", result, b"", 0, ctypes.addressof(out))
+        _native.library().spike_result_free(handle)
+    with pytest.raises(spikedb.exceptions.SpikeError, match="handle"):
+        _native.call("spike_result_array", result, b"", 0, ctypes.addressof(out))
     assert not any(out)

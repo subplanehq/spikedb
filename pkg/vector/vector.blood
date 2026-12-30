@@ -1,11 +1,11 @@
-namespace artery.vector
+namespace spike.vector
 
 /// A vector column being encoded: the bytes of its `Vectors` and `VectorSide` sections, complete
 /// after every push.
 pub struct Encoded {
     pub rows: std.bytes.Bytes
     pub side: std.bytes.Bytes
-    priv header: artery.format.VectorHeader
+    priv header: spike.format.VectorHeader
     priv spare: Vec<f32>
 }
 
@@ -15,10 +15,10 @@ priv const TURN_FROM: u32 = 64
 priv struct Side { scale: f32, norm2: f32 }
 
 /// An empty column.
-pub fn Encoded.new(dim: u32, encoding: artery.core.Encoding, metric: artery.core.Metric) -> Encoded fails { artery.core.Error } {
-    if dim == 0 || dim > artery.core.MAX_DIM { fail .Invalid { what: "vector dimension $dim" } }
-    artery.core.check_metric(encoding, metric)?
-    let header = artery.format.VectorHeader.new(encoding, metric, dim)
+pub fn Encoded.new(dim: u32, encoding: spike.core.Encoding, metric: spike.core.Metric) -> Encoded fails { spike.core.Error } {
+    if dim == 0 || dim > spike.core.MAX_DIM { fail .Invalid { what: "vector dimension $dim" } }
+    spike.core.check_metric(encoding, metric)?
+    let header = spike.format.VectorHeader.new(encoding, metric, dim)
     header.turned = encoding is .I8 && dim >= TURN_FROM
     let rows = std.bytes.Bytes.new()
     header.push(mut rows)
@@ -38,13 +38,13 @@ pub fn Encoded.len(e: Encoded) -> u64 { e.side.len() / SIDE_BYTES }
 
 /// Encodes one more row. `U8` holds only whole numbers from 0 to 255. `F16` and `I8` cannot hold NaN, infinities or, for `F16`, magnitudes that
 /// round past 65,504: those fail `Invalid` and leave the column as it was.
-pub fn Encoded.push(mut e: Encoded, values: [f32]) fails { artery.core.Error } {
+pub fn Encoded.push(mut e: Encoded, values: [f32]) fails { spike.core.Error } {
     let h = e.header
     if values.len() != h.dim.to_u64() { fail .Dimension { want: h.dim, got: values.len().to_u32() } }
     let (scale, lift): (f32, f32) = (1.0, 1.0)
     match h.encoding {
         .F32 | .Bit => {}
-        .F16 => if artery.kernel.largest(values) >= 65_520.0 {
+        .F16 => if spike.kernel.largest(values) >= 65_520.0 {
             fail .Invalid { what: "a value is not a number or does not fit a float16 vector" }
         }
         .I8 => if h.turned {
@@ -52,28 +52,28 @@ pub fn Encoded.push(mut e: Encoded, values: [f32]) fails { artery.core.Error } {
             scale = i8_scale(e.spare)?
             if !(scale / lift).is_finite() { fail .Invalid { what: "values too large for an int8 vector" } }
         } else { scale = i8_scale(values)? }
-        .U8 => if artery.core.not_a_byte(values) is .Some(_) { fail not_bytes() }
+        .U8 => if spike.core.not_a_byte(values) is .Some(_) { fail not_bytes() }
     }
     let start = e.rows.len()
     e.rows.resize(start + h.stride.to_u64(), 0)
     let row = e.rows.slice_mut(start, start + h.encoding.row_bytes(h.dim))
     let norm2 = match h.encoding {
         .F32 => {
-            artery.kernel.store_f32(values, mut row)
-            artery.kernel.norm2(values)
+            spike.kernel.store_f32(values, mut row)
+            spike.kernel.norm2(values)
         }
         .F16 => {
-            artery.kernel.store_f16(values, mut row)
-            artery.kernel.dot_f16_rows(row, row)
+            spike.kernel.store_f16(values, mut row)
+            spike.kernel.dot_f16_rows(row, row)
         }
         .I8 => {
-            artery.kernel.store_i8(if h.turned { e.spare.view_of() } else { values }, scale, mut row)
+            spike.kernel.store_i8(if h.turned { e.spare.view_of() } else { values }, scale, mut row)
             scale = scale / lift
             i8_dot(row, row, scale, scale)
         }
         .Bit => {
-            artery.kernel.store_signs(values, mut row)
-            artery.kernel.norm2(values)
+            spike.kernel.store_signs(values, mut row)
+            spike.kernel.norm2(values)
         }
         .U8 => {
             for i in 0..values.len() { row[i] = values[i].to_u8() }
@@ -84,13 +84,13 @@ pub fn Encoded.push(mut e: Encoded, values: [f32]) fails { artery.core.Error } {
     e.side.push_u32_le(norm2.to_bits())
 }
 
-priv fn not_bytes() -> artery.core.Error { .Invalid { what: "a value is not a whole number from 0 to 255 and does not fit a vector of bytes" } }
+priv fn not_bytes() -> spike.core.Error { .Invalid { what: "a value is not a whole number from 0 to 255 and does not fit a vector of bytes" } }
 
 /// Copies a stored row unchanged. Merging segments this way loses nothing, where decoding and
 /// encoding again could round an `I8` vector a second time. That is what happens to one from before such
 /// rows were turned, which adds a tenth to the error it has. Fails `Invalid` if
 /// the columns differ in dimension or encoding, and traps unless `doc` is below `from.len()`.
-pub fn Encoded.push_row(mut e: Encoded, from: Vectors, doc: u32) fails { artery.core.Error } {
+pub fn Encoded.push_row(mut e: Encoded, from: Vectors, doc: u32) fails { spike.core.Error } {
     if from.header.dim != e.header.dim || from.header.encoding != e.header.encoding {
         fail .Invalid { what: "vector columns of different types" }
     }
@@ -106,7 +106,7 @@ pub fn Encoded.push_row(mut e: Encoded, from: Vectors, doc: u32) fails { artery.
 }
 
 /// Encodes `values`, `dim` per row, as `Encoded.push` does.
-pub fn encode(values: [f32], dim: u32, encoding: artery.core.Encoding, metric: artery.core.Metric) -> Encoded fails { artery.core.Error } {
+pub fn encode(values: [f32], dim: u32, encoding: spike.core.Encoding, metric: spike.core.Metric) -> Encoded fails { spike.core.Error } {
     let e = Encoded.new(dim, encoding, metric)?
     let n = dim.to_u64()
     if values.len() % n != 0 { fail .Invalid { what: "${values.len()} values do not divide into vectors of $dim" } }
@@ -116,15 +116,15 @@ pub fn encode(values: [f32], dim: u32, encoding: artery.core.Encoding, metric: a
 
 priv const SIDE_BYTES: u64 = 8
 
-priv fn i8_scale(values: [f32]) -> f32 fails { artery.core.Error } {
-    let top = artery.kernel.largest(values)
+priv fn i8_scale(values: [f32]) -> f32 fails { spike.core.Error } {
+    let top = spike.kernel.largest(values)
     if !top.is_finite() { fail not_a_number() }
     let scale = top / 127.0
     if scale > 0.0 { scale } else if top > 0.0 { std.f32.from_bits(1) } else { 1.0 }
 }
 
-priv fn turn_into(values: [f32], mut out: Vec<f32>) -> f32 fails { artery.core.Error } {
-    let top = artery.kernel.largest(values)
+priv fn turn_into(values: [f32], mut out: Vec<f32>) -> f32 fails { spike.core.Error } {
+    let top = spike.kernel.largest(values)
     if !top.is_finite() { fail not_a_number() }
     let lift: f32 = if top > 1.0e30 { 1.0 / 1_048_576.0 } else if top > 0.0 && top < 1.0e-30 { 1.208_925_8e24 } else { 1.0 }
     out.clear()
@@ -134,20 +134,20 @@ priv fn turn_into(values: [f32], mut out: Vec<f32>) -> f32 fails { artery.core.E
     lift
 }
 
-priv fn not_a_number() -> artery.core.Error { .Invalid { what: "a value is not a number and does not fit an int8 vector" } }
+priv fn not_a_number() -> spike.core.Error { .Invalid { what: "a value is not a number and does not fit an int8 vector" } }
 
 @inline
 priv fn i8_dot(a: [u8], b: [u8], a_scale: f32, b_scale: f32) -> f32 {
-    artery.kernel.dot_i8(a, b).to_f32() * (a_scale * b_scale)
+    spike.kernel.dot_i8(a, b).to_f32() * (a_scale * b_scale)
 }
 
 /// A stored vector column, borrowed from its two sections. Opening copies nothing.
 @derive(Copy)
-pub struct Vectors { pub header: artery.format.VectorHeader, priv docs: u32, priv rows: [u8], priv side: [u8] }
+pub struct Vectors { pub header: spike.format.VectorHeader, priv docs: u32, priv rows: [u8], priv side: [u8] }
 
-pub fn Vectors.open(rows: [u8], side: [u8], docs: u32) -> Vectors fails { artery.core.Error } {
-    let header = artery.format.VectorHeader.open(rows, docs)?
-    artery.core.check_metric(header.encoding, header.metric)?
+pub fn Vectors.open(rows: [u8], side: [u8], docs: u32) -> Vectors fails { spike.core.Error } {
+    let header = spike.format.VectorHeader.open(rows, docs)?
+    spike.core.check_metric(header.encoding, header.metric)?
     if side.len() != docs.to_u64() * SIDE_BYTES { fail .Corrupt { what: "vector side data does not hold $docs rows", at: 0 } }
     Vectors { header, docs, rows, side }
 }
@@ -177,7 +177,7 @@ pub fn Vectors.repaired_side(v: Vectors) -> Option<std.bytes.Bytes> {
 pub fn Vectors.row(v: Vectors, doc: u32) -> [u8] {
     assert doc < v.docs
     let stride = v.header.stride.to_u64()
-    let at = artery.format.VECTOR_HEADER_BYTES + doc.to_u64() * stride
+    let at = spike.format.VECTOR_HEADER_BYTES + doc.to_u64() * stride
     v.rows[at..at + stride]
 }
 
@@ -185,7 +185,7 @@ pub fn Vectors.row(v: Vectors, doc: u32) -> [u8] {
 /// `VectorSide`, each as a start and a length. For reading ahead; does not check `doc`.
 pub fn Vectors.places(v: Vectors, doc: u32) -> ((u64, u64), (u64, u64)) {
     let (i, stride) = (doc.to_u64(), v.header.stride.to_u64())
-    ((artery.format.VECTOR_HEADER_BYTES + i * stride, stride), (i * SIDE_BYTES, SIDE_BYTES))
+    ((spike.format.VECTOR_HEADER_BYTES + i * stride, stride), (i * SIDE_BYTES, SIDE_BYTES))
 }
 
 @inline
@@ -222,7 +222,7 @@ pub fn Vectors.decode(v: Vectors, doc: u32, mut out: Vec<f32>) {
                 i += 1
             }
         }
-        .F16 => { for i in 0..n { out.push(artery.kernel.f16_at(row, i)) } }
+        .F16 => { for i in 0..n { out.push(spike.kernel.f16_at(row, i)) } }
         .I8 => {
             let start = out.len()
             for i in 0..n { out.push(row[i].to_i8().to_f32()) }
@@ -253,7 +253,7 @@ pub fn Vectors.decode_turned(v: Vectors, doc: u32, mut out: Vec<f32>) {
 /// A query prepared against one column.
 pub struct QueryScorer {
     priv vectors: Vectors
-    priv metric: artery.core.Metric
+    priv metric: spike.core.Metric
     priv query: Vec<f32>
     priv lift: f32
     priv raw: Vec<u8>
@@ -267,17 +267,17 @@ pub struct QueryScorer {
 /// Distances are exact over `F32`, exact to the rounded values over `F16`, and estimates on the same
 /// scale over `I8` and `Bit`, so results from columns of any encoding can be merged. An `I8` column
 /// fails `Invalid` for a query holding NaN or an infinity, and a `U8` column for one that is not bytes. Fails
-/// `Invalid` too if [[artery.core.check_metric]] does.
-pub fn Vectors.query(v: Vectors, query: [f32], metric: artery.core.Metric) -> QueryScorer fails { artery.core.Error } {
+/// `Invalid` too if [[spike.core.check_metric]] does.
+pub fn Vectors.query(v: Vectors, query: [f32], metric: spike.core.Metric) -> QueryScorer fails { spike.core.Error } {
     if query.len() != v.header.dim.to_u64() {
         fail .Dimension { want: v.header.dim, got: query.len().to_u32() }
     }
-    artery.core.check_metric(v.header.encoding, metric)?
+    spike.core.check_metric(v.header.encoding, metric)?
     let floats: Vec<f32> = []
     let lift: f32 = 1.0
     let code: Vec<u8> = []
     let wide: Vec<i16> = []
-    let side = Side { scale: 1.0, norm2: artery.kernel.norm2(query) }
+    let side = Side { scale: 1.0, norm2: spike.kernel.norm2(query) }
     match v.header.encoding {
         .F32 | .F16 => { floats = query.to_vec() }
         .I8 => {
@@ -286,7 +286,7 @@ pub fn Vectors.query(v: Vectors, query: [f32], metric: artery.core.Metric) -> Qu
             let scale = i8_scale(floats)? * (127.0 / steps)
             if scale == 0.0 { scale = 1.0 }
             let squares: i64 = 0
-            if !artery.kernel.HAS_BYTE_DOT {
+            if !spike.kernel.HAS_BYTE_DOT {
                 wide = [(x / scale).round().to_i16() for x in floats]
                 for x in wide { squares += x.to_i64() * x.to_i64() }
             } else {
@@ -304,17 +304,17 @@ pub fn Vectors.query(v: Vectors, query: [f32], metric: artery.core.Metric) -> Qu
         }
         .Bit => {
             code = Vec.filled((query.len() + 7) / 8, 0)
-            artery.kernel.store_signs(query, mut code)
+            spike.kernel.store_signs(query, mut code)
         }
         .U8 => {
-            if artery.core.not_a_byte(query) is .Some(_) { fail not_bytes() }
+            if spike.core.not_a_byte(query) is .Some(_) { fail not_bytes() }
             code = [x.to_u8() for x in query]
         }
     }
     let raw: Vec<u8> = []
     if !(v.header.encoding is .Bit | .U8) {
         raw = Vec.filled(floats.len() * 4, 0)
-        artery.kernel.store_f32(floats, mut raw)
+        spike.kernel.store_f32(floats, mut raw)
     }
     QueryScorer { vectors: v, metric, query: floats, lift, raw, code, wide, side }
 }
@@ -331,7 +331,7 @@ priv fn fine_steps(dim: u32) -> f32 { std.num.clamp(2_147_483_647 / (128 * dim),
 priv const LEAST_NORM2: f32 = 1.0e-30
 
 @inline
-priv fn settled(metric: artery.core.Metric, dist: f32, a: Side, b: Side) -> bool {
+priv fn settled(metric: spike.core.Metric, dist: f32, a: Side, b: Side) -> bool {
     match metric {
         .Cosine => {
             let (low, high) = (std.num.min(a.norm2, b.norm2), std.num.max(a.norm2, b.norm2))
@@ -341,22 +341,22 @@ priv fn settled(metric: artery.core.Metric, dist: f32, a: Side, b: Side) -> bool
     }
 }
 
-priv fn element(encoding: artery.core.Encoding, row: [u8], i: u64) -> f64 {
+priv fn element(encoding: spike.core.Encoding, row: [u8], i: u64) -> f64 {
     match encoding {
         .F32 => std.f32.from_bits(std.bytes.load_u32_le(row, i * 4)).to_f64()
-        .F16 => artery.kernel.f16_at(row, i).to_f64()
+        .F16 => spike.kernel.f16_at(row, i).to_f64()
         .I8 | .Bit => row[i].to_i8().to_f64()
         .U8 => row[i].to_f64()
     }
 }
 
 @inline(never)
-priv fn Vectors.far(v: Vectors, metric: artery.core.Metric, encoding: artery.core.Encoding, a: [u8], p: Side, b: [u8], q: Side) -> f32 {
+priv fn Vectors.far(v: Vectors, metric: spike.core.Metric, encoding: spike.core.Encoding, a: [u8], p: Side, b: [u8], q: Side) -> f32 {
     let (dot, a2, b2) = (0.0f64, 0.0f64, 0.0f64)
     if v.header.encoding is .Bit {
         a2 = std.num.min(p.norm2, std.f32.MAX).to_f64()
         b2 = std.num.min(q.norm2, std.f32.MAX).to_f64()
-        dot = (std.f32.PI * artery.kernel.hamming(a, b).to_f32() / v.header.dim.to_f32()).cos().to_f64() * (a2 * b2).sqrt()
+        dot = (std.f32.PI * spike.kernel.hamming(a, b).to_f32() / v.header.dim.to_f32()).cos().to_f64() * (a2 * b2).sqrt()
     } else {
         let (s, t) = (p.scale.to_f64(), q.scale.to_f64())
         for i in 0..v.header.dim.to_u64() {
@@ -369,7 +369,7 @@ priv fn Vectors.far(v: Vectors, metric: artery.core.Metric, encoding: artery.cor
     match metric {
         .L2 => std.num.max(a2 + b2 - 2.0 * dot, 0.0).to_f32()
         .Dot => (1.0 - dot).to_f32()
-        .Hamming => artery.kernel.hamming(a, b).to_f32()
+        .Hamming => spike.kernel.hamming(a, b).to_f32()
         .Cosine => if a2 > 0.0 && b2 > 0.0 { 1.0 - (dot / (a2 * b2).sqrt()).to_f32() } else { 1.0 }
     }
 }
@@ -381,7 +381,7 @@ priv fn cosine(dot: f32, a: Side, b: Side) -> f32 {
 }
 
 @inline
-priv fn from_dot(metric: artery.core.Metric, dot: f32, a: Side, b: Side) -> f32 {
+priv fn from_dot(metric: spike.core.Metric, dot: f32, a: Side, b: Side) -> f32 {
     match metric {
         .L2 => {
             let d = a.norm2 + b.norm2 - 2.0 * dot
@@ -404,9 +404,9 @@ priv fn Vectors.batch(v: Vectors) -> u64 { std.num.clamp(WARM_BYTES / v.header.s
 @inline
 priv fn Vectors.warm(v: Vectors, docs: [u32]) {
     for doc in docs {
-        artery.kernel.warm(v.row(doc))
+        spike.kernel.warm(v.row(doc))
         let side = doc.to_u64() * SIDE_BYTES
-        artery.kernel.warm(v.side[side..side + SIDE_BYTES])
+        spike.kernel.warm(v.side[side..side + SIDE_BYTES])
     }
 }
 
@@ -426,17 +426,17 @@ priv fn QueryScorer.far(s: QueryScorer, row: [u8], side: Side) -> f32 {
 
 @inline
 priv fn QueryScorer.dot_i8_row(s: QueryScorer, row: [u8]) -> f32 {
-    if !artery.kernel.HAS_BYTE_DOT {
-        artery.kernel.dot_i8_wide(s.wide, row).to_f32()
+    if !spike.kernel.HAS_BYTE_DOT {
+        spike.kernel.dot_i8_wide(s.wide, row).to_f32()
     } else {
         let n = s.vectors.header.dim.to_u64()
-        let lo = artery.kernel.dot_i8(s.code[0..n], row).to_i64()
-        let hi = artery.kernel.dot_i8(s.code[n..n * 2], row).to_i64()
+        let lo = spike.kernel.dot_i8(s.code[0..n], row).to_i64()
+        let hi = spike.kernel.dot_i8(s.code[n..n * 2], row).to_i64()
         (lo + (hi << 7)).to_f32()
     }
 }
 
-impl artery.core.Scorer for QueryScorer {
+impl spike.core.Scorer for QueryScorer {
     fn len(s: Self) -> u32 { s.vectors.docs }
 
     fn dist(s: Self, doc: u32) -> f32 {
@@ -444,21 +444,21 @@ impl artery.core.Scorer for QueryScorer {
         let row = v.row(doc)
         let side = v.side_of(doc)
         let dist = match v.header.encoding {
-            .F32 => if s.metric is .L2 { artery.kernel.l2_f32(s.query, row) } else {
-                from_dot(s.metric, artery.kernel.dot_f32(s.query, row), s.side, side)
+            .F32 => if s.metric is .L2 { spike.kernel.l2_f32(s.query, row) } else {
+                from_dot(s.metric, spike.kernel.dot_f32(s.query, row), s.side, side)
             }
-            .F16 => if s.metric is .L2 { artery.kernel.l2_f16(s.query, row) } else {
-                from_dot(s.metric, artery.kernel.dot_f16(s.query, row), s.side, side)
+            .F16 => if s.metric is .L2 { spike.kernel.l2_f16(s.query, row) } else {
+                from_dot(s.metric, spike.kernel.dot_f16(s.query, row), s.side, side)
             }
             .I8 => {
                 let dot = s.dot_i8_row(row) * (s.side.scale * side.scale)
                 from_dot(s.metric, dot, s.side, side)
             }
             .Bit => {
-                let dot = bit_dot(artery.kernel.hamming(s.code, row), v.header.dim, s.side, side)
+                let dot = bit_dot(spike.kernel.hamming(s.code, row), v.header.dim, s.side, side)
                 from_dot(s.metric, dot, s.side, side)
             }
-            .U8 => return artery.kernel.hamming(s.code, row).to_f32()
+            .U8 => return spike.kernel.hamming(s.code, row).to_f32()
         }
         if settled(s.metric, dist, s.side, side) { dist } else { s.far(row, side) }
     }
@@ -486,7 +486,7 @@ impl artery.core.Scorer for QueryScorer {
                         let doc = docs[i]
                         let row = v.row(doc)
                         let side = v.side_of(doc)
-                        let dist = artery.kernel.l2_f32(s.query, row)
+                        let dist = spike.kernel.l2_f32(s.query, row)
                         out[i] = if settled(s.metric, dist, s.side, side) { dist } else { s.far(row, side) }
                     }
                 } else {
@@ -494,7 +494,7 @@ impl artery.core.Scorer for QueryScorer {
                         let doc = docs[i]
                         let row = v.row(doc)
                         let side = v.side_of(doc)
-                        let dist = from_dot(s.metric, artery.kernel.dot_f32(s.query, row), s.side, side)
+                        let dist = from_dot(s.metric, spike.kernel.dot_f32(s.query, row), s.side, side)
                         out[i] = if settled(s.metric, dist, s.side, side) { dist } else { s.far(row, side) }
                     }
                 }
@@ -503,7 +503,7 @@ impl artery.core.Scorer for QueryScorer {
                         let doc = docs[i]
                         let row = v.row(doc)
                         let side = v.side_of(doc)
-                        let dist = artery.kernel.l2_f16(s.query, row)
+                        let dist = spike.kernel.l2_f16(s.query, row)
                         out[i] = if settled(s.metric, dist, s.side, side) { dist } else { s.far(row, side) }
                     }
                 } else {
@@ -511,7 +511,7 @@ impl artery.core.Scorer for QueryScorer {
                         let doc = docs[i]
                         let row = v.row(doc)
                         let side = v.side_of(doc)
-                        let dist = from_dot(s.metric, artery.kernel.dot_f16(s.query, row), s.side, side)
+                        let dist = from_dot(s.metric, spike.kernel.dot_f16(s.query, row), s.side, side)
                         out[i] = if settled(s.metric, dist, s.side, side) { dist } else { s.far(row, side) }
                     }
                 }
@@ -530,14 +530,14 @@ impl artery.core.Scorer for QueryScorer {
                         let doc = docs[i]
                         let row = v.row(doc)
                         let side = v.side_of(doc)
-                        let dot = bit_dot(artery.kernel.hamming(s.code, row), v.header.dim, s.side, side)
+                        let dot = bit_dot(spike.kernel.hamming(s.code, row), v.header.dim, s.side, side)
                         let dist = from_dot(s.metric, dot, s.side, side)
                         out[i] = if settled(s.metric, dist, s.side, side) { dist } else { s.far(row, side) }
                     }
                 }
                 .U8 => {
                     for i in at..end {
-                        out[i] = artery.kernel.hamming(s.code, v.row(docs[i])).to_f32()
+                        out[i] = spike.kernel.hamming(s.code, v.row(docs[i])).to_f32()
                     }
                 }
             }
@@ -546,7 +546,7 @@ impl artery.core.Scorer for QueryScorer {
     }
 }
 
-impl artery.core.Points for Vectors {
+impl spike.core.Points for Vectors {
     fn len(s: Self) -> u32 { s.docs }
 
     fn dist_between(s: Self, a: u32, b: u32) -> f32 {
@@ -554,15 +554,15 @@ impl artery.core.Points for Vectors {
         let (x, y) = (s.packed(a), s.packed(b))
         let (p, q) = (s.side_of(a), s.side_of(b))
         let dist = match h.encoding {
-            .F32 => if h.metric is .L2 { artery.kernel.l2_f32_rows(x, y) } else {
-                from_dot(h.metric, artery.kernel.dot_f32_rows(x, y), p, q)
+            .F32 => if h.metric is .L2 { spike.kernel.l2_f32_rows(x, y) } else {
+                from_dot(h.metric, spike.kernel.dot_f32_rows(x, y), p, q)
             }
-            .F16 => if h.metric is .L2 { artery.kernel.l2_f16_rows(x, y) } else {
-                from_dot(h.metric, artery.kernel.dot_f16_rows(x, y), p, q)
+            .F16 => if h.metric is .L2 { spike.kernel.l2_f16_rows(x, y) } else {
+                from_dot(h.metric, spike.kernel.dot_f16_rows(x, y), p, q)
             }
             .I8 => from_dot(h.metric, i8_dot(x, y, p.scale, q.scale), p, q)
-            .Bit => from_dot(h.metric, bit_dot(artery.kernel.hamming(x, y), h.dim, p, q), p, q)
-            .U8 => return artery.kernel.hamming(x, y).to_f32()
+            .Bit => from_dot(h.metric, bit_dot(spike.kernel.hamming(x, y), h.dim, p, q), p, q)
+            .U8 => return spike.kernel.hamming(x, y).to_f32()
         }
         if settled(h.metric, dist, p, q) { dist } else { s.far(h.metric, h.encoding, x, p, y, q) }
     }
@@ -570,7 +570,7 @@ impl artery.core.Points for Vectors {
     fn dist_from(s: Self, a: u32, docs: [u32], mut out: [f32]) {
         let batch = s.batch()
         let wide: Vec<i16> = []
-        let use_wide = s.header.encoding is .I8 && !artery.kernel.HAS_BYTE_DOT && docs.len() > 4
+        let use_wide = s.header.encoding is .I8 && !spike.kernel.HAS_BYTE_DOT && docs.len() > 4
         if use_wide {
             wide.reserve(s.header.dim.to_u64())
             for x in s.packed(a) { wide.push(x.to_i8().to_i16()) }
@@ -584,7 +584,7 @@ impl artery.core.Points for Vectors {
                 out[i] = if s.header.encoding is .I8 {
                     let side = s.side_of(docs[i])
                     let row = s.row(docs[i])
-                    let dot = (if use_wide { artery.kernel.dot_i8_wide(wide, row) } else { artery.kernel.dot_i8(s.packed(a), row) }).to_f32() * (own.scale * side.scale)
+                    let dot = (if use_wide { spike.kernel.dot_i8_wide(wide, row) } else { spike.kernel.dot_i8(s.packed(a), row) }).to_f32() * (own.scale * side.scale)
                     let dist = from_dot(s.header.metric, dot, own, side)
                     if settled(s.header.metric, dist, own, side) { dist } else { s.dist_between(a, docs[i]) }
                 } else {

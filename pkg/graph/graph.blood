@@ -1,4 +1,4 @@
-namespace artery.graph
+namespace spike.graph
 
 priv const PAST_BELOW: u32 = 3
 
@@ -29,7 +29,7 @@ priv fn scan_share(keep: u64) -> u64 { std.num.min(16 + (keep.to_f32() * 27.5).s
 /// `k`). Documents outside `docs` are still walked through, just never returned, so a selective
 /// filter does not cut the graph apart. When the graph would cost more than scoring every document
 /// in `docs`, this does that instead, so it never does much more work than `flat_search`.
-pub fn search<S: artery.core.Scorer, D: artery.core.DocSet>(g: Graph, scorer: S, docs: D, k: u32, ef: u32, mut scratch: Scratch) -> Vec<artery.core.Near> fails { artery.core.Error } {
+pub fn search<S: spike.core.Scorer, D: spike.core.DocSet>(g: Graph, scorer: S, docs: D, k: u32, ef: u32, mut scratch: Scratch) -> Vec<spike.core.Near> fails { spike.core.Error } {
     same_documents(g, scorer.len())?
     let passing = std.num.min(docs.count(), g.docs)
     let want = std.num.min(k, passing).to_u64()
@@ -38,7 +38,7 @@ pub fn search<S: artery.core.Scorer, D: artery.core.DocSet>(g: Graph, scorer: S,
     first_nearest(scratch, want)
 }
 
-priv fn walk_exact<S: artery.core.Scorer, D: artery.core.DocSet>(g: Graph, scorer: S, docs: D, want: u64, keep: u64, mut t: Scratch) fails { artery.core.Error } {
+priv fn walk_exact<S: spike.core.Scorer, D: spike.core.DocSet>(g: Graph, scorer: S, docs: D, want: u64, keep: u64, mut t: Scratch) fails { spike.core.Error } {
     let walked = collect(g, scorer, docs, want, keep, EXACT_WALK, EXACT_GROUP, mut t)?
     take_found(mut t)
     let wide = if walked && g.proportional { width_needed(scorer, t.found, keep) } else { keep }
@@ -64,7 +64,7 @@ priv const CROWDED: f32 = 0.03
 
 priv const CROWDED_STRANGER: f32 = 0.06
 
-priv fn width_needed<S: artery.core.Scorer>(scorer: S, found: [u64], keep: u64) -> u64 {
+priv fn width_needed<S: spike.core.Scorer>(scorer: S, found: [u64], keep: u64) -> u64 {
     if found.len() < keep || keep < 8 || keep >= WIDE { return keep }
     let (near, far) = (key_dist(found[keep / 4 - 1]), key_dist(found[keep - 1]))
     if near <= 0.0 { return keep }
@@ -76,17 +76,17 @@ priv fn is_crowded(near: f32, far: f32, limit: f32) -> bool { far < near * (1.0 
 
 priv const STRANGER_SAMPLE: u64 = 32
 
-priv fn is_stranger<S: artery.core.Scorer>(scorer: S, near: f32) -> bool {
+priv fn is_stranger<S: spike.core.Scorer>(scorer: S, near: f32) -> bool {
     let sum: f32 = 0.0
     for i in 0..STRANGER_SAMPLE { sum += scorer.dist((i * scorer.len().to_u64() / STRANGER_SAMPLE).to_u32()) }
     near * 2.0 > sum / STRANGER_SAMPLE.to_f32()
 }
 
-@cold priv fn beyond(found: u32, count: u32) -> artery.core.Error {
+@cold priv fn beyond(found: u32, count: u32) -> spike.core.Error {
     .Corrupt { what: "the graph names $found of $count", at: 0 }
 }
 
-priv fn same_documents(g: Graph, scored: u32) fails { artery.core.Error } {
+priv fn same_documents(g: Graph, scored: u32) fails { spike.core.Error } {
     if scored != g.docs { fail .Invalid { what: "graph has ${g.docs} documents but the scorer has $scored" } }
 }
 
@@ -95,7 +95,7 @@ priv fn same_documents(g: Graph, scored: u32) fails { artery.core.Error } {
 /// many candidates again as `ef` says, which makes up for the recall that `coarse` loses. When the
 /// candidates show that `coarse` is a vague guide for this query it searches again for more of them, and
 /// when it is a wrong one, with `exact` alone, or by the best of all that pass a filter that few do.
-pub fn search_coarse<C: artery.core.Scorer, S: artery.core.Scorer, D: artery.core.DocSet>(g: Graph, coarse: C, exact: S, docs: D, k: u32, ef: u32, mut scratch: Scratch) -> Vec<artery.core.Near> fails { artery.core.Error } {
+pub fn search_coarse<C: spike.core.Scorer, S: spike.core.Scorer, D: spike.core.DocSet>(g: Graph, coarse: C, exact: S, docs: D, k: u32, ef: u32, mut scratch: Scratch) -> Vec<spike.core.Near> fails { spike.core.Error } {
     same_documents(g, exact.len())?
     let passing = std.num.min(docs.count(), g.docs)
     let want = std.num.min(k, passing).to_u64()
@@ -129,7 +129,7 @@ pub fn search_coarse<C: artery.core.Scorer, S: artery.core.Scorer, D: artery.cor
     first_nearest(scratch, want)
 }
 
-priv fn collect<S: artery.core.Scorer, D: artery.core.DocSet>(g: Graph, scorer: S, docs: D, want: u64, keep: u64, spread: WalkCost, grouped: WalkCost, mut t: Scratch) -> bool fails { artery.core.Error } {
+priv fn collect<S: spike.core.Scorer, D: spike.core.DocSet>(g: Graph, scorer: S, docs: D, want: u64, keep: u64, spread: WalkCost, grouped: WalkCost, mut t: Scratch) -> bool fails { spike.core.Error } {
     same_documents(g, scorer.len())?
     let passing = std.num.min(docs.count(), g.docs)
     let bottom = stored_layer(g, 0)
@@ -180,7 +180,7 @@ priv const SCAN_AFTER: u64 = 160
 
 priv fn should_pass(t: Scratch, passing: u32, all: u32, halves: u64) -> bool { t.near.len() * passing.to_u64() * 2 >= all.to_u64() * halves }
 
-priv fn none_near<D: artery.core.DocSet>(l: StoredLayer, docs: D, mut t: Scratch) -> bool {
+priv fn none_near<D: spike.core.DocSet>(l: StoredLayer, docs: D, mut t: Scratch) -> bool {
     if t.near.is_empty() { return false }
     while t.near.pop() is .Some(key) {
         if docs.contains(l.doc(key_slot(key))) {
@@ -198,7 +198,7 @@ priv const MOST_NEAR: u64 = 96
 priv const SAMPLES: u64 = 64
 priv const ASKED: u64 = 8
 
-priv fn most_alike_pass<D: artery.core.DocSet>(l: StoredLayer, docs: D, mut out: Vec<u32>, mut t: Scratch) -> bool {
+priv fn most_alike_pass<D: spike.core.DocSet>(l: StoredLayer, docs: D, mut out: Vec<u32>, mut t: Scratch) -> bool {
     if l.alike == 0 { return false }
     if t.row.len() < l.alike_width() { t.row = Vec.filled(l.alike_width(), 0) }
     let words = (l.count.to_u64() + 63) / 64

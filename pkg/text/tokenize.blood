@@ -1,4 +1,4 @@
-namespace artery.text
+namespace spike.text
 
 /// Longer words, in bytes once lowercased, are never indexed: they are encoded data, not language.
 pub const MAX_TERM: u64 = 255
@@ -15,14 +15,14 @@ pub const MAX_TEXT: u64 = 0x4000_0000
 /// itself, or none: see [[finish]].
 ///
 /// `data` is what is in [[ICU_DATA]] if [[needs_icu_data]], and otherwise anything.
-pub fn tokenize(text: str, rules: artery.core.TextRules, data: [u8]) -> Vec<str> fails { artery.core.Error } {
+pub fn tokenize(text: str, rules: spike.core.TextRules, data: [u8]) -> Vec<str> fails { spike.core.Error } {
     let places: Vec<u32> = []
     tokenize_at(text, rules, data, mut places)?
 }
 
 /// [[tokenize]], with the place of each term in the text added to `places`: how many words come before it,
 /// those that are left out included. A name and its first part are at one place.
-pub fn tokenize_at(text: str, rules: artery.core.TextRules, data: [u8], mut places: Vec<u32>) -> Vec<str> fails { artery.core.Error } {
+pub fn tokenize_at(text: str, rules: spike.core.TextRules, data: [u8], mut places: Vec<u32>) -> Vec<str> fails { spike.core.Error } {
     check_data(rules, data)?
     let words = Row.new()
     if !words.split(text, rules, data) { fail .Invalid { what: "query text is too long" } }
@@ -38,22 +38,22 @@ pub fn tokenize_at(text: str, rules: artery.core.TextRules, data: [u8], mut plac
     out
 }
 
-fn check_data(rules: artery.core.TextRules, data: [u8]) fails { artery.core.Error } {
+fn check_data(rules: spike.core.TextRules, data: [u8]) fails { spike.core.Error } {
     check_rules(rules)?
     if needs_icu_data(rules) && data.is_empty() { fail .Unsupported { what: "the words 'icu' without $ICU_DATA" } }
 }
 
 /// Fails unless this build can follow the rules. The module for browsers has only English, to be small.
-pub fn check_rules(rules: artery.core.TextRules) fails { artery.core.Error } {
+pub fn check_rules(rules: spike.core.TextRules) fails { spike.core.Error } {
     if std.os.target() is .Wasm && rules.language != .English && (rules.stem || (rules.drop_stop_words && rules.stop_words is .None)) {
         fail .Unsupported { what: "stems and stop words of languages other than English in a browser" }
     }
     if std.os.target() is .Wasm && rules.words is .Icu { .. } { fail .Unsupported { what: "the words 'icu' in a browser" } }
 }
 
-fn finishes(rules: artery.core.TextRules) -> bool { rules.stem || rules.drop_stop_words || rules.fold_accents }
+fn finishes(rules: spike.core.TextRules) -> bool { rules.stem || rules.drop_stop_words || rules.fold_accents }
 
-fn finish(word: [u8], rules: artery.core.TextRules, data: [u8], mut out: std.bytes.Bytes) -> bool {
+fn finish(word: [u8], rules: spike.core.TextRules, data: [u8], mut out: std.bytes.Bytes) -> bool {
     out.clear()
     if !(std.os.target() is .Wasm) && rules.language != .English {
         out.push_bytes(word)
@@ -138,7 +138,7 @@ fn Row.len(row: Row) -> u64 { row.cuts.len() / 2 }
 @inline
 fn Row.word(row: Row, i: u64) -> [u8] from { row } { row.text.view_of()[row.cuts[2 * i].to_u64()..row.cuts[2 * i + 1].to_u64()] }
 
-fn Row.split(mut row: Row, text: [u8], rules: artery.core.TextRules, data: [u8]) -> bool {
+fn Row.split(mut row: Row, text: [u8], rules: spike.core.TextRules, data: [u8]) -> bool {
     row.text.clear()
     row.cuts.clear()
     row.repeats.clear()
@@ -255,7 +255,7 @@ fn Row.split_any(mut row: Row, text: [u8], lower_case: bool, most: u64) {
     row.cut(mut from, most)
 }
 
-fn Row.split_spaces(mut row: Row, text: [u8], rules: artery.core.TextRules, most: u64) {
+fn Row.split_spaces(mut row: Row, text: [u8], rules: spike.core.TextRules, most: u64) {
     let at: u64 = 0
     let from: u64 = 0
     while at < text.len() {
@@ -296,7 +296,7 @@ priv const OPERATORS: [str; 40] = [
 ]
 priv const OPERATOR: str = "!%&*+-/:<=>?^|~"
 
-fn Row.split_code(mut row: Row, text: [u8], rules: artery.core.CodeRules, lower_case: bool, most: u64) {
+fn Row.split_code(mut row: Row, text: [u8], rules: spike.core.CodeRules, lower_case: bool, most: u64) {
     let at: u64 = 0
     let from: u64 = 0
     let parts: Vec<u64> = []

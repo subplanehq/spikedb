@@ -3,7 +3,7 @@
 ///
 /// Rows are told apart by what they have along the axes of their codes' heads, which is where they differ
 /// most. The regions are found by k-means over some of the rows.
-namespace artery.vector
+namespace spike.vector
 
 priv const REGIONS: u32 = 1024
 priv const REGION_SAMPLE: u32 = 24
@@ -15,7 +15,7 @@ priv const REGIONS_START: u64 = 64 + 1024 * 128
 
 /// Whether to store the regions of a column of `docs` rows. In a smaller one a scan of the rows that pass
 /// takes no longer than a walk of the graph anyway.
-pub fn regions_help(docs: u32, encoding: artery.core.Encoding, dim: u32) -> bool {
+pub fn regions_help(docs: u32, encoding: spike.core.Encoding, dim: u32) -> bool {
     docs >= 65_536 && codes_help(encoding, dim) && code_heads(dim) > 0
 }
 
@@ -47,7 +47,7 @@ priv fn nearest_center(centers: [u8], point: [u8]) -> u32 {
     let (best, least): (u32, f32) = (0, std.f32.INFINITY)
     for i in 0..REGIONS {
         let at = i.to_u64() * CENTER_BYTES
-        let far = artery.kernel.l2_f32_rows(point, centers[at..at + CENTER_BYTES])
+        let far = spike.kernel.l2_f32_rows(point, centers[at..at + CENTER_BYTES])
         if far < least {
             least = far
             best = i
@@ -119,7 +119,7 @@ pub struct Regions {
 }
 
 /// Fails `Corrupt` unless `bytes` hold the regions of `docs` rows, and `Version` if they are of a later layout.
-pub fn Regions.open(bytes: [u8], docs: u32) -> Regions fails { artery.core.Error } {
+pub fn Regions.open(bytes: [u8], docs: u32) -> Regions fails { spike.core.Error } {
     if bytes.len() < 64 { fail .Corrupt { what: "regions cut short", at: 0 } }
     let version = std.bytes.load_u32_le(bytes, 0)
     if version > REGIONS_VERSION { fail .Version { found: version, supported: REGIONS_VERSION } }
@@ -150,11 +150,11 @@ fn Regions.pick(r: Regions, point: [u8], by_dot: bool, docs: [u32], share: u64, 
     let order: [u64; 1024] = [0; 1024]
     for i in 0..REGIONS.to_u64() {
         let center = r.centers[i * CENTER_BYTES..(i + 1) * CENTER_BYTES]
-        let far = if by_dot { -artery.kernel.dot_f32_rows(point, center) } else { artery.kernel.l2_f32_rows(point, center) }
+        let far = if by_dot { -spike.kernel.dot_f32_rows(point, center) } else { spike.kernel.l2_f32_rows(point, center) }
         let bits = far.to_bits()
         order[i] = ((if bits >> 31 == 1 { ~bits } else { bits | 0x8000_0000 }).to_u64() << 32) | i
     }
-    artery.core.sort(mut order)
+    spike.core.sort(mut order)
     let parts: [u8; 1024] = [0; 1024]
     let (have, part): (u64, u8) = (0, 0)
     for key in order {

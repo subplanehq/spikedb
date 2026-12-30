@@ -15,7 +15,7 @@
 /// An unpacked block is the postings offset of its first term as a `u64`, then for each term: bytes
 /// shared with the term before `u8`, bytes that follow `u8`, those bytes, then two varints, the
 /// number of documents and the length of its postings.
-namespace artery.text
+namespace spike.text
 
 priv const TERMS_HEADER: u64 = 16
 priv const TERMS_ENTRY: u64 = 16
@@ -48,7 +48,7 @@ fn TermsWriter.new() -> TermsWriter {
     }
 }
 
-fn TermsWriter.add(mut w: TermsWriter, term: [u8], found: Found) fails { artery.core.Error } {
+fn TermsWriter.add(mut w: TermsWriter, term: [u8], found: Found) fails { spike.core.Error } {
     if w.count.to_u64() % TERMS_PER_BLOCK == 0 {
         w.flush()?
         w.table.push_u64_le(w.data.len())
@@ -68,7 +68,7 @@ fn TermsWriter.add(mut w: TermsWriter, term: [u8], found: Found) fails { artery.
     w.count += 1
 }
 
-fn TermsWriter.flush(mut w: TermsWriter) fails { artery.core.Error } {
+fn TermsWriter.flush(mut w: TermsWriter) fails { spike.core.Error } {
     if w.block.is_empty() { return }
     w.table.push_u32_le(w.block.len().to_u32())
     w.small.clear()
@@ -79,7 +79,7 @@ fn TermsWriter.flush(mut w: TermsWriter) fails { artery.core.Error } {
     w.block.clear()
 }
 
-fn TermsWriter.finish(move w: TermsWriter) -> std.bytes.Bytes fails { artery.core.Error } {
+fn TermsWriter.finish(move w: TermsWriter) -> std.bytes.Bytes fails { spike.core.Error } {
     w.flush()?
     let blocks = w.table.len() / TERMS_ENTRY
     w.table.push_u64_le(w.data.len())
@@ -97,7 +97,7 @@ fn TermsWriter.finish(move w: TermsWriter) -> std.bytes.Bytes fails { artery.cor
     out
 }
 
-priv fn check_terms(terms: [u8]) fails { artery.core.Error } {
+priv fn check_terms(terms: [u8]) fails { spike.core.Error } {
     if terms.len() < TERMS_HEADER + TERMS_ENTRY { fail .Corrupt { what: "text terms shorter than their header", at: 0 } }
     let count = std.bytes.load_u32_le(terms, 0).to_u64()
     let blocks = std.bytes.load_u32_le(terms, 4).to_u64()
@@ -108,7 +108,7 @@ priv fn check_terms(terms: [u8]) fails { artery.core.Error } {
     }
 }
 
-fn Index.find(index: Index, term: str) -> Option<Found> fails { artery.core.Error } {
+fn Index.find(index: Index, term: str) -> Option<Found> fails { spike.core.Error } {
     let want: [u8] = term
     let blocks = std.bytes.load_u32_le(index.terms, 4).to_u64()
     let lo: u64 = 0
@@ -127,7 +127,7 @@ fn Index.find(index: Index, term: str) -> Option<Found> fails { artery.core.Erro
     scan_terms(out, want, block)?
 }
 
-fn Index.first_term(index: Index, block: u64) -> [u8] from { index } fails { artery.core.Error } {
+fn Index.first_term(index: Index, block: u64) -> [u8] from { index } fails { spike.core.Error } {
     let blocks = std.bytes.load_u32_le(index.terms, 4).to_u64()
     let at = TERMS_HEADER + block * TERMS_ENTRY
     let start = TERMS_HEADER + (blocks + 1) * TERMS_ENTRY
@@ -137,7 +137,7 @@ fn Index.first_term(index: Index, block: u64) -> [u8] from { index } fails { art
     index.terms[start + from..start + to]
 }
 
-priv fn Index.stored_term_block(index: Index, block: u64) -> ([u8], u64) from { index } fails { artery.core.Error } {
+priv fn Index.stored_term_block(index: Index, block: u64) -> ([u8], u64) from { index } fails { spike.core.Error } {
     let terms = index.terms
     let blocks = std.bytes.load_u32_le(terms, 4).to_u64()
     let at = TERMS_HEADER + block * TERMS_ENTRY
@@ -149,7 +149,7 @@ priv fn Index.stored_term_block(index: Index, block: u64) -> ([u8], u64) from { 
     (data[from..to], len)
 }
 
-fn Index.term_block(index: Index, block: u64) -> Vec<u8> fails { artery.core.Error } {
+fn Index.term_block(index: Index, block: u64) -> Vec<u8> fails { spike.core.Error } {
     let (stored, len) = index.stored_term_block(block)?
     if stored.len() == len { return stored.to_vec() }
     let at = TERMS_HEADER + block * TERMS_ENTRY
@@ -168,7 +168,7 @@ priv fn unpack(stored: [u8], len: u64) -> Option<Vec<u8>> {
 struct Entry { shared: u64, from: u64, to: u64, docs: u64, len: u64 }
 
 @inline
-fn next_term(block: [u8], mut pos: u64, at: u64) -> Entry fails { artery.core.Error } {
+fn next_term(block: [u8], mut pos: u64, at: u64) -> Entry fails { spike.core.Error } {
     if block.len() < 8 || block.len() - pos < 2 { fail .Corrupt { what: "term block cut short", at } }
     let shared = block[pos].to_u64()
     let from = pos + 2
@@ -179,7 +179,7 @@ fn next_term(block: [u8], mut pos: u64, at: u64) -> Entry fails { artery.core.Er
     Entry { shared, from, to, docs, len: read_varint(block, mut pos, at)? }
 }
 
-priv fn scan_terms(block: [u8], want: [u8], at: u64) -> Option<Found> fails { artery.core.Error } {
+priv fn scan_terms(block: [u8], want: [u8], at: u64) -> Option<Found> fails { spike.core.Error } {
     if block.len() < 8 { fail .Corrupt { what: "term block cut short", at } }
     let postings = std.bytes.load_u64_le(block, 0)
     let pos: u64 = 8
@@ -210,7 +210,7 @@ priv fn push_varint(mut out: std.bytes.Bytes, x: u64) {
     out.push_byte(left.to_u8())
 }
 
-priv fn read_varint(block: [u8], mut pos: u64, at: u64) -> u64 fails { artery.core.Error } {
+priv fn read_varint(block: [u8], mut pos: u64, at: u64) -> u64 fails { spike.core.Error } {
     let x: u64 = 0
     for i in 0..9u32 {
         if pos >= block.len() { fail .Corrupt { what: "term block cut short", at } }

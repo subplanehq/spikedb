@@ -1,4 +1,4 @@
-namespace artery.filter
+namespace spike.filter
 
 @derive(Copy, Eq) priv enum Sign { Open, Close, Comma, Dot, Minus, Plus, Star, Slash, Percent, ShiftLeft, ShiftRight, Join, Cast, OpenList, CloseList }
 
@@ -24,7 +24,7 @@ priv const RESERVED: [str; 12] = ["AND", "OR", "NOT", "IN", "IS", "LIKE", "ILIKE
 @derive(Copy, Eq)
 priv enum Quotes { Name, Text }
 
-priv struct Parser { tokens: Vec<Spanned>, pos: u64, depth: u32, quotes: Quotes, schema: view artery.core.Schema, names: Vec<str> }
+priv struct Parser { tokens: Vec<Spanned>, pos: u64, depth: u32, quotes: Quotes, schema: view spike.core.Schema, names: Vec<str> }
 
 /// Parses the SQL that LanceDB's `where` takes: comparisons, `AND`, `OR`, `NOT`, `IN`, `BETWEEN`, `LIKE`,
 /// `ILIKE`, `IS [NOT] NULL`, `TRUE`, `FALSE` or `DISTINCT FROM`, arithmetic, `||`, `~` for regular
@@ -35,31 +35,31 @@ priv struct Parser { tokens: Vec<Spanned>, pos: u64, depth: u32, quotes: Quotes,
 /// Text takes single quotes, doubled to escape one. Column names that are keywords, or hold anything but
 /// ASCII letters, digits and `_`, take backticks or double quotes. A name that matches no field exactly
 /// may match the one that differs only in case.
-pub fn parse(text: str, schema: artery.core.Schema) -> Expr fails { artery.core.Error } {
+pub fn parse(text: str, schema: spike.core.Schema) -> Expr fails { spike.core.Error } {
     let v = parse_all(text, schema, .Name)?
     let v = as_matches(move v)?
     if !(v.holds is .Bool | .Null) { fail bad("expected a condition, and this is ${describe(v)}; names that are not plain words go in backticks or double quotes", v.at) }
     let expr = to_expr(v)
-    if has_test(expr) { artery.core.need_extras()? }
+    if has_test(expr) { spike.core.need_extras()? }
     expr
 }
 
 /// Parses an expression that gives a value, as `select`, `update` and `add_columns` take. It is as in
 /// [[parse]], but double quotes hold a text.
-pub fn parse_value(text: str, schema: artery.core.Schema) -> Value fails { artery.core.Error } {
+pub fn parse_value(text: str, schema: spike.core.Schema) -> Value fails { spike.core.Error } {
     let v = parse_all(text, schema, .Text)?
     if !(v.holds is .List) { plain(v)? }
     if v.column() is .Some(f) { retyped(move v, Value.of_column(schema, f))? } else { v }
 }
 
-priv fn parse_all(text: str, schema: artery.core.Schema, quotes: Quotes) -> Value fails { artery.core.Error } {
+priv fn parse_all(text: str, schema: spike.core.Schema, quotes: Quotes) -> Value fails { spike.core.Error } {
     let p = Parser { tokens: tokenize(text)?, pos: 0, depth: 0, quotes, schema, names: [f.name.clone() for f in schema.fields] }
     let v = p.expression(0)?
     if !(p.peek() is .End) { fail p.unexpected("an operator or the end") }
     v
 }
 
-priv fn bad(what: str, at: u64) -> artery.core.Error { .Parse { what: what.clone(), at } }
+priv fn bad(what: str, at: u64) -> spike.core.Error { .Parse { what: what.clone(), at } }
 
 priv fn is_digit(b: u8) -> bool { b >= '0' && b <= '9' }
 
@@ -67,7 +67,7 @@ priv fn is_word(b: u8) -> bool {
     (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_' || is_digit(b)
 }
 
-priv fn tokenize(text: str) -> Vec<Spanned> fails { artery.core.Error } {
+priv fn tokenize(text: str) -> Vec<Spanned> fails { spike.core.Error } {
     let src: [u8] = text
     let out: Vec<Spanned> = []
     let i: u64 = 0
@@ -84,7 +84,7 @@ priv fn tokenize(text: str) -> Vec<Spanned> fails { artery.core.Error } {
             continue
         }
         if b == '/' && next == '*' {
-            i = artery.core.find(src, i + 2, src.len(), std.bytes.of_str("*/")) + 2
+            i = spike.core.find(src, i + 2, src.len(), std.bytes.of_str("*/")) + 2
             if i > src.len() { fail bad("unclosed comment", at) }
             continue
         }
@@ -138,7 +138,7 @@ priv fn tokenize(text: str) -> Vec<Spanned> fails { artery.core.Error } {
     out
 }
 
-priv fn quoted(src: [u8], mut i: u64) -> str fails { artery.core.Error } {
+priv fn quoted(src: [u8], mut i: u64) -> str fails { spike.core.Error } {
     let start = i
     let quote = src[i]
     let body: Vec<u8> = []
@@ -202,9 +202,9 @@ priv fn Parser.eat_sign(mut p: Parser, sign: Sign) -> bool {
     hit
 }
 
-priv fn Parser.unexpected(p: Parser, wanted: str) -> artery.core.Error { bad("expected $wanted", p.at()) }
+priv fn Parser.unexpected(p: Parser, wanted: str) -> spike.core.Error { bad("expected $wanted", p.at()) }
 
-priv fn Parser.enter(mut p: Parser, at: u64) fails { artery.core.Error } {
+priv fn Parser.enter(mut p: Parser, at: u64) fails { spike.core.Error } {
     if p.depth == MAX_DEPTH { fail bad("nested too deeply", at) }
     p.depth += 1
 }
@@ -244,7 +244,7 @@ priv fn Parser.binding(p: Parser) -> u32 {
     }
 }
 
-priv fn Parser.expression(mut p: Parser, floor: u32) -> Value fails { artery.core.Error } {
+priv fn Parser.expression(mut p: Parser, floor: u32) -> Value fails { spike.core.Error } {
     let left = p.operand()?
     loop {
         let bind = p.binding()
@@ -261,7 +261,7 @@ priv fn Parser.expression(mut p: Parser, floor: u32) -> Value fails { artery.cor
             .Op(op) => {
                 let right = p.expression(COMPARE)?
                 if is_extra_kind(left.holds) || is_extra_kind(right.holds) {
-                    artery.core.need_extras()?
+                    spike.core.need_extras()?
                     left = compare_extra(p, op, move left, move right)?
                 } else {
                     left = compare(op, move left, move right, p.names)?
@@ -272,7 +272,7 @@ priv fn Parser.expression(mut p: Parser, floor: u32) -> Value fails { artery.cor
                 left = p.predicate(move left)?
             }
             _ => {
-                artery.core.need_extras()?
+                spike.core.need_extras()?
                 p.pos -= 1
                 left = p.worked_out(move left, bind)?
             }
@@ -282,7 +282,7 @@ priv fn Parser.expression(mut p: Parser, floor: u32) -> Value fails { artery.cor
 
 priv fn is_extra_kind(k: Kind) -> bool { k is .U64 | .Decimal | .Bytes | .Map }
 
-@inline(never) priv fn Parser.worked_out(mut p: Parser, move left: Value, bind: u32) -> Value fails { artery.core.Error } {
+@inline(never) priv fn Parser.worked_out(mut p: Parser, move left: Value, bind: u32) -> Value fails { spike.core.Error } {
     let at = p.at()
     match p.next() {
         .Regexp { fold, not } => {
@@ -322,7 +322,7 @@ priv fn is_extra_kind(k: Kind) -> bool { k is .U64 | .Decimal | .Bytes | .Map }
     }
 }
 
-priv fn Parser.predicate(mut p: Parser, move left: Value) -> Value fails { artery.core.Error } {
+priv fn Parser.predicate(mut p: Parser, move left: Value) -> Value fails { spike.core.Error } {
     if p.eat_word("IS") { return p.is(move left)? }
     let not = p.eat_word("NOT")
     let at = left.at
@@ -338,7 +338,7 @@ priv fn Parser.predicate(mut p: Parser, move left: Value) -> Value fails { arter
         let extra = is_extra_kind(left.holds)
         for item in items { if is_extra_kind(item.holds) { extra = true } }
         if extra {
-            artery.core.need_extras()?
+            spike.core.need_extras()?
             within_extra(p, move left, move items)?
         } else {
             within(move left, move items, p.names)?
@@ -350,7 +350,7 @@ priv fn Parser.predicate(mut p: Parser, move left: Value) -> Value fails { arter
         let hi = p.expression(COMPARE)?
         p.depth -= 1
         if is_extra_kind(left.holds) || is_extra_kind(lo.holds) || is_extra_kind(hi.holds) {
-            artery.core.need_extras()?
+            spike.core.need_extras()?
             between_extra(p, move left, move lo, move hi)?
         } else {
             let above = compare(.Ge, left.clone(), move lo, p.names)?
@@ -370,17 +370,17 @@ priv fn Parser.predicate(mut p: Parser, move left: Value) -> Value fails { arter
     if not { negate(move out)? } else { out }
 }
 
-priv fn Parser.is(mut p: Parser, move left: Value) -> Value fails { artery.core.Error } {
+priv fn Parser.is(mut p: Parser, move left: Value) -> Value fails { spike.core.Error } {
     let not = p.eat_word("NOT")
     if !p.eat_word("NULL") {
-        artery.core.need_extras()?
+        spike.core.need_extras()?
         return p.is_same(move left, not)?
     }
     let same = is_null(move left)?
     if not { negate(move same)? } else { same }
 }
 
-@inline(never) priv fn Parser.is_same(mut p: Parser, move left: Value, not: bool) -> Value fails { artery.core.Error } {
+@inline(never) priv fn Parser.is_same(mut p: Parser, move left: Value, not: bool) -> Value fails { spike.core.Error } {
     let at = p.at()
     if p.eat_word("DISTINCT") {
         if !p.eat_word("FROM") { fail p.unexpected("FROM") }
@@ -400,7 +400,7 @@ priv fn Parser.is(mut p: Parser, move left: Value) -> Value fails { artery.core.
     if not { differ } else { negate(move differ)? }
 }
 
-priv fn Parser.list(mut p: Parser, close: Sign) -> Vec<Value> fails { artery.core.Error } {
+priv fn Parser.list(mut p: Parser, close: Sign) -> Vec<Value> fails { spike.core.Error } {
     let out: Vec<Value> = []
     if p.eat_sign(close) { return out }
     loop {
@@ -416,7 +416,7 @@ priv fn Parser.next(mut p: Parser) -> Token {
     token
 }
 
-priv fn Parser.operand(mut p: Parser) -> Value fails { artery.core.Error } {
+priv fn Parser.operand(mut p: Parser) -> Value fails { spike.core.Error } {
     let at = p.at()
     let start = p.pos
     let token = p.next()
@@ -425,8 +425,8 @@ priv fn Parser.operand(mut p: Parser) -> Value fails { artery.core.Error } {
         .Quoted(s) if p.quotes is .Text => constant(.Some(.Str(s.clone())), at)
         .Name(_) | .Quoted(_) => p.column(start)?
         .Number(digits) => {
-            if digits.len() >= 19 && artery.core.parse_u64(digits) is .Some(n) && n > std.i64.MAX.to_u64() {
-                artery.core.need_extras()?
+            if digits.len() >= 19 && spike.core.parse_u64(digits) is .Some(n) && n > std.i64.MAX.to_u64() {
+                spike.core.need_extras()?
                 return uint_const(n, at)
             }
             constant(.Some(number(digits, false, at)?), at)
@@ -444,7 +444,7 @@ priv fn Parser.operand(mut p: Parser) -> Value fails { artery.core.Error } {
                 p.advance()
                 return constant(.Some(value), at)
             }
-            artery.core.need_extras()?
+            spike.core.need_extras()?
             p.pos = start
             p.made()?
         }
@@ -460,7 +460,7 @@ priv fn Parser.operand(mut p: Parser) -> Value fails { artery.core.Error } {
             if same_word(w, "NULL") { return constant(.None, at) }
             if same_word(w, "CASE") { fail bad("CASE is not supported", at) }
             if !is_reserved(w) && p.peek() is .Sign(.Open) | .Text(_) | .Quoted(_) {
-                artery.core.need_extras()?
+                spike.core.need_extras()?
                 p.pos = start
                 return p.made()?
             }
@@ -473,7 +473,7 @@ priv fn Parser.operand(mut p: Parser) -> Value fails { artery.core.Error } {
     }
 }
 
-@inline(never) priv fn Parser.made(mut p: Parser) -> Value fails { artery.core.Error } {
+@inline(never) priv fn Parser.made(mut p: Parser) -> Value fails { spike.core.Error } {
     let at = p.at()
     let start = p.pos
     match p.next() {
@@ -536,26 +536,26 @@ priv fn is_reserved(w: str) -> bool {
     false
 }
 
-priv fn Parser.dec_uint(mut p: Parser) -> u32 fails { artery.core.Error } {
+priv fn Parser.dec_uint(mut p: Parser) -> u32 fails { spike.core.Error } {
     let at = p.at()
-    if p.next() is .Number(d) && artery.core.parse_u64(d) is .Some(n) && n <= std.u32.MAX.to_u64() {
+    if p.next() is .Number(d) && spike.core.parse_u64(d) is .Some(n) && n <= std.u32.MAX.to_u64() {
         return n.to_u32()
     }
     fail bad("expected a whole number", at)
 }
 
-priv fn Parser.dec_scale(mut p: Parser) -> i32 fails { artery.core.Error } {
+priv fn Parser.dec_scale(mut p: Parser) -> i32 fails { spike.core.Error } {
     let at = p.at()
     let minus = p.eat_sign(.Minus)
     let _ = !minus && p.eat_sign(.Plus)
-    if p.next() is .Number(d) && artery.core.parse_u64(d) is .Some(n) {
+    if p.next() is .Number(d) && spike.core.parse_u64(d) is .Some(n) {
         if minus && n <= 1u64 << 31 { return (0i64 - n.to_i64()).to_i32() }
         if !minus && n <= std.i32.MAX.to_u64() { return n.to_i32() }
     }
     fail bad("expected a decimal scale", at)
 }
 
-priv fn Parser.target(mut p: Parser) -> Target fails { artery.core.Error } {
+priv fn Parser.target(mut p: Parser) -> Target fails { spike.core.Error } {
     let at = p.at()
     let token = p.next()
     if token is .Word(w) {
@@ -585,7 +585,7 @@ priv fn Parser.target(mut p: Parser) -> Target fails { artery.core.Error } {
     fail bad("expected a type: boolean, tinyint, smallint, int, bigint, float, double, string, binary, decimal, date or timestamp", at)
 }
 
-priv fn Parser.column(mut p: Parser, start: u64) -> Value fails { artery.core.Error } {
+priv fn Parser.column(mut p: Parser, start: u64) -> Value fails { spike.core.Error } {
     p.pos = start
     let at = p.at()
     let name = ""
@@ -618,11 +618,11 @@ priv fn Parser.column(mut p: Parser, start: u64) -> Value fails { artery.core.Er
     v
 }
 
-priv fn number(digits: str, minus: bool, at: u64) -> Literal fails { artery.core.Error } {
-    if artery.core.parse_u64(digits) is .Some(n) {
+priv fn number(digits: str, minus: bool, at: u64) -> Literal fails { spike.core.Error } {
+    if spike.core.parse_u64(digits) is .Some(n) {
         if n <= std.i64.MAX.to_u64() { return .I64(if minus { -n.to_i64() } else { n.to_i64() }) }
         if minus && n == 1u64 << 63 { return .I64(std.i64.MIN) }
     }
-    let .Some(x) = artery.core.parse_f64(digits) else { fail bad("malformed number", at) }
+    let .Some(x) = spike.core.parse_f64(digits) else { fail bad("malformed number", at) }
     .F64(if minus { -x } else { x })
 }

@@ -1,4 +1,4 @@
-"""Copies LanceDB tables into ArteryDB: `arterydb-migrate ./my_local_db`.
+"""Copies LanceDB tables into SpikeDB: `spikedb-migrate ./my_local_db`.
 
 Each `<name>.lance` becomes `<name>.artery` in the same directory, or in `--to`, so afterwards only the
 import line changes. The LanceDB files are read and never written. A table is built under a hidden
@@ -18,7 +18,7 @@ import pyarrow as pa
 
 from . import _arrow
 from .db import connect
-from .exceptions import ArteryError, InvalidInputError
+from .exceptions import SpikeError, InvalidInputError
 
 _SUFFIX = ".lance"
 _TEXT_SETTINGS = {
@@ -59,7 +59,7 @@ def _open_lance(path: Path):
     try:
         import lance
     except ImportError as error:
-        raise MigrationError("reading .lance files needs pylance: pip install 'arterydb[migrate]'") from error
+        raise MigrationError("reading .lance files needs pylance: pip install 'spikedb[migrate]'") from error
     return lance.dataset(str(path))
 
 
@@ -100,13 +100,13 @@ def _plan(dataset, encoding: str, skip_unsupported: bool) -> tuple[pa.Schema, li
             bytes_ = pa.types.is_uint8(target.type.value_type)
             metric = metrics.get(source.name, "hamming" if bytes_ else "l2")
             if metric not in (("hamming",) if bytes_ else ("l2", "cosine", "dot")):
-                raise MigrationError(f"column '{source.name}' is indexed by {metric}, which ArteryDB does not have")
-            target = target.with_metadata({"artery.encoding": "u8" if bytes_ else encoding, "artery.metric": metric})
+                raise MigrationError(f"column '{source.name}' is indexed by {metric}, which SpikeDB does not have")
+            target = target.with_metadata({"spike.encoding": "u8" if bytes_ else encoding, "spike.metric": metric})
         fields.append(target)
     if skipped and not skip_unsupported:
         raise MigrationError("; ".join(reasons) + ". Pass --skip-unsupported to leave such columns out")
     if not fields:
-        raise MigrationError("no column has a type ArteryDB stores")
+        raise MigrationError("no column has a type SpikeDB stores")
     return pa.schema(fields), skipped
 
 
@@ -121,7 +121,7 @@ def _verify(dataset, table, rows: int) -> None:
     exact = [
         f.name
         for f in table.schema
-        if not _arrow.is_vector(f.type) or (f.metadata or {}).get(b"artery.encoding", b"f32") in (b"f32", b"u8")
+        if not _arrow.is_vector(f.type) or (f.metadata or {}).get(b"spike.encoding", b"f32") in (b"f32", b"u8")
     ]
     if not exact or rows == 0:
         return
@@ -198,7 +198,7 @@ def migrate_table(
                 with contextlib.suppress(Exception):
                     db.close()
     destination.mkdir(parents=True, exist_ok=True)
-    staging = Path(tempfile.mkdtemp(prefix=".arterydb-migrate-", dir=destination))
+    staging = Path(tempfile.mkdtemp(prefix=".spikedb-migrate-", dir=destination))
     db = table = None
     try:
         db = connect(staging)
@@ -232,7 +232,7 @@ def migrate_table(
 
 
 def main(arguments: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(prog="arterydb-migrate", description="Copy LanceDB tables into ArteryDB.")
+    parser = argparse.ArgumentParser(prog="spikedb-migrate", description="Copy LanceDB tables into SpikeDB.")
     parser.add_argument("source", type=Path, help="a LanceDB directory, or one .lance table")
     parser.add_argument(
         "--to", type=str, metavar="DIR", help="database directory or s3://bucket/prefix to write (default: next to the .lance tables)"
@@ -243,7 +243,7 @@ def main(arguments: list[str] | None = None) -> int:
         help="storage option for s3:// (endpoint, region, keys, cache_dir); repeatable; AWS_* env vars also work",
     )
     parser.add_argument("--encoding", choices=_ENCODINGS, default="f32", help="how to store vectors (default: f32, exact)")
-    parser.add_argument("--skip-unsupported", action="store_true", help="leave out columns of types ArteryDB does not store")
+    parser.add_argument("--skip-unsupported", action="store_true", help="leave out columns of types SpikeDB does not store")
     options = parser.parse_args(arguments)
     storage_options: dict[str, str] = {}
     for item in options.storage_option:
@@ -262,7 +262,7 @@ def main(arguments: list[str] | None = None) -> int:
                 raise MigrationError(f"no such table: {', '.join(missing)}")
             sources = [by_name[name] for name in options.table]
     except MigrationError as error:
-        print(f"arterydb-migrate: {error}", file=sys.stderr)
+        print(f"spikedb-migrate: {error}", file=sys.stderr)
         return 1
 
     failures = 0
@@ -280,7 +280,7 @@ def main(arguments: list[str] | None = None) -> int:
                 progress=progress,
                 storage_options=storage_options or None,
             )
-        except (MigrationError, ArteryError, OSError, ValueError) as error:
+        except (MigrationError, SpikeError, OSError, ValueError) as error:
             failures += 1
             print(f"{source.name}: failed: {error}", file=sys.stderr)
             continue

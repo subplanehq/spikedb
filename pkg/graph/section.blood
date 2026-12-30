@@ -1,4 +1,4 @@
-namespace artery.graph
+namespace spike.graph
 
 priv const NONE: u32 = 0xffff_ffff
 priv const MAX_M: u32 = 256
@@ -29,7 +29,7 @@ pub struct Graph {
 
 /// Checks everything `search` relies on that O(1) work can check; every neighbor id read later
 /// must still be bounds-checked, because section checksums are verified lazily.
-pub fn Graph.open(section: [u8], docs: u32) -> Graph fails { artery.core.Error } {
+pub fn Graph.open(section: [u8], docs: u32) -> Graph fails { spike.core.Error } {
     if section.len() < HEADER { fail .Corrupt { what: "graph section shorter than its header", at: section.len() } }
     if std.bytes.load_u32_le(section, 0) > 1 { fail .Corrupt { what: "unknown graph layout", at: 0 } }
     if std.bytes.load_u32_le(section, 4) != docs || docs == NONE {
@@ -111,7 +111,7 @@ priv fn stored_layer(g: Graph, layer: u32) -> StoredLayer {
     StoredLayer { bytes: g.bytes, count, width, alike: if g.one_group { more } else { 0 }, bits: g.bits.to_u64(), row_bytes: row_bytes(width + more, g.bits), below, docs_at, down_at: docs_at + count.to_u64() * 4, rows_at }
 }
 
-priv fn slot_below(l: StoredLayer, slot: u32) -> u32 fails { artery.core.Error } {
+priv fn slot_below(l: StoredLayer, slot: u32) -> u32 fails { spike.core.Error } {
     let at = l.down_at + slot.to_u64() * 4
     let down = std.bytes.load_u32_le(l.bytes, at)
     if down >= l.below { fail .Corrupt { what: "graph slot $down of ${l.below}", at } }

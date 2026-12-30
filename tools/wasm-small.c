@@ -27,7 +27,7 @@ SHARED int32_t wasm_has_part(int32_t part) {
     missed |= part;
     return 0;
 }
-__attribute__((export_name("artery_parts"))) int32_t artery_parts(int32_t there) {
+__attribute__((export_name("spike_parts"))) int32_t spike_parts(int32_t there) {
     int32_t asked = missed;
     missed = 0;
     ready |= there;

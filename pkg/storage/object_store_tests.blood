@@ -1,7 +1,7 @@
 /// Fault-injection tests for the S3 object-store protocol, using an in-memory S3 HTTP client
 /// layer (same pure-Blood signing/XML path as live S3) to drop uploads, inject a CAS race, and
 /// leave orphan objects for sweep.
-namespace artery.storage.tests
+namespace spike.storage.tests
 
 priv struct MemSlot {
     live: bool
@@ -360,15 +360,15 @@ priv layer MemS3(): http.Client, MemS3Ctrl {
 }
 
 
-priv fn mem_schema() -> artery.core.Schema {
-    artery.core.Schema { fields: [artery.core.Field { name: "id", kind: .I64 }] }
+priv fn mem_schema() -> spike.core.Schema {
+    spike.core.Schema { fields: [spike.core.Field { name: "id", kind: .I64 }] }
 }
 
-priv fn mem_rows(start: i64, n: u32) -> artery.core.Batch {
-    artery.core.Batch {
+priv fn mem_rows(start: i64, n: u32) -> spike.core.Batch {
+    spike.core.Batch {
         schema: mem_schema()
         rows: n
-        columns: [artery.core.Column { data: .I64([start + i.to_i64() for i in 0..n]) }]
+        columns: [spike.core.Column { data: .I64([start + i.to_i64() for i in 0..n]) }]
     }
 }
 
@@ -382,7 +382,7 @@ priv fn mem_count(kind: str) -> u64 needs { MemS3Ctrl } {
     [k.len() for k in MemS3Ctrl.keys() if k.starts_with("db/t.artery/$kind")].len()
 }
 
-priv fn mem_ids(move t: artery.storage.Table) -> Vec<i64> needs { std.sys.Fs, artery.storage.StoreOps } fails { artery.core.Error } {
+priv fn mem_ids(move t: spike.storage.Table) -> Vec<i64> needs { std.sys.Fs, spike.storage.StoreOps } fails { spike.core.Error } {
     let out: Vec<i64> = []
     let replayed = try { t.replay()? }
     t.close()?
@@ -398,13 +398,13 @@ priv fn mem_ids(move t: artery.storage.Table) -> Vec<i64> needs { std.sys.Fs, ar
 }
 
 test "S3 mid-upload connection drop leaves the table intact" {
-    provide { std.sys.Host, MemS3, artery.storage.StoreOps.Live, std.tasks.PoolTasks } {
-        let dir = std.r#test.TempDir.with_prefix("artery-s3-drop")?
+    provide { std.sys.Host, MemS3, spike.storage.StoreOps.Live, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("spike-s3-drop")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let opts = mem_options(dir)
-        let t = artery.storage.create_table_remote("s3://testbucket/db", opts, "t", mem_schema(), [.Insert(mem_rows(1, 3))], .{})?
+        let t = spike.storage.create_table_remote("s3://testbucket/db", opts, "t", mem_schema(), [.Insert(mem_rows(1, 3))], .{})?
         t.close()?
-        let writer = artery.storage.open_table_remote("s3://testbucket/db", opts, "t", .{ shared: true })?
+        let writer = spike.storage.open_table_remote("s3://testbucket/db", opts, "t", .{ shared: true })?
         match (try { writer.begin()? }) {
             .Ok(_) => ()
             .Err(e) => {
@@ -418,7 +418,7 @@ test "S3 mid-upload connection drop leaves the table intact" {
         writer.end()
         writer.close()?
         assert failed is .Err(.Io { .. })
-        let reader = artery.storage.open_table_remote("s3://testbucket/db", opts, "t", .{ read_only: true })?
+        let reader = spike.storage.open_table_remote("s3://testbucket/db", opts, "t", .{ read_only: true })?
         assert mem_ids(move reader)? == [1, 2, 3]
         assert MemS3Ctrl.has_object("db/t.artery/CURRENT")
         assert mem_count("MANIFEST-") == 1
@@ -426,13 +426,13 @@ test "S3 mid-upload connection drop leaves the table intact" {
 }
 
 test "S3 412 on the head CAS refreshes and retries without losing writes" {
-    provide { std.sys.Host, MemS3, artery.storage.StoreOps.Live, std.tasks.PoolTasks } {
-        let dir = std.r#test.TempDir.with_prefix("artery-s3-cas")?
+    provide { std.sys.Host, MemS3, spike.storage.StoreOps.Live, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("spike-s3-cas")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let opts = mem_options(dir)
-        let t = artery.storage.create_table_remote("s3://testbucket/db", opts, "t", mem_schema(), [.Insert(mem_rows(1, 3))], .{})?
+        let t = spike.storage.create_table_remote("s3://testbucket/db", opts, "t", mem_schema(), [.Insert(mem_rows(1, 3))], .{})?
         t.close()?
-        let writer = artery.storage.open_table_remote("s3://testbucket/db", opts, "t", .{ shared: true })?
+        let writer = spike.storage.open_table_remote("s3://testbucket/db", opts, "t", .{ shared: true })?
         match (try { writer.begin()? }) {
             .Ok(_) => ()
             .Err(e) => {
@@ -450,21 +450,21 @@ test "S3 412 on the head CAS refreshes and retries without losing writes" {
             .Err(e) => fail e,
         }
         assert seq == 2
-        let reader = artery.storage.open_table_remote("s3://testbucket/db", opts, "t", .{ read_only: true })?
+        let reader = spike.storage.open_table_remote("s3://testbucket/db", opts, "t", .{ read_only: true })?
         assert mem_ids(move reader)? == [1, 2, 3, 10, 11]
     }
 }
 
 test "S3 sweep removes orphan uploads and keeps live files" {
-    provide { std.sys.Host, MemS3, artery.storage.StoreOps.Live, std.tasks.PoolTasks } {
-        let dir = std.r#test.TempDir.with_prefix("artery-s3-sweep")?
+    provide { std.sys.Host, MemS3, spike.storage.StoreOps.Live, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("spike-s3-sweep")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let opts = mem_options(dir)
-        let t = artery.storage.create_table_remote("s3://testbucket/db", opts, "t", mem_schema(), [.Insert(mem_rows(1, 2))], .{})?
+        let t = spike.storage.create_table_remote("s3://testbucket/db", opts, "t", mem_schema(), [.Insert(mem_rows(1, 2))], .{})?
         t.close()?
         MemS3Ctrl.add_object("db/t.artery/MANIFEST-999", std.bytes.Bytes.from_vec(std.bytes.of_str("orphan")).into_vec())
         MemS3Ctrl.add_object("db/t.artery/wal-999.log", std.bytes.Bytes.from_vec(std.bytes.of_str("orphan")).into_vec())
-        let t2 = artery.storage.open_table_remote("s3://testbucket/db", opts, "t", .{ shared: true })?
+        let t2 = spike.storage.open_table_remote("s3://testbucket/db", opts, "t", .{ shared: true })?
         match (try { t2.begin()? }) {
             .Ok(_) => ()
             .Err(e) => {
@@ -480,19 +480,19 @@ test "S3 sweep removes orphan uploads and keeps live files" {
         assert MemS3Ctrl.has_object("db/t.artery/CURRENT")
         assert mem_count("MANIFEST-") == 1
         assert mem_count("wal-") == 1
-        let reader = artery.storage.open_table_remote("s3://testbucket/db", opts, "t", .{ read_only: true })?
+        let reader = spike.storage.open_table_remote("s3://testbucket/db", opts, "t", .{ read_only: true })?
         assert mem_ids(move reader)? == [1, 2]
     }
 }
 
-priv fn mem_segment(start: i64, n: u32) -> std.bytes.Bytes fails { artery.core.Error } {
-    artery.format.encode_segment(n, artery.storage.encode_columns(mem_rows(start, n))?)
+priv fn mem_segment(start: i64, n: u32) -> std.bytes.Bytes fails { spike.core.Error } {
+    spike.format.encode_segment(n, spike.storage.encode_columns(mem_rows(start, n))?)
 }
 
-priv fn mem_make(options: str, start: i64, rows: u32) needs { std.sys.Fs, artery.storage.StoreOps, std.tasks.Tasks } fails { artery.core.Error } {
-    let t = artery.storage.create_table_remote("s3://testbucket/db", options, "t", mem_schema(), [], .{})?
+priv fn mem_make(options: str, start: i64, rows: u32) needs { std.sys.Fs, spike.storage.StoreOps, std.tasks.Tasks } fails { spike.core.Error } {
+    let t = spike.storage.create_table_remote("s3://testbucket/db", options, "t", mem_schema(), [], .{})?
     t.close()?
-    let w = artery.storage.open_table_remote("s3://testbucket/db", options, "t", .{ shared: true })?
+    let w = spike.storage.open_table_remote("s3://testbucket/db", options, "t", .{ shared: true })?
     defer w.close()?
     let _ = w.begin()?
     let done = try { w.publish([mem_segment(start, rows)?], [], [], 0)? }
@@ -500,24 +500,24 @@ priv fn mem_make(options: str, start: i64, rows: u32) needs { std.sys.Fs, artery
     done?
 }
 
-priv fn mem_first(t: artery.storage.Table) -> Vec<i64> fails { artery.core.Error } {
+priv fn mem_first(t: spike.storage.Table) -> Vec<i64> fails { spike.core.Error } {
     [s.columns()?.int_at(0, 0) for s in t.segments()]
 }
 
 test "S3 a table made again under a dropped name never shows or brings back the old rows" {
-    provide { std.sys.Host, MemS3, artery.storage.StoreOps.Live, std.tasks.PoolTasks } {
-        let dir = std.r#test.TempDir.with_prefix("artery-s3-again")?
+    provide { std.sys.Host, MemS3, spike.storage.StoreOps.Live, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("spike-s3-again")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let (here, there) = (mem_options_at(dir, "here"), mem_options_at(dir, "there"))
         mem_make(here, 100, 3)?
-        let held = artery.storage.open_table_remote("s3://testbucket/db", here, "t", .{ shared: true })?
+        let held = spike.storage.open_table_remote("s3://testbucket/db", here, "t", .{ shared: true })?
         defer held.close()?
         assert mem_first(held)? == [100]
 
-        artery.storage.drop_table_remote("s3://testbucket/db", there, "t", true)?
+        spike.storage.drop_table_remote("s3://testbucket/db", there, "t", true)?
         mem_make(there, 500, 3)?
 
-        let fresh = artery.storage.open_table_remote("s3://testbucket/db", here, "t", .{ read_only: true })?
+        let fresh = spike.storage.open_table_remote("s3://testbucket/db", here, "t", .{ read_only: true })?
         let seen = try { mem_first(fresh)? }
         fresh.close()?
         assert seen? == [500]
@@ -527,14 +527,14 @@ test "S3 a table made again under a dropped name never shows or brings back the 
         held.end()
         let _ = added?
         assert mem_first(held)? == [500]
-        let after = artery.storage.open_table_remote("s3://testbucket/db", there, "t", .{ read_only: true })?
+        let after = spike.storage.open_table_remote("s3://testbucket/db", there, "t", .{ read_only: true })?
         let rows = try { mem_first(after)? }
         let logged = mem_ids(move after)?
         assert rows? == [500] && logged == [900]
     }
 }
 
-priv fn mem_add(mut t: artery.storage.Table, id: i64) needs { std.sys.Fs, artery.storage.StoreOps, std.tasks.Tasks } fails { artery.core.Error } {
+priv fn mem_add(mut t: spike.storage.Table, id: i64) needs { std.sys.Fs, spike.storage.StoreOps, std.tasks.Tasks } fails { spike.core.Error } {
     let _ = t.begin()?
     let added = try { t.append(.Insert(mem_rows(id, 1)))? }
     t.end()
@@ -550,14 +550,14 @@ priv fn cached_count(dir: str, kind: str) -> u64 needs { std.sys.Fs } fails { st
 }
 
 test "S3 many small adds leave one log and one manifest, there and in every cache" {
-    provide { std.sys.Host, MemS3, artery.storage.StoreOps.Live, std.tasks.PoolTasks } {
-        let dir = std.r#test.TempDir.with_prefix("artery-s3-adds")?
+    provide { std.sys.Host, MemS3, spike.storage.StoreOps.Live, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("spike-s3-adds")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let (here, there) = (mem_options_at(dir, "here"), mem_options_at(dir, "there"))
-        artery.storage.create_table_remote("s3://testbucket/db", here, "t", mem_schema(), [], .{})?.close()?
-        let writer = artery.storage.open_table_remote("s3://testbucket/db", here, "t", .{ shared: true })?
+        spike.storage.create_table_remote("s3://testbucket/db", here, "t", mem_schema(), [], .{})?.close()?
+        let writer = spike.storage.open_table_remote("s3://testbucket/db", here, "t", .{ shared: true })?
         defer writer.close()?
-        let other = artery.storage.open_table_remote("s3://testbucket/db", there, "t", .{ shared: true })?
+        let other = spike.storage.open_table_remote("s3://testbucket/db", there, "t", .{ shared: true })?
         defer other.close()?
         for id in 1..=8i64 {
             mem_add(mut writer, id)?
@@ -569,25 +569,25 @@ test "S3 many small adds leave one log and one manifest, there and in every cach
             assert cached_count("${dir.path()}/$machine", "MANIFEST-")? == 1
         }
         mem_add(mut other, 9)?
-        let reader = artery.storage.open_table_remote("s3://testbucket/db", here, "t", .{ read_only: true })?
+        let reader = spike.storage.open_table_remote("s3://testbucket/db", here, "t", .{ read_only: true })?
         assert mem_ids(move reader)? == [1, 2, 3, 4, 5, 6, 7, 8, 9]
     }
 }
 
 test "S3 a table opens though an add replaces what is being read" {
-    provide { std.sys.Host, MemS3, artery.storage.StoreOps.Live, std.tasks.PoolTasks } {
+    provide { std.sys.Host, MemS3, spike.storage.StoreOps.Live, std.tasks.PoolTasks } {
         for part in ["MANIFEST-", "wal-"] {
-            let dir = std.r#test.TempDir.with_prefix("artery-s3-late")?
+            let dir = std.r#test.TempDir.with_prefix("spike-s3-late")?
             defer std.r#test.TempDir.close_quiet(move dir)
             let (here, there) = (mem_options_at(dir, "here"), mem_options_at(dir, "there"))
             let name = "t$part"
-            artery.storage.create_table_remote("s3://testbucket/db", here, name, mem_schema(), [], .{})?.close()?
-            let writer = artery.storage.open_table_remote("s3://testbucket/db", here, name, .{ shared: true })?
+            spike.storage.create_table_remote("s3://testbucket/db", here, name, mem_schema(), [], .{})?.close()?
+            let writer = spike.storage.open_table_remote("s3://testbucket/db", here, name, .{ shared: true })?
             defer writer.close()?
             MemS3Ctrl.remember()
             mem_add(mut writer, 1)?
             MemS3Ctrl.go_back_until_get("$name.artery/$part")
-            let reader = artery.storage.open_table_remote("s3://testbucket/db", there, name, .{ read_only: true })?
+            let reader = spike.storage.open_table_remote("s3://testbucket/db", there, name, .{ read_only: true })?
             assert mem_ids(move reader)? == [1]
         }
     }
@@ -595,34 +595,34 @@ test "S3 a table opens though an add replaces what is being read" {
 
 
 test "S3 list tables respects prefix boundaries and rejects invalid names" {
-    provide { std.sys.Host, MemS3, artery.storage.StoreOps.Live, std.tasks.PoolTasks } {
-        let dir = std.r#test.TempDir.with_prefix("artery-s3-prefix")?
+    provide { std.sys.Host, MemS3, spike.storage.StoreOps.Live, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("spike-s3-prefix")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let opts = mem_options(dir)
-        artery.storage.create_table_remote("s3://testbucket/db", opts, "t", mem_schema(), [], .{})?.close()?
+        spike.storage.create_table_remote("s3://testbucket/db", opts, "t", mem_schema(), [], .{})?.close()?
         MemS3Ctrl.add_object("db2.artery/CURRENT", std.bytes.Bytes.from_vec(std.bytes.of_str("MANIFEST-1")).into_vec())
         MemS3Ctrl.add_object("db2.artery/MANIFEST-1", std.bytes.Bytes.from_vec(std.bytes.of_str("bad")).into_vec())
-        assert artery.storage.list_tables_remote("s3://testbucket/db", opts)? == ["t"]
-        let bad = try { artery.storage.create_table_remote("s3://testbucket/db", opts, "../escape", mem_schema(), [], .{})? }
+        assert spike.storage.list_tables_remote("s3://testbucket/db", opts)? == ["t"]
+        let bad = try { spike.storage.create_table_remote("s3://testbucket/db", opts, "../escape", mem_schema(), [], .{})? }
         match bad {
-            .Ok(t) => { artery.storage.Table.abandon(move t); assert false }
+            .Ok(t) => { spike.storage.Table.abandon(move t); assert false }
             .Err(e) => assert e is .Invalid { .. }
         }
     }
 }
 
 test "S3 dropping a table always releases its remote lock when a delete fails" {
-    provide { std.sys.Host, MemS3, artery.storage.StoreOps.Live, std.tasks.PoolTasks } {
-        let dir = std.r#test.TempDir.with_prefix("artery-s3-droplock")?
+    provide { std.sys.Host, MemS3, spike.storage.StoreOps.Live, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("spike-s3-droplock")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let opts = mem_options(dir)
-        artery.storage.create_table_remote("s3://testbucket/db", opts, "t", mem_schema(), [], .{})?.close()?
+        spike.storage.create_table_remote("s3://testbucket/db", opts, "t", mem_schema(), [], .{})?.close()?
         MemS3Ctrl.fail_next_delete("CURRENT")
-        let failed = try { artery.storage.drop_table_remote("s3://testbucket/db", opts, "t", true)? }
+        let failed = try { spike.storage.drop_table_remote("s3://testbucket/db", opts, "t", true)? }
         assert failed is .Err(.Io { .. })
         assert !MemS3Ctrl.has_object("db/t.artery/LOCK")
         assert MemS3Ctrl.has_object("db/t.artery/CURRENT")
-        artery.storage.drop_table_remote("s3://testbucket/db", opts, "t", true)?
+        spike.storage.drop_table_remote("s3://testbucket/db", opts, "t", true)?
         assert !MemS3Ctrl.has_object("db/t.artery/CURRENT")
         assert !MemS3Ctrl.has_object("db/t.artery/LOCK")
     }

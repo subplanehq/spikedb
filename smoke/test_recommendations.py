@@ -28,7 +28,7 @@ def table(engine, shared_db, items):
     vectors = pa.FixedSizeListArray.from_arrays(pa.array(items.ravel()), DIM)
     rows = pa.table({"item": np.arange(ITEMS), "genre": np.arange(ITEMS) % 12, "vector": vectors})
     table = shared_db.create_table("items", data=rows)
-    if engine == "arterydb":
+    if engine == "spikedb":
         table.create_index(metric="dot")
     else:
         table.create_index(metric="dot", index_type="IVF_HNSW_SQ", num_partitions=1, vector_column_name="vector")
@@ -60,7 +60,7 @@ def test_nothing_already_seen(engine, table, items, people, timed):
         found.append([row["item"] for row in rows])
         assert not set(found[-1]) & set(seen)
         exact.append(nearest(items, person, 10, "dot", ~np.isin(np.arange(ITEMS), seen)))
-    assert recall(found, exact) >= (0.8 if engine == "arterydb" else 0.5)
+    assert recall(found, exact) >= (0.8 if engine == "spikedb" else 0.5)
 
 
 def test_items_like_this_one(table, items):

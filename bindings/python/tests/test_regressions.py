@@ -8,11 +8,11 @@ import time
 import pyarrow as pa
 import pytest
 
-import arterydb
-from arterydb import _arrow, _handles, _native, migrate
-from arterydb.embeddings import TextEmbeddingFunction, get_registry
-from arterydb.embeddings.base import EmbeddingFunctionConfig
-from arterydb.exceptions import ArteryError, InvalidInputError
+import spikedb
+from spikedb import _arrow, _handles, _native, migrate
+from spikedb.embeddings import TextEmbeddingFunction, get_registry
+from spikedb.embeddings.base import EmbeddingFunctionConfig
+from spikedb.exceptions import SpikeError, InvalidInputError
 
 
 def test_database_connect_cleans_up_when_auto_optimize_fails(tmp_path, monkeypatch):
@@ -21,14 +21,14 @@ def test_database_connect_cleans_up_when_auto_optimize_fails(tmp_path, monkeypat
 
     def tracking(name, *arguments):
         calls.append(name)
-        if name == "artery_set_auto_optimize":
-            raise ArteryError("cannot configure")
+        if name == "spike_set_auto_optimize":
+            raise SpikeError("cannot configure")
         return real_call(name, *arguments)
 
     monkeypatch.setattr(_native, "call", tracking)
-    with pytest.raises(ArteryError, match="cannot configure"):
+    with pytest.raises(SpikeError, match="cannot configure"):
         _handles.Database(str(tmp_path), auto_optimize=False)
-    assert calls.count("artery_disconnect") == 1
+    assert calls.count("spike_disconnect") == 1
 
 
 def test_database_connect_cleans_up_when_verify_on_open_fails(tmp_path, monkeypatch):
@@ -37,14 +37,14 @@ def test_database_connect_cleans_up_when_verify_on_open_fails(tmp_path, monkeypa
 
     def tracking(name, *arguments):
         calls.append(name)
-        if name == "artery_set_verify_on_open":
-            raise ArteryError("cannot verify")
+        if name == "spike_set_verify_on_open":
+            raise SpikeError("cannot verify")
         return real_call(name, *arguments)
 
     monkeypatch.setattr(_native, "call", tracking)
-    with pytest.raises(ArteryError, match="cannot verify"):
+    with pytest.raises(SpikeError, match="cannot verify"):
         _handles.Database(str(tmp_path), verify_on_open=True)
-    assert calls.count("artery_disconnect") == 1
+    assert calls.count("spike_disconnect") == 1
 
 
 def test_database_close_is_idempotent(tmp_path, monkeypatch):
@@ -56,10 +56,10 @@ def test_database_close_is_idempotent(tmp_path, monkeypatch):
         return real_call(name, *arguments)
 
     monkeypatch.setattr(_native, "call", tracking)
-    db = arterydb.connect(tmp_path)
+    db = spikedb.connect(tmp_path)
     db.close()
     db.close()
-    assert calls.count("artery_disconnect") == 1
+    assert calls.count("spike_disconnect") == 1
     assert db._db._raw == 0
     assert not db._db._finalizer.alive
 
@@ -73,7 +73,7 @@ def test_table_releases_pinned_version_handles(tmp_path, monkeypatch):
         return real_close(self)
 
     monkeypatch.setattr(_handles.SharedTable, "close", tracking_close)
-    db = arterydb.connect(tmp_path)
+    db = spikedb.connect(tmp_path)
     table = db.create_table("t", [{"id": 1, "vector": [1.0, 2.0]}])
     table.add([{"id": 2, "vector": [3.0, 4.0]}])
 
@@ -103,7 +103,7 @@ def test_table_releases_pinned_version_handles(tmp_path, monkeypatch):
 
 
 def test_table_overwrite_releases_old_without_leaking(tmp_path):
-    db = arterydb.connect(tmp_path)
+    db = spikedb.connect(tmp_path)
     table = db.create_table("t", [{"id": 1, "vector": [1.0, 2.0]}])
     table.add([{"id": 2, "vector": [3.0, 4.0]}])
     table.checkout_latest()
@@ -146,8 +146,8 @@ def test_migrate_local_failure_closes_handles_and_cleans_staging(tmp_path, monke
     with pytest.raises(migrate.MigrationError, match="checked"):
         migrate.migrate_table(source, destination)
     assert len(closed) == 1
-    assert not list(destination.glob(".arterydb-migrate-*"))
-    assert not [key for key in _handles._closing if ".arterydb-migrate-" in str(key[0])]
+    assert not list(destination.glob(".spikedb-migrate-*"))
+    assert not [key for key in _handles._closing if ".spikedb-migrate-" in str(key[0])]
 
 
 class FakeTable:
@@ -223,38 +223,38 @@ def test_altered_vector_back_to_f32_sets_f32_encoding(old_encoding):
                 "vector",
                 pa.list_(pa.float32(), 2),
                 metadata={
-                    b"artery.encoding": old_encoding.encode(),
-                    b"artery.metric": b"cosine",
+                    b"spike.encoding": old_encoding.encode(),
+                    b"spike.metric": b"cosine",
                     b"custom": b"keep",
                 },
             )
         ]
     )
     field = _arrow.altered(schema, "vector", pa.field("0", pa.list_(pa.float32(), 2)))
-    assert field.metadata[b"artery.encoding"] == b"f32"
-    assert field.metadata[b"artery.metric"] == b"cosine"
+    assert field.metadata[b"spike.encoding"] == b"f32"
+    assert field.metadata[b"spike.metric"] == b"cosine"
     assert field.metadata[b"custom"] == b"keep"
 
 
 def test_altering_vector_round_trip_keeps_metric_and_updates_encoding(tmp_path):
-    db = arterydb.connect(tmp_path)
+    db = spikedb.connect(tmp_path)
     schema = pa.schema(
         [
             ("id", pa.int64()),
             pa.field(
                 "vector",
                 pa.list_(pa.float32(), 2),
-                metadata={"artery.encoding": "i8", "artery.metric": "cosine"},
+                metadata={"spike.encoding": "i8", "spike.metric": "cosine"},
             ),
         ]
     )
     table = db.create_table("t", [{"id": 1, "vector": [1.0, 2.0]}], schema=schema)
     table.alter_columns({"path": "vector", "data_type": pa.list_(pa.float16(), 2)})
-    assert table.schema.field("vector").metadata[b"artery.encoding"] == b"f16"
+    assert table.schema.field("vector").metadata[b"spike.encoding"] == b"f16"
     table.alter_columns({"path": "vector", "data_type": pa.list_(pa.float32(), 2)})
     metadata = table.schema.field("vector").metadata
-    assert metadata[b"artery.encoding"] == b"f32"
-    assert metadata[b"artery.metric"] == b"cosine"
+    assert metadata[b"spike.encoding"] == b"f32"
+    assert metadata[b"spike.metric"] == b"cosine"
 
 
 def test_stored_schema_and_infer_preserve_table_metadata():
@@ -326,7 +326,7 @@ def test_take_result_checks_trap_and_rejects_missing_data(monkeypatch):
             self.trap = trap
             self.freed = 0
 
-        def artery_result_data(self, result, size):
+        def spike_result_data(self, result, size):
             ctypes.cast(size, ctypes.POINTER(ctypes.c_size_t))[0] = 5
             return None
 
@@ -336,25 +336,25 @@ def test_take_result_checks_trap_and_rejects_missing_data(monkeypatch):
         def blood_last_trap_msg(self):
             return b"boom"
 
-        def artery_result_free(self, result):
+        def spike_result_free(self, result):
             self.freed += 1
 
     lib = FakeLib(0)
     monkeypatch.setattr(_native, "library", lambda: lib)
-    with pytest.raises(ArteryError):
+    with pytest.raises(SpikeError):
         _native.take_result(7)
     assert lib.freed == 1
 
     trapped = FakeLib(9)
     monkeypatch.setattr(_native, "library", lambda: trapped)
-    with pytest.raises(ArteryError, match="internal error"):
+    with pytest.raises(SpikeError, match="internal error"):
         _native.take_result(8)
     assert trapped.freed == 1
 
 
 def test_read_checks_traps_after_result_calls():
     class DataTrap:
-        def artery_result_data(self, result, size):
+        def spike_result_data(self, result, size):
             return 0
 
         def blood_last_trap_code(self):
@@ -363,10 +363,10 @@ def test_read_checks_traps_after_result_calls():
         def blood_last_trap_msg(self):
             return b"data trap"
 
-        def artery_result_free(self, result):
+        def spike_result_free(self, result):
             pass
 
-    with pytest.raises(ArteryError, match="internal error"):
+    with pytest.raises(SpikeError, match="internal error"):
         _native._read(DataTrap(), 1, False)
 
     sink = pa.BufferOutputStream()
@@ -380,10 +380,10 @@ def test_read_checks_traps_after_result_calls():
         def __init__(self):
             self.trap = 0
 
-        def artery_result_data(self, result, size):
+        def spike_result_data(self, result, size):
             return ctypes.addressof(buffer)
 
-        def artery_result_array(self, result, places, count, out):
+        def spike_result_array(self, result, places, count, out):
             self.trap = 6
             return 0
 
@@ -393,15 +393,15 @@ def test_read_checks_traps_after_result_calls():
         def blood_last_trap_msg(self):
             return b"array trap"
 
-        def artery_result_free(self, result):
+        def spike_result_free(self, result):
             pass
 
-    with pytest.raises(ArteryError, match="internal error"):
+    with pytest.raises(SpikeError, match="internal error"):
         _native._read(ArrayTrap(), 1, False)
 
 
 def test_table_names_rejects_negative_limit(tmp_path):
-    db = arterydb.connect(tmp_path)
+    db = spikedb.connect(tmp_path)
     db.create_table("a", [{"id": 1}])
     assert db.table_names(limit=1) == ["a"]
     with pytest.raises(ValueError, match="limit"):
@@ -410,7 +410,7 @@ def test_table_names_rejects_negative_limit(tmp_path):
 
 def test_async_connection_close_releases_handle(tmp_path):
     async def run():
-        connection = await arterydb.connect_async(tmp_path)
+        connection = await spikedb.connect_async(tmp_path)
         await connection.create_table("t", [{"id": 1}])
         connection.close()
         connection.close()
@@ -432,7 +432,7 @@ def test_async_search_offloads_vector_conversion(tmp_path, monkeypatch):
     monkeypatch.setattr(_arrow, "query_vector", tracking_query_vector)
 
     async def run():
-        connection = await arterydb.connect_async(tmp_path)
+        connection = await spikedb.connect_async(tmp_path)
         table = await connection.create_table("t", [{"id": 1, "vector": [1.0, 2.0]}])
         query = await table.search([1.0, 2.0])
         assert await query.limit(1).to_list()

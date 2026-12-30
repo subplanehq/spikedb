@@ -1,8 +1,8 @@
 /// What opening makes of a log whose bytes are cut short or damaged.
-namespace artery.storage.tests
+namespace spike.storage.tests
 
-priv fn three_inserts() -> Vec<u8> needs { std.sys.Fs, artery.storage.StoreOps, std.tasks.Tasks } fails { artery.core.Error, std.sys.IoError } {
-    let t = artery.storage.Table.create(DIR, schema(), .{})?
+priv fn three_inserts() -> Vec<u8> needs { std.sys.Fs, spike.storage.StoreOps, std.tasks.Tasks } fails { spike.core.Error, std.sys.IoError } {
+    let t = spike.storage.Table.create(DIR, schema(), .{})?
     defer t.close()?
     for start in [1i64, 2, 3] { let _ = t.append(.Insert(rows(start, 12)))? }
     std.sys.Fs.read(log_file())?
@@ -12,8 +12,8 @@ priv const NOTE: u64 = 24
 
 priv fn log_file() -> str { "$DIR/wal-1.log" }
 
-priv fn logged() -> Vec<i64> needs { std.sys.Fs, std.tasks.Tasks, artery.storage.StoreOps } fails { artery.core.Error } {
-    let t = artery.storage.Table.open(DIR, .{})?
+priv fn logged() -> Vec<i64> needs { std.sys.Fs, std.tasks.Tasks, spike.storage.StoreOps } fails { spike.core.Error } {
+    let t = spike.storage.Table.open(DIR, .{})?
     defer t.close()?
     log_of(mut t)?
 }
@@ -25,7 +25,7 @@ priv fn leave(log: [u8], seal: Vec<u8>) needs { std.sys.Fs } fails { std.sys.IoE
     if !seal.is_empty() { std.sys.Fs.write(seal_file(), seal)? } else if std.sys.Fs.exists(seal_file())? { std.sys.Fs.remove(seal_file())? }
 }
 
-test "a log cut short anywhere keeps the operations before the cut" { provide { std.sys.Env.Empty, artery.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } { provide { std.sys.Clock.Live } {
+test "a log cut short anywhere keeps the operations before the cut" { provide { std.sys.Env.Empty, spike.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } { provide { std.sys.Clock.Live } {
     provide { std.sys.MemFs, std.tasks.PoolTasks } {
         let whole = three_inserts()?
         let kept: u64 = 0
@@ -41,7 +41,7 @@ test "a log cut short anywhere keeps the operations before the cut" { provide { 
     }
  } } }}
 
-test "a closed log that was cut short does not open" { provide { std.sys.Env.Empty, artery.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } { provide { std.sys.Clock.Live } {
+test "a closed log that was cut short does not open" { provide { std.sys.Env.Empty, spike.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } { provide { std.sys.Clock.Live } {
     provide { std.sys.MemFs, std.tasks.PoolTasks } {
         let whole = three_inserts()?
         let seal = std.sys.Fs.read(seal_file())?
@@ -60,7 +60,7 @@ test "a closed log that was cut short does not open" { provide { std.sys.Env.Emp
     }
  } } }}
 
-priv fn flip_all(whole: [u8], seal: Vec<u8>, last: u64, loses: bool) needs { std.sys.Fs, std.tasks.Tasks, artery.storage.StoreOps } fails { artery.core.Error, std.sys.IoError } {
+priv fn flip_all(whole: [u8], seal: Vec<u8>, last: u64, loses: bool) needs { std.sys.Fs, std.tasks.Tasks, spike.storage.StoreOps } fails { spike.core.Error, std.sys.IoError } {
     for at in 0..whole.len() {
         let bad = whole.to_vec()
         bad[at] ^= 0x10
@@ -76,7 +76,7 @@ priv fn flip_all(whole: [u8], seal: Vec<u8>, last: u64, loses: bool) needs { std
     }
 }
 
-test "damage to flushed operations is reported, never dropped" { provide { std.sys.Env.Empty, artery.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } { provide { std.sys.Clock.Live } {
+test "damage to flushed operations is reported, never dropped" { provide { std.sys.Env.Empty, spike.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } { provide { std.sys.Clock.Live } {
     provide { std.sys.MemFs, std.tasks.PoolTasks } {
         let whole = three_inserts()?
         let seal = std.sys.Fs.read(seal_file())?
@@ -87,11 +87,11 @@ test "damage to flushed operations is reported, never dropped" { provide { std.s
     }
  } } }}
 
-test "a table made with rows has them or does not exist" { provide { std.sys.Env.Empty, artery.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } { provide { std.sys.Clock.Live } {
+test "a table made with rows has them or does not exist" { provide { std.sys.Env.Empty, spike.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } { provide { std.sys.Clock.Live } {
     provide { std.sim.SimDisk, std.sys.SimFs, std.tasks.PoolTasks } {
-        let first = [artery.storage.Op.Insert(rows(1, 40))]
+        let first = [spike.storage.Op.Insert(rows(1, 40))]
         let _ = std.sim.Disk.run(.Cut { at: 0, before: false })?
-        artery.storage.Table.close(artery.storage.Table.create_with(DIR, schema(), first, .{})?)?
+        spike.storage.Table.close(spike.storage.Table.create_with(DIR, schema(), first, .{})?)?
         assert logged()? == [1]
         let edges = match std.sim.Disk.run(.CutState)? { .Cut { edges, .. } => edges, _ => 0 }
         assert edges > 5
@@ -102,7 +102,7 @@ test "a table made with rows has them or does not exist" { provide { std.sys.Env
                 let fails = how % 2 == 0
                 std.sim.Disk.faults(.{ eio_at: if fails { at } else { 0 }, space: 0 })
                 let _ = std.sim.Disk.run(.Cut { at: if fails { 0 } else { at }, before: how % 4 == 1 })?
-                let done = try { artery.storage.Table.close(artery.storage.Table.create_with(DIR, schema(), first, .{})?)? }
+                let done = try { spike.storage.Table.close(spike.storage.Table.create_with(DIR, schema(), first, .{})?)? }
                 let refused = done is .Err(e) && !(e is .Poisoned)
                 std.sim.Disk.faults(.{ eio_at: 0, space: 0 })
                 let _ = std.sim.Disk.run(.CutCrash { seed: how * 1000 + at })?
@@ -112,7 +112,7 @@ test "a table made with rows has them or does not exist" { provide { std.sys.Env
                 } else {
                     assert open_error(DIR) is .Some(.NotFound { .. }) && !(done is .Ok(_))
                     missing += 1
-                    artery.storage.Table.close(artery.storage.Table.create_with(DIR, schema(), first, .{})?)?
+                    spike.storage.Table.close(spike.storage.Table.create_with(DIR, schema(), first, .{})?)?
                     assert logged()? == [1]
                 }
             }
@@ -121,13 +121,13 @@ test "a table made with rows has them or does not exist" { provide { std.sys.Env
     }
  } } }}
 
-test "what an unfinished write left does not mix with later writes" { provide { std.sys.Env.Empty, artery.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } { provide { std.sys.Clock.Live } {
+test "what an unfinished write left does not mix with later writes" { provide { std.sys.Env.Empty, spike.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } { provide { std.sys.Clock.Live } {
     provide { std.sys.MemFs, std.tasks.PoolTasks } {
         let whole = three_inserts()?
         let size = (whole.len() - 40 - NOTE) / 3
         std.sys.Fs.remove_tree(DIR)?
         {
-            let t = artery.storage.Table.create(DIR, schema(), .{ durability: .Lazy })?
+            let t = spike.storage.Table.create(DIR, schema(), .{ durability: .Lazy })?
             defer t.close()?
             for start in [1i64, 2, 3] { let _ = t.append(.Insert(rows(start, 12)))? }
         }
@@ -138,7 +138,7 @@ test "what an unfinished write left does not mix with later writes" { provide { 
         for at in 40 + size..1024 { torn[at] = 0 }
         std.sys.Fs.write(log_file(), torn)?
         {
-            let t = artery.storage.Table.open(DIR, .{})?
+            let t = spike.storage.Table.open(DIR, .{})?
             defer t.close()?
             assert log_of(mut t)? == [1]
             let _ = t.append(.Insert(rows(4, 12)))?
@@ -147,17 +147,17 @@ test "what an unfinished write left does not mix with later writes" { provide { 
     }
  } } }}
 
-test "a write whose first sector never landed is unfinished, wherever it starts" { provide { std.sys.Env.Empty, artery.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } { provide { std.sys.Clock.Live } {
+test "a write whose first sector never landed is unfinished, wherever it starts" { provide { std.sys.Env.Empty, spike.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } { provide { std.sys.Clock.Live } {
     provide { std.sys.MemFs, std.tasks.PoolTasks } {
-        let seen = artery.core.DocBits.none(64)
+        let seen = spike.core.DocBits.none(64)
         for size in 1..=64u32 {
             let logs: Vec<Vec<u8>> = []
             for ops in 1..=2u64 {
                 std.sys.Fs.remove_tree(DIR)?
-                let t = artery.storage.Table.create(DIR, schema(), .{})?
+                let t = spike.storage.Table.create(DIR, schema(), .{})?
                 defer t.close()?
                 let _ = t.append(.Insert(rows(1, 70)))?
-                let _ = t.append(.Delete([artery.core.RowId { segment: artery.storage.LOG_SEGMENT, doc } for doc in 0..size]))?
+                let _ = t.append(.Delete([spike.core.RowId { segment: spike.storage.LOG_SEGMENT, doc } for doc in 0..size]))?
                 if ops == 2 { let _ = t.append(.Insert(rows(2, 12)))? }
                 logs.push(std.sys.Fs.read(log_file())?)
             }
@@ -166,7 +166,7 @@ test "a write whose first sector never landed is unfinished, wherever it starts"
             let before = logged()?
             seen.insert((from % 512 / 8).to_u32())
             let torn = logs[1].slice(0, logs[1].len() - NOTE)
-            for at in from..std.num.min(artery.format.align_up(from + 1, 512), torn.len()) { torn[at] = if at < logs[0].len() { logs[0][at] } else { 0 } }
+            for at in from..std.num.min(spike.format.align_up(from + 1, 512), torn.len()) { torn[at] = if at < logs[0].len() { logs[0][at] } else { 0 } }
             leave(torn, [])?
             assert logged()? == before
         }
@@ -182,35 +182,35 @@ priv fn as_version_1(log: [u8]) -> std.bytes.Bytes {
     let sum = std.hash.xxh64(out, 0)
     out.push_u64_le(sum)
     let at: u64 = 40
-    while artery.format.read_frame(log, at) is .Frame(f) {
+    while spike.format.read_frame(log, at) is .Frame(f) {
         let frame = std.bytes.Bytes.new()
-        let start = artery.format.begin_frame(mut frame)
+        let start = spike.format.begin_frame(mut frame)
         frame.push_bytes(log[f.start..f.start + 8])
         frame.push_bytes(log[f.start + 16..f.end])
-        artery.format.finish_frame(mut frame, start, f.seq, f.kind)
+        spike.format.finish_frame(mut frame, start, f.seq, f.kind)
         out.push_bytes(frame)
         at = f.next
     }
     out
 }
 
-test "a log of version 1 is read, and written anew before anything is added" { provide { std.sys.Env.Empty, artery.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } { provide { std.sys.Clock.Live } {
+test "a log of version 1 is read, and written anew before anything is added" { provide { std.sys.Env.Empty, spike.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } { provide { std.sys.Clock.Live } {
     provide { std.sys.MemFs, std.tasks.PoolTasks } {
         for shared in [false, true] {
             let whole = three_inserts()?
             leave(as_version_1(whole), [])?
             assert logged()? == [1, 2, 3]
             leave(as_version_1(whole), [])?
-            let t = artery.storage.Table.open(DIR, .{ shared })?
+            let t = spike.storage.Table.open(DIR, .{ shared })?
             defer t.close()?
             t.set_time(5)
             let _ = t.begin()?
-            assert t.append(.Change { gone: [artery.core.RowId { segment: artery.storage.LOG_SEGMENT, doc: 0 }], rows: rows(4, 2) })? == 4
+            assert t.append(.Change { gone: [spike.core.RowId { segment: spike.storage.LOG_SEGMENT, doc: 0 }], rows: rows(4, 2) })? == 4
             t.end()
             assert t.generation() == 2 && log_of(mut t)? == [1, 2, 3, MANY + 4]
             t.verify()?
             let log = std.sys.Fs.read("$DIR/wal-2.log")?
-            assert std.bytes.load_u32_le(log, 8) == 2 && std.bytes.load_u64_le(log, 40 + artery.format.FRAME_HEADER + 8) == 5
+            assert std.bytes.load_u32_le(log, 8) == 2 && std.bytes.load_u64_le(log, 40 + spike.format.FRAME_HEADER + 8) == 5
             std.sys.Fs.remove_tree(DIR)?
         }
     }

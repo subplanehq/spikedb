@@ -5,10 +5,10 @@ import datetime
 import lancedb
 import numpy as np
 import pytest
-from arterydb import migrate
+from spikedb import migrate
 from corpus import Embedder, functions
 
-import arterydb
+import spikedb
 
 pytest.importorskip("lance")
 
@@ -31,7 +31,7 @@ def moved(code, tmp_path_factory):
     old.create_index(metric="cosine", index_type="IVF_HNSW_SQ", num_partitions=1, vector_column_name="vector")
     old.create_fts_index("code", stem=False, remove_stop_words=False, ascii_folding=False)
     assert migrate.main([str(path)]) == 0
-    return old, arterydb.connect(path).open_table("code")
+    return old, spikedb.connect(path).open_table("code")
 
 
 def test_every_row_arrives_unchanged(moved):
@@ -87,6 +87,6 @@ def test_dates_tags_and_nested_columns_move_too(tmp_path):
     lancedb.connect(tmp_path).create_table("events", data=[{**row, "vector": np.ones(4, dtype="float32")} for row in rows])
     assert migrate.main([str(tmp_path)]) == 0
     old = lancedb.connect(tmp_path).open_table("events")
-    new = arterydb.connect(tmp_path).open_table("events")
+    new = spikedb.connect(tmp_path).open_table("events")
     assert new.schema == old.schema
     assert new.to_arrow().to_pylist() == old.to_arrow().to_pylist()

@@ -1,7 +1,7 @@
 /// The index of a list column: which rows have an item in their list. It answers `array_has`, `array_has_any`
 /// and `array_has_all` without reading the lists. The layout is that of a column index, with items for
 /// values, so a row may be in several bins. The WebAssembly module has none and reads the lists.
-namespace artery.filter
+namespace spike.filter
 
 priv const LIST_INDEX_VERSION: u32 = 1
 priv const LIST_TAG: u32 = 4
@@ -10,7 +10,7 @@ priv const SHARED_ROWS: u64 = 128
 
 priv const MOST_ITEMS: u64 = 1 << 27
 
-priv fn is_label(item: artery.core.Field) -> bool { kind_of(item) is .Bool | .I64 | .Str | .Time }
+priv fn is_label(item: spike.core.Field) -> bool { kind_of(item) is .Bool | .I64 | .Str | .Time }
 
 priv struct Labels {
     slots: Vec<u64>
@@ -57,10 +57,10 @@ priv fn Labels.grow(mut d: Labels) {
 
 /// Builds the `ListIndex` section of column `at`, which holds `field`. `.None` if it is not a list of something that
 /// can be looked up, or has too many items: filters then read the lists.
-pub fn build_list_index<C: artery.core.Columns>(columns: C, at: u32, field: artery.core.Field) -> Option<std.bytes.Bytes> fails { artery.core.Error } {
+pub fn build_list_index<C: spike.core.Columns>(columns: C, at: u32, field: spike.core.Field) -> Option<std.bytes.Bytes> fails { spike.core.Error } {
     let .Some(.List { size, items }) = field.meaning else { return .None }
     if !is_label(items[0]) { return .None }
-    let width = artery.core.cell_width(items[0])
+    let width = spike.core.cell_width(items[0])
     let d = Labels { slots: Vec.filled(1024, 0), ends: [], bytes: [], last: [], rows: [] }
     let (nulls, with_null): (Vec<u32>, Vec<u32>) = ([], [])
     let (ids, docs): (Vec<u32>, Vec<u32>) = ([], [])
@@ -69,7 +69,7 @@ pub fn build_list_index<C: artery.core.Columns>(columns: C, at: u32, field: arte
             nulls.push(doc)
             continue
         }
-        let r = artery.core.CellReader.new(columns.bytes_at(at, doc))
+        let r = spike.core.CellReader.new(columns.bytes_at(at, doc))
         let (n, optional) = r.list(size)?
         let missing = false
         for _ in 0..n {
@@ -91,10 +91,10 @@ pub fn build_list_index<C: artery.core.Columns>(columns: C, at: u32, field: arte
     let Labels { ends, bytes, rows: counts, .. } = move d
     let distinct = ends.len().to_u32()
     let order: Vec<u32> = [id for id in 0..distinct]
-    let values = artery.core.Batch {
-        schema: artery.core.Schema { fields: [artery.core.Field { name: "item", kind: .Str }] }
+    let values = spike.core.Batch {
+        schema: spike.core.Schema { fields: [spike.core.Field { name: "item", kind: .Str }] }
         rows: distinct
-        columns: [artery.core.Column { data: .Str { ends, bytes } }]
+        columns: [spike.core.Column { data: .Str { ends, bytes } }]
     }
     let _ = sort_texts(values, 0, mut order)
     let starts: Vec<u64> = Vec.with_capacity(order.len() + 1)
@@ -123,14 +123,14 @@ pub fn build_list_index<C: artery.core.Columns>(columns: C, at: u32, field: arte
     }
     w.push(nulls, (0, 0), (0, 0))
     for b in bins {
-        let min = w.text(artery.core.Columns.bytes_at(values, 0, order[b.first]))
-        let max = if b.first == b.last { min } else { w.text(artery.core.Columns.bytes_at(values, 0, order[b.last])) }
+        let min = w.text(spike.core.Columns.bytes_at(values, 0, order[b.first]))
+        let max = if b.first == b.last { min } else { w.text(spike.core.Columns.bytes_at(values, 0, order[b.last])) }
         if b.first == b.last {
             w.push(rows.view_of()[starts[b.first]..starts[b.last + 1]], min, max)
             continue
         }
         let shared = rows.view_of()[starts[b.first]..starts[b.last + 1]].to_vec()
-        artery.core.sort(mut shared)
+        spike.core.sort(mut shared)
         shared.dedup()
         w.push(shared, min, max)
     }
@@ -141,7 +141,7 @@ pub fn build_list_index<C: artery.core.Columns>(columns: C, at: u32, field: arte
 priv fn list_entries(bins: u32) -> u64 { bins.to_u64() + 2 }
 
 /// [[Index.open]] for the index of a list column.
-pub fn Index.open_list(section: [u8], field: u32, docs: u32) -> Index fails { artery.core.Error } {
+pub fn Index.open_list(section: [u8], field: u32, docs: u32) -> Index fails { spike.core.Error } {
     let (_, tag, bins) = index_header(section, docs, LIST_INDEX_VERSION)?
     if tag != LIST_TAG { fail .Corrupt { what: "list index of unknown type $tag", at: 4 } }
     if INDEX_HEADER + list_entries(bins) * INDEX_ENTRY > section.len() { fail .Corrupt { what: "list index table past the end", at: 12 } }
@@ -157,7 +157,7 @@ priv fn label_index(value: Value, indexes: [Index]) -> Option<Index> {
     if read.is_empty() && index.tag == LIST_TAG { .Some(index) } else { .None }
 }
 
-priv fn wanted_items(b: Block, f: Func, item: artery.core.Field) -> (Vec<Option<Vec<u8>>>, bool) {
+priv fn wanted_items(b: Block, f: Func, item: spike.core.Field) -> (Vec<Option<Vec<u8>>>, bool) {
     if f is .ArrayHas { return ([item_bytes(b, 0, item)], false) }
     let out: Vec<Option<Vec<u8>>> = []
     let with_null = false
@@ -166,14 +166,14 @@ priv fn wanted_items(b: Block, f: Func, item: artery.core.Field) -> (Vec<Option<
     (out, with_null)
 }
 
-priv fn item_bytes(b: Block, i: u64, item: artery.core.Field) -> Option<Vec<u8>> {
-    let .Some(width) = artery.core.cell_width(item) else { return .Some(b.text(i).to_vec()) }
+priv fn item_bytes(b: Block, i: u64, item: spike.core.Field) -> Option<Vec<u8>> {
+    let .Some(width) = spike.core.cell_width(item) else { return .Some(b.text(i).to_vec()) }
     let cell: Vec<u8> = []
     put(mut cell, b.int(i).cast_unsigned(), width)
     if whole_number(cell, item) == b.int(i) { .Some(cell) } else { .None }
 }
 
-priv fn Index.join(x: Index, i: u32, mut words: Vec<u64>) fails { artery.core.Error } {
+priv fn Index.join(x: Index, i: u32, mut words: Vec<u64>) fails { spike.core.Error } {
     if x.rows(i) < words.len() / 4 {
         let docs: Vec<u32> = []
         if !list_roaring(x.set(i)?, x.docs, mut docs) { fail .Corrupt { what: "column index bitmap", at: entry_at(i) } }
@@ -185,7 +185,7 @@ priv fn Index.join(x: Index, i: u32, mut words: Vec<u64>) fails { artery.core.Er
     for w in 0..words.len() { words[w] |= more[w] }
 }
 
-@inline(never) priv fn narrow_by_labels<C: artery.core.Columns>(x: Index, value: Value, want: bool, columns: C, mut rows: Vec<u64>) fails { artery.core.Error } {
+@inline(never) priv fn narrow_by_labels<C: spike.core.Columns>(x: Index, value: Value, want: bool, columns: C, mut rows: Vec<u64>) fails { spike.core.Error } {
     let .Call { f, args } = value.node else { return }
     let .Some(.List { items, .. }) = args[0].meaning else { return }
     let first: u64 = 0

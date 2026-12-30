@@ -51,7 +51,7 @@ class Table:
     @property
     def _raw_schema(self) -> pa.Schema:
         with self._shared.use() as table:
-            result = _native.call_out("artery_table_schema", table)
+            result = _native.call_out("spike_table_schema", table)
         return _native.take_table(result).schema
 
     @property
@@ -70,7 +70,7 @@ class Table:
 
     def count_rows(self, filter: str | None = None) -> int:
         with self._shared.use() as table:
-            return _native.call_out("artery_table_count", table, *_native.text(filter or ""))
+            return _native.call_out("spike_table_count", table, *_native.text(filter or ""))
 
     def add(self, data: Any, mode: str = "append", on_bad_vectors: str = "error", fill_value: float = 0.0) -> AddResult:
         """Appends rows, or replaces every row with `mode="overwrite"`.
@@ -91,14 +91,14 @@ class Table:
             return AddResult(self._db.create_table(self.name, rows, mode="overwrite").version)
         buffer, arguments = _native.rows(rows)
         with self._shared.use() as table:
-            _native.call("artery_table_add", table, *arguments)
+            _native.call("spike_table_add", table, *arguments)
         del buffer
         return AddResult(_native.last_version())
 
     def delete(self, where: str) -> DeleteResult:
         """Deletes the rows matching a SQL condition."""
         with self._shared.use() as table:
-            deleted = _native.call_out("artery_table_delete", table, *_native.text(where))
+            deleted = _native.call_out("spike_table_delete", table, *_native.text(where))
         return DeleteResult(deleted, _native.last_version())
 
     def update(
@@ -119,7 +119,7 @@ class Table:
         options = json.dumps({"where": where or "", "set": values_sql or {}}).encode()
         buffer, arguments = _native.rows(_arrow.assignment(values, self.schema)) if values else (None, (None, 0))
         with self._shared.use() as table:
-            result = _native.call_out("artery_table_update", table, options, len(options), *arguments)
+            result = _native.call_out("spike_table_update", table, options, len(options), *arguments)
         del buffer
         version = _native.last_version()
         return UpdateResult(_native.take_json(result)["updated"], version)
@@ -138,7 +138,7 @@ class Table:
         rows = _arrow.to_table(data, schema, on_bad_vectors, fill_value, partial=True)
         buffer, arguments = _native.rows(rows)
         with self._shared.use() as table:
-            result = _native.call_out("artery_table_merge", table, options, len(options), *arguments)
+            result = _native.call_out("spike_table_merge", table, options, len(options), *arguments)
         del buffer
         version = _native.last_version()
         done = _native.take_json(result)
@@ -193,7 +193,7 @@ class Table:
         raw = json.dumps(options).encode() if options else b""
         buffer, arguments = _native.rows(schema.empty_table()) if schema else (None, (None, 0))
         with self._shared.use() as table:
-            _native.call("artery_table_change_columns", table, raw, len(raw), *arguments)
+            _native.call("spike_table_change_columns", table, raw, len(raw), *arguments)
         del buffer
         return _native.last_version()
 
@@ -201,7 +201,7 @@ class Table:
     def version(self) -> int:
         """The version the table shows. It starts at 1, and every write that changes something makes the next."""
         with self._shared.use() as table:
-            return _native.call_out("artery_table_version", table)
+            return _native.call_out("spike_table_version", table)
 
     @property
     def tags(self) -> Tags:
@@ -211,7 +211,7 @@ class Table:
     def current_branch(self) -> str | None:
         """The branch this handle is scoped to, or `None` for `main`."""
         with self._shared.use() as table:
-            return _native.take_json(_native.call_out("artery_table_current_branch", table))
+            return _native.take_json(_native.call_out("spike_table_current_branch", table))
 
     @property
     def branches(self) -> Branches:
@@ -220,7 +220,7 @@ class Table:
 
     def _branch_list(self) -> dict[str, Any]:
         with self._latest.use() as table:
-            return _native.take_json(_native.call_out("artery_table_branches", table))
+            return _native.take_json(_native.call_out("spike_table_branches", table))
 
     def _branch_create(
         self, name: str, from_ref: str | None, from_version: int | None, from_tag: str | None
@@ -234,7 +234,7 @@ class Table:
             options["from_tag"] = from_tag
         raw = json.dumps(options).encode()
         with self._latest.use() as table:
-            opened = _native.call_out("artery_table_create_branch", table, raw, len(raw))
+            opened = _native.call_out("spike_table_create_branch", table, raw, len(raw))
         handle = _handles.from_branch_handle(self._latest.db, self.name, name, opened)
         return Table(self._db, _handles.SharedTable(self._latest.db, self.name, handle, branch=name))
 
@@ -254,17 +254,17 @@ class Table:
     def _branch_delete(self, name: str) -> None:
         raw, length = _native.text(name)
         with self._latest.use() as table:
-            _native.call("artery_table_delete_branch", table, raw, length)
+            _native.call("spike_table_delete_branch", table, raw, length)
 
     def _branch_diff(self, from_branch: str) -> dict[str, Any]:
         raw = json.dumps({"branch": from_branch}).encode()
         with self._latest.use() as table:
-            return _native.take_json(_native.call_out("artery_table_branch_diff", table, raw, len(raw)))
+            return _native.take_json(_native.call_out("spike_table_branch_diff", table, raw, len(raw)))
 
     def _branch_cherry_pick(self, from_branch: str, dry_run: bool) -> dict[str, Any]:
         raw = json.dumps({"branch": from_branch, "dry_run": dry_run}).encode()
         with self._latest.use() as table:
-            return _native.take_json(_native.call_out("artery_table_branch_cherry_pick", table, raw, len(raw)))
+            return _native.take_json(_native.call_out("spike_table_branch_cherry_pick", table, raw, len(raw)))
 
     def list_versions(self) -> list[dict[str, Any]]:
         """Every version there still is, oldest first, with the local time it was made at."""
@@ -296,7 +296,7 @@ class Table:
         else:
             number = self._resolve(version)
         with self._latest.use() as table:
-            _native.call("artery_table_restore", table, number)
+            _native.call("spike_table_restore", table, number)
         self._release_old()
         self._old = None
 
@@ -312,12 +312,12 @@ class Table:
 
     def _versions(self) -> dict[str, Any]:
         with self._latest.use() as table:
-            return _native.take_json(_native.call_out("artery_table_versions", table))
+            return _native.take_json(_native.call_out("spike_table_versions", table))
 
     def _tag(self, options: dict[str, Any]) -> None:
         raw = json.dumps(options).encode()
         with self._latest.use() as table:
-            _native.call("artery_table_tag", table, raw, len(raw))
+            _native.call("spike_table_tag", table, raw, len(raw))
 
     def optimize(
         self, *, cleanup_older_than: timedelta | None = None, delete_unverified: bool = False, retrain: bool = False
@@ -330,11 +330,11 @@ class Table:
         """
         if cleanup_older_than is None:
             with self._shared.use() as table:
-                _native.call("artery_table_optimize", table)
+                _native.call("spike_table_optimize", table)
             return
         self.cleanup_old_versions(cleanup_older_than)
         with self._shared.use() as table:
-            _native.call("artery_table_optimize_only", table)
+            _native.call("spike_table_optimize_only", table)
         self.cleanup_old_versions(cleanup_older_than)
 
     def verify(self) -> None:
@@ -343,7 +343,7 @@ class Table:
         Searches do not check the rows and indexes they read, so they can return damaged ones.
         """
         with self._shared.use() as table:
-            _native.call("artery_table_verify", table)
+            _native.call("spike_table_verify", table)
 
     def compact_files(self) -> None:
         """The same as `optimize`."""
@@ -359,7 +359,7 @@ class Table:
         """
         age = timedelta(days=7) if older_than is None else older_than
         with self._shared.use() as table:
-            result = _native.call_out("artery_table_clean", table, max(age // timedelta(microseconds=1), 0))
+            result = _native.call_out("spike_table_clean", table, max(age // timedelta(microseconds=1), 0))
         done = _native.take_json(result)
         return CleanupStats(done["bytes"], done["versions"])
 
@@ -390,7 +390,7 @@ class Table:
         `metric` is `l2`, `cosine` or `dot`, and `encoding` is `f32`, `f16`, `i8` or `bit`. A column of
         uint8 vectors has `hamming` and `u8`, and no others. Left out,
         each keeps its value. LanceDB's newer form works too: `create_index("column", config=IvfPq())`,
-        with a configuration from `arterydb.index`.
+        with a configuration from `spikedb.index`.
 
         `filter_column` names a column you often filter on with `=`. Vector searches with such a filter
         get faster, for about 60 bytes a row and a slower `optimize`. It stays on until you pass `""`.
@@ -421,7 +421,7 @@ class Table:
     def _build_index(self, options: dict[str, Any]) -> None:
         raw = json.dumps(options).encode()
         with self._shared.use() as table:
-            _native.call("artery_table_create_index", table, raw, len(raw))
+            _native.call("spike_table_create_index", table, raw, len(raw))
 
     def create_scalar_index(
         self,
@@ -482,7 +482,7 @@ class Table:
         Japanese, Thai, Lao, Khmer and Burmese, less the stop words of every language. `icu/split` cuts
         those again at everything but letters and digits.
 
-        Warns about a tokenizer ArteryDB does not have, such as `jieba/default`, because searches will find other
+        Warns about a tokenizer SpikeDB does not have, such as `jieba/default`, because searches will find other
         rows than in LanceDB.
         """
         columns = [field_names] if isinstance(field_names, str) else field_names
@@ -512,7 +512,7 @@ class Table:
             self._build_index({"column": column, "text": rules})
 
     def _index_stats_raw(self, table: int, index_name: str) -> dict[str, Any] | None:
-        result = _native.call_out("artery_table_index_stats", table, *_native.text(index_name))
+        result = _native.call_out("spike_table_index_stats", table, *_native.text(index_name))
         data = _native.take_json(result)
         return data if data.get("found") else None
 
@@ -589,7 +589,7 @@ class Table:
         `table.search(query_type="hybrid").vector(v).text("words")`.
 
         Text is a string, whose words are looked for, or as a phrase if it is in double quotes, or a query of
-        `arterydb.query` such as `MatchQuery("puppy", fuzziness=1)`. With several `fts_columns` a row has the
+        `spikedb.query` such as `MatchQuery("puppy", fuzziness=1)`. With several `fts_columns` a row has the
         score of its best one. `operator="AND"` finds only rows with all words of a string.
         """
         return QueryBuilder(self, query, vector_column_name, query_type, fts_columns, operator)

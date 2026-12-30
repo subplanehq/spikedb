@@ -1,5 +1,5 @@
 /// Expressions that have a value: what `select`, `update` and the general part of a `where` work out.
-namespace artery.filter
+namespace spike.filter
 
 @derive(Copy, Eq, Show)
 priv enum Kind { Null, Bool, I64, U64, F32, F64, Str, Bytes, Decimal, Time, List, Map, Vector, Other }
@@ -15,7 +15,7 @@ pub struct Value {
     priv nullable: bool
     priv at: u64
     priv depth: u32
-    priv meaning: Option<artery.core.Meaning>
+    priv meaning: Option<spike.core.Meaning>
 }
 
 @derive(Eq, Show)
@@ -30,8 +30,8 @@ priv const MAX_NESTED: u32 = 200
 
 /// The column, called `name`, that would hold the values. It is nullable if, as far as the schema tells, any
 /// can be null. An expression that is only a column of some special type is better copied: see [[Value.column]].
-pub fn Value.field(v: Value, name: str) -> artery.core.Field {
-    let (kind, meaning): (artery.core.ColumnType, Option<artery.core.Meaning>) = match v.holds {
+pub fn Value.field(v: Value, name: str) -> spike.core.Field {
+    let (kind, meaning): (spike.core.ColumnType, Option<spike.core.Meaning>) = match v.holds {
         .Bool | .Vector | .Other => (.Bool, .None)
         .Null => (.Bool, .Some(.Null))
         .I64 => (.I64, .None)
@@ -43,25 +43,25 @@ pub fn Value.field(v: Value, name: str) -> artery.core.Field {
         .Time => (.I64, v.meaning.clone())
         .List | .Map => (.Bytes, v.meaning.clone())
     }
-    artery.core.Field { name: name.clone(), kind, nullable: v.nullable, meaning }
+    spike.core.Field { name: name.clone(), kind, nullable: v.nullable, meaning }
 }
 
 /// A value that reads a column directly.
 pub trait ColumnValue {
     /// The values of column `field` as they are.
-    fn of_column(schema: artery.core.Schema, field: u32) -> Value
+    fn of_column(schema: spike.core.Schema, field: u32) -> Value
 }
 
 impl ColumnValue for Value {
-    fn of_column(schema: artery.core.Schema, field: u32) -> Value {
+    fn of_column(schema: spike.core.Schema, field: u32) -> Value {
         let f = schema.fields[field.to_u64()]
         let holds = kind_of(f)
-        let meaning: Option<artery.core.Meaning> = if holds is .Time | .List | .Map | .Decimal | .Bytes | .U64 | .Other { f.meaning.clone() } else { .None }
+        let meaning: Option<spike.core.Meaning> = if holds is .Time | .List | .Map | .Decimal | .Bytes | .U64 | .Other { f.meaning.clone() } else { .None }
         Value { node: .Column(field), holds, nullable: f.nullable, at: 0, depth: 0, meaning }
     }
 }
 
-priv fn kind_of(f: artery.core.Field) -> Kind {
+priv fn kind_of(f: spike.core.Field) -> Kind {
     match f.meaning {
         .Some(.Int { bits: 64, signed: false }) => .U64
         .Some(.Date { .. } | .Time { .. } | .Timestamp { .. } | .Duration { .. }) => .Time
@@ -107,7 +107,7 @@ pub fn Value.renumbered(v: Value, to: [u32]) -> Value {
 /// The same values as column `to` holds them, converted as `CAST` does: fractions are cut off, and running it
 /// fails where a value does not fit. This is what assigning to a column does. A text can become a date or a
 /// timestamp, and a list has to be of the column's type already, unless it is written out as in `[1, 2]`.
-pub fn Value.cast(move v: Value, to: artery.core.Field) -> Value fails { artery.core.Error } {
+pub fn Value.cast(move v: Value, to: spike.core.Field) -> Value fails { spike.core.Error } {
     if to.meaning is .Some(m) {
         if sort_of(m) is .Some(_) { return retyped(to_time(v.clone(), m, false)?, v)? }
         if m is .Decimal { bits, precision, scale } {
@@ -142,28 +142,28 @@ pub fn Value.cast(move v: Value, to: artery.core.Field) -> Value fails { artery.
 }
 
 /// Works out the values for `docs`, in that order. A bare `NULL` gives a column of `Bool`.
-pub fn Value.eval<C: artery.core.Columns>(v: Value, columns: C, docs: [u32]) -> artery.core.Column fails { artery.core.Error } {
+pub fn Value.eval<C: spike.core.Columns>(v: Value, columns: C, docs: [u32]) -> spike.core.Column fails { spike.core.Error } {
     let n = docs.len()
     let block = if n == 0 { Block {} } else { run(v, columns, docs, mut Patterns {})? }
     if block.one && n > 1 { block = repeated(block, v.holds, n)? }
-    let valid: Option<artery.core.DocBits> = .None
+    let valid: Option<spike.core.DocBits> = .None
     if !block.valid.is_empty() {
-        let bits = artery.core.DocBits.all(n.to_u32())
+        let bits = spike.core.DocBits.all(n.to_u32())
         for i in 0..n { if !block.valid[i] { bits.remove(i.to_u32()) } }
         valid = .Some(move bits)
     }
     if v.holds is .List && v.meaning is .Some(m) {
         let (ends, bytes) = cells(block, m)?
-        return artery.core.Column { data: .Str { ends, bytes }, valid: move valid }
+        return spike.core.Column { data: .Str { ends, bytes }, valid: move valid }
     }
     let Block { ints, floats, ends, bytes, .. } = move block
-    let data: artery.core.ColumnData = match v.holds {
+    let data: spike.core.ColumnData = match v.holds {
         .I64 | .U64 | .Time => .I64(move ints)
         .F32 | .F64 => .F64(move floats)
         .Str | .Bytes | .Decimal => .Str { ends: move ends, bytes: move bytes }
         _ => .Bool([x != 0 for x in ints])
     }
-    artery.core.Column { data: move data, valid: move valid }
+    spike.core.Column { data: move data, valid: move valid }
 }
 
 @derive(Copy, Eq, Show)
@@ -252,7 +252,7 @@ priv fn constant(value: Option<Literal>, at: u64) -> Value {
 
 priv fn is_const(v: Value) -> bool { v.node is .Const(_) }
 
-priv fn call(f: Func, move args: Vec<Value>, holds: Kind, at: u64) -> Value fails { artery.core.Error } {
+priv fn call(f: Func, move args: Vec<Value>, holds: Kind, at: u64) -> Value fails { spike.core.Error } {
     let depth: u32 = 0
     let nullable = false
     let fixed = !(holds is .List | .Map | .Bytes | .Decimal | .U64) && !(f is .CmpExtra { .. } | .CastDecimal { .. } | .ElementAt { .. })
@@ -273,13 +273,13 @@ priv fn call(f: Func, move args: Vec<Value>, holds: Kind, at: u64) -> Value fail
         _ => {}
     }
     if fixed {
-        artery.core.need_extras()?
+        spike.core.need_extras()?
         if result_of(f, args, holds, at)? is .Some(v) { return v }
     }
     Value { node: .Call { f, args: move args }, holds, nullable, at, depth, meaning: .None }
 }
 
-@inline(never) priv fn result_of(f: Func, args: [Value], holds: Kind, at: u64) -> Option<Value> fails { artery.core.Error } {
+@inline(never) priv fn result_of(f: Func, args: [Value], holds: Kind, at: u64) -> Option<Value> fails { spike.core.Error } {
     let of = if args.is_empty() { holds } else { args[0].holds }
     let blocks: Vec<Block> = []
     for arg in args { if arg.node is .Const(c) { blocks.push(block_of(c)) } }
@@ -328,7 +328,7 @@ priv fn describe(v: Value) -> str {
     }
 }
 
-priv fn widen(move v: Value, kind: Kind) -> Value fails { artery.core.Error } {
+priv fn widen(move v: Value, kind: Kind) -> Value fails { spike.core.Error } {
     if v.holds == kind { return v }
     let at = v.at
     if v.holds is .Null {
@@ -345,7 +345,7 @@ priv fn widen(move v: Value, kind: Kind) -> Value fails { artery.core.Error } {
     fail bad("expected $wanted, and this is ${describe(v)}", at)
 }
 
-priv fn cast_to(move v: Value, to: Target, soft: bool) -> Value fails { artery.core.Error } {
+priv fn cast_to(move v: Value, to: Target, soft: bool) -> Value fails { spike.core.Error } {
     if to is .Date { return to_time(move v, .Date { bits: 32 }, soft)? }
     if to is .Stamp { return to_time(move v, .Timestamp { unit: .Micro, zone: "" }, soft)? }
     if to is .Decimal { bits, precision, scale } {
@@ -397,12 +397,12 @@ priv fn cast_to(move v: Value, to: Target, soft: bool) -> Value fails { artery.c
     out
 }
 
-priv fn as_matches(move v: Value) -> Value fails { artery.core.Error } {
+priv fn as_matches(move v: Value) -> Value fails { spike.core.Error } {
     let .Call { f: .RegexpGroups, args } = v.node else { return v }
     call(.Matches, [arg.clone() for arg in args], .Bool, v.at)?
 }
 
-priv fn plain(v: Value) fails { artery.core.Error } {
+priv fn plain(v: Value) fails { spike.core.Error } {
     if v.holds is .List { fail bad("this is a list; only IS NULL and the functions on lists apply, such as array_has", v.at) }
     if v.holds is .Map | .Vector | .Other { fail bad("this is ${describe(v)}; only IS NULL applies", v.at) }
 }
@@ -424,7 +424,7 @@ priv fn find_rule(name: str, rules: [Rule]) -> Option<Rule> {
     .None
 }
 
-priv fn call_named(name: str, move args: Vec<Value>, at: u64) -> Value fails { artery.core.Error } {
+priv fn call_named(name: str, move args: Vec<Value>, at: u64) -> Value fails { spike.core.Error } {
     if list_call(name, mut args, at)? is .Some(v) { return v }
     if map_call(name, mut args, at)? is .Some(v) { return v }
     if time_call(name, mut args, at)? is .Some(v) { return v }
@@ -433,7 +433,7 @@ priv fn call_named(name: str, move args: Vec<Value>, at: u64) -> Value fails { a
     if found is .None { found = find_rule(name, RARE) }
     let .Some(rule) = found else { fail bad("there is no function '$name'", at) }
     let Rule { f, takes, gives, .. } = move rule
-    if f is .RegexpGroups | .RegexpLike | .RegexpReplace | .RegexpCount | .RegexpInstr { artery.core.need_regex()? }
+    if f is .RegexpGroups | .RegexpLike | .RegexpReplace | .RegexpCount | .RegexpInstr { spike.core.need_regex()? }
     let kinds: Vec<u8> = []
     let least: Option<u64> = .None
     let any = false
@@ -444,7 +444,7 @@ priv fn call_named(name: str, move args: Vec<Value>, at: u64) -> Value fails { a
         fail bad("$name does not take ${args.len()} arguments", at)
     }
     let same: Kind = .Null
-    let shared: Option<artery.core.Meaning> = .None
+    let shared: Option<spike.core.Meaning> = .None
     let single = false
     let double = false
     let i: u64 = 0
@@ -495,11 +495,11 @@ priv fn call_named(name: str, move args: Vec<Value>, at: u64) -> Value fails { a
     v
 }
 
-priv fn number_only(v: Value) fails { artery.core.Error } {
+priv fn number_only(v: Value) fails { spike.core.Error } {
     if !(v.holds is .I64 | .F32 | .F64 | .Null) { fail bad("expected a number, and this is ${describe(v)}", v.at) }
 }
 
-priv fn arithmetic(f: Func, move a: Value, move b: Value, at: u64) -> Value fails { artery.core.Error } {
+priv fn arithmetic(f: Func, move a: Value, move b: Value, at: u64) -> Value fails { spike.core.Error } {
     plain(a)?
     plain(b)?
     if a.holds is .Time || b.holds is .Time { return time_arithmetic(f, move a, move b, at)? }
@@ -510,16 +510,16 @@ priv fn arithmetic(f: Func, move a: Value, move b: Value, at: u64) -> Value fail
     call(f, [widen(move a, kind)?, widen(move b, kind)?], kind, at)?
 }
 
-priv fn join(move a: Value, move b: Value, at: u64) -> Value fails { artery.core.Error } {
+priv fn join(move a: Value, move b: Value, at: u64) -> Value fails { spike.core.Error } {
     plain(a)?
     plain(b)?
     if !(a.holds is .Str | .Null) && !(b.holds is .Str | .Null) { fail bad("|| needs text on one side", at) }
     call(.Join, [cast_to(move a, .Str, false)?, cast_to(move b, .Str, false)?], .Str, at)?
 }
 
-priv fn condition(move v: Value) -> Value fails { artery.core.Error } { widen(as_matches(move v)?, .Bool)? }
+priv fn condition(move v: Value) -> Value fails { spike.core.Error } { widen(as_matches(move v)?, .Bool)? }
 
-priv fn negate(move v: Value) -> Value fails { artery.core.Error } {
+priv fn negate(move v: Value) -> Value fails { spike.core.Error } {
     let at = v.at
     call(.Not, [condition(move v)?], .Bool, at)?
 }
@@ -535,7 +535,7 @@ priv fn to_kind(value: Literal, kind: Kind) -> Option<Literal> {
     }
 }
 
-priv fn comparable(a: Value, b: Value, names: [str]) fails { artery.core.Error } {
+priv fn comparable(a: Value, b: Value, names: [str]) fails { spike.core.Error } {
     plain_beside(a, b, names)?
     plain_beside(b, a, names)?
     let differ = a.meaning is .Some(x) && b.meaning is .Some(y) && sort_of(x) != sort_of(y)
@@ -547,7 +547,7 @@ priv fn comparable(a: Value, b: Value, names: [str]) fails { artery.core.Error }
     }
 }
 
-priv fn plain_beside(v: Value, other: Value, names: [str]) fails { artery.core.Error } {
+priv fn plain_beside(v: Value, other: Value, names: [str]) fails { spike.core.Error } {
     if v.holds is .Vector | .Other && v.node is .Column(f) { fail bad("'${names[f.to_u64()]}' is ${describe(v)}; only IS NULL applies", other.at) }
     plain(v)?
 }
@@ -562,7 +562,7 @@ priv fn flip(op: Compare) -> Compare {
     match op { .Eq => .Eq, .Ne => .Ne, .Lt => .Gt, .Le => .Ge, .Gt => .Lt, .Ge => .Le }
 }
 
-priv fn compare(op: Compare, move a: Value, move b: Value, names: [str]) -> Value fails { artery.core.Error } {
+priv fn compare(op: Compare, move a: Value, move b: Value, names: [str]) -> Value fails { spike.core.Error } {
     comparable(a, b, names)?
     let (left, right) = in_step(move a, move b)?
     if is_const(left) && !is_const(right) { return compare(flip(op), move right, move left, names)? }
@@ -595,7 +595,7 @@ priv fn literal_order(a: Literal, b: Literal) -> std.Ordering {
     .Equal
 }
 
-priv fn within(move x: Value, move items: Vec<Value>, names: [str]) -> Value fails { artery.core.Error } {
+priv fn within(move x: Value, move items: Vec<Value>, names: [str]) -> Value fails { spike.core.Error } {
     let at = x.at
     let values: Vec<Literal> = []
     let rest: Vec<Value> = []
@@ -611,7 +611,7 @@ priv fn within(move x: Value, move items: Vec<Value>, names: [str]) -> Value fai
     }
     let parts: Vec<Value> = []
     if !is_const(x) {
-        artery.core.sort_by(mut values) { a, b => literal_order(a, b) }
+        spike.core.sort_by(mut values) { a, b => literal_order(a, b) }
         let args: Vec<Value> = [move x]
         for value in move values { args.push(constant(.Some(value), at)) }
         parts.push(call(.In, move args, .Bool, at)?)
@@ -621,14 +621,14 @@ priv fn within(move x: Value, move items: Vec<Value>, names: [str]) -> Value fai
     call(.Or, move parts, .Bool, at)?
 }
 
-priv fn is_null(move v: Value) -> Value fails { artery.core.Error } {
+priv fn is_null(move v: Value) -> Value fails { spike.core.Error } {
     let at = v.at
     if v.node is .Call { f: .RegexpGroups, .. } { return negate(as_matches(move v)?)? }
     if v.node is .Column(_) { v.holds = .Other }
     call(.IsNull, [move v], .Bool, at)?
 }
 
-priv fn distinct(move a: Value, move b: Value, names: [str]) -> Value fails { artery.core.Error } {
+priv fn distinct(move a: Value, move b: Value, names: [str]) -> Value fails { spike.core.Error } {
     if is_const(a) && !is_const(b) { return distinct(move b, move a, names)? }
     if b.node is .Const(.None) { return negate(is_null(move a)?)? }
     comparable(a, b, names)?

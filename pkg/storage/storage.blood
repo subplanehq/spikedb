@@ -1,6 +1,6 @@
 /// One table's directory: `<database>/<table>.artery/`. Everything goes through `std.sys.Fs`, so
 /// tests swap in `std.sys.SimFs` and cut the power at every write; see `docs/format.md`.
-namespace artery.storage
+namespace spike.storage
 
 /// When a write counts as done.
 @derive(Copy, Eq, Show)
@@ -41,10 +41,10 @@ priv fn keeps(o: Options) -> bool { CAN_KEEP && o.keep_old }
 
 /// One replayable change.
 pub enum Op {
-    Insert(artery.core.Batch)
-    Delete(Vec<artery.core.RowId>)
+    Insert(spike.core.Batch)
+    Delete(Vec<spike.core.RowId>)
     /// Both at once: first the delete, then the insert.
-    Change { gone: Vec<artery.core.RowId>, rows: artery.core.Batch }
+    Change { gone: Vec<spike.core.RowId>, rows: spike.core.Batch }
 }
 
 /// The segment id that row ids of logged rows may use: no segment ever has it.
@@ -53,7 +53,7 @@ pub const LOG_SEGMENT: u32 = 0xffff_ffff
 @derive(Copy)
 priv struct Numbers { manifest: u64, log: u64, seg_start: u32, next_segment: u32 }
 
-priv fn legacy_numbers(t: Table, new_log: bool, reserve: u32) -> Numbers fails { artery.core.Error } {
+priv fn legacy_numbers(t: Table, new_log: bool, reserve: u32) -> Numbers fails { spike.core.Error } {
     let next = segment_end(t.next_segment.to_u64(), reserve)?
     Numbers {
         manifest: next_counter(t.manifest, "manifest")?
@@ -75,7 +75,7 @@ pub linear struct Table {
     priv sweep_needed: bool
     priv options: Options
     priv branch: Option<str> = .None
-    priv schema: artery.core.Schema
+    priv schema: spike.core.Schema
     priv segments: Vec<Mapped>
     priv manifest: u64
     priv log_number: u64
@@ -110,14 +110,14 @@ pub enum Change {
 }
 
 /// Creates an empty table. Fails `Exists` if there is one already.
-pub fn Table.create(dir: str, schema: artery.core.Schema, options: Options) -> Table needs { std.sys.Fs, StoreOps, std.tasks.Tasks } fails { artery.core.Error } {
+pub fn Table.create(dir: str, schema: spike.core.Schema, options: Options) -> Table needs { std.sys.Fs, StoreOps, std.tasks.Tasks } fails { spike.core.Error } {
     Table.create_with(dir, schema, [], options)?
 }
 
 /// Creates a table whose log starts with `ops`, which are on stable storage when this returns. A crash
 /// leaves the table with all of them or no table, and so does failing, unless it fails `Poisoned`: then
 /// there may be either.
-pub fn Table.create_with(dir: str, schema: artery.core.Schema, ops: [Op], options: Options) -> Table needs { std.sys.Fs, StoreOps, std.tasks.Tasks } fails { artery.core.Error } {
+pub fn Table.create_with(dir: str, schema: spike.core.Schema, ops: [Op], options: Options) -> Table needs { std.sys.Fs, StoreOps, std.tasks.Tasks } fails { spike.core.Error } {
     if options.read_only { fail .Invalid { what: "a new table cannot be read-only" } }
     schema.validate()?
     if exists(current_path(dir))? { fail .Exists { what: "table $dir" } }
@@ -162,7 +162,7 @@ pub fn Table.create_with(dir: str, schema: artery.core.Schema, ops: [Op], option
     }
 }
 
-priv fn lock_new(dir: str, wait: bool) -> std.os.Fd needs { std.sys.Fs } fails { artery.core.Error } {
+priv fn lock_new(dir: str, wait: bool) -> std.os.Fd needs { std.sys.Fs } fails { spike.core.Error } {
     for _ in 0..REPLACE_TRIES {
         make_dirs(dir)?
         let lock = try take_lock(dir, wait)
@@ -175,7 +175,7 @@ priv fn lock_new(dir: str, wait: bool) -> std.os.Fd needs { std.sys.Fs } fails {
     fail .Io { path: dir.clone(), what: "dropped faster than it can be created" }
 }
 
-priv fn stage_new(dir: str, schema: artery.core.Schema, ops: [Op], options: Options, move lock: Option<std.os.Fd>, first: u64) -> Table needs { std.sys.Fs, StoreOps, std.tasks.Tasks } fails { artery.core.Error } {
+priv fn stage_new(dir: str, schema: spike.core.Schema, ops: [Op], options: Options, move lock: Option<std.os.Fd>, first: u64) -> Table needs { std.sys.Fs, StoreOps, std.tasks.Tasks } fails { spike.core.Error } {
     let line = Line { head: ops.len(), time: options.now }
     let opened = try {
         sweep(dir, [], true, false)?
@@ -256,14 +256,14 @@ priv fn release_all(move t: Table) -> bool needs { std.sys.Fs } {
 /// Opens the last published state. Operations logged after it are not applied here: `replay` hands
 /// them over. A writer also finishes recovery: it cuts off an unfinished write and removes files a
 /// crash left behind.
-pub fn Table.open(dir: str, options: Options) -> Table needs { std.sys.Fs, StoreOps, std.tasks.Tasks } fails { artery.core.Error } {
+pub fn Table.open(dir: str, options: Options) -> Table needs { std.sys.Fs, StoreOps, std.tasks.Tasks } fails { spike.core.Error } {
     if !exists(current_path(dir))? { fail .NotFound { what: "table $dir" } }
     if options.read_only { return open_reader(dir, options)? }
     if can_share(options) { return open_shared(dir, options, .None)? }
     open_files(dir, options, .Some(take_lock(dir, false)?), .None)?
 }
 
-priv fn open_shared(dir: str, options: Options, branch: Option<str>) -> Table needs { std.sys.Fs, StoreOps, std.tasks.Tasks } fails { artery.core.Error } {
+priv fn open_shared(dir: str, options: Options, branch: Option<str>) -> Table needs { std.sys.Fs, StoreOps, std.tasks.Tasks } fails { spike.core.Error } {
     let lock = try take_lock(dir, false)
     match move lock {
         .Ok(lock) => {
@@ -292,7 +292,7 @@ priv fn open_shared(dir: str, options: Options, branch: Option<str>) -> Table ne
     }
 }
 
-priv fn open_files(dir: str, options: Options, move lock: Option<std.os.Fd>, version: Option<u64>) -> Table needs { std.sys.Fs, std.tasks.Tasks } fails { artery.core.Error } {
+priv fn open_files(dir: str, options: Options, move lock: Option<std.os.Fd>, version: Option<u64>) -> Table needs { std.sys.Fs, std.tasks.Tasks } fails { spike.core.Error } {
     errdefer unlock(move lock)
     let repair = lock is .Some(_)
     let current: Option<std.os.Fd> = if can_share(options) { .Some(try { std.sys.Fs.open(current_path(dir), .Read)? } catch { e => fail table_error(e, current_path(dir), dir) }) } else { .None }
@@ -363,7 +363,7 @@ priv fn close_some(move held: Option<std.os.Fd>) needs { std.sys.Fs } {
 
 priv const READER_TRIES: u32 = 100
 
-priv fn open_reader(dir: str, options: Options) -> Table needs { std.sys.Fs, std.tasks.Tasks } fails { artery.core.Error } {
+priv fn open_reader(dir: str, options: Options) -> Table needs { std.sys.Fs, std.tasks.Tasks } fails { spike.core.Error } {
     let damaged: u32 = 0
     for _ in 0..READER_TRIES {
         let before = read_current(dir)?
@@ -381,7 +381,7 @@ priv fn open_reader(dir: str, options: Options) -> Table needs { std.sys.Fs, std
 }
 
 
-pub fn Table.schema(t: Table) -> view artery.core.Schema { t.schema }
+pub fn Table.schema(t: Table) -> view spike.core.Schema { t.schema }
 
 pub fn Table.segments(t: Table) -> [Mapped] { t.segments.view_linear() }
 
@@ -403,7 +403,7 @@ pub fn Table.next_segment_id(t: Table) -> u32 { t.next_segment }
 
 /// Every operation logged since the last publish, oldest first. A torn last write is dropped;
 /// damage anywhere else fails `Corrupt`. Use [[Table.read_log]] where holding them all takes too much.
-pub fn Table.replay(mut t: Table) -> Vec<Op> needs { std.sys.Fs } fails { artery.core.Error } {
+pub fn Table.replay(mut t: Table) -> Vec<Op> needs { std.sys.Fs } fails { spike.core.Error } {
     let r = t.read_log()?
     let ops: Vec<Op> = []
     while r.next()? is .Some(op) { ops.push(move op) }
@@ -413,7 +413,7 @@ pub fn Table.replay(mut t: Table) -> Vec<Op> needs { std.sys.Fs } fails { artery
 /// The same operations one by one. The first call after opening hands over the bytes that opening
 /// read, so nothing is read or checked twice; later ones read the file. Until that first call or a
 /// write, an open table keeps those bytes in memory.
-pub fn Table.read_log(mut t: Table) -> LogReader needs { std.sys.Fs } fails { artery.core.Error } {
+pub fn Table.read_log(mut t: Table) -> LogReader needs { std.sys.Fs } fails { spike.core.Error } {
     if t.poisoned { fail .Poisoned }
     match std.mem.replace(mut t.opened, .None) {
         .Some(log) => LogReader { log, at: LOG_HEADER, version: t.log_version, schema: t.schema.clone(), scanned: true }
@@ -421,12 +421,12 @@ pub fn Table.read_log(mut t: Table) -> LogReader needs { std.sys.Fs } fails { ar
     }
 }
 
-priv fn Table.log_on_disk(t: Table) -> LogReader needs { std.sys.Fs } fails { artery.core.Error } {
+priv fn Table.log_on_disk(t: Table) -> LogReader needs { std.sys.Fs } fails { spike.core.Error } {
     let log = if t.log_end == LOG_HEADER { std.bytes.Bytes.new() } else { read_prefix(t.log, t.log_end, log_path(t.dir, t.log_number))? }
     LogReader { log, at: LOG_HEADER, version: t.log_version, schema: t.schema.clone(), scanned: false }
 }
 
-priv fn check_writable(t: Table) fails { artery.core.Error } {
+priv fn check_writable(t: Table) fails { spike.core.Error } {
     if t.poisoned { fail .Poisoned }
     if t.options.read_only { fail .Invalid { what: "table cannot be modified when a specific version is checked out" } }
     if !t.held { fail .Invalid { what: "writes to a shared table go between begin and end" } }
@@ -434,7 +434,7 @@ priv fn check_writable(t: Table) fails { artery.core.Error } {
 
 /// Waits for the lock on a shared table, and then brings in what others wrote: nobody else can write
 /// until [[Table.end]]. Not for a table that is not shared, whose lock is taken once, on opening.
-pub fn Table.begin(mut t: Table) -> Change needs { std.sys.Fs, StoreOps, std.tasks.Tasks } fails { artery.core.Error } {
+pub fn Table.begin(mut t: Table) -> Change needs { std.sys.Fs, StoreOps, std.tasks.Tasks } fails { spike.core.Error } {
     if CAN_REMOTE && t.remote != 0 { return remote_begin(mut t)? }
     if !can_share(t.options) || t.held { return .None }
     if t.poisoned { fail .Poisoned }
@@ -517,7 +517,7 @@ priv fn is_marked(log: std.os.Fd) -> bool needs { std.sys.Fs } {
 /// takes long and others may write meanwhile. For whoever is between [[Table.begin_build]] and
 /// [[Table.end_build]]. Does nothing if someone else is doing the same, and then publishing writes them.
 /// [[Table.end_ahead]] has to follow, published or not.
-pub fn Table.save_ahead(mut t: Table, add: [std.bytes.Bytes]) needs { std.sys.Fs } fails { artery.core.Error } {
+pub fn Table.save_ahead(mut t: Table, add: [std.bytes.Bytes]) needs { std.sys.Fs } fails { spike.core.Error } {
     if CAN_REMOTE && t.remote != 0 { return }
     if !can_share(t.options) || t.held { return }
     if CAN_BRANCH && exists("${t.dir}/COUNTERS")? { return }
@@ -539,7 +539,7 @@ pub fn Table.end_ahead(mut t: Table) needs { std.sys.Fs } {
     for path in std.mem.replace(mut t.ahead, []) { discard_file(path) }
 }
 
-priv fn Table.catch_up(mut t: Table) -> Change needs { std.sys.Fs, StoreOps, std.tasks.Tasks } fails { artery.core.Error } {
+priv fn Table.catch_up(mut t: Table) -> Change needs { std.sys.Fs, StoreOps, std.tasks.Tasks } fails { spike.core.Error } {
     let change = t.refresh()?
     if !t.settled {
         sync_dir(t.dir)?
@@ -557,7 +557,7 @@ priv fn Table.catch_up(mut t: Table) -> Change needs { std.sys.Fs, StoreOps, std
     change
 }
 
-priv fn Table.ends_cleanly(t: Table) -> bool needs { std.sys.Fs } fails { artery.core.Error } {
+priv fn Table.ends_cleanly(t: Table) -> bool needs { std.sys.Fs } fails { spike.core.Error } {
     let path = log_path(t.dir, t.log_number)
     let size = file_size(t.log, path)?
     if size != t.log_end + NOTE_SIZE { return size == t.log_end }
@@ -567,9 +567,9 @@ priv fn Table.ends_cleanly(t: Table) -> bool needs { std.sys.Fs } fails { artery
 }
 
 @derive(Copy)
-priv struct SectionCheck { file: [u8], section: artery.format.Section }
+priv struct SectionCheck { file: [u8], section: spike.format.Section }
 
-priv fn verify_segments(segments: [Mapped]) needs { std.tasks.Tasks } fails { artery.core.Error } {
+priv fn verify_segments(segments: [Mapped]) needs { std.tasks.Tasks } fails { spike.core.Error } {
     let checks: Vec<SectionCheck> = []
     for s in segments {
         for section in s.head.sections { checks.push(SectionCheck { file: s.bytes(), section }) }
@@ -587,7 +587,7 @@ priv fn verify_segments(segments: [Mapped]) needs { std.tasks.Tasks } fails { ar
 
 /// Reads everything and checks every checksum. Opening skips the segments' contents, which this
 /// does not; it takes as long as reading the whole table.
-pub fn Table.verify(t: Table) needs { std.sys.Fs, std.tasks.Tasks } fails { artery.core.Error } {
+pub fn Table.verify(t: Table) needs { std.sys.Fs, std.tasks.Tasks } fails { spike.core.Error } {
     if std.os.target() is .Wasm {
         for s in t.segments() {
             s.head.verify(s.bytes())?
@@ -634,8 +634,8 @@ priv fn read_seal(path: str) -> u64 needs { std.sys.Fs } {
 }
 
 /// Flushes, unmaps, unlocks and closes. Everything is released even if this fails.
-pub fn Table.close(move t: Table) needs { std.sys.Fs, StoreOps } fails { artery.core.Error } {
-    let flushed: Result<(), artery.core.Error> = if t.poisoned || !t.held { .Ok(()) } else { try t.flush() }
+pub fn Table.close(move t: Table) needs { std.sys.Fs, StoreOps } fails { spike.core.Error } {
+    let flushed: Result<(), spike.core.Error> = if t.poisoned || !t.held { .Ok(()) } else { try t.flush() }
     let is_remote = if std.os.target() is .Wasm { false } else { t.remote != 0 }
     if flushed is .Ok(_) && !is_remote { t.seal() }
     if !(std.os.target() is .Wasm) && is_remote && t.held {

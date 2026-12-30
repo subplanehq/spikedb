@@ -1,11 +1,11 @@
-# artery.fusion
+# spike.fusion
 
-`artery.fusion` merges vector-distance and text-score best-first lists into one fused ranking using RRF or weighted linear scaling, optionally preserving each leg's raw score. It is pure and performs no I/O; it depends only on `artery.core` types such as `RowId`, `Scored`, `Fusion`, `TopK`, and `Error`.
+`spike.fusion` merges vector-distance and text-score best-first lists into one fused ranking using RRF or weighted linear scaling, optionally preserving each leg's raw score. It is pure and performs no I/O; it depends only on `spike.core` types such as `RowId`, `Scored`, `Fusion`, `TopK`, and `Error`.
 
 ## Entry points
 
 - `fusion.blood` — public API: `Fused` (`row`, fused `score`, optional `distance` and `text_score`), `fuse`, and `fuse_all`; validates RRF `k` and linear `weight`.
-- `package.blood` — package manifest: pure package with zero capabilities, depends only on `artery.core`.
+- `package.blood` — package manifest: pure package with zero capabilities, depends only on `spike.core`.
 - `fusion_tests.blood` — unit tests for RRF, linear scaling, ties, NaN/infinity handling, duplicate rows, invalid settings, and raw-score preservation.
 - `fusion_bench.blood` — benchmark for fusing two 100-row lists.
 

@@ -1,6 +1,6 @@
 /// Lists between Arrow, which keeps the values of all rows together, and the cells of
-/// [[artery.core.CellReader]], which keep each row's by themselves.
-namespace artery.capi
+/// [[spike.core.CellReader]], which keep each row's by themselves.
+namespace spike.capi
 
 @derive(Copy)
 priv struct Span { at: u64 = 0, len: u64 = 0 }
@@ -24,7 +24,7 @@ priv const MAX_BLANK: u64 = 4_194_304
 
 priv fn is_backed(values: u64, bytes: [u8]) -> bool { values <= MAX_BLANK || values / 64 <= bytes.len() }
 
-@inline(never) priv fn read_array(meta: [u8], mut c: Cursor, body: [u8], layout: Layout, len: u64, bitmap: [u8]) -> Array fails { artery.core.Error } {
+@inline(never) priv fn read_array(meta: [u8], mut c: Cursor, body: [u8], layout: Layout, len: u64, bitmap: [u8]) -> Array fails { spike.core.Error } {
     let valid = bitmap.to_vec()
     match layout {
         .Null | .Vector { .. } => Array { len, kind: .Null }
@@ -54,7 +54,7 @@ priv fn is_backed(values: u64, bytes: [u8]) -> bool { values <= MAX_BLANK || val
     }
 }
 
-priv fn read_inside(meta: [u8], mut c: Cursor, body: [u8], layout: Layout, len: Option<u64>) -> Array fails { artery.core.Error } {
+priv fn read_inside(meta: [u8], mut c: Cursor, body: [u8], layout: Layout, len: Option<u64>) -> Array fails { spike.core.Error } {
     let node = c
     let (got, _) = next_pair(meta, mut node.node, node.nodes_end)?
     if got > MAX_VALUES || got != (len ?? got) || !is_backed(got, body) { fail damaged() }
@@ -66,14 +66,14 @@ priv fn read_inside(meta: [u8], mut c: Cursor, body: [u8], layout: Layout, len: 
     read_array(meta, mut c, body, layout, got, valid)?
 }
 
-priv fn next_span(meta: [u8], mut c: Cursor, body: [u8], least: u64) -> Span fails { artery.core.Error } {
+priv fn next_span(meta: [u8], mut c: Cursor, body: [u8], least: u64) -> Span fails { spike.core.Error } {
     let (at, len) = next_pair(meta, mut c.buffer, c.buffers_end)?
     let _ = part(body, at, len)?
     if len < least { fail damaged() }
     Span { at, len }
 }
 
-priv fn read_offsets(meta: [u8], mut c: Cursor, body: [u8], width: u64, len: u64) -> Vec<u64> fails { artery.core.Error } {
+priv fn read_offsets(meta: [u8], mut c: Cursor, body: [u8], width: u64, len: u64) -> Vec<u64> fails { spike.core.Error } {
     if len > MAX_VALUES { fail damaged() }
     let span = next_span(meta, mut c, body, if len == 0 { 0 } else { (len + 1) * width })?
     if len == 0 { return [0] }
@@ -139,14 +139,14 @@ priv struct Builder {
     inside: Vec<Builder> = []
 }
 
-priv fn new_builder(fields: [artery.core.Field], i: u64) -> Builder {
+priv fn new_builder(fields: [spike.core.Field], i: u64) -> Builder {
     let inside: Vec<Builder> = []
     match fields[i].meaning {
         .Some(.Struct { .. }) => {
             let j = i + 1
-            while j < i + artery.core.field_span(fields, i) {
+            while j < i + spike.core.field_span(fields, i) {
                 inside.push(new_builder(fields, j))
-                j += artery.core.field_span(fields, j)
+                j += spike.core.field_span(fields, j)
             }
         }
         .Some(.List { items, .. } | .Map { items, .. }) => inside.push(new_builder(items, 0))
@@ -155,7 +155,7 @@ priv fn new_builder(fields: [artery.core.Field], i: u64) -> Builder {
     Builder { data: std.bytes.Bytes.new(), inside }
 }
 
-@inline(never) priv fn build_lists(f: artery.core.Field, c: artery.core.Column) -> Builder fails { artery.core.Error } {
+@inline(never) priv fn build_lists(f: spike.core.Field, c: spike.core.Column) -> Builder fails { spike.core.Error } {
     let fields = [f.clone()]
     let out = new_builder(fields, 0)
     let .Str { ends, bytes } = c.data else { return out }
@@ -164,7 +164,7 @@ priv fn new_builder(fields: [artery.core.Field], i: u64) -> Builder {
         let end = ends[row].to_u64()
         let there = match c.valid { .Some(valid) => valid.contains(row.to_u32()), .None => true }
         if there {
-            let r = artery.core.CellReader.new(bytes[from..end])
+            let r = spike.core.CellReader.new(bytes[from..end])
             push_value(mut out, fields, 0, mut r)?
         } else {
             push_null(mut out, fields, 0)
@@ -174,10 +174,10 @@ priv fn new_builder(fields: [artery.core.Field], i: u64) -> Builder {
     out
 }
 
-priv fn push_null(mut b: Builder, fields: [artery.core.Field], i: u64) {
+priv fn push_null(mut b: Builder, fields: [spike.core.Field], i: u64) {
     b.nulls.push(b.len)
     b.len += 1
-    if artery.core.cell_width(fields[i]) is .Some(width) {
+    if spike.core.cell_width(fields[i]) is .Some(width) {
         b.data.resize(b.data.len() + width, 0)
         return
     }
@@ -186,7 +186,7 @@ priv fn push_null(mut b: Builder, fields: [artery.core.Field], i: u64) {
             let j = i + 1
             for one in mut b.inside {
                 push_null(mut one, fields, j)
-                j += artery.core.field_span(fields, j)
+                j += spike.core.field_span(fields, j)
             }
         }
         .Some(.List { size, items }) => {
@@ -198,9 +198,9 @@ priv fn push_null(mut b: Builder, fields: [artery.core.Field], i: u64) {
     }
 }
 
-priv fn push_value(mut b: Builder, fields: [artery.core.Field], i: u64, mut r: artery.core.CellReader) fails { artery.core.Error } {
+priv fn push_value(mut b: Builder, fields: [spike.core.Field], i: u64, mut r: spike.core.CellReader) fails { spike.core.Error } {
     b.len += 1
-    if artery.core.cell_width(fields[i]) is .Some(width) {
+    if spike.core.cell_width(fields[i]) is .Some(width) {
         b.data.push_bytes(r.take(width)?)
         return
     }
@@ -209,7 +209,7 @@ priv fn push_value(mut b: Builder, fields: [artery.core.Field], i: u64, mut r: a
             let j = i + 1
             for k in 0..b.inside.len() {
                 if r.flag()? { push_value(mut b.inside[k], fields, j, mut r)? } else { push_null(mut b.inside[k], fields, j) }
-                j += artery.core.field_span(fields, j)
+                j += spike.core.field_span(fields, j)
             }
         }
         .Some(.List { size, items }) => push_list(mut b, fields[i].name, size, items, mut r)?
@@ -222,10 +222,10 @@ priv fn push_value(mut b: Builder, fields: [artery.core.Field], i: u64, mut r: a
     }
 }
 
-priv fn push_list(mut b: Builder, name: str, size: u32, items: [artery.core.Field], mut r: artery.core.CellReader) fails { artery.core.Error } {
+priv fn push_list(mut b: Builder, name: str, size: u32, items: [spike.core.Field], mut r: spike.core.CellReader) fails { spike.core.Error } {
     let (n, optional) = r.list(size)?
-    if !optional && n > 0 && artery.core.takes_nothing(items) { fail .Corrupt { what: "a list is damaged", at: 0 } }
-    if !optional && artery.core.cell_width(items[0]) is .Some(width) {
+    if !optional && n > 0 && spike.core.takes_nothing(items) { fail .Corrupt { what: "a list is damaged", at: 0 } }
+    if !optional && spike.core.cell_width(items[0]) is .Some(width) {
         if n > MAX_VALUES { fail .Corrupt { what: "a list is damaged", at: 0 } }
         b.inside[0].data.push_bytes(r.take(n * width)?)
         b.inside[0].len += n
@@ -238,7 +238,7 @@ priv fn push_list(mut b: Builder, name: str, size: u32, items: [artery.core.Fiel
     if size == 0 { b.ends.push(b.inside[0].len.to_u32()) }
 }
 
-@inline(never) priv fn count_arrays(b: Builder, fields: [artery.core.Field], i: u64, mut nodes: Vec<(u64, u64)>) -> u64 {
+@inline(never) priv fn count_arrays(b: Builder, fields: [spike.core.Field], i: u64, mut nodes: Vec<(u64, u64)>) -> u64 {
     nodes.push((b.len, b.nulls.len()))
     let n = buffer_count(fields[i])
     match fields[i].meaning {
@@ -246,7 +246,7 @@ priv fn push_list(mut b: Builder, name: str, size: u32, items: [artery.core.Fiel
             let j = i + 1
             for one in b.inside {
                 n += count_arrays(one, fields, j, mut nodes)
-                j += artery.core.field_span(fields, j)
+                j += spike.core.field_span(fields, j)
             }
         }
         .Some(.List { items, .. } | .Map { items, .. }) => { n += count_arrays(b.inside[0], items, 0, mut nodes) }
@@ -255,7 +255,7 @@ priv fn push_list(mut b: Builder, name: str, size: u32, items: [artery.core.Fiel
     n
 }
 
-priv fn buffer_count(f: artery.core.Field) -> u64 {
+priv fn buffer_count(f: spike.core.Field) -> u64 {
     match f.meaning {
         .Some(.Null) => 0
         .Some(.Struct { .. }) => 1
@@ -266,7 +266,7 @@ priv fn buffer_count(f: artery.core.Field) -> u64 {
     }
 }
 
-@inline(never) priv fn put_arrays(mut out: std.bytes.Bytes, mut body: Body, b: Builder, fields: [artery.core.Field], i: u64) {
+@inline(never) priv fn put_arrays(mut out: std.bytes.Bytes, mut body: Body, b: Builder, fields: [spike.core.Field], i: u64) {
     if fields[i].meaning is .Some(.Null) { return }
     let from = out.len()
     if !b.nulls.is_empty() {
@@ -283,7 +283,7 @@ priv fn buffer_count(f: artery.core.Field) -> u64 {
             let j = i + 1
             for one in b.inside {
                 put_arrays(mut out, mut body, one, fields, j)
-                j += artery.core.field_span(fields, j)
+                j += spike.core.field_span(fields, j)
             }
             return
         }
@@ -306,7 +306,7 @@ priv fn buffer_count(f: artery.core.Field) -> u64 {
     if fields[i].kind is .Bool {
         put_bits(mut out, [x != 0 for x in b.data.view_of()])
     } else {
-        if artery.core.cell_width(fields[i]) is .None {
+        if spike.core.cell_width(fields[i]) is .None {
             put_ends(mut out, b.ends)
             end_buffer(mut out, mut body, from)
             from = out.len()

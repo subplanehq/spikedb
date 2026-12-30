@@ -1,4 +1,4 @@
-namespace artery.engine
+namespace spike.engine
 
 priv const CAN_REMOTE: bool = !(std.os.target() is .Wasm)
 priv const ROW_ID: str = "_rowid"
@@ -6,7 +6,7 @@ priv const DISTANCE: str = "_distance"
 priv const SCORE: str = "_score"
 priv const RELEVANCE: str = "_relevance_score"
 
-priv const OPEN: artery.storage.Options = artery.storage.Options { shared: !SINGLE, keep_old: !SINGLE }
+priv const OPEN: spike.storage.Options = spike.storage.Options { shared: !SINGLE, keep_old: !SINGLE }
 
 priv fn is_reserved(name: str) -> bool {
     name == ROW_ID || name == DISTANCE || name == SCORE || name == RELEVANCE
@@ -24,11 +24,11 @@ pub struct Database {
 
 /// Opens the database at `path`, creating the directory if it is missing.
 pub fn connect(path: str) -> Database
-    needs { std.sys.Fs, artery.storage.StoreOps } fails { artery.core.Error } {
+    needs { std.sys.Fs, spike.storage.StoreOps } fails { spike.core.Error } {
     if std.os.target() is .Wasm {
         if path.is_empty() { fail .Invalid { what: "the database path is empty" } }
         try { std.sys.Fs.make_dir_all(path)? } catch {
-            std.sys.IoError { kind, .. } => fail .Io { path: path.clone(), what: artery.storage.reason(kind) }
+            std.sys.IoError { kind, .. } => fail .Io { path: path.clone(), what: spike.storage.reason(kind) }
         }
         return Database { dir: path.clone(), options_json: "", remote: false, data_dir: "", now: 0 }
     }
@@ -37,17 +37,17 @@ pub fn connect(path: str) -> Database
 
 /// Opens a local path, a `file://` URI or an `s3://bucket/prefix` database with JSON storage options.
 pub fn open_with(uri: str, options_json: str) -> Database
-    needs { std.sys.Fs, artery.storage.StoreOps } fails { artery.core.Error } {
+    needs { std.sys.Fs, spike.storage.StoreOps } fails { spike.core.Error } {
     if uri.is_empty() { fail .Invalid { what: "the database path is empty" } }
     if !(std.os.target() is .Wasm) {
-        if artery.storage.is_s3_uri(uri) {
-            let _ = artery.storage.StoreOps.open_remote_at(uri, options_json, "")?
+        if spike.storage.is_s3_uri(uri) {
+            let _ = spike.storage.StoreOps.open_remote_at(uri, options_json, "")?
             return Database { dir: uri.clone(), options_json: options_json.clone(), remote: true, data_dir: "", now: 0 }
         }
     }
-    let path = if std.os.target() is .Wasm { uri.clone() } else { artery.storage.local_database_path(uri)? }
+    let path = if std.os.target() is .Wasm { uri.clone() } else { spike.storage.local_database_path(uri)? }
     try { std.sys.Fs.make_dir_all(path)? } catch {
-        std.sys.IoError { kind, .. } => fail .Io { path: path.clone(), what: artery.storage.reason(kind) }
+        std.sys.IoError { kind, .. } => fail .Io { path: path.clone(), what: spike.storage.reason(kind) }
     }
     Database { dir: path, options_json: "", remote: false, data_dir: "", now: 0 }
 }
@@ -59,28 +59,28 @@ pub fn Database.set_time(mut db: Database, now: u64) { db.now = now }
 /// opening. Off by default.
 pub fn Database.set_verify_on_open(mut db: Database, on: bool) { db.verify_on_open = on }
 
-priv fn Database.options(db: Database) -> artery.storage.Options { artery.storage.Options { now: db.now, verify_on_open: db.verify_on_open, ..OPEN } }
+priv fn Database.options(db: Database) -> spike.storage.Options { spike.storage.Options { now: db.now, verify_on_open: db.verify_on_open, ..OPEN } }
 
-/// The same database, with the directory of the files that come with ArteryDB, now only `artery.text.ICU_DATA`.
+/// The same database, with the directory of the files that come with SpikeDB, now only `spike.text.ICU_DATA`.
 /// A table reads them when it first needs them, and only then does it matter if one is missing.
 pub fn Database.with_data(db: Database, dir: str) -> Database { Database { dir: db.dir.clone(), options_json: db.options_json.clone(), remote: db.remote, data_dir: dir.clone(), now: db.now, verify_on_open: db.verify_on_open } }
 
 /// Table names, sorted.
 pub fn Database.table_names(db: Database) -> Vec<str>
-    needs { std.sys.Fs, artery.storage.StoreOps } fails { artery.core.Error } {
-    if CAN_REMOTE && db.remote { return artery.storage.list_tables_remote(db.dir, db.options_json)? }
-    artery.storage.list_tables(db.dir)?
+    needs { std.sys.Fs, spike.storage.StoreOps } fails { spike.core.Error } {
+    if CAN_REMOTE && db.remote { return spike.storage.list_tables_remote(db.dir, db.options_json)? }
+    spike.storage.list_tables(db.dir)?
 }
 
 /// Creates a table holding `rows`, which may be empty: its schema is the table's. After a crash there is
 /// a table with all of them or no table.
-pub fn Database.create_table(db: Database, name: str, move rows: artery.core.Batch) -> Table
-    needs { std.sys.Fs, artery.storage.StoreOps, std.tasks.Tasks } fails { artery.core.Error } {
+pub fn Database.create_table(db: Database, name: str, move rows: spike.core.Batch) -> Table
+    needs { std.sys.Fs, spike.storage.StoreOps, std.tasks.Tasks } fails { spike.core.Error } {
     let (schema, ops) = first_rows(name, move rows)?
     let store = if CAN_REMOTE && db.remote {
-        artery.storage.create_table_remote(db.dir, db.options_json, name, schema, ops, db.options())?
+        spike.storage.create_table_remote(db.dir, db.options_json, name, schema, ops, db.options())?
     } else {
-        artery.storage.Table.create_with(artery.storage.table_dir(db.dir, name)?, schema, ops, db.options())?
+        spike.storage.Table.create_with(spike.storage.table_dir(db.dir, name)?, schema, ops, db.options())?
     }
     load_table(move store, ops, db.data_dir)?
 }
@@ -88,18 +88,18 @@ pub fn Database.create_table(db: Database, name: str, move rows: artery.core.Bat
 /// Creates a table holding `rows` in place of the one called `name`, if there is one. After a crash, or
 /// if this fails, there is the old table or the new one, except that a table too damaged to open is
 /// dropped first. Tables already open show the new one from their next call on.
-pub fn Database.replace_table(db: Database, name: str, move rows: artery.core.Batch) -> Table
-    needs { std.sys.Fs, artery.storage.StoreOps, std.tasks.Tasks } fails { artery.core.Error } {
+pub fn Database.replace_table(db: Database, name: str, move rows: spike.core.Batch) -> Table
+    needs { std.sys.Fs, spike.storage.StoreOps, std.tasks.Tasks } fails { spike.core.Error } {
     let (schema, ops) = first_rows(name, move rows)?
     let store = if CAN_REMOTE && db.remote {
-        artery.storage.replace_table_remote(db.dir, db.options_json, name, schema, ops, db.options())?
+        spike.storage.replace_table_remote(db.dir, db.options_json, name, schema, ops, db.options())?
     } else {
-        artery.storage.replace_table(db.dir, name, schema, ops, db.options())?
+        spike.storage.replace_table(db.dir, name, schema, ops, db.options())?
     }
     load_table(move store, ops, db.data_dir)?
 }
 
-priv fn first_rows(name: str, move rows: artery.core.Batch) -> (artery.core.Schema, Vec<artery.storage.Op>) fails { artery.core.Error } {
+priv fn first_rows(name: str, move rows: spike.core.Batch) -> (spike.core.Schema, Vec<spike.storage.Op>) fails { spike.core.Error } {
     check_name(name)?
     if is_device(name) { fail .Invalid { what: "'$name' cannot be a table name: Windows keeps it for a device" } }
     rows.validate()?
@@ -109,34 +109,34 @@ priv fn first_rows(name: str, move rows: artery.core.Batch) -> (artery.core.Sche
     let schema = rows.schema.clone()
     let batch = conform(move rows, schema)?
     check_vectors(batch, schema)?
-    check_texts(batch, artery.text.MAX_TEXT)?
+    check_texts(batch, spike.text.MAX_TEXT)?
     check_room(new_rows(schema.clone()), batch)?
-    artery.core.need_extras_for(schema)?
-    let ops: Vec<artery.storage.Op> = if batch.rows == 0 { [] } else { [.Insert(move batch)] }
+    spike.core.need_extras_for(schema)?
+    let ops: Vec<spike.storage.Op> = if batch.rows == 0 { [] } else { [.Insert(move batch)] }
     (move schema, move ops)
 }
 
 /// Opens a table and replays its log.
 pub fn Database.open_table(db: Database, name: str) -> Table
-    needs { std.sys.Fs, artery.storage.StoreOps, std.tasks.Tasks } fails { artery.core.Error } {
+    needs { std.sys.Fs, spike.storage.StoreOps, std.tasks.Tasks } fails { spike.core.Error } {
     check_name(name)?
     let store = if CAN_REMOTE && db.remote {
-        artery.storage.open_table_remote(db.dir, db.options_json, name, db.options())?
+        spike.storage.open_table_remote(db.dir, db.options_json, name, db.options())?
     } else {
         let options = if std.os.target() is .Wasm { OPEN } else { db.options() }
-        artery.storage.Table.open(artery.storage.table_dir(db.dir, name), options)?
+        spike.storage.Table.open(spike.storage.table_dir(db.dir, name), options)?
     }
     load_table(move store, [], db.data_dir)?
 }
 
 pub fn Database.drop_table(db: Database, name: str)
-    needs { std.sys.Fs, artery.storage.StoreOps } fails { artery.core.Error } {
+    needs { std.sys.Fs, spike.storage.StoreOps } fails { spike.core.Error } {
     check_name(name)?
-    if CAN_REMOTE && db.remote { return artery.storage.drop_table_remote(db.dir, db.options_json, name, artery.storage.CAN_SHARE)? }
-    artery.storage.drop_table(db.dir, name, artery.storage.CAN_SHARE)?
+    if CAN_REMOTE && db.remote { return spike.storage.drop_table_remote(db.dir, db.options_json, name, spike.storage.CAN_SHARE)? }
+    spike.storage.drop_table(db.dir, name, spike.storage.CAN_SHARE)?
 }
 
-priv fn check_name(name: str) fails { artery.core.Error } {
+priv fn check_name(name: str) fails { spike.core.Error } {
     let bad = name.is_empty() || name.len() > 200 || name.starts_with(".")
     for i in 0..name.len() {
         let c = name.byte(i)
@@ -165,40 +165,40 @@ priv fn starts_like(name: str, letters: str) -> bool {
 
 /// An open table: published segments plus the rows logged since, which are searched by scanning.
 pub linear struct Table {
-    priv store: artery.storage.Table
-    priv schema: artery.core.Schema
+    priv store: spike.storage.Table
+    priv schema: spike.core.Schema
     priv filter_fields: Vec<Option<u32>>
     priv logged: Logged
-    priv live: Vec<Option<artery.core.DocBits>>
-    priv present: Vec<Vec<Option<artery.core.DocBits>>>
+    priv live: Vec<Option<spike.core.DocBits>>
+    priv present: Vec<Vec<Option<spike.core.DocBits>>>
     priv upgrades: Vec<Upgrade>
-    priv scratch: artery.graph.Scratch
+    priv scratch: spike.graph.Scratch
     split_min_rows: u64
     most_text: u64
     cold_searches: u32
     priv data_dir: str
-    icu: artery.storage.DataFile
+    icu: spike.storage.DataFile
     priv stale: bool
     tidy_at: u64
 }
 
-priv fn close_store(move store: artery.storage.Table) -> bool needs { std.sys.Fs, artery.storage.StoreOps } {
-    match (try { artery.storage.Table.close(move store)? }) {
+priv fn close_store(move store: spike.storage.Table) -> bool needs { std.sys.Fs, spike.storage.StoreOps } {
+    match (try { spike.storage.Table.close(move store)? }) {
         .Ok(_) => true
         .Err(_) => false
     }
 }
 
-priv fn close_quiet(move t: Table) -> bool needs { std.sys.Fs, artery.storage.StoreOps } {
+priv fn close_quiet(move t: Table) -> bool needs { std.sys.Fs, spike.storage.StoreOps } {
     match (try { t.close()? }) {
         .Ok(_) => true
         .Err(_) => false
     }
 }
 
-priv fn load_table(move store: artery.storage.Table, known: [artery.storage.Op], data_dir: str) -> Table needs { std.sys.Fs, artery.storage.StoreOps } fails { artery.core.Error } {
+priv fn load_table(move store: spike.storage.Table, known: [spike.storage.Op], data_dir: str) -> Table needs { std.sys.Fs, spike.storage.StoreOps } fails { spike.core.Error } {
     let schema = store.schema().to_owned()
-    let logged = match (try { artery.core.need_extras_for(schema)?; new_logged(schema)? }) {
+    let logged = match (try { spike.core.need_extras_for(schema)?; new_logged(schema)? }) {
         .Ok(l) => l
         .Err(e) => {
             close_store(move store)
@@ -213,12 +213,12 @@ priv fn load_table(move store: artery.storage.Table, known: [artery.storage.Op],
         live: []
         present: []
         upgrades: []
-        scratch: artery.graph.Scratch.new()
+        scratch: spike.graph.Scratch.new()
         split_min_rows: SPLIT_MIN_ROWS
         most_text: MOST_TEXT
         cold_searches: if SINGLE { 0 } else { COLD_SEARCHES }
         data_dir: data_dir.clone()
-        icu: artery.storage.DataFile.none()
+        icu: spike.storage.DataFile.none()
         stale: true
         tidy_at: TIDY_MIN_ROWS
     }
@@ -227,7 +227,7 @@ priv fn load_table(move store: artery.storage.Table, known: [artery.storage.Op],
     t
 }
 
-priv fn reload(mut t: Table, known: [artery.storage.Op]) needs { std.sys.Fs } fails { artery.core.Error } {
+priv fn reload(mut t: Table, known: [spike.storage.Op]) needs { std.sys.Fs } fails { spike.core.Error } {
     t.stale = true
     let (schema, filter_fields) = indexed_schema(t.store)?
     t.schema = move schema
@@ -244,16 +244,16 @@ priv fn reload(mut t: Table, known: [artery.storage.Op]) needs { std.sys.Fs } fa
     t.stale = false
 }
 
-fn Table.need_data(mut t: Table, rules: artery.core.TextRules) needs { std.sys.Fs } fails { artery.core.Error } {
-    if !artery.text.needs_icu_data(rules) || !t.text_data().is_empty() { return }
-    let path = "${t.data_dir}/${artery.text.ICU_DATA}"
-    let file = try { artery.storage.DataFile.open(path)? } catch {
-        artery.core.Error.Io { what, .. } => fail .Unsupported { what: "the words 'icu' without the file $path, which comes with ArteryDB ($what)" }
+fn Table.need_data(mut t: Table, rules: spike.core.TextRules) needs { std.sys.Fs } fails { spike.core.Error } {
+    if !spike.text.needs_icu_data(rules) || !t.text_data().is_empty() { return }
+    let path = "${t.data_dir}/${spike.text.ICU_DATA}"
+    let file = try { spike.storage.DataFile.open(path)? } catch {
+        spike.core.Error.Io { what, .. } => fail .Unsupported { what: "the words 'icu' without the file $path, which comes with SpikeDB ($what)" }
         e => fail e
     }
-    let checked = try { artery.text.check_icu_data(file.bytes())? }
-    if checked is .Err(_) { artery.storage.DataFile.close(move file) } else {
-        artery.storage.DataFile.close(std.mem.replace(mut t.icu, move file))
+    let checked = try { spike.text.check_icu_data(file.bytes())? }
+    if checked is .Err(_) { spike.storage.DataFile.close(move file) } else {
+        spike.storage.DataFile.close(std.mem.replace(mut t.icu, move file))
     }
     checked?
 }
@@ -262,8 +262,8 @@ fn Table.text_data(t: Table) -> [u8] from { t } {
     t.icu.bytes()
 }
 
-priv fn Table.replay(mut t: Table, mut log: artery.storage.LogReader) -> Vec<Vec<artery.core.RowId>> fails { artery.core.Error } {
-    let deletes: Vec<Vec<artery.core.RowId>> = []
+priv fn Table.replay(mut t: Table, mut log: spike.storage.LogReader) -> Vec<Vec<spike.core.RowId>> fails { spike.core.Error } {
+    let deletes: Vec<Vec<spike.core.RowId>> = []
     while log.next()? is .Some(op) {
         match move op {
             .Insert(rows) => {
@@ -289,12 +289,12 @@ priv fn Table.replay(mut t: Table, mut log: artery.storage.LogReader) -> Vec<Vec
 /// Brings in what other processes, and other `Table`s in this one, have written since the last call.
 /// The functions that write do so themselves. The ones that only read answer from the state as of
 /// the last call, so that several of them can be made on one state.
-pub fn Table.refresh(mut t: Table) needs { std.sys.Fs, std.tasks.Tasks, artery.storage.StoreOps } fails { artery.core.Error } {
+pub fn Table.refresh(mut t: Table) needs { std.sys.Fs, std.tasks.Tasks, spike.storage.StoreOps } fails { spike.core.Error } {
     let change = t.store.refresh()?
     let _ = t.take_in(move change)?
 }
 
-priv fn Table.take_in(mut t: Table, move change: artery.storage.Change) -> Option<Vec<Vec<artery.core.RowId>>> needs { std.sys.Fs } fails { artery.core.Error } {
+priv fn Table.take_in(mut t: Table, move change: spike.storage.Change) -> Option<Vec<Vec<spike.core.RowId>>> needs { std.sys.Fs } fails { spike.core.Error } {
     match move change {
         .Logged(log) => if !SINGLE && !t.stale {
             t.stale = true
@@ -310,18 +310,18 @@ priv fn Table.take_in(mut t: Table, move change: artery.storage.Change) -> Optio
     .None
 }
 
-priv fn begin_write(mut t: Table) -> Option<Vec<Vec<artery.core.RowId>>> needs { std.sys.Fs, std.tasks.Tasks, artery.storage.StoreOps } fails { artery.core.Error } {
+priv fn begin_write(mut t: Table) -> Option<Vec<Vec<spike.core.RowId>>> needs { std.sys.Fs, std.tasks.Tasks, spike.storage.StoreOps } fails { spike.core.Error } {
     if t.store.is_read_only() { fail old_version() }
     let change = t.store.begin()?
     let deletes = try {
-        if t.store.has_old_log() { artery.core.need_extras()? }
+        if t.store.has_old_log() { spike.core.need_extras()? }
         t.take_in(move change)?
     }
     if deletes is .Err(_) { t.store.end() }
     deletes?
 }
 
-priv fn indexed_schema(store: artery.storage.Table) -> (artery.core.Schema, Vec<Option<u32>>) fails { artery.core.Error } {
+priv fn indexed_schema(store: spike.storage.Table) -> (spike.core.Schema, Vec<Option<u32>>) fails { spike.core.Error } {
     let schema = store.schema().to_owned()
     let filter_fields: Vec<Option<u32>> = [.None for _ in 0..schema.fields.len()]
     let segments = store.segments()
@@ -339,8 +339,8 @@ priv fn indexed_schema(store: artery.storage.Table) -> (artery.core.Schema, Vec<
     (move schema, move filter_fields)
 }
 
-priv fn live_rows(store: artery.storage.Table) -> Vec<Option<artery.core.DocBits>> {
-    let out: Vec<Option<artery.core.DocBits>> = []
+priv fn live_rows(store: spike.storage.Table) -> Vec<Option<spike.core.DocBits>> {
+    let out: Vec<Option<spike.core.DocBits>> = []
     for m in store.segments() {
         match m.deleted {
             .Some(dead) => {
@@ -354,10 +354,10 @@ priv fn live_rows(store: artery.storage.Table) -> Vec<Option<artery.core.DocBits
     out
 }
 
-priv fn present_rows(store: artery.storage.Table, schema: artery.core.Schema) -> Vec<Vec<Option<artery.core.DocBits>>> fails { artery.core.Error } {
-    let out: Vec<Vec<Option<artery.core.DocBits>>> = []
+priv fn present_rows(store: spike.storage.Table, schema: spike.core.Schema) -> Vec<Vec<Option<spike.core.DocBits>>> fails { spike.core.Error } {
+    let out: Vec<Vec<Option<spike.core.DocBits>>> = []
     for m in store.segments() {
-        let row: Vec<Option<artery.core.DocBits>> = []
+        let row: Vec<Option<spike.core.DocBits>> = []
         for f in 0..schema.fields.len() {
             row.push(if schema.fields[f].kind is .Vector { .. } { stored_present(m, f.to_u32())? } else { .None })
         }
@@ -366,25 +366,25 @@ priv fn present_rows(store: artery.storage.Table, schema: artery.core.Schema) ->
     out
 }
 
-priv fn stored_present(m: artery.storage.Mapped, field: u32) -> Option<artery.core.DocBits> fails { artery.core.Error } {
+priv fn stored_present(m: spike.storage.Mapped, field: u32) -> Option<spike.core.DocBits> fails { spike.core.Error } {
     if !m.has(.ColumnValid, field) { return .None }
     let bytes = m.part(.ColumnValid, field)?
     let words = (m.head.docs.to_u64() + 63) / 64
     if bytes.len() != words * 8 { fail .Corrupt { what: "validity bitmap of the wrong length", at: 0 } }
-    .Some(artery.core.DocBits.from_words([std.bytes.load_u64_le(bytes, i * 8) for i in 0..words], m.head.docs))
+    .Some(spike.core.DocBits.from_words([std.bytes.load_u64_le(bytes, i * 8) for i in 0..words], m.head.docs))
 }
 
 priv fn mark_deleted(
-    store: artery.storage.Table,
+    store: spike.storage.Table,
     fresh: u32,
-    ids: [artery.core.RowId],
-    mut live: Vec<Option<artery.core.DocBits>>,
+    ids: [spike.core.RowId],
+    mut live: Vec<Option<spike.core.DocBits>>,
     mut gone: Vec<u32>,
-) fails { artery.core.Error } {
+) fails { spike.core.Error } {
     let segments = store.segments()
     let at: u64 = 0
     for id in ids {
-        if id.segment == artery.storage.LOG_SEGMENT {
+        if id.segment == spike.storage.LOG_SEGMENT {
             if id.doc >= fresh { fail .Corrupt { what: "the log deletes a row it never added", at: 0 } }
             gone.push(id.doc)
             continue
@@ -397,9 +397,9 @@ priv fn mark_deleted(
         if at == segments.len() || id.doc >= segments[at].head.docs {
             fail .Corrupt { what: "the log deletes a row that is not in the table", at: 0 }
         }
-        let bits: artery.core.DocBits = match std.mem.replace(mut live[at], .None) {
+        let bits: spike.core.DocBits = match std.mem.replace(mut live[at], .None) {
             .Some(b) => b
-            .None => artery.core.DocBits.all(segments[at].head.docs)
+            .None => spike.core.DocBits.all(segments[at].head.docs)
         }
         bits.remove(id.doc)
         live[at] = .Some(move bits)
@@ -407,7 +407,7 @@ priv fn mark_deleted(
 }
 
 /// The table's columns. A vector column's encoding and metric are those of its index.
-pub fn Table.schema(t: Table) -> view artery.core.Schema { t.schema }
+pub fn Table.schema(t: Table) -> view spike.core.Schema { t.schema }
 
 /// The time that writes are logged with from now on, in microseconds since 1970.
 pub fn Table.set_time(mut t: Table, now: u64) { t.store.set_time(now) }
@@ -415,26 +415,26 @@ pub fn Table.set_time(mut t: Table, now: u64) { t.store.set_time(now) }
 /// Changes when segments are published, by anyone, once the table has seen it.
 pub fn Table.generation(t: Table) -> u64 { t.store.generation() }
 
-pub fn Table.count_rows(t: Table, filter: Option<str>) -> u64 fails { artery.core.Error } {
+pub fn Table.count_rows(t: Table, filter: Option<str>) -> u64 fails { spike.core.Error } {
     let allowed = allowed_rows(t, filter)?
     let segments = t.store.segments()
     let n: u64 = 0
     for i in 0..allowed.len() {
         let docs = if i < segments.len() { segments[i].head.docs } else { t.logged.rows.len }
-        n += match allowed[i] { .Some(bits) => artery.core.DocBits.count(bits).to_u64(), .None => docs.to_u64() }
+        n += match allowed[i] { .Some(bits) => spike.core.DocBits.count(bits).to_u64(), .None => docs.to_u64() }
     }
     n
 }
 
-pub fn Table.add(mut t: Table, move rows: artery.core.Batch) needs { std.sys.Fs, std.tasks.Tasks, artery.storage.StoreOps } fails { artery.core.Error } {
+pub fn Table.add(mut t: Table, move rows: spike.core.Batch) needs { std.sys.Fs, std.tasks.Tasks, spike.storage.StoreOps } fails { spike.core.Error } {
     let _ = begin_write(mut t)?
     let done = try {
         let batch = conform(move rows, t.store.schema())?
         if batch.rows > 0 {
-            check_texts(batch, artery.text.MAX_TEXT)?
+            check_texts(batch, spike.text.MAX_TEXT)?
             check_vectors(batch, t.schema)?
             check_room(t.logged.rows, batch)?
-            let op = artery.storage.Op.Insert(move batch)
+            let op = spike.storage.Op.Insert(move batch)
             let _ = t.store.append(op)?
             t.stale = true
             if move op is .Insert(added) { t.logged.push(added)? } else { assert false }
@@ -445,21 +445,21 @@ pub fn Table.add(mut t: Table, move rows: artery.core.Batch) needs { std.sys.Fs,
     done?
 }
 
-priv fn check_vectors(b: artery.core.Batch, schema: artery.core.Schema) fails { artery.core.Error } {
+priv fn check_vectors(b: spike.core.Batch, schema: spike.core.Schema) fails { spike.core.Error } {
     for i in 0..b.columns.len() {
         let field = schema.fields[i]
         let .Vector { dim, encoding, .. } = field.kind else { continue }
         let .Vector { values, .. } = b.columns[i].data else { continue }
         if encoding is .U8 {
-            if artery.core.not_a_byte(values) is .Some(j) { fail .Invalid { what: "'${field.name}' holds bytes, and row ${j / dim.to_u64()} has a value that is not a whole number from 0 to 255" } }
+            if spike.core.not_a_byte(values) is .Some(j) { fail .Invalid { what: "'${field.name}' holds bytes, and row ${j / dim.to_u64()} has a value that is not a whole number from 0 to 255" } }
             continue
         }
         let most: f32 = if encoding is .F16 { 65504.0 } else { std.f32.MAX }
-        if artery.kernel.largest(values) <= most { continue }
+        if spike.kernel.largest(values) <= most { continue }
         for j in 0..values.len() {
             if values[j].abs() <= most { continue }
             let row = (j / dim.to_u64()).to_u32()
-            let null = match b.columns[i].valid { .Some(v) => !artery.core.DocBits.contains(v, row), .None => false }
+            let null = match b.columns[i].valid { .Some(v) => !spike.core.DocBits.contains(v, row), .None => false }
             if null { continue }
             let found = if values[j].is_nan() { "NaN" } else if values[j].abs() > std.f32.MAX { "an infinite value" } else { "a value too large for f16" }
             fail .Invalid { what: "'${field.name}' has $found in row $row" }
@@ -467,7 +467,7 @@ priv fn check_vectors(b: artery.core.Batch, schema: artery.core.Schema) fails { 
     }
 }
 
-priv fn check_texts(b: artery.core.Batch, most: u64) fails { artery.core.Error } {
+priv fn check_texts(b: spike.core.Batch, most: u64) fails { spike.core.Error } {
     for i in 0..b.columns.len() {
         let .Str { ends, .. } = b.columns[i].data else { continue }
         let from: u64 = 0
@@ -480,17 +480,17 @@ priv fn check_texts(b: artery.core.Batch, most: u64) fails { artery.core.Error }
 }
 
 /// Deletes the rows matching `filter` and returns how many there were.
-pub fn Table.delete(mut t: Table, filter: str) -> u64 needs { std.sys.Fs, std.tasks.Tasks, artery.storage.StoreOps } fails { artery.core.Error } {
+pub fn Table.delete(mut t: Table, filter: str) -> u64 needs { std.sys.Fs, std.tasks.Tasks, spike.storage.StoreOps } fails { spike.core.Error } {
     let _ = begin_write(mut t)?
     let done = try {
         let ids = matching_rows(t, .Some(filter.clone()))?
         let n = ids.len()
         if n > 0 {
-            if t.logged.gone.len() + n >= TIDY_MIN_ROWS { artery.core.need_extras()? }
+            if t.logged.gone.len() + n >= TIDY_MIN_ROWS { spike.core.need_extras()? }
             if n >= TIDY_MIN_ROWS && !t.store.is_building() {
                 delete_and_tidy(mut t, move ids)?
             } else {
-                let op = artery.storage.Op.Delete(move ids)
+                let op = spike.storage.Op.Delete(move ids)
                 let _ = t.store.append(op)?
                 t.stale = true
                 if move op is .Delete(gone) { mark_deleted(t.store, t.logged.rows.len, gone, mut t.live, mut t.logged.gone)? } else { assert false }
@@ -504,7 +504,7 @@ pub fn Table.delete(mut t: Table, filter: str) -> u64 needs { std.sys.Fs, std.ta
     done?
 }
 
-@inline(never) priv fn delete_and_tidy(mut t: Table, move ids: Vec<artery.core.RowId>) needs { std.sys.Fs, std.tasks.Tasks, artery.storage.StoreOps } fails { artery.core.Error } {
+@inline(never) priv fn delete_and_tidy(mut t: Table, move ids: Vec<spike.core.RowId>) needs { std.sys.Fs, std.tasks.Tasks, spike.storage.StoreOps } fails { spike.core.Error } {
     t.stale = true
     let changed = try {
         mark_deleted(t.store, t.logged.rows.len, ids, mut t.live, mut t.logged.gone)?
@@ -522,22 +522,22 @@ pub fn Table.delete(mut t: Table, filter: str) -> u64 needs { std.sys.Fs, std.ta
 
 /// Reads the whole table and checks every checksum, which opening and searching do not. Fails `Corrupt`
 /// if any of it is damaged. `create_index` repairs damaged indexes; damaged rows have to come from a copy.
-pub fn Table.verify(mut t: Table) needs { std.sys.Fs, std.tasks.Tasks, artery.storage.StoreOps } fails { artery.core.Error } {
+pub fn Table.verify(mut t: Table) needs { std.sys.Fs, std.tasks.Tasks, spike.storage.StoreOps } fails { spike.core.Error } {
     t.refresh()?
     t.store.verify()?
 }
 
-pub fn Table.close(move t: Table) needs { std.sys.Fs, artery.storage.StoreOps } fails { artery.core.Error } {
+pub fn Table.close(move t: Table) needs { std.sys.Fs, spike.storage.StoreOps } fails { spike.core.Error } {
     let Table { store, icu, .. } = move t
-    artery.storage.DataFile.close(move icu)
-    artery.storage.Table.close(move store)?
+    spike.storage.DataFile.close(move icu)
+    spike.storage.Table.close(move store)?
 }
 
-/// Lets go of a table opened by the process this one was forked from: see `artery.storage`.
+/// Lets go of a table opened by the process this one was forked from: see `spike.storage`.
 pub fn Table.abandon(move t: Table) needs { std.sys.Fs } {
     let Table { store, icu, .. } = move t
-    artery.storage.DataFile.close(move icu)
-    artery.storage.Table.abandon(move store)
+    spike.storage.DataFile.close(move icu)
+    spike.storage.Table.abandon(move store)
 }
 
 /// Statistics for a column's index.
@@ -552,7 +552,7 @@ pub struct IndexStats {
     pub num_indices: u64
 }
 
-priv fn is_label_list_item(item: artery.core.Field) -> bool {
+priv fn is_label_list_item(item: spike.core.Field) -> bool {
     match item.meaning {
         .Some(.Date { .. } | .Time { .. } | .Timestamp { .. } | .Duration { .. }) => true
         .None | .Some(.Int { .. }) => item.kind is .Bool | .I64 | .Str
@@ -560,17 +560,17 @@ priv fn is_label_list_item(item: artery.core.Field) -> bool {
     }
 }
 
-priv fn index_metric_name(m: artery.core.Metric) -> str {
+priv fn index_metric_name(m: spike.core.Metric) -> str {
     match m { .L2 => "l2", .Cosine => "cosine", .Dot => "dot", .Hamming => "hamming" }
 }
 
-priv fn index_encoding_name(e: artery.core.Encoding) -> str {
+priv fn index_encoding_name(e: spike.core.Encoding) -> str {
     match e { .F32 => "f32", .F16 => "f16", .I8 => "i8", .Bit => "bit", .U8 => "u8" }
 }
 
 /// Returns index statistics for `name` (either a column name or `<column>_idx`), or `.None` if no
 /// indexed column matches.
-pub fn Table.index_stats(mut t: Table, name: str) -> Option<IndexStats> needs { std.sys.Fs, std.tasks.Tasks, artery.storage.StoreOps } fails { artery.core.Error } {
+pub fn Table.index_stats(mut t: Table, name: str) -> Option<IndexStats> needs { std.sys.Fs, std.tasks.Tasks, spike.storage.StoreOps } fails { spike.core.Error } {
     t.refresh()?
     let idx: Option<u64> = match t.schema.index_of(name) {
         .Some(i) => .Some(i.to_u64())
@@ -600,7 +600,7 @@ pub fn Table.index_stats(mut t: Table, name: str) -> Option<IndexStats> needs { 
     let indexed: u64 = 0
     for i in 0..segments.len() {
         indexed += match t.live[i] {
-            .Some(bits) => artery.core.DocBits.count(bits).to_u64()
+            .Some(bits) => spike.core.DocBits.count(bits).to_u64()
             .None => segments[i].head.docs.to_u64()
         }
     }

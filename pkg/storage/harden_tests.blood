@@ -1,9 +1,9 @@
-namespace artery.storage.tests
+namespace spike.storage.tests
 
-test "a post-commit failure poisons the handle instead of splitting it" { provide { std.sys.Env.Empty, artery.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } { provide { std.sys.Clock.Live } {
+test "a post-commit failure poisons the handle instead of splitting it" { provide { std.sys.Env.Empty, spike.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } { provide { std.sys.Clock.Live } {
     provide { std.sys.MemFs, std.tasks.PoolTasks } {
         {
-            let t = artery.storage.Table.create(DIR, schema(), .{})?
+            let t = spike.storage.Table.create(DIR, schema(), .{})?
             defer t.close()?
             let _ = t.append(.Insert(rows(0, 1)))?
             std.sys.Fs.write("$DIR/BRANCH-bad", b"not a branch head")?
@@ -12,7 +12,7 @@ test "a post-commit failure poisons the handle instead of splitting it" { provid
             assert (try t.append(.Insert(rows(1, 1)))) is .Err(.Poisoned)
         }
         std.sys.Fs.remove("$DIR/BRANCH-bad")?
-        let u = artery.storage.Table.open(DIR, .{})?
+        let u = spike.storage.Table.open(DIR, .{})?
         defer u.close()?
         u.verify()?
         assert u.segments().len() == 1 && u.segments()[0].head.docs == 3
@@ -20,23 +20,23 @@ test "a post-commit failure poisons the handle instead of splitting it" { provid
     }
  } } }}
 
-test "old versions keep their log seals until forgotten" { provide { std.sys.Env.Empty, artery.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } { provide { std.sys.Clock.Live } {
+test "old versions keep their log seals until forgotten" { provide { std.sys.Env.Empty, spike.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } { provide { std.sys.Clock.Live } {
     provide { std.sys.MemFs, std.tasks.PoolTasks } {
         {
-            let t = artery.storage.Table.create(DIR, schema(), .{ keep_old: true })?
+            let t = spike.storage.Table.create(DIR, schema(), .{ keep_old: true })?
             defer t.close()?
             let _ = t.append(.Insert(rows(1, 1)))?
         }
         assert std.sys.Fs.exists("$DIR/wal-1.end")?
         {
-            let t = artery.storage.Table.open(DIR, .{ keep_old: true })?
+            let t = spike.storage.Table.open(DIR, .{ keep_old: true })?
             defer t.close()?
             let _ = t.append(.Insert(rows(2, 1)))?
             let _ = t.publish([segment(0, 5)?], [], [], 1)?
         }
         assert std.sys.Fs.exists("$DIR/wal-1.end")?
         {
-            let t = artery.storage.Table.open(DIR, .{ keep_old: true })?
+            let t = spike.storage.Table.open(DIR, .{ keep_old: true })?
             defer t.close()?
             assert std.sys.Fs.exists("$DIR/wal-1.end")?
             let _ = t.forget(1 << 62)?
@@ -46,34 +46,34 @@ test "old versions keep their log seals until forgotten" { provide { std.sys.Env
     }
  } } }}
 
-test "a damaged schema section is corrupt and out-of-order text offsets never trap" { provide { std.sys.Env.Empty, artery.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } { provide { std.sys.Clock.Live } {
+test "a damaged schema section is corrupt and out-of-order text offsets never trap" { provide { std.sys.Env.Empty, spike.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } { provide { std.sys.Clock.Live } {
     let damaged = segment(0, 5)?.into_vec()
-    let head = artery.format.Segment.open(damaged)?
+    let head = spike.format.Segment.open(damaged)?
     let .Some(schema) = head.find(.Schema, 0) else { fail std.NotFound {} }
     damaged[schema.offset] ^= 0x10
-    assert (try artery.storage.SegmentColumns.open(head, damaged.view_of())) is .Err(.Corrupt { .. })
+    assert (try spike.storage.SegmentColumns.open(head, damaged.view_of())) is .Err(.Corrupt { .. })
     let file = segment(0, 5)?
-    let h = artery.format.Segment.open(file)?
+    let h = spike.format.Segment.open(file)?
     let .Some(col) = h.find(.ColumnData, 1) else { fail std.NotFound {} }
     file.put_u32_le(col.offset + 4, 0)
-    let cols = artery.storage.SegmentColumns.open(h, file)?
-    assert artery.core.Columns.bytes_at(cols, 1, 1).is_empty()
+    let cols = spike.storage.SegmentColumns.open(h, file)?
+    assert spike.core.Columns.bytes_at(cols, 1, 1).is_empty()
     assert (try h.verify(file)) is .Err(.Corrupt { .. })
     let good = segment(0, 5)?
-    assert artery.storage.SegmentColumns.open(artery.format.Segment.open(good)?, good)?.len() == 5
+    assert spike.storage.SegmentColumns.open(spike.format.Segment.open(good)?, good)?.len() == 5
  } } }}
 
-test "closing writes the log seal durably" { provide { std.sys.Env.Empty, artery.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } { provide { std.sys.Clock.Live } {
+test "closing writes the log seal durably" { provide { std.sys.Env.Empty, spike.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } { provide { std.sys.Clock.Live } {
     provide { std.sim.SimDisk, std.sys.SimFs, std.tasks.PoolTasks } {
         {
-            let t = artery.storage.Table.create(DIR, schema(), .{})?
+            let t = spike.storage.Table.create(DIR, schema(), .{})?
             defer t.close()?
             let _ = t.append(.Insert(rows(1, 2)))?
         }
         assert std.sys.Fs.exists("$DIR/wal-1.end")?
         let _ = std.sim.Disk.run(.CutCrash { seed: 7 })?
         assert std.sys.Fs.exists("$DIR/wal-1.end")?
-        let u = artery.storage.Table.open(DIR, .{ read_only: true })?
+        let u = spike.storage.Table.open(DIR, .{ read_only: true })?
         defer u.close()?
         assert log_of(mut u)? == [1]
     }

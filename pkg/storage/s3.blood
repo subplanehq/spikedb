@@ -4,10 +4,10 @@
 /// Everything here is native-only. WebAssembly modules never load this file's HTTP, TLS or XML
 /// code: the object-store package calls these functions only behind a target check.
 ///
-/// Failures are always `artery.core.Error`. HTTP status mapping: `404` -> `.NotFound`, `401`/`403`
+/// Failures are always `spike.core.Error`. HTTP status mapping: `404` -> `.NotFound`, `401`/`403`
 /// -> `.Io` (permission), `412`/`409` -> `.Invalid` except the conditional PUTs that report
 /// `.PreconditionFailed` as data, and other persistent HTTP or transport failures -> `.Io`.
-namespace artery.storage
+namespace spike.storage
 
 /// One object body returned by [[S3Client.get]].
 @derive(Eq, Show)
@@ -98,8 +98,8 @@ pub fn backoff_ms(attempt: u64, base_ms: u64, max_ms: u64) -> u64 {
     if span == 0 { low } else { low + j % (span + 1) }
 }
 
-/// Map an HTTP error status and optional S3 XML error body to `artery.core.Error`.
-pub fn error_for_status(status: u16, body: [u8], what: str) -> artery.core.Error {
+/// Map an HTTP error status and optional S3 XML error body to `spike.core.Error`.
+pub fn error_for_status(status: u16, body: [u8], what: str) -> spike.core.Error {
     let code = ""
     let message = ""
     if parse_error_response(body) is .Some((c, m)) {
@@ -126,7 +126,7 @@ pub fn error_for_status(status: u16, body: [u8], what: str) -> artery.core.Error
     .Invalid { what: "S3 request failed ($detail) for $what" }
 }
 
-priv fn error_for_client_error(err: http.ClientError, what: str) -> artery.core.Error {
+priv fn error_for_client_error(err: http.ClientError, what: str) -> spike.core.Error {
     match err {
         http.ClientError.Request { kind, .. } => {
             let detail: str = std.text.show(kind)
@@ -171,20 +171,20 @@ pub fn S3Client.new(move config: S3Config) -> S3Client {
 }
 
 /// Build a client from `s3://bucket/prefix` and environment options.
-pub fn S3Client.from_uri(uri: str) -> S3Client needs { std.sys.Env } fails { artery.core.Error } {
+pub fn S3Client.from_uri(uri: str) -> S3Client needs { std.sys.Env } fails { spike.core.Error } {
     S3Client { config: S3Config.from_uri(uri)? }
 }
 
 /// Build a client from a URI, storage option pairs and environment fallbacks.
-pub fn S3Client.from_options(uri: str, options: Vec<(str, str)>) -> S3Client needs { std.sys.Env } fails { artery.core.Error } {
+pub fn S3Client.from_options(uri: str, options: Vec<(str, str)>) -> S3Client needs { std.sys.Env } fails { spike.core.Error } {
     S3Client { config: S3Config.from_options(uri, options)? }
 }
 
-pub fn S3Client.from_json(uri: str, options: str) -> S3Client needs { std.sys.Env } fails { artery.core.Error } {
+pub fn S3Client.from_json(uri: str, options: str) -> S3Client needs { std.sys.Env } fails { spike.core.Error } {
     S3Client { config: S3Config.from_json(uri, options)? }
 }
 
-priv fn parse_endpoint(raw: str) -> Endpoint fails { artery.core.Error } {
+priv fn parse_endpoint(raw: str) -> Endpoint fails { spike.core.Error } {
     let text: str = trim_trailing_slash(raw)
     let sep = try { std.text.find(text, "://")? } catch { std.NotFound { .. } => fail .Invalid { what: "endpoint is missing a scheme" } }
     let scheme: str = option_lower(text[0..sep].clone())
@@ -239,7 +239,7 @@ priv fn parse_endpoint(raw: str) -> Endpoint fails { artery.core.Error } {
     Endpoint { scheme, host, port, default_port, authority, base_path }
 }
 
-priv fn parse_port(s: str) -> u16 fails { artery.core.Error } {
+priv fn parse_port(s: str) -> u16 fails { spike.core.Error } {
     let n: u64 = try { std.num.parse_u64(s)? } catch {
         std.Malformed { .. } | std.Overflow { .. } => fail .Invalid { what: "endpoint port is not a number" },
     }
@@ -261,7 +261,7 @@ priv fn scoped_key(c: S3Client, key: str) -> str {
     "$p/$k"
 }
 
-priv fn build_target(c: S3Client, key: str, bucket_level: bool, query: Vec<(str, str)>) -> S3Target fails { artery.core.Error } {
+priv fn build_target(c: S3Client, key: str, bucket_level: bool, query: Vec<(str, str)>) -> S3Target fails { spike.core.Error } {
     let ep: Endpoint = parse_endpoint(c.config.endpoint)?
     if !valid_bucket_name(c.config.bucket) { fail .Invalid { what: "invalid S3 bucket name" } }
     let bucket_enc: str = encode_component(c.config.bucket)
@@ -381,7 +381,7 @@ priv fn send(
     query: Vec<(str, str)>,
     extra_headers: Vec<(str, str)>,
     body: [u8],
-) -> S3Reply needs { http.Client, std.sys.Clock } fails { artery.core.Error } {
+) -> S3Reply needs { http.Client, std.sys.Clock } fails { spike.core.Error } {
     let target: S3Target = build_target(c, key, bucket_level, query)?
     let what: str = if bucket_level { "s3://${c.config.bucket}/" } else { "s3://${c.config.bucket}/${scoped_key(c, key)}" }
     let attempt: u64 = 0
@@ -423,7 +423,7 @@ priv fn header_u64(reply: S3Reply, name: str, fallback: u64) -> u64 {
     }
 }
 
-priv fn require_etag(reply: S3Reply) -> str fails { artery.core.Error } {
+priv fn require_etag(reply: S3Reply) -> str fails { spike.core.Error } {
     let .Some(etag) = reply.headers.get("etag") else { fail .Invalid { what: "S3 response has no ETag" } }
     etag
 }
@@ -442,7 +442,7 @@ pub fn S3Client.bucket(c: S3Client) -> str { c.config.bucket.clone() }
 pub fn S3Client.prefix(c: S3Client) -> str { c.config.prefix.clone() }
 
     /// Create the configured bucket if it does not exist yet.
-pub fn S3Client.create_bucket(c: S3Client) -> () needs { http.Client, std.sys.Clock } fails { artery.core.Error } {
+pub fn S3Client.create_bucket(c: S3Client) -> () needs { http.Client, std.sys.Clock } fails { spike.core.Error } {
         let reply: S3Reply = send(c, http.Method.Put, "PUT", "", true, [], [], b"")?
         if reply.status == 200 || reply.status == 201 || reply.status == 204 || reply.status == 409 { return }
         let what = "s3://${c.config.bucket}/"
@@ -450,7 +450,7 @@ pub fn S3Client.create_bucket(c: S3Client) -> () needs { http.Client, std.sys.Cl
     }
 
     /// Buffered GET. Sends `If-None-Match` when `etag` is non-empty; `.None` on 304.
-pub fn S3Client.get_if_none_match(c: S3Client, key: str, etag: str) -> Option<S3Object> needs { http.Client, std.sys.Clock } fails { artery.core.Error } {
+pub fn S3Client.get_if_none_match(c: S3Client, key: str, etag: str) -> Option<S3Object> needs { http.Client, std.sys.Clock } fails { spike.core.Error } {
         let headers: Vec<(str, str)> = if etag.is_empty() { [] } else { [("if-none-match", etag.clone())] }
         let reply: S3Reply = send(c, http.Method.Get, "GET", key, false, [], headers, b"")?
         if reply.status == 304 { return .None }
@@ -460,7 +460,7 @@ pub fn S3Client.get_if_none_match(c: S3Client, key: str, etag: str) -> Option<S3
     }
 
     /// Buffered GET returning body, ETag and Content-Length.
-pub fn S3Client.get(c: S3Client, key: str) -> S3Object needs { http.Client, std.sys.Clock } fails { artery.core.Error } {
+pub fn S3Client.get(c: S3Client, key: str) -> S3Object needs { http.Client, std.sys.Clock } fails { spike.core.Error } {
         let reply: S3Reply = send(c, http.Method.Get, "GET", key, false, [], [], b"")?
         if reply.status == 200 || reply.status == 206 { return object_of(reply) }
         if reply.status == 304 {
@@ -472,7 +472,7 @@ pub fn S3Client.get(c: S3Client, key: str) -> S3Object needs { http.Client, std.
     }
 
     /// Inclusive byte range read: sends `Range: bytes=start-end`. Accepts `206` and `200`.
-pub fn S3Client.get_range(c: S3Client, key: str, start: u64, end_inclusive: u64) -> Vec<u8> needs { http.Client, std.sys.Clock } fails { artery.core.Error } {
+pub fn S3Client.get_range(c: S3Client, key: str, start: u64, end_inclusive: u64) -> Vec<u8> needs { http.Client, std.sys.Clock } fails { spike.core.Error } {
         if end_inclusive < start { fail .Invalid { what: "get_range: end $end_inclusive is before start $start" } }
         let range: str = "bytes=$start-$end_inclusive"
         let reply: S3Reply = send(c, http.Method.Get, "GET", key, false, [], [("range", range)], b"")?
@@ -490,7 +490,7 @@ pub fn S3Client.get_range(c: S3Client, key: str, start: u64, end_inclusive: u64)
     }
 
     /// HEAD metadata. Returns `.None` on `404`.
-pub fn S3Client.head(c: S3Client, key: str) -> Option<ObjectMeta> needs { http.Client, std.sys.Clock } fails { artery.core.Error } {
+pub fn S3Client.head(c: S3Client, key: str) -> Option<ObjectMeta> needs { http.Client, std.sys.Clock } fails { spike.core.Error } {
         let reply: S3Reply = send(c, http.Method.Head, "HEAD", key, false, [], [], b"")?
         if reply.status == 404 { return .None }
         if reply.status == 200 {
@@ -503,7 +503,7 @@ pub fn S3Client.head(c: S3Client, key: str) -> Option<ObjectMeta> needs { http.C
     }
 
     /// PUT an object. Bodies above `multipart_threshold` use [[S3Client.put_multipart]].
-pub fn S3Client.put(c: S3Client, key: str, body: [u8]) -> str needs { http.Client, std.sys.Clock } fails { artery.core.Error } {
+pub fn S3Client.put(c: S3Client, key: str, body: [u8]) -> str needs { http.Client, std.sys.Clock } fails { spike.core.Error } {
         if body.len > c.config.multipart_threshold {
             let size: u64 = if c.config.part_size == 0 { 5_242_880 } else { c.config.part_size }
             let e = S3Client.put_multipart(c, key, body, size)?
@@ -518,7 +518,7 @@ pub fn S3Client.put(c: S3Client, key: str, body: [u8]) -> str needs { http.Clien
     }
 
     /// Conditional PUT with `If-None-Match: *`.
-pub fn S3Client.put_if_none_match(c: S3Client, key: str, body: [u8]) -> PutCondResult needs { http.Client, std.sys.Clock } fails { artery.core.Error } {
+pub fn S3Client.put_if_none_match(c: S3Client, key: str, body: [u8]) -> PutCondResult needs { http.Client, std.sys.Clock } fails { spike.core.Error } {
         let reply: S3Reply = send(c, http.Method.Put, "PUT", key, false, [], [("if-none-match", "*")], body)?
         if reply.status == 200 || reply.status == 201 || reply.status == 204 {
             return .Ok { etag: require_etag(reply)? }
@@ -529,7 +529,7 @@ pub fn S3Client.put_if_none_match(c: S3Client, key: str, body: [u8]) -> PutCondR
     }
 
     /// Conditional PUT with `If-Match: <etag>`.
-pub fn S3Client.put_if_match(c: S3Client, key: str, body: [u8], etag: str) -> PutCondResult needs { http.Client, std.sys.Clock } fails { artery.core.Error } {
+pub fn S3Client.put_if_match(c: S3Client, key: str, body: [u8], etag: str) -> PutCondResult needs { http.Client, std.sys.Clock } fails { spike.core.Error } {
         if etag.is_empty() { return .PreconditionFailed }
         let reply: S3Reply = send(c, http.Method.Put, "PUT", key, false, [], [("if-match", etag.clone())], body)?
         if reply.status == 200 || reply.status == 201 || reply.status == 204 {
@@ -541,7 +541,7 @@ pub fn S3Client.put_if_match(c: S3Client, key: str, body: [u8], etag: str) -> Pu
     }
 
     /// Delete an object. `204`, `200` and `404` are all success.
-pub fn S3Client.delete(c: S3Client, key: str) -> () needs { http.Client, std.sys.Clock } fails { artery.core.Error } {
+pub fn S3Client.delete(c: S3Client, key: str) -> () needs { http.Client, std.sys.Clock } fails { spike.core.Error } {
         let reply: S3Reply = send(c, http.Method.Delete, "DELETE", key, false, [], [], b"")?
         if reply.status == 204 || reply.status == 200 || reply.status == 404 { return }
         let what = "s3://${c.config.bucket}/${scoped_key(c, key)}"
@@ -549,7 +549,7 @@ pub fn S3Client.delete(c: S3Client, key: str) -> () needs { http.Client, std.sys
     }
 
     /// List every object under `prefix`, following `ListObjectsV2` continuation tokens.
-pub fn S3Client.list(c: S3Client, prefix: str) -> Vec<ListEntry> needs { http.Client, std.sys.Clock } fails { artery.core.Error } {
+pub fn S3Client.list(c: S3Client, prefix: str) -> Vec<ListEntry> needs { http.Client, std.sys.Clock } fails { spike.core.Error } {
         let out: Vec<ListEntry> = []
         let token: str = ""
         let base_prefix: str = if prefix.is_empty() { c.config.prefix.clone() } else { scoped_key(c, prefix) }
@@ -577,7 +577,7 @@ pub fn S3Client.list(c: S3Client, prefix: str) -> Vec<ListEntry> needs { http.Cl
     }
 
     /// Multipart upload: create, upload parts of `part_size` bytes, complete; aborts on failure.
-    pub fn S3Client.put_multipart(c: S3Client, key: str, body: [u8], part_size: u64) -> str needs { http.Client, std.sys.Clock } fails { artery.core.Error } {
+    pub fn S3Client.put_multipart(c: S3Client, key: str, body: [u8], part_size: u64) -> str needs { http.Client, std.sys.Clock } fails { spike.core.Error } {
         if part_size == 0 { fail .Invalid { what: "multipart part_size must be greater than zero" } }
         if body.len == 0 { return S3Client.put(c, key, body)? }
         let count = body.len / part_size + (if body.len % part_size == 0 { 0 } else { 1 })
@@ -588,7 +588,7 @@ pub fn S3Client.list(c: S3Client, prefix: str) -> Vec<ListEntry> needs { http.Cl
             fail error_for_status(create_reply.status, create_reply.body.view_of(), what)
         }
         let upload_id: str = parse_upload_id(create_reply.body.view_of())?
-        let outcome: Result<str, artery.core.Error> = try {
+        let outcome: Result<str, spike.core.Error> = try {
             let parts: Vec<(u32, str)> = []
             let offset: u64 = 0
             let part_no: u32 = 1u32
@@ -644,7 +644,7 @@ pub fn S3Client.list(c: S3Client, prefix: str) -> Vec<ListEntry> needs { http.Cl
         match move outcome {
             .Ok(etag) => etag,
             .Err(e) => {
-                let aborted: Result<(), artery.core.Error> = try { S3Client.abort_upload(c, key, upload_id)? }
+                let aborted: Result<(), spike.core.Error> = try { S3Client.abort_upload(c, key, upload_id)? }
                 match aborted {
                     .Ok(_) => ()
                     .Err(_) => ()
@@ -655,7 +655,7 @@ pub fn S3Client.list(c: S3Client, prefix: str) -> Vec<ListEntry> needs { http.Cl
     }
 
     /// Abort an unfinished multipart upload.
-pub fn S3Client.abort_upload(c: S3Client, key: str, upload_id: str) -> () needs { http.Client, std.sys.Clock } fails { artery.core.Error } {
+pub fn S3Client.abort_upload(c: S3Client, key: str, upload_id: str) -> () needs { http.Client, std.sys.Clock } fails { spike.core.Error } {
         let reply: S3Reply = send(c, http.Method.Delete, "DELETE", key, false, [("uploadId", upload_id.clone())], [], b"")?
         if reply.status == 204 || reply.status == 200 || reply.status == 404 { return }
         let what = "s3://${c.config.bucket}/${scoped_key(c, key)}?uploadId=$upload_id"

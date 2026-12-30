@@ -13,8 +13,8 @@
      on which input. A refactor: what made the next change hard.
   2. What changes, where, and the one guard that keeps it correct.
   3. How you know: the failing test that passes with the change, the power-loss
-     sweep, the oracle check against `artery.kernel.scalar` or
-     `artery.core.flat_search`, or a measurement with its protocol.
+     sweep, the oracle check against `spike.kernel.scalar` or
+     `spike.core.flat_search`, or a measurement with its protocol.
   4. "For review:" the decision to challenge and the input that would expose
      it. Say whether `docs/format.md` or `docs/abi.md` changed and which version
      was bumped. If Wasm is affected, give the gzipped bundle size printed by
