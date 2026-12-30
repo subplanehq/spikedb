@@ -162,14 +162,6 @@ fn Cursor.unpack(mut c: Cursor, block: u64) fails { artery.core.Error } {
         unpack_stream(c.list[span.docs_at..c.list.len()], span.n, span.doc_bits, mut c.docs)
     }
     let end = add_up(mut c.docs, span.n, next)
-    let floor = next.to_u64()
-    for i in 0..span.n {
-        let doc = c.docs[i].to_u64()
-        if doc < floor || doc >= c.limit.to_u64() {
-            fail .Corrupt { what: "postings name a document that does not exist", at: 0 }
-        }
-        floor = doc + 1
-    }
     for i in span.n..BLOCK { c.docs[i] = END }
     if end >= c.limit.to_u64() || (!c.short && end != c.last_in(block).to_u64()) {
         fail .Corrupt { what: "postings name a document that does not exist", at: 0 }

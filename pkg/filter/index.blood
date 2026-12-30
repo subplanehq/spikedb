@@ -595,14 +595,14 @@ fn list_roaring(set: [u8], docs: u32, mut out: Vec<u32>) -> bool {
 }
 
 priv fn flip_array(lows: [u8], card: u64, mut words: [u64]) -> bool {
-    let prev: i64 = -1
+    let (least, astray): (u64, u64) = (0, 0)
     for i in 0..card {
         let low = std.bytes.load_u16_le(lows, i * 2).to_u64()
-        if low.to_i64() <= prev { return false }
+        astray += if low < least { 1 } else { 0 }
         words[low / 64] ^= 1u64 << (low % 64)
-        prev = low.to_i64()
+        least = low + 1
     }
-    true
+    astray == 0
 }
 
 priv fn flip_bitset(bits: [u8], card: u64, mut words: [u64]) -> bool {

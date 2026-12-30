@@ -111,7 +111,7 @@ priv fn run<C: artery.core.Columns>(v: Value, columns: C, docs: [u32], mut patte
             b
         }
         .Call { f, args } => {
-            if f is .And | .Or | .Coalesce | .Nvl2 | .NullIf {
+            if f is .And | .Or || (f is .Coalesce | .Nvl2 | .NullIf && args[1..args.len()].any({ arg => arg.node is .Call { .. } })) {
                 return run_lazy(f, args, v.holds, columns, docs, mut patterns)?
             }
             if f is .ArrayHas && args[0].node is .Column(field) && args[1].node is .Const(.Some(value)) {
