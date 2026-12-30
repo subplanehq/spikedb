@@ -12,6 +12,8 @@ python3 benchmarks/run.py --engines spikedb,lancedb --out benchmarks/results/min
 
 While working on search speed, `--engines spikedb --reuse` builds the index once and then only searches it. Leave `--reuse` out after changing how an index is built or stored.
 
+The chart in the README shows the medians of three rounds of `run.py --reuse`, kept as `results/chart-*.json`. `chart.py` draws it; its first lines say how.
+
 `--out` writes a `.json` with every number and a `.md` with the tables. Published runs are in [results](results).
 
 ## The data

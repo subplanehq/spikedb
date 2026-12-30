@@ -257,3 +257,37 @@ The searches come right after the adding, before any indexing.
 - Qdrant's server was not measured, only its embedded version.
 - Only the top 10, and only 768 dimensions.
 - Wikipedia hides failures that harder data shows. Until PR 110, SpikeDB found 41% of the right rows on the Cohere vectors at effort 64, where it found 95% on Wikipedia. Tables built before it need `create_index()` again.
+
+## Again on 30 December 2026
+
+The 999,000 rows once more, at a87e74b, after branches, S3 and the hardening of the whole code were added. One run of seven rounds on another machine of the same kind (Intel Xeon at 2.3 GHz), with tables built at that commit, and `filter_column` not measured. The results above hold: compare the leads, not the times. Searches by main at b87a952, before the hardening, took the same time within the noise.
+
+| Search | Recall | Qdrant Edge | SpikeDB | Lead |
+| --- | --- | --- | --- | --- |
+| vector | 0.95 | 0.38 / 0.50 (0.958) | 0.18 / 0.26 (0.962) | 2.1 / 1.9 |
+| vector | 0.97 | 0.47 / 0.58 (0.972) | 0.23 / 0.33 (0.974) | 2.1 / 1.8 |
+| vector | 0.98 | 0.58 / 0.71 (0.980) | 0.24 / 0.36 (0.982) | 2.4 / 2.0 |
+| vector | 0.99 | 0.81 / 0.95 (0.990) | 0.41 / 0.59 (0.991) | 1.9 / 1.6 |
+| filtered: 1 in 2 | 0.95 | 1.25 / 1.60 (0.956) | 0.22 / 0.31 (0.965) | 5.7 / 5.2 |
+| filtered: 1 in 2 | 0.97 | 1.66 / 2.13 (0.971) | 0.25 / 0.34 (0.975) | 6.6 / 6.2 |
+| filtered: 1 in 2 | 0.98 | 2.42 / 3.08 (0.981) | 0.28 / 0.38 (0.980) | 8.6 / 8.2 |
+| filtered: 1 in 2 | 0.99 | 4.41 / 5.52 (0.991) | 0.53 / 0.65 (0.991) | 8.3 / 8.5 |
+| filtered: 1 in 10 | 0.95 | 0.79 / 0.95 (0.952) | 0.43 / 0.57 (0.971) | 1.8 / 1.7 |
+| filtered: 1 in 10 | 0.97 | 1.06 / 1.27 (0.972) | 0.43 / 0.57 (0.971) | 2.5 / 2.2 |
+| filtered: 1 in 10 | 0.98 | 1.55 / 1.85 (0.984) | 0.61 / 0.77 (0.982) | 2.5 / 2.4 |
+| filtered: 1 in 10 | 0.99 | 2.73 / 3.34 (0.992) | 1.05 / 1.30 (0.990) | 2.6 / 2.6 |
+| filtered: 1 in 100 | 0.95 | 0.62 / 0.73 (0.956) | 0.47 / 0.53 (0.954) | 1.3 / 1.4 |
+| filtered: 1 in 100 | 0.97 | 0.80 / 0.93 (0.974) | 0.49 / 0.83 (0.973) | 1.7 / 1.1 |
+| filtered: 1 in 100 | 0.98 | 0.97 / 1.11 (0.981) | 0.53 / 0.86 (0.980) | 1.8 / 1.3 |
+| filtered: 1 in 100 | 0.99 | 1.54 / 1.75 (0.991) | 0.65 / 0.97 (0.990) | 2.4 / 1.8 |
+| filtered: own subject | 0.95 | 0.83 / 1.13 (0.955) | 0.33 / 0.54 (0.964) | 2.5 / 2.1 |
+| filtered: own subject | 0.97 | 1.07 / 1.46 (0.972) | 0.38 / 0.67 (0.973) | 2.8 / 2.2 |
+| filtered: own subject | 0.98 | 1.57 / 2.35 (0.984) | 0.43 / 0.68 (0.980) | 3.6 / 3.5 |
+| filtered: own subject | 0.99 | 2.30 / 3.32 (0.990) | 0.70 / 1.11 (0.991) | 3.3 / 3.0 |
+| filtered: other subject | 0.95 | 4.73 / 5.52 (0.961) | 1.13 / 3.60 (0.952) | 4.2 / 1.5 |
+| filtered: other subject | 0.97 | 17.02 / 22.50 (0.985) | 1.78 / 3.59 (0.972) | 9.6 / 6.3 |
+| filtered: other subject | 0.98 | 17.02 / 22.50 (0.985) | 3.21 / 6.99 (0.984) | 5.3 / 3.2 |
+| hybrid | 0.95 | 1.30 / 3.62 (0.970) | 0.36 / 1.31 (0.962) | 3.6 / 2.8 |
+| hybrid | 0.97 | not reached | 0.45 / 1.44 (0.974) |  |
+| hybrid: 1 in 10 | 0.95 | 2.13 / 4.61 (0.969) | 1.01 / 1.27 (0.972) | 2.1 / 3.6 |
+| hybrid: 1 in 10 | 0.97 | 17.80 / 24.18 (0.979) | 1.01 / 1.27 (0.972) | 17.6 / 19.1 |
