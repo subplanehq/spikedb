@@ -89,4 +89,4 @@ docs:
 
 [doc("Spell check (typos-cli)")]
 typos:
-    command -v typos >/dev/null 2>&1 && typos || (echo "typos not installed; install typos-cli to run spell check" >&2; exit 0)
+    if command -v typos >/dev/null 2>&1; then typos; else echo "typos not installed; install typos-cli to run spell check" >&2; fi

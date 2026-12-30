@@ -393,7 +393,7 @@ test "Arrow batches reject zero fields with rows, bad decimals and huge zero-buf
     let zero_binary = artery.core.Schema {
         fields: [artery.core.Field { name: "b", kind: .Bytes, meaning: .Some(.Fixed { size: 0 }) }]
     }
-    assert (try read_arrow(schema_stream(zero_binary)?)) is .Err(.Invalid { .. })
+    assert (try read_arrow(schema_stream(zero_binary)?)) is .Ok(_)
     for (bits, precision, scale) in [(128u32, 0u32, 0i32), (128, 39, 2), (256, 77, 2), (128, 10, 11), (256, 76, -77)] {
         let bad = artery.core.Schema {
             fields: [artery.core.Field { name: "d", kind: .Bytes, meaning: .Some(.Decimal { bits, precision, scale }) }]
@@ -411,10 +411,32 @@ test "Arrow batches reject zero fields with rows, bad decimals and huge zero-buf
         schema: artery.core.Schema {
             fields: [artery.core.Field { name: "n", kind: .Bool, nullable: true, meaning: .Some(.Null) }]
         }
-        rows: (MAX_ROWS + 1).to_u32()
+        rows: (MAX_BLANK + 1).to_u32()
         columns: [artery.core.Column { data: .Bool([]) }]
     }
     assert (try read_arrow(batch_stream(huge)?)) is .Err(.Invalid { .. })
+}
+
+test "a call takes as many rows and list values as the Arrow data holds" {
+    let rows = (MAX_BLANK + 1).to_u32()
+    let many = artery.core.Batch {
+        schema: artery.core.Schema { fields: [artery.core.Field { name: "n", kind: .Bool }] }
+        rows
+        columns: [artery.core.Column { data: .Bool([true for _ in 0..rows]) }]
+    }
+    assert read_arrow(batch_stream(many)?)?.rows == rows
+    let item = artery.core.Field { name: "item", kind: .I64, meaning: .Some(.Int { bits: 8, signed: false }) }
+    let cell = std.bytes.Bytes.new()
+    cell.push_u32_le(rows)
+    cell.push_byte(0)
+    cell.resize(5 + rows.to_u64(), 7)
+    let long = artery.core.Batch {
+        schema: artery.core.Schema { fields: [artery.core.Field { name: "l", kind: .Bytes, meaning: .Some(.List { size: 0, items: [item] }) }] }
+        rows: 1
+        columns: [artery.core.Column { data: .Str { ends: [cell.len().to_u32()], bytes: [b for b in cell.view_of()] } }]
+    }
+    long.validate()?
+    assert artery.core.Columns.bytes_at(read_arrow(batch_stream(long)?)?, 0, 0).len == artery.core.Columns.bytes_at(long, 0, 0).len
 }
 
 test "option parsing rejects unknown null keys, duplicates, bad uints, and escapes versions" {

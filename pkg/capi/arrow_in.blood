@@ -76,7 +76,7 @@ priv fn read_arrow(bytes: [u8]) -> artery.core.Batch fails { artery.core.Error }
             }
             sinks = [Sink {} for _ in fields]
         } else if kind == RECORD_BATCH && started {
-            rows += read_rows(meta, header, body, fields, layouts, mut sinks, rows)?
+            rows += read_rows(meta, header, bytes, body, fields, layouts, mut sinks, rows)?
         } else if started && kind != SCHEMA {
             fail .Unsupported { what: "dictionary-encoded Arrow data" }
         } else {
@@ -227,7 +227,7 @@ priv fn read_type(meta: [u8], tag: u64, kind: u64, name: str) -> (Layout, artery
     }
     if tag == FIXED_SIZE_BINARY {
         let size = number(meta, kind, 0, 4)?
-        if size == 0 || size > std.i32.MAX.to_u64() { fail damaged() }
+        if size > std.i32.MAX.to_u64() { fail damaged() }
         return (.Fixed { width: size }, .Bytes, .Some(.Fixed { size: size.to_u32() }))
     }
     fail .Unsupported { what: "Arrow type ${type_name(tag)} in column '$name'" }
@@ -346,14 +346,11 @@ priv fn next_buffer(meta: [u8], mut c: Cursor, body: [u8]) -> [u8] fails { arter
     part(body, at, len)?
 }
 
-priv fn read_rows(meta: [u8], header: u64, body: [u8], fields: [artery.core.Field], layouts: [Layout], mut sinks: Vec<Sink>, base: u64) -> u64 fails { artery.core.Error } {
+priv fn read_rows(meta: [u8], header: u64, stream: [u8], body: [u8], fields: [artery.core.Field], layouts: [Layout], mut sinks: Vec<Sink>, base: u64) -> u64 fails { artery.core.Error } {
     if slot_at(meta, header, 3)? is .Some(_) { fail .Unsupported { what: "compressed Arrow data" } }
     let rows = number(meta, header, 0, 8)?
-    if rows > MAX_ROWS || base > MAX_ROWS - rows { fail .Invalid { what: "more than $MAX_ROWS rows in one call" } }
     if rows >= std.u32.MAX.to_u64() - base { fail .Invalid { what: "more than 4 billion rows in one call" } }
-    let blank: u64 = 0
-    for layout in layouts { if layout is .Null | .Struct { .. } { blank += 1 } }
-    if blank > 0 && rows > MAX_VALUES / blank { fail .Invalid { what: "too many rows in zero-width Arrow columns" } }
+    if !is_backed((base + rows) * fields.len(), stream) { fail .Invalid { what: "more rows than the Arrow data can hold" } }
     let (node, nodes) = vector_in(meta, header, 1, 16)?
     let (buffer, buffers) = vector_in(meta, header, 2, 16)?
     let c = Cursor { node, nodes_end: node + nodes * 16, buffer, buffers_end: buffer + buffers * 16 }
@@ -473,7 +470,6 @@ priv fn read_values(meta: [u8], mut c: Cursor, body: [u8], name: str, layout: La
 @inline(never) priv fn read_rare_values(meta: [u8], mut c: Cursor, body: [u8], name: str, layout: Layout, rows: u64, valid: [u8], mut to: Sink) fails { artery.core.Error } {
     match layout {
         .Fixed { width } => {
-            if width == 0 { fail damaged() }
             let data = part(next_buffer(meta, mut c, body)?, 0, rows * width)?
             for i in 0..rows {
                 if has(valid, i) { to.bytes.push_bytes(data[i * width..(i + 1) * width]) }

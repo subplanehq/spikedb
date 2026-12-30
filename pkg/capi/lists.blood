@@ -19,8 +19,10 @@ priv struct Array {
 @derive(Copy)
 priv enum ArrayKind { Null, Bits, Fixed, Text, Struct, List }
 
-priv const MAX_VALUES: u64 = 4_194_304
-priv const MAX_ROWS: u64 = 1_048_576
+priv const MAX_VALUES: u64 = 0xffff_ffff
+priv const MAX_BLANK: u64 = 4_194_304
+
+priv fn is_backed(values: u64, bytes: [u8]) -> bool { values <= MAX_BLANK || values / 64 <= bytes.len() }
 
 @inline(never) priv fn read_array(meta: [u8], mut c: Cursor, body: [u8], layout: Layout, len: u64, bitmap: [u8]) -> Array fails { artery.core.Error } {
     let valid = bitmap.to_vec()
@@ -55,7 +57,7 @@ priv const MAX_ROWS: u64 = 1_048_576
 priv fn read_inside(meta: [u8], mut c: Cursor, body: [u8], layout: Layout, len: Option<u64>) -> Array fails { artery.core.Error } {
     let node = c
     let (got, _) = next_pair(meta, mut node.node, node.nodes_end)?
-    if got > MAX_VALUES || got != (len ?? got) { fail damaged() }
+    if got > MAX_VALUES || got != (len ?? got) || !is_backed(got, body) { fail damaged() }
     if layout is .Null {
         c = node
         return Array { len: got, kind: .Null }
