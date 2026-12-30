@@ -1,7 +1,7 @@
 /// Picking the columns that text queries search, and the rules their text is split by.
-namespace artery.engine
+namespace spike.engine
 
-priv fn sayings(from: u32, to: u32) -> artery.core.Batch {
+priv fn sayings(from: u32, to: u32) -> spike.core.Batch {
     let out = sample(from, to)
     let (tags, texts): (Vec<str>, Vec<str>) = ([], [])
     for i in from..to {
@@ -13,27 +13,27 @@ priv fn sayings(from: u32, to: u32) -> artery.core.Batch {
     out
 }
 
-priv fn found(mut t: Table, text: str, column: Option<str> = .None) -> Vec<i64> needs { std.sys.Fs, std.tasks.Tasks } fails { artery.core.Error } {
-    let out = ids(t.search(artery.core.Query { text: .Some(artery.core.Words.any(text)), text_column: column.clone(), limit: 100_000, select: .Some(["id"]) })?)
+priv fn found(mut t: Table, text: str, column: Option<str> = .None) -> Vec<i64> needs { std.sys.Fs, std.tasks.Tasks } fails { spike.core.Error } {
+    let out = ids(t.search(spike.core.Query { text: .Some(spike.core.Words.any(text)), text_column: column.clone(), limit: 100_000, select: .Some(["id"]) })?)
     out.sort()
     out
 }
 
 priv fn every(rows: [i64], by: i64, rest: i64) -> Vec<i64> { [i for i in rows if i % by == rest] }
 
-priv fn check_default(mut t: Table, rows: [i64]) needs { std.sys.Fs, std.tasks.Tasks } fails { artery.core.Error } {
+priv fn check_default(mut t: Table, rows: [i64]) needs { std.sys.Fs, std.tasks.Tasks } fails { spike.core.Error } {
     for column in [Option<str>.None, .Some("text")] {
         assert found(mut t, "REFUNDING", column)? == every(rows, 3, 0)
         assert found(mut t, "cafes", column)? == every(rows, 3, 1)
         assert found(mut t, "the office", column)?.is_empty()
     }
     assert found(mut t, "office", .Some("tag"))? == every(rows, 2, 1)
-    assert ids(t.search(artery.core.Query { vector: .Some(circle(50.2)), limit: 3 })?) == [50, 51, 49]
+    assert ids(t.search(spike.core.Query { vector: .Some(circle(50.2)), limit: 3 })?) == [50, 51, 49]
 }
 
-test "text queries search the picked columns, by each one's rules" { provide { artery.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+test "text queries search the picked columns, by each one's rules" { provide { spike.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
     provide { std.sys.Host, std.tasks.PoolTasks } {
-        let dir = std.r#test.TempDir.with_prefix("artery")?
+        let dir = std.r#test.TempDir.with_prefix("spike")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let db = connect(dir.join("db"))?
         let rows = span(0, 1200)
@@ -43,7 +43,7 @@ test "text queries search the picked columns, by each one's rules" { provide { a
             t.optimize()?
             t.add(sayings(1100, 1200))?
             assert found(mut t, "refund")? == [i for i in rows if i % 2 == 0 || i % 3 == 0]
-            t.create_text_index("text", artery.core.TextRules {})?
+            t.create_text_index("text", spike.core.TextRules {})?
             assert t.logged.rows.len == 0
             check_default(mut t, rows)?
             t.add(sayings(1200, 1210))?
@@ -56,30 +56,30 @@ test "text queries search the picked columns, by each one's rules" { provide { a
         defer t.close()?
         check_default(mut t, rows)?
         let ids_before = [m.head.find(.Graph, 3) is .Some(_) for m in t.store.segments()]
-        t.create_text_index("text", artery.core.TextRules { stem: false, fold_accents: false })?
+        t.create_text_index("text", spike.core.TextRules { stem: false, fold_accents: false })?
         assert [m.head.find(.Graph, 3) is .Some(_) for m in t.store.segments()] == ids_before && ids_before[0]
         t.verify()?
         assert found(mut t, "refund")?.is_empty() && found(mut t, "cafe")?.is_empty()
         assert found(mut t, "refunds café")? == [i for i in rows if i % 3 != 2]
-        assert ids(t.search(artery.core.Query { vector: .Some(circle(50.2)), limit: 3 })?) == [50, 51, 49]
+        assert ids(t.search(spike.core.Query { vector: .Some(circle(50.2)), limit: 3 })?) == [50, 51, 49]
         assert t.count_rows(.None)? == rows.len()
         assert found(mut t, "refunds", .Some("tag"))? == every(rows, 2, 0)
-        t.create_text_index("tag", artery.core.TextRules { drop_stop_words: false })?
+        t.create_text_index("tag", spike.core.TextRules { drop_stop_words: false })?
         assert found(mut t, "the")? == every(rows, 2, 1)
-        assert (try t.create_text_index("id", artery.core.TextRules {})) is .Err(.Invalid { .. })
-        assert (try t.create_text_index("no", artery.core.TextRules {})) is .Err(.Invalid { .. })
+        assert (try t.create_text_index("id", spike.core.TextRules {})) is .Err(.Invalid { .. })
+        assert (try t.create_text_index("no", spike.core.TextRules {})) is .Err(.Invalid { .. })
     }
  } }}
 
-test "a table without rows remembers the picked column and its rules" { provide { artery.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+test "a table without rows remembers the picked column and its rules" { provide { spike.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
     provide { std.sys.Host, std.tasks.PoolTasks } {
-        let dir = std.r#test.TempDir.with_prefix("artery")?
+        let dir = std.r#test.TempDir.with_prefix("spike")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let db = connect(dir.join("db"))?
         {
             let t = db.create_table("docs", sayings(0, 0))?
             defer t.close()?
-            t.create_text_index("tag", artery.core.TextRules { words: .Whole, max_len: 0 })?
+            t.create_text_index("tag", spike.core.TextRules { words: .Whole, max_len: 0 })?
             assert t.store.segments().is_empty()
         }
         let t = db.open_table("docs")?
@@ -91,51 +91,51 @@ test "a table without rows remembers the picked column and its rules" { provide 
     }
  } }}
 
-test "a word asked for in two forms counts twice" { provide { artery.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+test "a word asked for in two forms counts twice" { provide { spike.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
     provide { std.sys.Host, std.tasks.PoolTasks } {
-        let dir = std.r#test.TempDir.with_prefix("artery")?
+        let dir = std.r#test.TempDir.with_prefix("spike")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let t = connect(dir.join("db"))?.create_table("docs", sayings(0, 30))?
         defer t.close()?
-        let one = t.search(artery.core.Query { text: .Some(artery.core.Words.any("refund")), limit: 1 })?
-        let two = t.search(artery.core.Query { text: .Some(artery.core.Words.any("refund refunds")), limit: 1 })?
+        let one = t.search(spike.core.Query { text: .Some(spike.core.Words.any("refund")), limit: 1 })?
+        let two = t.search(spike.core.Query { text: .Some(spike.core.Words.any("refund refunds")), limit: 1 })?
         let .Some(i) = one.schema.index_of("_score") else { return }
-        assert artery.core.Columns.float_at(two, i, 0) == artery.core.Columns.float_at(one, i, 0) * 2.0
+        assert spike.core.Columns.float_at(two, i, 0) == spike.core.Columns.float_at(one, i, 0) * 2.0
     }
  } }}
 
-test "text saved by every earlier version keeps its rules until they are changed" { provide { artery.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+test "text saved by every earlier version keeps its rules until they are changed" { provide { spike.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         for writer in ["1-63d12da", "1-83c30a0", "1-f0140dc", "2"] {
-            let dir = std.r#test.TempDir.with_prefix("artery")?
+            let dir = std.r#test.TempDir.with_prefix("spike")?
             defer std.r#test.TempDir.close_quiet(move dir)
             copy_table("$SAMPLES/$writer/sample.artery", dir.join("sample.artery")?)?
             let db = connect(dir.path())?
             {
                 let t = db.open_table("sample")?
                 defer t.close()?
-                assert t.schema.fields[5].text == artery.core.TextRules.plain()
+                assert t.schema.fields[5].text == spike.core.TextRules.plain()
                 assert found(mut t, "ecole")?.is_empty()
-                t.create_text_index("text", artery.core.TextRules {})?
+                t.create_text_index("text", spike.core.TextRules {})?
             }
             let t = db.open_table("sample")?
             defer t.close()?
             let accented = [i.to_i64() for i in sample_ids() if i % 6 == 1]
             assert found(mut t, "ecole")? == accented && found(mut t, "écoles")? == accented
             assert found(mut t, "ete")? == [i.to_i64() for i in sample_ids() if i % 6 == 4]
-            assert t.schema.fields[4].text == artery.core.TextRules.plain()
+            assert t.schema.fields[4].text == spike.core.TextRules.plain()
             check_sample(mut t)?
-            for m in t.store.segments() { assert m.head.version == artery.format.SEGMENT_SOUND }
+            for m in t.store.segments() { assert m.head.version == spike.format.SEGMENT_SOUND }
         }
     }
  } }}
 
 
-priv fn write_texts(db: Database) needs { std.sys.Fs, std.tasks.Tasks, artery.storage.StoreOps } fails { artery.core.Error } {
+priv fn write_texts(db: Database) needs { std.sys.Fs, std.tasks.Tasks, spike.storage.StoreOps } fails { spike.core.Error } {
     let t = db.create_table("texts", sayings(0, 60))?
     defer t.close()?
-    t.create_text_index("tag", artery.core.TextRules { words: .Spaces, stem: false, max_len: 7 })?
-    t.create_text_index("text", artery.core.TextRules { lower_case: false, fold_accents: false })?
+    t.create_text_index("tag", spike.core.TextRules { words: .Spaces, stem: false, max_len: 7 })?
+    t.create_text_index("text", spike.core.TextRules { lower_case: false, fold_accents: false })?
     let _ = t.delete("id = 3")?
     t.add(sayings(60, 70))?
     t.optimize()?
@@ -143,7 +143,7 @@ priv fn write_texts(db: Database) needs { std.sys.Fs, std.tasks.Tasks, artery.st
     let _ = t.delete("id = 4 OR id = 61 OR id = 72")?
 }
 
-priv fn check_texts_table(mut t: Table) needs { std.sys.Fs, std.tasks.Tasks } fails { artery.core.Error } {
+priv fn check_texts_table(mut t: Table) needs { std.sys.Fs, std.tasks.Tasks } fails { spike.core.Error } {
     let rows = [i for i in span(0, 80) if i != 3 && i != 4 && i != 61 && i != 72]
     assert found(mut t, "refund")? == [i for i in rows if i % 2 == 0 || i % 3 == 0]
     assert found(mut t, "Refund CAFÉ cafe")?.is_empty() == false && found(mut t, "Café", .Some("text"))? == every(rows, 3, 1)
@@ -151,11 +151,11 @@ priv fn check_texts_table(mut t: Table) needs { std.sys.Fs, std.tasks.Tasks } fa
     assert found(mut t, "office")? == every(rows, 2, 1) && found(mut t, "the")?.is_empty()
 }
 
-test "a table with text rules passes the check that saved ones have to" { provide { artery.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+test "a table with text rules passes the check that saved ones have to" { provide { spike.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
     provide { std.sys.Host, std.tasks.PoolTasks } {
-        let dir = std.r#test.TempDir.with_prefix("artery")?
+        let dir = std.r#test.TempDir.with_prefix("spike")?
         defer std.r#test.TempDir.close_quiet(move dir)
-        let db = connect(std.sys.Env.var_non_empty("ARTERY_TEXTS_SAMPLE") ?? dir.join("db")?)?
+        let db = connect(std.sys.Env.var_non_empty("SPIKE_TEXTS_SAMPLE") ?? dir.join("db")?)?
         write_texts(db)?
         let t = db.open_table("texts")?
         defer t.close()?
@@ -163,13 +163,13 @@ test "a table with text rules passes the check that saved ones have to" { provid
     }
  } }}
 
-test "saved tables with text rules still pass" { provide { artery.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+test "saved tables with text rules still pass" { provide { spike.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let seen: u32 = 0
         for writer in std.sys.Fs.list(SAMPLES)? {
             if !writer.name.starts_with("texts-") { continue }
             seen += 1
-            let dir = std.r#test.TempDir.with_prefix("artery")?
+            let dir = std.r#test.TempDir.with_prefix("spike")?
             defer std.r#test.TempDir.close_quiet(move dir)
             copy_table("$SAMPLES/${writer.name}/texts.artery", dir.join("texts.artery")?)?
             let t = connect(dir.path())?.open_table("texts")?

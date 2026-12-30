@@ -1,4 +1,4 @@
-"""Runs every use case on LanceDB and on ArteryDB, and compares how long each took."""
+"""Runs every use case on LanceDB and on SpikeDB, and compares how long each took."""
 
 import importlib.util
 import statistics
@@ -15,7 +15,7 @@ sys.path.insert(0, str(Path(__file__).parents[1] / "bindings" / "python"))
 if importlib.util.find_spec("lancedb") is None:
     collect_ignore_glob = ["test_*.py"]
 
-ENGINES = ("lancedb", "arterydb")
+ENGINES = ("lancedb", "spikedb")
 _MISSING = (AttributeError, ImportError, NotImplementedError, TypeError, ValueError)
 _times = defaultdict(lambda: defaultdict(list))
 
@@ -25,7 +25,7 @@ def pytest_configure(config):
     config.addinivalue_line("filterwarnings", "ignore::UserWarning")
     config.addinivalue_line(
         "markers",
-        "gap(reason, raises): LanceDB does this and ArteryDB does not yet. The test fails once ArteryDB "
+        "gap(reason, raises): LanceDB does this and SpikeDB does not yet. The test fails once SpikeDB "
         "does, so that the mark is removed.",
     )
 
@@ -38,14 +38,14 @@ def pytest_generate_tests(metafunc):
 def pytest_collection_modifyitems(items):
     for item in items:
         gap = item.get_closest_marker("gap")
-        if gap and getattr(item, "callspec", None) and item.callspec.params.get("engine") == "arterydb":
+        if gap and getattr(item, "callspec", None) and item.callspec.params.get("engine") == "spikedb":
             raises = gap.kwargs.get("raises", _MISSING)
             item.add_marker(pytest.mark.xfail(reason=gap.args[0], raises=raises, strict=True))
 
 
 @pytest.fixture(scope="module")
 def lib(engine):
-    """The package under test: `lancedb` or `arterydb`."""
+    """The package under test: `lancedb` or `spikedb`."""
     return importlib.import_module(engine)
 
 
@@ -75,7 +75,7 @@ def pytest_terminal_summary(terminalreporter):
     if not _times:
         return
     terminalreporter.section("time in ms, median / slowest")
-    terminalreporter.write_line(f"{'':44}{'lancedb':>20}{'arterydb':>20}")
+    terminalreporter.write_line(f"{'':44}{'lancedb':>20}{'spikedb':>20}")
     for what, engines in _times.items():
         cells = [f"{statistics.median(t):.2f} / {max(t):.2f}" if (t := engines.get(e)) else "" for e in ENGINES]
         terminalreporter.write_line(f"{what:44}{cells[0]:>20}{cells[1]:>20}")

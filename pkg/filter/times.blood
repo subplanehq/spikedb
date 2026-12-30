@@ -1,6 +1,6 @@
 /// Dates, times and spans of time. All are whole numbers when they run; what they count is in the
-/// [[artery.core.Meaning]] of the [[Value]], and is worked into the functions when an expression is parsed.
-namespace artery.filter
+/// [[spike.core.Meaning]] of the [[Value]], and is worked into the functions when an expression is parsed.
+namespace spike.filter
 
 priv const NANOS: i64 = 86_400_000_000_000
 
@@ -13,7 +13,7 @@ priv enum Part { Year, Quarter, Month, Week, Day, DayOfYear, DayOfWeek, IsoDay, 
 @derive(Copy, Eq, Show)
 priv enum Sort { Point, Clock, Span }
 
-priv fn sort_of(m: artery.core.Meaning) -> Option<Sort> {
+priv fn sort_of(m: spike.core.Meaning) -> Option<Sort> {
     match m {
         .Date { .. } | .Timestamp { .. } => .Some(.Point)
         .Time { .. } => .Some(.Clock)
@@ -22,8 +22,8 @@ priv fn sort_of(m: artery.core.Meaning) -> Option<Sort> {
     }
 }
 
-priv fn per_day(m: artery.core.Meaning) -> i64 {
-    let unit: artery.core.TimeUnit = match m {
+priv fn per_day(m: spike.core.Meaning) -> i64 {
+    let unit: spike.core.TimeUnit = match m {
         .Date { bits } => if bits == 64 { .Milli } else { return 1 }
         .Time { unit } | .Timestamp { unit, .. } | .Duration { unit } => unit
         _ => .Second
@@ -31,7 +31,7 @@ priv fn per_day(m: artery.core.Meaning) -> i64 {
     match unit { .Second => 86_400, .Milli => 86_400_000, .Micro => 86_400_000_000, .Nano => NANOS }
 }
 
-priv fn zone_of(m: artery.core.Meaning) -> Zone {
+priv fn zone_of(m: spike.core.Meaning) -> Zone {
     let .Timestamp { zone, .. } = m else { return .Unsaid }
     if zone.is_empty() { return .Unsaid }
     for name in ["UTC", "Etc/UTC", "GMT", "Z"] { if same_word(zone, name) { return .Seconds(0) } }
@@ -47,14 +47,14 @@ priv fn offset(text: [u8]) -> Option<i64> {
         digits.push(text[i])
     }
     if digits.len() != 2 && digits.len() != 4 { return .None }
-    let n = artery.core.parse_u64(digits)?.to_i64()
+    let n = spike.core.parse_u64(digits)?.to_i64()
     let (hours, minutes) = if digits.len() == 2 { (n, 0i64) } else { (n / 100, n % 100) }
     if hours > 23 || minutes > 59 { return .None }
     let seconds = hours * 3600 + minutes * 60
     .Some(if text[0] == '-' { -seconds } else { seconds })
 }
 
-priv fn no_zone(m: artery.core.Meaning, hint: str, at: u64) -> artery.core.Error {
+priv fn no_zone(m: spike.core.Meaning, hint: str, at: u64) -> spike.core.Error {
     bad("the rules of time zone '${if m is .Timestamp { zone, .. } { zone } else { "" }}' are not known here$hint", at)
 }
 
@@ -135,7 +135,7 @@ priv fn read_moment(text: [u8]) -> Option<Moment> {
     .Some(out)
 }
 
-priv fn read_time(text: [u8], day: i64, zone: Zone) -> i64 fails { artery.core.Error } {
+priv fn read_time(text: [u8], day: i64, zone: Zone) -> i64 fails { spike.core.Error } {
     let .Some(m) = read_moment(text) else { fail failed("${quote(text)} is not a ${if day == 1 { "date like '2024-01-31'" } else { "time like '2024-01-31 10:20:30'" }}") }
     if day == 1 { return m.day }
     let away: i64 = match (m.offset, zone) {
@@ -150,13 +150,13 @@ priv fn read_time(text: [u8], day: i64, zone: Zone) -> i64 fails { artery.core.E
     whole * second + m.nanos / (NANOS / day)
 }
 
-priv fn time_literal(text: str, moment: bool, at: u64) -> Value fails { artery.core.Error } {
+priv fn time_literal(text: str, moment: bool, at: u64) -> Value fails { spike.core.Error } {
     if !moment { return to_time(constant(.Some(.Str(text.clone())), at), .Date { bits: 32 }, false)? }
     let zone = if read_moment(text) is .Some(m) && m.offset is .Some(_) { "UTC" } else { "" }
     to_time(constant(.Some(.Str(text.clone())), at), .Timestamp { unit: .Micro, zone: zone.clone() }, false)?
 }
 
-priv fn as_time(move v: Value, m: artery.core.Meaning) -> Value {
+priv fn as_time(move v: Value, m: spike.core.Meaning) -> Value {
     v.holds = .Time
     v.meaning = .Some(m.clone())
     v
@@ -168,7 +168,7 @@ priv fn as_number(move v: Value) -> Value {
     v
 }
 
-priv fn retyped(move v: Value, was: Value) -> Value fails { artery.core.Error } {
+priv fn retyped(move v: Value, was: Value) -> Value fails { spike.core.Error } {
     if !(v.node is .Column(_)) || v.holds == was.holds && v.meaning == was.meaning { return v }
     let (holds, meaning, at) = (v.holds, v.meaning.clone(), v.at)
     let out = call(.Times(1), [move v], holds, at)?
@@ -176,18 +176,18 @@ priv fn retyped(move v: Value, was: Value) -> Value fails { artery.core.Error } 
     out
 }
 
-priv fn plus(move v: Value, n: i64) -> Value fails { artery.core.Error } {
+priv fn plus(move v: Value, n: i64) -> Value fails { spike.core.Error } {
     let at = v.at
     if n == 0 { v } else { call(.Add, [move v, constant(.Some(.I64(n)), at)], .I64, at)? }
 }
 
-priv fn rescale(move v: Value, from: i64, to: i64, down: bool) -> Value fails { artery.core.Error } {
+priv fn rescale(move v: Value, from: i64, to: i64, down: bool) -> Value fails { spike.core.Error } {
     let at = v.at
     if from == to { return v }
     call(if to > from { .Times(to / from) } else { .Parts { of: from / to, down } }, [move v], .I64, at)?
 }
 
-priv fn to_time(move v: Value, to: artery.core.Meaning, soft: bool) -> Value fails { artery.core.Error } {
+priv fn to_time(move v: Value, to: spike.core.Meaning, soft: bool) -> Value fails { spike.core.Error } {
     let at = v.at
     let wanted = sort_of(to)
     match v.holds {
@@ -203,20 +203,20 @@ priv fn to_time(move v: Value, to: artery.core.Meaning, soft: bool) -> Value fai
     if sort_of(from) != wanted { fail bad("${describe(v)} cannot become ${describe_time(to)}", at) }
     let (a, b) = (per_day(from), per_day(to))
     let (here, there) = (zone_of(from), zone_of(to))
-    let v = as_number(move v)
+    let value = as_number(move v)
     if from is .Timestamp { .. } && (here is .Unsaid || there is .Unsaid) && here != there {
         if here is .Named || there is .Named { fail no_zone(if here is .Named { from } else { to }, "; give an offset, as in '2024-01-01T00:00:00+01:00'", at) }
         let away = (if here is .Seconds(s) { s } else { 0 }) - (if there is .Seconds(s) { s } else { 0 })
-        v = plus(move v, away * (a / 86_400))?
+        value = plus(move value, away * (a / 86_400))?
     }
-    as_time(rescale(move v, a, b, to is .Date { .. })?, to)
+    as_time(rescale(move value, a, b, to is .Date { .. })?, to)
 }
 
-priv fn both_times(a: artery.core.Meaning, b: artery.core.Meaning) -> Option<artery.core.Meaning> {
+priv fn both_times(a: spike.core.Meaning, b: spike.core.Meaning) -> Option<spike.core.Meaning> {
     if a == b { return .Some(a.clone()) }
     if sort_of(a) != sort_of(b) { return .None }
     let (finer, other) = if per_day(a) >= per_day(b) { (a.clone(), b.clone()) } else { (b.clone(), a.clone()) }
-    let unit: artery.core.TimeUnit = match finer { .Timestamp { unit, .. } => unit, .Date { bits: 64 } => .Milli, _ => return .Some(finer) }
+    let unit: spike.core.TimeUnit = match finer { .Timestamp { unit, .. } => unit, .Date { bits: 64 } => .Milli, _ => return .Some(finer) }
     let zone = match (a, b) {
         (.Timestamp { zone, .. }, _) if !zone.is_empty() => zone.clone()
         (_, .Timestamp { zone, .. }) => zone.clone()
@@ -227,13 +227,13 @@ priv fn both_times(a: artery.core.Meaning, b: artery.core.Meaning) -> Option<art
     .Some(.Timestamp { unit, zone })
 }
 
-priv fn in_step(move a: Value, move b: Value) -> (Value, Value) fails { artery.core.Error } {
+priv fn in_step(move a: Value, move b: Value) -> (Value, Value) fails { spike.core.Error } {
     if !(a.holds is .Time) && !(b.holds is .Time) { return (a, b) }
-    artery.core.need_extras()?
+    spike.core.need_extras()?
     times_in_step(move a, move b)?
 }
 
-@inline(never) priv fn times_in_step(move a: Value, move b: Value) -> (Value, Value) fails { artery.core.Error } {
+@inline(never) priv fn times_in_step(move a: Value, move b: Value) -> (Value, Value) fails { spike.core.Error } {
     let x = a.meaning.clone() ?? .Null
     let y = b.meaning.clone() ?? .Null
     if a.holds is .Null { return (as_time(move a, y), b) }
@@ -245,14 +245,14 @@ priv fn in_step(move a: Value, move b: Value) -> (Value, Value) fails { artery.c
     (to_time(move a, shared, false)?, to_time(move b, shared, false)?)
 }
 
-priv fn loses(v: Value, to: artery.core.Meaning) -> bool fails { artery.core.Error } {
+priv fn loses(v: Value, to: spike.core.Meaning) -> bool fails { spike.core.Error } {
     if !(to is .Date { .. }) || !(v.meaning is .Some(.Timestamp { .. })) || !(v.node is .Const(.Some(_))) { return false }
     let day = to_time(v.clone(), to, false)?
     let back = to_time(move day, v.meaning.clone() ?? .Null, false)?
     back.node != v.node
 }
 
-priv fn time_arithmetic(f: Func, move a: Value, move b: Value, at: u64) -> Value fails { artery.core.Error } {
+priv fn time_arithmetic(f: Func, move a: Value, move b: Value, at: u64) -> Value fails { spike.core.Error } {
     let (x, y) = (sort_of(a.meaning ?? .Null), sort_of(b.meaning ?? .Null))
     let adds = f is .Add
     if adds || f is .Sub {
@@ -260,7 +260,7 @@ priv fn time_arithmetic(f: Func, move a: Value, move b: Value, at: u64) -> Value
             let m = a.meaning.clone() ?? b.meaning.clone() ?? .Null
             return as_time(constant(.None, at), m)
         }
-        let date: artery.core.Meaning = .Date { bits: 32 }
+        let date: spike.core.Meaning = .Date { bits: 32 }
         let (first, second) = (a.meaning.clone() ?? .Null, b.meaning.clone() ?? .Null)
         if first is .Date { .. } && b.holds is .I64 { return as_time(call(f, [as_number(to_time(move a, date, false)?), move b], .I64, at)?, date) }
         if adds && second is .Date { .. } && a.holds is .I64 { return time_arithmetic(f, move b, move a, at)? }
@@ -269,16 +269,16 @@ priv fn time_arithmetic(f: Func, move a: Value, move b: Value, at: u64) -> Value
         }
         if !adds && x == .Some(.Point) && y == .Some(.Point) {
             let m = both_times(first, second) ?? .Null
-            let unit: artery.core.TimeUnit = if m is .Timestamp { unit, .. } { unit } else { .Milli }
+            let unit: spike.core.TimeUnit = if m is .Timestamp { unit, .. } { unit } else { .Milli }
             let args: Vec<Value> = [as_number(to_time(move a, m, false)?), as_number(to_time(move b, m, false)?)]
             return as_time(call(f, move args, .I64, at)?, .Duration { unit })
         }
         if y == .Some(.Span) && (x == .Some(.Point) || x == .Some(.Span)) {
-            let unit: artery.core.TimeUnit = match if per_day(first) > per_day(second) { first.clone() } else { second.clone() } {
+            let unit: spike.core.TimeUnit = match if per_day(first) > per_day(second) { first.clone() } else { second.clone() } {
                 .Timestamp { unit, .. } | .Duration { unit } => unit
                 _ => .Milli
             }
-            let out: artery.core.Meaning = match first {
+            let out: spike.core.Meaning = match first {
                 .Duration { .. } => .Duration { unit }
                 .Timestamp { zone, .. } => .Timestamp { unit, zone: zone.clone() }
                 _ => .Timestamp { unit, zone: "" }
@@ -291,7 +291,7 @@ priv fn time_arithmetic(f: Func, move a: Value, move b: Value, at: u64) -> Value
     fail bad("${describe(a)} and ${describe(b)} do not go together here", at)
 }
 
-priv fn shown_time(move v: Value) -> Value fails { artery.core.Error } {
+priv fn shown_time(move v: Value) -> Value fails { spike.core.Error } {
     let at = v.at
     let m = v.meaning.clone() ?? .Null
     let zone = zone_of(m)
@@ -346,15 +346,15 @@ priv fn show_time(n: i64, day: i64, zone: Zone, clock: bool, mut out: Vec<u8>) {
     push_padded(mut out, away.abs() / 60 % 60, 2)
 }
 
-priv const OF_NUMBERS: [(str, artery.core.TimeUnit); 5] = [
+priv const OF_NUMBERS: [(str, spike.core.TimeUnit); 5] = [
     ("to_timestamp_seconds", .Second), ("from_unixtime", .Second), ("to_timestamp_millis", .Milli), ("to_timestamp_micros", .Micro)
     ("to_timestamp_nanos", .Nano)
 ]
 
-priv fn time_call(name: str, mut args: Vec<Value>, at: u64) -> Option<Value> fails { artery.core.Error } {
+priv fn time_call(name: str, mut args: Vec<Value>, at: u64) -> Option<Value> fails { spike.core.Error } {
     if same_word(name, "to_date") && args.len() == 1 { return .Some(cast_to(last(mut args), .Date, false)?) }
     if args.len() == 1 {
-        let from_number: Option<artery.core.TimeUnit> = .None
+        let from_number: Option<spike.core.TimeUnit> = .None
         for (n, unit) in OF_NUMBERS {
             if same_word(name, n) { from_number = .Some(unit) }
         }
@@ -381,7 +381,7 @@ priv fn time_call(name: str, mut args: Vec<Value>, at: u64) -> Option<Value> fai
     if which.node is .Const(.Some(.Str(word))) { found = part_named(word) }
     let .Some(p) = found else { fail bad("expected a part of a time, such as 'month'", which.at) }
     if v.holds is .Str { v = to_time(move v, .Timestamp { unit: .Micro, zone: "" }, false)? }
-    let m: artery.core.Meaning = v.meaning.clone() ?? .Null
+    let m: spike.core.Meaning = v.meaning.clone() ?? .Null
     let known = m is .Date { .. } | .Timestamp { .. } || part && m is .Time { .. }
     if !(v.holds is .Time) || !known { fail bad("expected a date or time, and this is ${describe(v)}", v.at) }
     if !part && m is .Date { .. } {
@@ -434,7 +434,7 @@ priv fn date_part(n: i64, part: Part, day: i64) -> i64 {
     }
 }
 
-priv fn date_trunc(n: i64, part: Part, day: i64) -> i64 fails { artery.core.Error } {
+priv fn date_trunc(n: i64, part: Part, day: i64) -> i64 fails { spike.core.Error } {
     let step: i64 = match part { .Hour => 3_600_000_000_000, .Minute => 60_000_000_000, .Second => 1_000_000_000, .Milli => 1_000_000, .Micro => 1000, _ => 0 }
     if step > 0 {
         let count = step / std.num.min(step, NANOS / day)
@@ -452,7 +452,7 @@ priv fn date_trunc(n: i64, part: Part, day: i64) -> i64 fails { artery.core.Erro
     start.checked_mul(day) ?? { fail failed("a time out of range") }
 }
 
-priv fn describe_time(m: artery.core.Meaning) -> str {
+priv fn describe_time(m: spike.core.Meaning) -> str {
     match m {
         .Date { .. } => "a date"
         .Time { .. } => "a time of day"
@@ -462,7 +462,7 @@ priv fn describe_time(m: artery.core.Meaning) -> str {
     }
 }
 
-priv fn time_row(f: Func, args: [Block], i: u64, mut out: Block) -> Option<bool> fails { artery.core.Error } {
+priv fn time_row(f: Func, args: [Block], i: u64, mut out: Block) -> Option<bool> fails { spike.core.Error } {
     match f {
         .Times(by) => out.ints.push(args[0].int(i).checked_mul(by) ?? { fail failed("a time out of range") })
         .Parts { of, down } => out.ints.push(if down { args[0].int(i).div_floor(of) } else { args[0].int(i) / of })

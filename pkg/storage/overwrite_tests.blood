@@ -1,30 +1,30 @@
 /// Replacing a whole table, by name.
-namespace artery.storage.tests
+namespace spike.storage.tests
 
-priv const OTHER: artery.core.Schema = artery.core.Schema { fields: [artery.core.Field { name: "n", kind: .I64 }] }
+priv const OTHER: spike.core.Schema = spike.core.Schema { fields: [spike.core.Field { name: "n", kind: .I64 }] }
 
-priv fn numbers(values: [i64]) -> artery.storage.Op {
-    .Insert(artery.core.Batch { schema: OTHER.clone(), rows: values.len().to_u32(), columns: [artery.core.Column { data: .I64(values.to_vec()) }] })
+priv fn numbers(values: [i64]) -> spike.storage.Op {
+    .Insert(spike.core.Batch { schema: OTHER.clone(), rows: values.len().to_u32(), columns: [spike.core.Column { data: .I64(values.to_vec()) }] })
 }
 
-priv fn old_table() needs { std.sys.Fs, std.tasks.Tasks, artery.storage.StoreOps } fails { artery.core.Error } {
-    let t = artery.storage.Table.create(DIR, schema(), SHARED)?
+priv fn old_table() needs { std.sys.Fs, std.tasks.Tasks, spike.storage.StoreOps } fails { spike.core.Error } {
+    let t = spike.storage.Table.create(DIR, schema(), SHARED)?
     defer t.close()?
     let _ = t.begin()?
     let _ = t.append(.Insert(rows(1, 40)))?
-    let dead = artery.core.DocBits.none(40)
+    let dead = spike.core.DocBits.none(40)
     dead.insert(3)
     t.publish([segment(1, 40)?], [], [(0, move dead)], 1)?
     let _ = t.append(.Insert(rows(2, 30)))?
     t.end()
 }
 
-priv fn replace_it(options: artery.storage.Options) needs { std.sys.Fs, std.tasks.Tasks, artery.storage.StoreOps } fails { artery.core.Error } {
-    artery.storage.Table.close(artery.storage.replace_table("/db", "docs", OTHER, [numbers([5, 6, 7])], options)?)?
+priv fn replace_it(options: spike.storage.Options) needs { std.sys.Fs, std.tasks.Tasks, spike.storage.StoreOps } fails { spike.core.Error } {
+    spike.storage.Table.close(spike.storage.replace_table("/db", "docs", OTHER, [numbers([5, 6, 7])], options)?)?
 }
 
-priv fn is_replaced() -> bool needs { std.sys.Fs, std.tasks.Tasks, artery.storage.StoreOps } fails { artery.core.Error } {
-    let t = artery.storage.Table.open(DIR, SHARED)?
+priv fn is_replaced() -> bool needs { std.sys.Fs, std.tasks.Tasks, spike.storage.StoreOps } fails { spike.core.Error } {
+    let t = spike.storage.Table.open(DIR, SHARED)?
     defer t.close()?
     t.verify()?
     if t.schema() == OTHER {
@@ -35,7 +35,7 @@ priv fn is_replaced() -> bool needs { std.sys.Fs, std.tasks.Tasks, artery.storag
     false
 }
 
-test "replacing a table leaves the old one or the new one, whatever goes wrong when" { provide { std.sys.Env.Empty, artery.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } { provide { std.sys.Clock.Live } {
+test "replacing a table leaves the old one or the new one, whatever goes wrong when" { provide { std.sys.Env.Empty, spike.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } { provide { std.sys.Clock.Live } {
     provide { std.sim.SimDisk, std.sys.SimFs, std.tasks.PoolTasks } {
         old_table()?
         let _ = std.sim.Disk.run(.Cut { at: 0, before: false })?
@@ -74,7 +74,7 @@ test "replacing a table leaves the old one or the new one, whatever goes wrong w
     }
  } } }}
 
-test "a table that cannot be opened is replaced too, and one that is not there is made" { provide { std.sys.Env.Empty, artery.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } { provide { std.sys.Clock.Live } {
+test "a table that cannot be opened is replaced too, and one that is not there is made" { provide { std.sys.Env.Empty, spike.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } { provide { std.sys.Clock.Live } {
     provide { std.sys.MemFs, std.tasks.PoolTasks } {
         for damage in 0..6u32 {
             if damage > 0 { old_table()? }
@@ -87,18 +87,18 @@ test "a table that cannot be opened is replaced too, and one that is not there i
             }
             replace_it(if damage == 5 { .{} } else { SHARED })?
             assert is_replaced()?
-            artery.storage.drop_table("/db", "docs", false)?
+            spike.storage.drop_table("/db", "docs", false)?
         }
-        let t = artery.storage.Table.create(DIR, schema(), .{})?
+        let t = spike.storage.Table.create(DIR, schema(), .{})?
         defer t.close()?
         assert (try replace_it(.{})) is .Err(.Locked { .. })
     }
  } } }}
 
-test "other open tables find a replaced one, and go on writing to it" { provide { std.sys.Env.Empty, artery.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } { provide { std.sys.Clock.Live } {
+test "other open tables find a replaced one, and go on writing to it" { provide { std.sys.Env.Empty, spike.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } { provide { std.sys.Clock.Live } {
     provide { std.sim.SimDisk, std.sys.SimFs, std.tasks.PoolTasks } {
         old_table()?
-        let a = artery.storage.Table.open(DIR, SHARED)?
+        let a = spike.storage.Table.open(DIR, SHARED)?
         defer a.close()?
         replace_it(SHARED)?
         assert (try { news(a.refresh()?)? }) == .Ok(.None) && a.schema() == OTHER
@@ -106,7 +106,7 @@ test "other open tables find a replaced one, and go on writing to it" { provide 
         assert (try a.append(.Insert(rows(1, 1)))) is .Err(.Invalid { .. })
         let _ = a.append(numbers([8]))?
         a.end()
-        let b = artery.storage.Table.open(DIR, SHARED)?
+        let b = spike.storage.Table.open(DIR, SHARED)?
         defer b.close()?
         assert log_of(mut b)? == [5, 8] && b.next_segment_id() == 1
     }

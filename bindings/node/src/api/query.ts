@@ -1,6 +1,6 @@
 import type { RecordBatch, Table as ArrowTable } from "apache-arrow";
 import { type Pick, queryVector, toArrow, toObjects } from "./data.js";
-import { ArteryError } from "./errors.js";
+import { SpikeError } from "./errors.js";
 import { type FullTextQuery, textFor } from "./fulltext.js";
 import { decode, type Rows } from "./ipc.js";
 
@@ -19,7 +19,7 @@ export interface Reranker {
 }
 
 function scoreMode(s: ReturnScore): ReturnScore {
-  if (s !== "relevance" && s !== "all") throw new ArteryError("Invalid", `returnScore: ${s}`);
+  if (s !== "relevance" && s !== "all") throw new SpikeError("Invalid", `returnScore: ${s}`);
   return s;
 }
 
@@ -27,7 +27,7 @@ function scoreMode(s: ReturnScore): ReturnScore {
 export class RRFReranker implements Reranker {
   private constructor(readonly fusion: object, readonly returnScore: ReturnScore) {}
   static async create(k = 60, returnScore: ReturnScore = "relevance"): Promise<RRFReranker> {
-    if (!(k >= 0 && k < Infinity)) throw new ArteryError("Invalid", `k: ${k}`);
+    if (!(k >= 0 && k < Infinity)) throw new SpikeError("Invalid", `k: ${k}`);
     return new RRFReranker({ rrf: { k } }, scoreMode(returnScore));
   }
 }
@@ -36,7 +36,7 @@ export class RRFReranker implements Reranker {
 export class LinearCombinationReranker implements Reranker {
   private constructor(readonly fusion: object, readonly returnScore: ReturnScore) {}
   static async create(weight = 0.7, returnScore: ReturnScore = "relevance"): Promise<LinearCombinationReranker> {
-    if (!(weight >= 0 && weight <= 1)) throw new ArteryError("Invalid", `weight: ${weight}`);
+    if (!(weight >= 0 && weight <= 1)) throw new SpikeError("Invalid", `weight: ${weight}`);
     return new LinearCombinationReranker({ linear: { weight } }, scoreMode(returnScore));
   }
 }
@@ -72,7 +72,7 @@ export class Query implements AsyncIterable<RecordBatch> {
 
   select(columns: string | string[] | Map<string, string> | Record<string, string>): this {
     if (typeof columns !== "string" && (typeof columns !== "object" || columns === null)) {
-      throw new ArteryError("Invalid", `select: ${columns}`);
+      throw new SpikeError("Invalid", `select: ${columns}`);
     }
     if (typeof columns === "string") this.columns = new Map([[columns, columns]]);
     else if (Array.isArray(columns)) this.columns = new Map(columns.map((name) => [name, name]));
@@ -80,15 +80,15 @@ export class Query implements AsyncIterable<RecordBatch> {
     this.plain = typeof columns === "string" || Array.isArray(columns);
     if (!this.plain) {
       for (const [name, source] of this.columns) {
-        if (typeof source !== "string") throw new ArteryError("Invalid", `expr: ${source}`);
-        if (COMPUTED.includes(name) && name !== source) throw new ArteryError("Invalid", `reserved: ${name}`);
+        if (typeof source !== "string") throw new SpikeError("Invalid", `expr: ${source}`);
+        if (COMPUTED.includes(name) && name !== source) throw new SpikeError("Invalid", `reserved: ${name}`);
       }
     }
     return this;
   }
 
   where(predicate: string): this {
-    if (typeof predicate !== "string") throw new ArteryError("Invalid", `where: ${predicate}`);
+    if (typeof predicate !== "string") throw new SpikeError("Invalid", `where: ${predicate}`);
     this.params.filter = predicate;
     return this;
   }
@@ -141,7 +141,7 @@ export class Query implements AsyncIterable<RecordBatch> {
     } else if (reranker?.rerankHybrid || reranker?.rerankVector || reranker?.rerankFts) {
       this.rr = reranker;
       this.rq = queryString;
-    } else throw new ArteryError("Unsupported", "reranker");
+    } else throw new SpikeError("Unsupported", "reranker");
     return this;
   }
 
@@ -169,19 +169,26 @@ export class Query implements AsyncIterable<RecordBatch> {
     const t = this.params.text !== undefined;
     const limit = this.limitOf();
     const k = Math.min(limit + this.skipped, MAX_LIMIT);
-    if (!v && !t) throw new ArteryError("Invalid", "rerank");
-    if (v && !t && !this.rq) throw new ArteryError("Invalid", "queryString");
-    if (!(v && t ? r.rerankHybrid : v ? r.rerankVector : r.rerankFts)) throw new ArteryError("Unsupported", "reranker");
+    if (!v && !t) throw new SpikeError("Invalid", "rerank");
+    if (v && !t && !this.rq) throw new SpikeError("Invalid", "queryString");
+    if (!(v && t ? r.rerankHybrid : v ? r.rerankVector : r.rerankFts)) throw new SpikeError("Unsupported", "reranker");
+    const filter = typeof this.params.filter === "string" ? this.params.filter : null;
+    const postfilter = filter !== null && this.params.postfilter === true;
     const leg = (uv: boolean, ut: boolean) => {
       const q = new Query(this.source, this);
-      Object.assign(q, {
-        rr: undefined,
-        rowId: true,
-        skipped: 0,
-        wanted: v && t ? Math.max(k, Number(this.params.ef) || 64) : k,
-        vector: uv ? q.vector : null,
-      });
-      Object.assign(q.params, { text: ut ? q.params.text : undefined, fusion: undefined, return_score: undefined });
+      q.rr = undefined;
+      q.rowId = true;
+      q.skipped = 0;
+      q.wanted = v && t ? Math.max(k, Number(this.params.ef) || 64) : k;
+      q.vector = uv ? q.vector : null;
+      if (this.columns && !this.plain) q.params.compute = Object.fromEntries([...this.columns].filter(([name]) => !COMPUTED.includes(name)));
+      q.columns = null;
+      q.plain = true;
+      if (!ut) q.params.text = undefined;
+      q.params.fusion = undefined;
+      q.params.return_score = undefined;
+      delete q.params.postfilter;
+      if (postfilter) delete q.params.filter;
       return q.toArray();
     };
     const qs = this.rq ?? (typeof this.params.text === "string" ? this.params.text : JSON.stringify(this.params.text));
@@ -189,11 +196,20 @@ export class Query implements AsyncIterable<RecordBatch> {
       ? await r.rerankHybrid!(qs, await leg(true, false), await leg(false, true))
       : v ? await r.rerankVector!(qs, await leg(true, false))
         : await r.rerankFts!(qs, await leg(false, true));
-    return out.slice(this.skipped, this.skipped + limit);
+    let rows = (out as Record<string, unknown>[]).slice(0, k);
+    if (postfilter && filter !== null && rows.length > 0) {
+      if (!rows.every((row) => row && typeof row === "object" && Object.hasOwn(row, "_rowid"))) {
+        throw new SpikeError("Invalid", "postfilter needs _rowid");
+      }
+      const allowed = await this.allowedRowIds(filter);
+      rows = rows.filter((row) => allowed.has(row._rowid));
+    }
+    rows = rows.slice(this.skipped, this.skipped + limit);
+    return this.project(rows);
   }
 
   async toArrow(): Promise<ArrowTable> {
-    if (this.rr) throw new ArteryError("Unsupported", "reranker");
+    if (this.rr) throw new SpikeError("Unsupported", "reranker");
     const { rows, picks, skip, take } = await this.run();
     return toArrow(rows, picks, skip, take);
   }
@@ -205,7 +221,7 @@ export class Query implements AsyncIterable<RecordBatch> {
   private limitOf(): number {
     const ranked = this.vector !== null || this.params.text !== undefined;
     const limit = this.wanted ?? (ranked ? DEFAULT_LIMIT : MAX_LIMIT);
-    if (ranked && limit === 0) throw new ArteryError("Invalid", "limit");
+    if (ranked && limit === 0) throw new SpikeError("Invalid", "limit");
     return limit;
   }
 
@@ -215,8 +231,8 @@ export class Query implements AsyncIterable<RecordBatch> {
     const query = {
       ...this.params,
       limit: want,
-      select: this.plain ? names : [],
-      compute: this.plain ? undefined : Object.fromEntries(names!.map((name) => [name, this.columns!.get(name)])),
+      select: this.columns === null ? undefined : this.plain ? names : [],
+      compute: this.columns && !this.plain ? Object.fromEntries(names!.map((name) => [name, this.columns!.get(name)])) : this.params.compute,
     };
     const vector = await this.vector;
     for (;;) {
@@ -241,7 +257,7 @@ export class Query implements AsyncIterable<RecordBatch> {
     const wanted = this.columns?.keys() ?? names.filter((name) => !COMPUTED.includes(name));
     const picks = [...wanted].map((name) => {
       const from = names.indexOf(name);
-      if (from < 0) throw new ArteryError("NotFound", `No column '${name}'`);
+      if (from < 0) throw new SpikeError("NotFound", `No column '${name}'`);
       return { from, name };
     });
     for (const [from, name] of names.entries()) {
@@ -249,6 +265,32 @@ export class Query implements AsyncIterable<RecordBatch> {
       if (!picks.some((pick) => pick.from === from)) picks.push({ from, name });
     }
     return picks;
+  }
+
+  private async allowedRowIds(filter: string): Promise<Set<unknown>> {
+    const rows = decode(await this.source.search(JSON.stringify({ filter, limit: MAX_LIMIT, select: [] }), null));
+    const from = rows.fields.findIndex((field) => field.name === "_rowid");
+    return new Set(from < 0 ? [] : toObjects(rows, [{ from, name: "_rowid" }]).map((row) => row._rowid));
+  }
+
+  private project(rows: Record<string, unknown>[]): Record<string, unknown>[] {
+    if (!this.columns) {
+      return this.rowId ? rows : rows.map((row) => {
+        if (!row || typeof row !== "object") return row;
+        const copy = { ...row };
+        delete copy._rowid;
+        return copy;
+      });
+    }
+    const names = [...this.columns.keys()];
+    const wanted = new Set([...names, ...COMPUTED.filter((name) => name !== "_rowid" || this.rowId)]);
+    return rows.map((row) => {
+      if (!row || typeof row !== "object") throw new SpikeError("Invalid", "Bad result");
+      for (const name of names) if (!Object.hasOwn(row, name)) throw new SpikeError("NotFound", `No column '${name}'`);
+      const copy = { ...row };
+      for (const name of Object.keys(copy)) if (!wanted.has(name)) delete copy[name];
+      return copy;
+    });
   }
 }
 
@@ -271,7 +313,7 @@ export class VectorQuery extends Query {
   }
 
   distanceRange(lowerBound?: number, upperBound?: number): this {
-    if (this.params.text !== undefined) throw new ArteryError("Invalid", "distanceRange");
+    if (this.params.text !== undefined) throw new SpikeError("Invalid", "distanceRange");
     this.range = lowerBound == null && upperBound == null ? null : [lowerBound, upperBound];
     return this;
   }
@@ -292,7 +334,7 @@ export class VectorQuery extends Query {
 
 function whole(value: number, what: string): number {
   if (!Number.isInteger(value) || value < 0 || value > MAX_LIMIT) {
-    throw new ArteryError("Invalid", `${what}: ${value}`);
+    throw new SpikeError("Invalid", `${what}: ${value}`);
   }
   return value;
 }

@@ -1,21 +1,21 @@
 /// Phrases, all of several words, and words that are nearly another, each compared with going through the text.
-namespace artery.text.nearly
+namespace spike.text.nearly
 
-priv fn column(rows: [str]) -> artery.core.Batch {
+priv fn column(rows: [str]) -> spike.core.Batch {
     let ends: Vec<u32> = []
     let bytes: Vec<u8> = []
     for row in rows {
         bytes.push_str(row)
         ends.push(bytes.len().to_u32())
     }
-    artery.core.Batch {
-        schema: artery.core.Schema { fields: [artery.core.Field { name: "text", kind: .Str }] }
+    spike.core.Batch {
+        schema: spike.core.Schema { fields: [spike.core.Field { name: "text", kind: .Str }] }
         rows: rows.len().to_u32()
-        columns: [artery.core.Column { data: .Str { ends, bytes } }]
+        columns: [spike.core.Column { data: .Str { ends, bytes } }]
     }
 }
 
-priv fn with_places() -> artery.core.TextRules { artery.core.TextRules { positions: true, ..artery.core.TextRules.plain() } }
+priv fn with_places() -> spike.core.TextRules { spike.core.TextRules { positions: true, ..spike.core.TextRules.plain() } }
 
 priv fn sample(mut rng: std.Tape, n: u64, vocab: u64, longest: u64) -> Vec<str> {
     let rows: Vec<str> = []
@@ -30,7 +30,7 @@ priv fn sample(mut rng: std.Tape, n: u64, vocab: u64, longest: u64) -> Vec<str> 
     rows
 }
 
-priv fn is_match(words: [str], w: artery.text.Wanted) -> bool {
+priv fn is_match(words: [str], w: spike.text.Wanted) -> bool {
     let groups: Vec<(u32, Vec<u64>)> = []
     for i in 0..w.terms.len() {
         let here = [at for at in 0..words.len() if words[at] == w.terms[i]]
@@ -55,14 +55,14 @@ test "phrases and all of some words are found where they are" (seed: u64) {
     let n = [3u64, 127, 128, 300, 6000, 9000][seed % 6]
     let (vocab, longest) = if seed % 2 == 0 { (12u64, 60u64) } else { (300u64, 12u64) }
     let rows = sample(mut rng, n, vocab, longest)
-    let e = artery.text.build(column(rows), 0, with_places(), [])?
-    let index = artery.text.Index.open(e.terms, e.postings, e.norms, n.to_u32())?
-    let plain = artery.text.build(column(rows), 0, artery.core.TextRules.plain(), [])?
-    let without = artery.text.Index.open(plain.terms, plain.postings, plain.norms, n.to_u32())?
-    let split = [artery.text.tokenize(row, artery.core.TextRules.plain(), [])? for row in rows]
-    let all = artery.core.AllDocs { n: n.to_u32() }
+    let e = spike.text.build(column(rows), 0, with_places(), [])?
+    let index = spike.text.Index.open(e.terms, e.postings, e.norms, n.to_u32())?
+    let plain = spike.text.build(column(rows), 0, spike.core.TextRules.plain(), [])?
+    let without = spike.text.Index.open(plain.terms, plain.postings, plain.norms, n.to_u32())?
+    let split = [spike.text.tokenize(row, spike.core.TextRules.plain(), [])? for row in rows]
+    let all = spike.core.AllDocs { n: n.to_u32() }
     for _ in 0..12u64 {
-        let w = artery.text.Wanted { terms: [], places: [], how: [artery.text.How.Any, .All, .Phrase { slop: 0 }, .Phrase { slop: 0 }, .Phrase { slop: 2 }][rng.pick(5)] }
+        let w = spike.text.Wanted { terms: [], places: [], how: [spike.text.How.Any, .All, .Phrase { slop: 0 }, .Phrase { slop: 0 }, .Phrase { slop: 2 }][rng.pick(5)] }
         let place: u32 = 0
         for i in 0..rng.pick(4) + 1 {
             if i > 0 { place += [0u32, 1, 1, 1, 2][rng.pick(5)] }
@@ -73,31 +73,31 @@ test "phrases and all of some words are found where they are" (seed: u64) {
             w.terms.push(term)
             w.places.push(place)
         }
-        let stats = artery.text.Stats { found: Vec.filled(w.terms.len(), 0) }
+        let stats = spike.text.Stats { found: Vec.filled(w.terms.len(), 0) }
         index.add_stats(w.terms, mut stats)?
-        let docs = artery.core.DocBits.none(n.to_u32())
+        let docs = spike.core.DocBits.none(n.to_u32())
         let keep = [1u64, 1, 10, 500][rng.pick(4)]
         for doc in 0..n { if rng.pick(keep) == 0 { docs.insert(doc.to_u32()) } }
         let sorted = w.terms.clone()
         sorted.sort()
-        let sorted_stats = artery.text.Stats { found: Vec.filled(sorted.len(), 0) }
+        let sorted_stats = spike.text.Stats { found: Vec.filled(sorted.len(), 0) }
         without.add_stats(sorted, mut sorted_stats)?
-        let any = without.search(sorted, sorted_stats, artery.text.Bm25 {}, docs, n.to_u32())?
-        assert index.search(sorted, sorted_stats, artery.text.Bm25 {}, docs, n.to_u32())? == any
+        let any = without.search(sorted, sorted_stats, spike.text.Bm25 {}, docs, n.to_u32())?
+        assert index.search(sorted, sorted_stats, spike.text.Bm25 {}, docs, n.to_u32())? == any
         let want = [m for m in any if is_match(split[m.doc.to_u64()], w)]
-        let best = index.matches(w, stats, artery.text.Bm25 {}, docs, .Some(n.to_u32()))?
+        let best = index.matches(w, stats, spike.text.Bm25 {}, docs, .Some(n.to_u32()))?
         assert same(best, want)
-        let few = index.matches(w, stats, artery.text.Bm25 {}, docs, .Some(5))?
+        let few = index.matches(w, stats, spike.text.Bm25 {}, docs, .Some(5))?
         assert few == best[0..std.num.min(best.len(), 5)]
-        let every = index.matches(w, stats, artery.text.Bm25 {}, docs, .None)?
+        let every = index.matches(w, stats, spike.text.Bm25 {}, docs, .None)?
         for i in 1..every.len() { assert every[i - 1].doc < every[i].doc }
         every.sort()
         assert every == best
-        if !(w.how is .Phrase { .. }) { assert same(without.matches(w, stats, artery.text.Bm25 {}, all, .Some(n.to_u32()))?, index.matches(w, stats, artery.text.Bm25 {}, all, .Some(n.to_u32()))?) }
+        if !(w.how is .Phrase { .. }) { assert same(without.matches(w, stats, spike.text.Bm25 {}, all, .Some(n.to_u32()))?, index.matches(w, stats, spike.text.Bm25 {}, all, .Some(n.to_u32()))?) }
     }
 }
 
-priv fn same(a: [artery.core.Match], b: [artery.core.Match]) -> bool {
+priv fn same(a: [spike.core.Match], b: [spike.core.Match]) -> bool {
     if a.len() != b.len() { return false }
     let x = a.to_vec()
     let y = b.to_vec()
@@ -108,31 +108,31 @@ priv fn same(a: [artery.core.Match], b: [artery.core.Match]) -> bool {
 }
 
 test "words left out keep their places" {
-    let rules = artery.core.TextRules { positions: true, max_len: 10 }
+    let rules = spike.core.TextRules { positions: true, max_len: 10 }
     let rows = ["quick brown fox", "quick the brown fox", "brown quick", "quick abcdefghijklmnop brown", "the quick brown the fox"]
-    let e = artery.text.build(column(rows), 0, rules, [])?
-    let index = artery.text.Index.open(e.terms, e.postings, e.norms, 5)?
+    let e = spike.text.build(column(rows), 0, rules, [])?
+    let index = spike.text.Index.open(e.terms, e.postings, e.norms, 5)?
     let asks: [(str, [u32], u32)] = [
         ("quick brown", [0, 4], 0), ("quick the brown", [1, 3], 0), ("quick brown", [0, 1, 3, 4], 1), ("the brown", [0, 1, 2, 3, 4], 0),
         ("brown a fox", [4], 0), ("brown quick", [2], 7), ("quick 0123456789abc brown", [1, 3], 0),
     ]
     for ask in asks {
         let places: Vec<u32> = []
-        let terms = artery.text.tokenize_at(ask.0, rules, [], mut places)?
-        let stats = artery.text.Stats { found: Vec.filled(terms.len(), 0) }
+        let terms = spike.text.tokenize_at(ask.0, rules, [], mut places)?
+        let stats = spike.text.Stats { found: Vec.filled(terms.len(), 0) }
         index.add_stats(terms, mut stats)?
-        let found = index.matches(artery.text.Wanted { terms, places, how: .Phrase { slop: ask.2 } }, stats, artery.text.Bm25 {}, artery.core.AllDocs { n: 5 }, .None)?
+        let found = index.matches(spike.text.Wanted { terms, places, how: .Phrase { slop: ask.2 } }, stats, spike.text.Bm25 {}, spike.core.AllDocs { n: 5 }, .None)?
         assert [m.doc for m in found] == ask.1
     }
 }
 
 test "a name and its first part are at one place" {
-    let rules = artery.core.TextRules { words: .Code { rules: artery.core.CodeRules { split: true } }, stem: false, drop_stop_words: false, max_len: 12 }
+    let rules = spike.core.TextRules { words: .Code { rules: spike.core.CodeRules { split: true } }, stem: false, drop_stop_words: false, max_len: 12 }
     let places: Vec<u32> = []
-    assert artery.text.tokenize_at("getUserName2 now x_y", rules, [], mut places)? == ["get", "user", "name", "2", "now", "x_y", "x", "y"]
+    assert spike.text.tokenize_at("getUserName2 now x_y", rules, [], mut places)? == ["get", "user", "name", "2", "now", "x_y", "x", "y"]
     assert places == [0u32, 1, 2, 3, 4, 5, 5, 6]
     places.clear()
-    assert artery.text.tokenize_at("fooBar baz", rules, [], mut places)? == ["foobar", "foo", "bar", "baz"]
+    assert spike.text.tokenize_at("fooBar baz", rules, [], mut places)? == ["foobar", "foo", "bar", "baz"]
     assert places == [0u32, 0, 1, 2]
 }
 
@@ -168,8 +168,8 @@ test "the words near another are those a few edits away" (seed: u64) {
         for _ in 0..rng.pick(9) + 1 { word.push(letters[rng.pick(letters.len())]) }
         words.push(word)
     }
-    let e = artery.text.build(column(words), 0, artery.core.TextRules { words: .Whole, ..artery.core.TextRules.plain() }, [])?
-    let index = artery.text.Index.open(e.terms, e.postings, e.norms, words.len().to_u32())?
+    let e = spike.text.build(column(words), 0, spike.core.TextRules { words: .Whole, ..spike.core.TextRules.plain() }, [])?
+    let index = spike.text.Index.open(e.terms, e.postings, e.norms, words.len().to_u32())?
     words.sort()
     words.dedup()
     for _ in 0..40u64 {
@@ -194,8 +194,8 @@ test "the words near another are those a few edits away" (seed: u64) {
 test "damage to places and terms fails or answers, but never traps" (seed: u64) {
     let rng = std.tape.fresh(seed)
     let rows = sample(mut rng, 600, 30, 40)
-    let e = artery.text.build(column(rows), 0, with_places(), [])?
-    let docs = artery.core.AllDocs { n: 600 }
+    let e = spike.text.build(column(rows), 0, with_places(), [])?
+    let docs = spike.core.AllDocs { n: 600 }
     for round in 0..300u64 {
         let t = e.terms.clone()
         let p = e.postings.clone()
@@ -203,10 +203,10 @@ test "damage to places and terms fails or answers, but never traps" (seed: u64) 
             let byte = rng.pick(256).to_u8()
             if round % 3 == 0 { let at = rng.pick(t.len()); t.set(at, byte) } else { let at = rng.pick(p.len()); p.set(at, byte) }
         }
-        if (try artery.text.Index.open(t, p, e.norms, 600)) is .Ok(index) {
-            let stats = artery.text.Stats { docs: 600, tokens: 12_000, found: Vec.filled(3, 600) }
-            let w = artery.text.Wanted { terms: ["w0", "w${rng.pick(30)}", "w${rng.pick(30)}"], places: [0, 0, 1], how: .Phrase { slop: 0 } }
-            assert (try index.matches(w, stats, artery.text.Bm25 {}, docs, .None)) is .Ok(_) | .Err(.Corrupt { .. }) | .Err(.Invalid { .. })
+        if (try spike.text.Index.open(t, p, e.norms, 600)) is .Ok(index) {
+            let stats = spike.text.Stats { docs: 600, tokens: 12_000, found: Vec.filled(3, 600) }
+            let w = spike.text.Wanted { terms: ["w0", "w${rng.pick(30)}", "w${rng.pick(30)}"], places: [0, 0, 1], how: .Phrase { slop: 0 } }
+            assert (try index.matches(w, stats, spike.text.Bm25 {}, docs, .None)) is .Ok(_) | .Err(.Corrupt { .. }) | .Err(.Invalid { .. })
             assert (try index.near("w12", 1, 0, 50)) is .Ok(_) | .Err(.Corrupt { .. })
         }
     }

@@ -88,7 +88,7 @@ def _arrow_type(name: str, kind: Any) -> pa.DataType:
         return _one_type(name, [member.value for member in kind])
     if isinstance(kind, type) and issubclass(kind, pydantic.BaseModel):
         return pa.struct([_field(inner, info) for inner, info in kind.model_fields.items()])
-    raise InvalidInputError(f"field '{name}' has type {kind}, which ArteryDB does not store")
+    raise InvalidInputError(f"field '{name}' has type {kind}, which SpikeDB does not store")
 
 
 def _one_type(name: str, values: Any) -> pa.DataType:

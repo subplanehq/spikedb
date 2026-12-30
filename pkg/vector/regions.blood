@@ -3,7 +3,7 @@
 ///
 /// Rows are told apart by what they have along the axes of their codes' heads, which is where they differ
 /// most. The regions are found by k-means over some of the rows.
-namespace artery.vector
+namespace spike.vector
 
 priv const REGIONS: u32 = 1024
 priv const REGION_SAMPLE: u32 = 24
@@ -15,7 +15,7 @@ priv const REGIONS_START: u64 = 64 + 1024 * 128
 
 /// Whether to store the regions of a column of `docs` rows. In a smaller one a scan of the rows that pass
 /// takes no longer than a walk of the graph anyway.
-pub fn regions_help(docs: u32, encoding: artery.core.Encoding, dim: u32) -> bool {
+pub fn regions_help(docs: u32, encoding: spike.core.Encoding, dim: u32) -> bool {
     docs >= 65_536 && codes_help(encoding, dim) && code_heads(dim) > 0
 }
 
@@ -23,15 +23,23 @@ pub fn regions_help(docs: u32, encoding: artery.core.Encoding, dim: u32) -> bool
 pub struct RegionMaker {
     priv codes: Codes
     priv centers: std.bytes.Bytes
+    priv steps: [f32; 32]
 }
 
-priv fn Codes.head_point(c: Codes, doc: u32, mut out: std.bytes.Bytes) {
+priv fn head_steps(c: Codes) -> [f32; 32] {
+    let steps: [f32; 32] = [0.0; 32]
+    for head in 0..HEADS.to_u64() { steps[head] = head_step(c.start, c.dim, head) }
+    steps
+}
+
+priv fn Codes.head_point(c: Codes, doc: u32, steps: [f32], mut out: [u8]) {
     let at = plane_bytes(c.dim) * c.bits.to_u64() + CODE_SIDE_BYTES
     let nibbles = c.row(doc)[at..at + HEAD_BYTES]
     for head in 0..c.heads.to_u64() {
         let level = (nibbles[head % HEAD_BYTES] >> (if head < HEAD_BYTES { 0 } else { 4 })) & 15
-        let x = (level.to_f32() - 7.5) * head_step(c.start, c.dim, head)
-        out.push_u32_le(x.to_bits())
+        let x = (level.to_f32() - 7.5) * steps[head]
+        let bits = x.to_bits()
+        for b in 0..4u64 { out[head * 4 + b] = (bits >> (b * 8).to_u32()).to_u8() }
     }
 }
 
@@ -39,7 +47,7 @@ priv fn nearest_center(centers: [u8], point: [u8]) -> u32 {
     let (best, least): (u32, f32) = (0, std.f32.INFINITY)
     for i in 0..REGIONS {
         let at = i.to_u64() * CENTER_BYTES
-        let far = artery.kernel.l2_f32_rows(point, centers[at..at + CENTER_BYTES])
+        let far = spike.kernel.l2_f32_rows(point, centers[at..at + CENTER_BYTES])
         if far < least {
             least = far
             best = i
@@ -51,9 +59,14 @@ priv fn nearest_center(centers: [u8], point: [u8]) -> u32 {
 /// Looks at the column as a whole. Traps unless `codes` have heads and at least one row.
 pub fn RegionMaker.new(codes: Codes) -> RegionMaker {
     assert codes.heads == HEADS && codes.docs > 0
+    let steps = head_steps(codes)
     let ask = std.num.min(codes.docs, REGIONS * REGION_SAMPLE)
     let points = std.bytes.Bytes.with_capacity(ask.to_u64() * CENTER_BYTES)
-    for i in 0..ask { codes.head_point((i.to_u64() * codes.docs.to_u64() / ask.to_u64()).to_u32(), mut points) }
+    let point: [u8; 128] = [0; 128]
+    for i in 0..ask {
+        codes.head_point((i.to_u64() * codes.docs.to_u64() / ask.to_u64()).to_u32(), steps, mut point)
+        points.push_bytes(point[0..CENTER_BYTES])
+    }
     let centers = std.bytes.Bytes.new()
     for i in 0..REGIONS {
         let at = i.to_u64() * ask.to_u64() / REGIONS.to_u64() * CENTER_BYTES
@@ -73,17 +86,16 @@ pub fn RegionMaker.new(codes: Codes) -> RegionMaker {
             for j in 0..HEADS.to_u64() { centers.put_u32_le(i * CENTER_BYTES + j * 4, (sums[i * HEADS.to_u64() + j] / counts[i].to_f32()).to_bits()) }
         }
     }
-    RegionMaker { codes, centers }
+    RegionMaker { codes, centers, steps }
 }
 
 /// The regions of documents `from..to`, in the order they have in the section.
 pub fn RegionMaker.rows(m: RegionMaker, from: u32, to: u32) -> std.bytes.Bytes {
     let out = std.bytes.Bytes.with_capacity((to - from).to_u64() * 2)
-    let point = std.bytes.Bytes.with_capacity(CENTER_BYTES)
+    let point: [u8; 128] = [0; 128]
     for doc in from..to {
-        point.clear()
-        m.codes.head_point(doc, mut point)
-        out.push_u16_le(nearest_center(m.centers, point).to_u16())
+        m.codes.head_point(doc, m.steps, mut point)
+        out.push_u16_le(nearest_center(m.centers, point[0..CENTER_BYTES]).to_u16())
     }
     out
 }
@@ -101,42 +113,48 @@ pub fn RegionMaker.finish(move m: RegionMaker, move parts: Vec<std.bytes.Bytes>)
 /// A column's regions, borrowed from its `Regions` section.
 @derive(Copy)
 pub struct Regions {
+    priv docs: u32
     priv centers: [u8]
     priv rows: [u8]
 }
 
 /// Fails `Corrupt` unless `bytes` hold the regions of `docs` rows, and `Version` if they are of a later layout.
-pub fn Regions.open(bytes: [u8], docs: u32) -> Regions fails { artery.core.Error } {
+pub fn Regions.open(bytes: [u8], docs: u32) -> Regions fails { spike.core.Error } {
     if bytes.len() < 64 { fail .Corrupt { what: "regions cut short", at: 0 } }
     let version = std.bytes.load_u32_le(bytes, 0)
     if version > REGIONS_VERSION { fail .Version { found: version, supported: REGIONS_VERSION } }
     if std.bytes.load_u32_le(bytes, 4) != REGIONS || std.bytes.load_u32_le(bytes, 8) != HEADS || std.bytes.load_u32_le(bytes, 12) != docs || bytes.len() != REGIONS_START + docs.to_u64() * 2 {
         fail .Corrupt { what: "regions do not hold $docs rows", at: 0 }
     }
-    Regions { centers: bytes[64..REGIONS_START], rows: bytes[REGIONS_START..] }
+    Regions { docs, centers: bytes[64..REGIONS_START], rows: bytes[REGIONS_START..] }
 }
 
 @inline(always)
-priv fn Regions.of(r: Regions, doc: u32) -> u64 { (std.bytes.load_u16_le(r.rows, doc.to_u64() * 2) & (REGIONS - 1).to_u16()).to_u64() }
+priv fn Regions.of(r: Regions, doc: u32) -> u64 {
+    assert doc < r.docs
+    (std.bytes.load_u16_le(r.rows, doc.to_u64() * 2) & (REGIONS - 1).to_u16()).to_u64()
+}
 
 fn Regions.pick(r: Regions, point: [u8], by_dot: bool, docs: [u32], share: u64, mut out: Vec<u32>, mut sizes: [u64; 4]) -> bool {
+    for doc in docs { if doc >= r.docs { return false } }
     let counts: [u32; 1024] = [0; 1024]
     let seen: u64 = 0
     while (seen + 1) * REGION_ASK <= docs.len() {
         counts[r.of(docs[seen * REGION_ASK + std.rand.splitmix_word(0, seen) % REGION_ASK])] += 1
         seen += 1
     }
+    if seen < 2 { return false }
     let pairs: u64 = 0
     for n in counts { pairs += n.to_u64() * (n.to_u64() - std.num.min(n, 1).to_u64()) }
     if pairs * REGIONS.to_u64() > seen * seen * TOGETHER { return false }
-    let order: Vec<u64> = Vec.with_capacity(REGIONS.to_u64())
+    let order: [u64; 1024] = [0; 1024]
     for i in 0..REGIONS.to_u64() {
         let center = r.centers[i * CENTER_BYTES..(i + 1) * CENTER_BYTES]
-        let far = if by_dot { -artery.kernel.dot_f32_rows(point, center) } else { artery.kernel.l2_f32_rows(point, center) }
+        let far = if by_dot { -spike.kernel.dot_f32_rows(point, center) } else { spike.kernel.l2_f32_rows(point, center) }
         let bits = far.to_bits()
-        order.push(((if bits >> 31 == 1 { ~bits } else { bits | 0x8000_0000 }).to_u64() << 32) | i)
+        order[i] = ((if bits >> 31 == 1 { ~bits } else { bits | 0x8000_0000 }).to_u64() << 32) | i
     }
-    artery.core.sort(mut order)
+    spike.core.sort(mut order)
     let parts: [u8; 1024] = [0; 1024]
     let (have, part): (u64, u8) = (0, 0)
     for key in order {

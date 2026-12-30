@@ -1,5 +1,5 @@
 /// The columns of a result: those read from the table and those worked out from them.
-namespace artery.engine
+namespace spike.engine
 
 priv struct Plan {
     read: Vec<u64>
@@ -9,9 +9,9 @@ priv struct Plan {
     computed: Vec<Computed>
 }
 
-priv struct Computed { name: str, value: artery.filter.Value, from: Option<u64> }
+priv struct Computed { name: str, value: spike.filter.Value, from: Option<u64> }
 
-priv fn plan(schema: artery.core.Schema, query: artery.core.Query) -> Plan fails { artery.core.Error } {
+priv fn plan(schema: spike.core.Schema, query: spike.core.Query) -> Plan fails { spike.core.Error } {
     let score: Option<str> = match (query.vector, query.text) {
         (.Some(_), .Some(_)) => .Some(RELEVANCE)
         (.Some(_), .None) => .Some(DISTANCE)
@@ -22,21 +22,21 @@ priv fn plan(schema: artery.core.Schema, query: artery.core.Query) -> Plan fails
     let read = pick_columns(schema, query.select)?
     let shown = read.len()
     if query.compute.is_empty() { return Plan { read, shown, score, all_scores, computed: [] } }
-    artery.core.need_extras()?
+    spike.core.need_extras()?
     plan_computed(schema, query, move read, move score, all_scores)?
 }
 
-@inline(never) priv fn plan_computed(schema: artery.core.Schema, query: artery.core.Query, move read: Vec<u64>, move score: Option<str>, all_scores: bool) -> Plan fails { artery.core.Error } {
+@inline(never) priv fn plan_computed(schema: spike.core.Schema, query: spike.core.Query, move read: Vec<u64>, move score: Option<str>, all_scores: bool) -> Plan fails { spike.core.Error } {
     let shown = read.len()
     let computed: Vec<Computed> = []
     let stored = schema.fields.len()
-    let all = artery.core.Schema { fields: [f.clone() for f in schema.fields] }
-    all.fields.push(artery.core.Field { name: ROW_ID, kind: .I64 })
+    let all = spike.core.Schema { fields: [f.clone() for f in schema.fields] }
+    all.fields.push(spike.core.Field { name: ROW_ID, kind: .I64 })
     if all_scores {
-        all.fields.push(artery.core.Field { name: DISTANCE, kind: .F64, nullable: true })
-        all.fields.push(artery.core.Field { name: SCORE, kind: .F64, nullable: true })
-        all.fields.push(artery.core.Field { name: RELEVANCE, kind: .F64 })
-    } else if score is .Some(name) { all.fields.push(artery.core.Field { name: name.clone(), kind: .F64 }) }
+        all.fields.push(spike.core.Field { name: DISTANCE, kind: .F64, nullable: true })
+        all.fields.push(spike.core.Field { name: SCORE, kind: .F64, nullable: true })
+        all.fields.push(spike.core.Field { name: RELEVANCE, kind: .F64 })
+    } else if score is .Some(name) { all.fields.push(spike.core.Field { name: name.clone(), kind: .F64 }) }
     let used: Vec<u32> = []
     for c in query.compute {
         let name = c.name.clone()
@@ -52,7 +52,7 @@ priv fn plan(schema: artery.core.Schema, query: artery.core.Query) -> Plan fails
         let from: Option<u64> = .None
         if value.column() is .Some(f) && f.to_u64() < stored {
             from = .Some(read.len())
-            for j in f.to_u64()..f.to_u64() + artery.core.field_span(schema.fields, f.to_u64()) { read.push(j) }
+            for j in f.to_u64()..f.to_u64() + spike.core.field_span(schema.fields, f.to_u64()) { read.push(j) }
         } else { value.add_columns(mut used) }
         computed.push(Computed { name, value, from })
     }
@@ -66,23 +66,23 @@ priv fn plan(schema: artery.core.Schema, query: artery.core.Query) -> Plan fails
     Plan { read, shown, score, computed }
 }
 
-priv fn expression(text: str, schema: artery.core.Schema) -> artery.filter.Value fails { artery.core.Error } {
-    if schema.index_of(text) is .Some(i) { artery.filter.Value.of_column(schema, i) } else { artery.filter.parse_value(text, schema)? }
+priv fn expression(text: str, schema: spike.core.Schema) -> spike.filter.Value fails { spike.core.Error } {
+    if schema.index_of(text) is .Some(i) { spike.filter.Value.of_column(schema, i) } else { spike.filter.parse_value(text, schema)? }
 }
 
-priv fn compute(p: Plan, move b: artery.core.Batch) -> artery.core.Batch fails { artery.core.Error } {
+priv fn compute(p: Plan, move b: spike.core.Batch) -> spike.core.Batch fails { spike.core.Error } {
     if p.computed.is_empty() { b } else { work_out(p, move b)? }
 }
 
-@inline(never) priv fn work_out(p: Plan, move b: artery.core.Batch) -> artery.core.Batch fails { artery.core.Error } {
+@inline(never) priv fn work_out(p: Plan, move b: spike.core.Batch) -> spike.core.Batch fails { spike.core.Error } {
     let docs: Vec<u32> = [doc for doc in 0..b.rows]
-    let made: Vec<artery.core.Column> = []
+    let made: Vec<spike.core.Column> = []
     for c in p.computed {
         if c.from is .None { made.push(if SINGLE { c.value.eval(AnyColumns.Given { batch: b }, docs)? } else { c.value.eval(b, docs)? }) }
     }
-    let artery.core.Batch { schema, rows, columns } = move b
-    let fields: Vec<artery.core.Field> = []
-    let out: Vec<artery.core.Column> = []
+    let spike.core.Batch { schema, rows, columns } = move b
+    let fields: Vec<spike.core.Field> = []
+    let out: Vec<spike.core.Column> = []
     for i in 0..p.shown {
         fields.push(schema.fields[i].clone())
         out.push(taken(mut columns[i]))
@@ -91,7 +91,7 @@ priv fn compute(p: Plan, move b: artery.core.Batch) -> artery.core.Batch fails {
     for c in p.computed {
         if c.from is .Some(from) {
             let old = schema.fields[from].name.len()
-            for i in from..from + artery.core.field_span(schema.fields, from) {
+            for i in from..from + spike.core.field_span(schema.fields, from) {
                 let field = schema.fields[i].clone()
                 field.name = "${c.name}${field.name[old..field.name.len()]}"
                 fields.push(move field)
@@ -107,7 +107,7 @@ priv fn compute(p: Plan, move b: artery.core.Batch) -> artery.core.Batch fails {
         fields.push(schema.fields[i].clone())
         out.push(taken(mut columns[i]))
     }
-    artery.core.Batch { schema: artery.core.Schema { fields }, rows, columns: out }
+    spike.core.Batch { schema: spike.core.Schema { fields }, rows, columns: out }
 }
 
-priv fn taken(mut c: artery.core.Column) -> artery.core.Column { std.mem.replace(mut c, artery.core.Column { data: .Bool([]) }) }
+priv fn taken(mut c: spike.core.Column) -> spike.core.Column { std.mem.replace(mut c, spike.core.Column { data: .Bool([]) }) }

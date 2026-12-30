@@ -1,6 +1,6 @@
 # On-disk format
 
-Frozen since 25 December 2026: every later version of ArteryDB opens the tables written from then on, with
+Frozen since 25 December 2026: every later version of SpikeDB opens the tables written from then on, with
 all their rows and with right answers. The [older ones](#versions) still open too. The format can grow, but
 only as [Changing the format](#changing-the-format) says. A table that a later version wrote may need that
 version: an older one then refuses it, and never misreads it. This holds for tables in a
@@ -64,7 +64,7 @@ a file or to what they mean, including how words are split:
 3. Never put a new kind of record in a log whose header has the old version. Publish first.
 4. Never reuse a tag or a version, and never give zeroed or reserved bytes a meaning without step 1.
 5. Save a table written by the new version, and never change or remove a saved one:
-   `ARTERY_SAMPLE=$PWD/pkg/engine/samples/<name> blood test pkg/engine/ -k "a new table passes"`.
+   `SPIKE_SAMPLE=$PWD/pkg/engine/samples/<name> blood test pkg/engine/ -k "a new table passes"`.
    Name it by the segment version, and by the commit if that has several. If the change is to
    something the sample table lacks, add that to a new table of its own in `sample_tests.blood`, as
    those with links by tag (`samples/links-*`), of every type (`samples/types-*`, of which `types-2-lists` has a list index), with text rules
@@ -77,6 +77,9 @@ a file or to what they mean, including how words are split:
 was written, then does so again after `optimize` and after rebuilding all indexes.
 
 ## Directory
+
+SpikeDB used to be called ArteryDB. The `.artery` ending, the marks that begin with `ARTERY` and the key
+`artery.embedding_function` are stored, so they keep the old name.
 
 ```text
 <database>/<table>.artery/
@@ -242,16 +245,16 @@ values mean to the caller:
 
 Then the number of notes the caller left on the field, and for each the length and text of its key and
 of its value. Bindings keep an embedding function's JSON on its vector field under
-`artery.embedding_function`; ArteryDB stores it as any other note and returns it unchanged.
+`artery.embedding_function`; SpikeDB stores it as any other note and returns it unchanged.
 
 A struct is stored as its fields, each a column named by its path, such as `address.city`. The struct
 itself is a column of `true`, null where the whole struct is, and so are its fields there. A list is one
 value: `pkg/core/cells.blood` has its bytes.
 
-For a `Str` field that is not in a list the dimension's place holds its text rules (`artery.core.TextRules`): bit 0 the column
+For a `Str` field that is not in a list the dimension's place holds its text rules (`spike.core.TextRules`): bit 0 the column
 is picked for text search, 1 case is kept, 2 stems, 3 stop words are left out, 4 accents are folded, bits
 5, 6, 12 and 14 what a word is (0 a run of letters and digits, 1 what is between spaces, 2 the
-whole text, 3 every few characters, 4 a name in code), 7 to 11 the language (`artery.core.Language`), and 16 to
+whole text, 3 every few characters, 4 a name in code), 7 to 11 the language (`spike.core.Language`), and 16 to
 31 the length from which words are left out, 0 for none. Bit 15 says that the text index has positions, and
 bit 13 that English stop words are LanceDB's: without it, "won" is one too. The encoding's place has more: for 3,
 the fewest characters in bits 0 to 7, the most in 8 to 15, and in 16 whether only the start of the text counts; for 4,
@@ -445,7 +448,7 @@ layer from the entry's document.
 
 Terms are words as the column's text rules leave them: `pkg/text/tokenize.blood`, with English stems and
 stop words in `stem.blood`, those of other languages in `languages.blood`, and accents in `fold.blood`.
-Words by dictionaries depend on `data/arterydb-icu-1.dat` too, so what is in it never changes: other data gets another
+Words by dictionaries depend on `data/spikedb-icu-1.dat` too, so what is in it never changes: other data gets another
 name and a rule of its own. Changing what any rule does to a word changes the
 format, and needs a new rule beside the old one.
 

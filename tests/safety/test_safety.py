@@ -209,8 +209,8 @@ def sections(segment: bytes) -> list[tuple[int, int, int]]:
 
 def _damage(whole: Path, root: Path, name: str, content: bytes) -> str:
     """What opening and rebuilding a table makes of `content` in place of one of its files."""
-    from arterydb import connect
-    from arterydb.exceptions import ArteryError, CorruptError, StorageError, VersionError
+    from spikedb import connect
+    from spikedb.exceptions import SpikeError, CorruptError, StorageError, VersionError
 
     shutil.copytree(whole, root)
     (root / "t.artery" / name).write_bytes(content)
@@ -220,7 +220,7 @@ def _damage(whole: Path, root: Path, name: str, content: bytes) -> str:
         told = "opened"
         try:
             check_all_reads(table)
-        except ArteryError:
+        except SpikeError:
             pass
         table.create_index(metric="cosine")
         told = "wrong rows" if answers(table, frozenset(range(1200)) - {3}) else "right"
@@ -272,8 +272,8 @@ def _damage_old(whole: Path, root: Path, names: list[str]) -> list[str]:
     """What goes wrong when files that only old versions use are damaged."""
     from datetime import timedelta
 
-    from arterydb import connect
-    from arterydb.exceptions import ArteryError
+    from spikedb import connect
+    from spikedb.exceptions import SpikeError
 
     bad, now = [], frozenset(range(5, 60))
     for name in names:
@@ -292,7 +292,7 @@ def _damage_old(whole: Path, root: Path, names: list[str]) -> list[str]:
                     table.verify()
                     if answers(table, frozenset(table.to_arrow()["id"].to_pylist())):
                         bad.append(f"{name}: version {version} is wrong")
-                except ArteryError:
+                except SpikeError:
                     told += 1
             table.checkout_latest()
             table.optimize(cleanup_older_than=timedelta(0))

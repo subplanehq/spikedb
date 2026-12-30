@@ -1,0 +1,235 @@
+namespace spike.storage
+
+/// A published segment, mapped. `bytes()` lives as long as the table is open.
+pub linear struct Mapped {
+    pub id: u32
+    pub head: spike.format.Segment
+    pub deleted: Option<spike.core.DocBits>
+    priv map: std.ReadMap
+    priv file: std.os.Fd
+    priv places: Vec<FieldPlace>
+    priv extras: Vec<MappedExtra>
+    priv layout: Result<Vec<ColumnPlace>, spike.core.Error>
+}
+
+priv linear struct MappedExtra { id: u32, head: spike.format.Segment, map: std.ReadMap, file: std.os.Fd }
+
+/// The segment's own file. Of a segment that [[Mapped.is_pieced]] this is not all, and may be more than
+/// the table still has: use [[Mapped.part]].
+pub fn Mapped.bytes(m: Mapped) -> [u8] { m.map.view_of() }
+
+/// Whether the table's columns were changed since the segment was written, so that they are not simply
+/// the ones in its file.
+pub fn Mapped.is_pieced(m: Mapped) -> bool { !m.places.is_empty() }
+
+priv fn Mapped.find(m: Mapped, kind: spike.format.SectionKind, field: u32) -> Option<(spike.format.Section, u32)> {
+    let place = place_in(m.places, field)
+    let found = if place.file == 0 { m.head.find(kind, place.field) } else { m.extras.view_linear()[place.file.to_u64() - 1].head.find(kind, place.field) }
+    match found { .Some(s) => .Some((s, place.file)), .None => .None }
+}
+
+priv fn Mapped.file_bytes(m: Mapped, which: u32) -> [u8] from { m } {
+    if which == 0 { m.map.view_of() } else { m.extras.view_linear()[which.to_u64() - 1].map.view_of() }
+}
+
+pub fn Mapped.has(m: Mapped, kind: spike.format.SectionKind, field: u32) -> bool { m.find(kind, field) is .Some(_) }
+
+/// What is stored of this kind for the table's column `field`.
+pub fn Mapped.part(m: Mapped, kind: spike.format.SectionKind, field: u32) -> [u8] from { m } fails { spike.core.Error } {
+    let .Some((s, which)) = m.find(kind, field) else { fail .NotFound { what: "$kind section for field $field" } }
+    m.file_bytes(which)[s.offset..s.offset + s.len]
+}
+
+/// The table's column that is next to column `field` in the same file, as its column `stored`. `.None` if
+/// the table no longer has that.
+pub fn Mapped.beside(m: Mapped, field: u32, stored: u32) -> Option<u32> {
+    if m.places.is_empty() { return .Some(stored) }
+    let file = place_in(m.places, field).file
+    match m.places.find_index({ p => p.file == file && p.field == stored }) { .Some(i) => .Some(i.to_u32()), .None => .None }
+}
+
+/// How many bytes its files have, and how many of them belong to columns that the table no longer has.
+pub fn Mapped.dropped_bytes(m: Mapped) -> (u64, u64) {
+    let (all, dropped) = (m.head.file_len, 0u64)
+    if m.places.is_empty() { return (all, dropped) }
+    for s in m.head.sections {
+        if !(s.kind is .Schema) && !(m.places.any { p => p.file == 0 && p.field == s.field }) { dropped += s.len }
+    }
+    for x in m.extras.view_linear() { all += x.head.file_len }
+    (all, dropped)
+}
+
+priv const READ_AHEAD: u64 = 131_072
+
+/// Asks the system to start reading bytes `at..at + len` of the file, without waiting for them. A
+/// mapped page that is not in memory stops the reader until the disk has answered, so asking for
+/// many at once turns that many waits into about one. Only a hint: it cannot fail, and does nothing
+/// for bytes in memory, which takes a fraction of a microsecond.
+///
+/// This is for the section of this kind for the table's column `field`, if there is one.
+pub fn Mapped.read_part_ahead(m: Mapped, kind: spike.format.SectionKind, field: u32, at: u64, len: u64) needs { std.sys.Fs } {
+    if m.find(kind, field) is .Some((s, which)) && at < s.len { m.read_ahead(which, s.offset + at, std.num.min(len, s.len - at)) }
+}
+
+priv fn Mapped.read_ahead(m: Mapped, which: u32, at: u64, len: u64) needs { std.sys.Fs } {
+    let size = m.file_bytes(which).len()
+    if at >= size || len == 0 { return }
+    let end = at + std.num.min(len, size - at)
+    let from = at
+    while from < end {
+        let some = std.num.min(end - from, READ_AHEAD)
+        match (try std.sys.advise_file(if which == 0 { m.file.borrow() } else { m.extras.view_linear()[which.to_u64() - 1].file.borrow() }, from, some, .WillNeed)) {
+            .Ok(_) => ()
+            .Err(_) => ()
+        }
+        from += some
+    }
+}
+
+/// [[Mapped.read_part_ahead]] for the values of `docs` in column `field`. Text takes two rounds, since its
+/// offsets say where it is. Vector columns are not storage's to find.
+pub fn Mapped.read_values_ahead(m: Mapped, field: u32, docs: [u32]) needs { std.sys.Fs } {
+    let .Ok(places) = m.layout else { return }
+    if field.to_u64() >= places.len() { return }
+    let p = places[field.to_u64()]
+    if p.valid.1 > p.valid.0 { for doc in docs { m.read_ahead(p.file, p.valid.0 + (doc / 64).to_u64() * 8, 8) } }
+    match p.kind {
+        .Vector { .. } => ()
+        .Bool => for doc in docs { m.read_ahead(p.file, p.data.0 + doc.to_u64(), 1) }
+        .I64 | .F64 => for doc in docs { m.read_ahead(p.file, p.data.0 + doc.to_u64() * 8, 8) }
+        .Str | .Bytes => {
+            for doc in docs {
+                let before = std.num.min(doc, 1)
+                m.read_ahead(p.file, p.data.0 + (doc - before).to_u64() * 4, 4 + before.to_u64() * 4)
+            }
+            let data = m.file_bytes(p.file)[p.data.0..p.data.1]
+            let ends = m.head.docs.to_u64() * 4
+            if data.len() < ends { return }
+            for doc in docs {
+                if doc >= m.head.docs { continue }
+                let from = if doc == 0 { 0 } else { std.bytes.load_u32_le(data, doc.to_u64() * 4 - 4) }
+                let to = std.bytes.load_u32_le(data, doc.to_u64() * 4)
+                if from < to { m.read_ahead(p.file, p.data.0 + ends + from.to_u64(), (to - from).to_u64()) }
+            }
+        }
+    }
+}
+
+/// The segment's scalar columns, read in place. Cheap enough to call for every search.
+pub fn Mapped.columns(m: Mapped) -> SegmentColumns fails { spike.core.Error } {
+    match m.layout {
+        .Ok(places) => {
+            let columns: Vec<StoredColumn> = Vec.with_capacity(places.len())
+            for i in 0..places.len() { columns.push(open_column(m.head.docs, places[i], i, m.file_bytes(places[i].file))?) }
+            SegmentColumns { docs: m.head.docs, columns }
+        }
+        .Err(e) => fail e.clone()
+    }
+}
+
+priv fn map_segments(dir: str, m: Manifest) -> Vec<Mapped> needs { std.sys.Fs } fails { spike.core.Error } {
+    let out: Vec<Mapped> = Vec.new_linear()
+    errdefer { let _ = unmap_all(move out) }
+    for entry in m.segments { out.push_linear(map_segment(dir, entry, m.schema)?) }
+    out
+}
+
+priv fn map_segment(dir: str, entry: Entry, schema: spike.core.Schema) -> Mapped needs { std.sys.Fs } fails { spike.core.Error } {
+    let own = map_piece(dir, Extra { id: entry.id, file_len: entry.file_len, head: entry.head }, entry.docs)?
+    let extras: Vec<MappedExtra> = Vec.new_linear()
+    for x in entry.extras {
+        let piece = try { map_piece(dir, x, entry.docs)? }
+        match move piece {
+            .Ok(piece) => extras.push_linear(move piece)
+            .Err(e) => {
+                let _ = unmap_pieces(move extras)
+                let _ = unmap_piece(move own)
+                fail e.clone()
+            }
+        }
+    }
+    let MappedExtra { id, head, map, file } = move own
+    let m = Mapped { id, head, deleted: entry.deleted.clone(), map, file, places: entry.places.clone(), extras, layout: .Ok([]) }
+    let layout = try { find_layout(m, schema)? }
+    match move layout {
+        .Ok(layout) => {
+            m.layout = .Ok(layout)
+            m
+        }
+        .Err(e) => {
+            let _ = unmap_segment(move m)
+            fail e.clone()
+        }
+    }
+}
+
+priv fn map_piece(dir: str, entry: Extra, docs: u32) -> MappedExtra needs { std.sys.Fs } fails { spike.core.Error } {
+    let path = segment_path(dir, entry.id)
+    let file = open_file(path, .Read)?
+    errdefer std.sys.Fs.close_quiet(move file)
+    let map = map_file(path)?
+    errdefer { let _ = unmap(move map) }
+    let head = check_segment(map.view_of(), entry, docs)?
+    MappedExtra { id: entry.id, head, map, file }
+}
+
+priv fn unmap_piece(move x: MappedExtra) -> bool needs { std.sys.Fs } {
+    let MappedExtra { map, file, .. } = move x
+    std.sys.Fs.close_quiet(move file)
+    unmap(move map)
+}
+
+priv fn unmap_pieces(move extras: Vec<MappedExtra>) -> bool needs { std.sys.Fs } {
+    let ok = true
+    extras.drain_with { move x => if !unmap_piece(move x) { ok = false } }
+    ok
+}
+
+priv fn check_segment(file: [u8], entry: Extra, docs: u32) -> spike.format.Segment fails { spike.core.Error } {
+    let head = spike.format.Segment.open(file)?
+    if segment_checksum(file) != entry.head || head.docs != docs || head.file_len != entry.file_len {
+        fail corrupt("segment ${entry.id} is not the file that was published")
+    }
+    head
+}
+
+/// Checks the checksums of everything the rows are made of. Indexes are left out: they can be made
+/// again from the rows, and so are columns the table no longer has. Reads all it checks.
+pub fn Mapped.verify_rows(m: Mapped) fails { spike.core.Error } {
+    for s in m.head.sections {
+        if s.kind is .Schema || (has_rows(s) && (m.places.is_empty() || m.places.any({ p => p.file == 0 && p.field == s.field }))) {
+            s.verify(m.bytes())?
+        }
+    }
+    for x in m.extras.view_linear() {
+        for s in x.head.sections {
+            if s.kind is .Schema || has_rows(s) { s.verify(x.map.view_of())? }
+        }
+    }
+}
+
+priv fn has_rows(s: spike.format.Section) -> bool { s.kind is .ColumnData | .ColumnValid | .Vectors | .VectorSide }
+
+/// The same for the table's column `field` alone.
+pub fn Mapped.verify_column(m: Mapped, field: u32) fails { spike.core.Error } {
+    for kind in [spike.format.SectionKind.ColumnData, .ColumnValid, .Vectors, .VectorSide] {
+        if m.find(kind, field) is .Some((s, which)) { s.verify(m.file_bytes(which))? }
+    }
+}
+
+priv fn segment_checksum(file: [u8]) -> u64 { std.bytes.load_u64_le(file, 32) }
+
+priv fn unmap_all(move segments: Vec<Mapped>) -> bool needs { std.sys.Fs } {
+    let ok = true
+    segments.drain_with { move m =>
+        if !unmap_segment(move m) { ok = false }
+    }
+    ok
+}
+
+priv fn unmap_segment(move m: Mapped) -> bool needs { std.sys.Fs } {
+    let Mapped { map, file, extras, .. } = move m
+    let ok = unmap_pieces(move extras)
+    std.sys.Fs.close_quiet(move file)
+    unmap(move map) && ok
+}

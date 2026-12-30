@@ -1,4 +1,4 @@
-"""One set of tests, run against LanceDB itself and against ArteryDB: the drop-in promise."""
+"""One set of tests, run against LanceDB itself and against SpikeDB: the drop-in promise."""
 
 import asyncio
 import datetime
@@ -18,7 +18,7 @@ ROWS = [
 ]
 
 
-@pytest.fixture(params=["lancedb", "arterydb"])
+@pytest.fixture(params=["lancedb", "spikedb"])
 def module(request):
     if request.param == "lancedb":
         pytest.importorskip("lancedb")

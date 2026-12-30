@@ -1,5 +1,5 @@
 /// Runs a [[Value]] for many rows at once, one operation after another over whole columns.
-namespace artery.filter
+namespace spike.filter
 
 struct Block {
     one: bool = false
@@ -13,6 +13,7 @@ struct Block {
 }
 
 priv const MOST_TEXT: u64 = 0x7fff_ffff
+priv const MOST_VALUE: u64 = 64 * 1024 * 1024
 
 @inline fn Block.at(b: Block, i: u64) -> u64 { if b.one { 0 } else { i } }
 @inline fn Block.has(b: Block, i: u64) -> bool { b.valid.is_empty() || b.valid[b.at(i)] }
@@ -30,12 +31,12 @@ priv fn append(mut to: Vec<u8>, more: [u8]) {
     to.copy_from_slice(at, more, 0, more.len())
 }
 
-fn Block.end_text(mut b: Block) fails { artery.core.Error } {
+fn Block.end_text(mut b: Block) fails { spike.core.Error } {
     if b.bytes.len() > MOST_TEXT { fail too_long() }
     b.ends.push(b.bytes.len().to_u32())
 }
 
-priv fn too_long() -> artery.core.Error { .Invalid { what: "an expression gives more than 2 GB of text" } }
+priv fn too_long() -> spike.core.Error { .Invalid { what: "an expression gives more than 2 GB of text" } }
 
 fn Block.push_nothing(mut b: Block, kind: Kind) {
     match kind {
@@ -46,7 +47,7 @@ fn Block.push_nothing(mut b: Block, kind: Kind) {
     }
 }
 
-fn Block.push_from(mut b: Block, kind: Kind, from: Block, i: u64) fails { artery.core.Error } {
+fn Block.push_from(mut b: Block, kind: Kind, from: Block, i: u64) fails { spike.core.Error } {
     match kind {
         .F32 | .F64 => b.floats.push(from.float(i))
         .Str | .Bytes | .Decimal => {
@@ -87,7 +88,7 @@ priv fn block_of(value: Option<Literal>) -> Block {
     b
 }
 
-priv fn repeated(b: Block, kind: Kind, n: u64) -> Block fails { artery.core.Error } {
+priv fn repeated(b: Block, kind: Kind, n: u64) -> Block fails { spike.core.Error } {
     let out = Block { item: b.item }
     if kind is .List { out.items = [Block {}] }
     for _ in 0..n { if b.has(0) { out.push_from(kind, b, 0)? } else { out.push_nothing(kind) } }
@@ -95,7 +96,7 @@ priv fn repeated(b: Block, kind: Kind, n: u64) -> Block fails { artery.core.Erro
     out
 }
 
-priv fn run<C: artery.core.Columns>(v: Value, columns: C, docs: [u32], mut patterns: Patterns) -> Block fails { artery.core.Error } {
+priv fn run<C: spike.core.Columns>(v: Value, columns: C, docs: [u32], mut patterns: Patterns) -> Block fails { spike.core.Error } {
     match v.node {
         .Column(field) => if v.holds is .List { load_list(columns, v, field, docs)? } else if v.holds is .Map { load_map(columns, v, field, docs)? } else { load(columns, v.holds, field, docs) }
         .Const(value) => block_of(value)
@@ -110,6 +111,9 @@ priv fn run<C: artery.core.Columns>(v: Value, columns: C, docs: [u32], mut patte
             b
         }
         .Call { f, args } => {
+            if f is .And | .Or || (f is .Coalesce | .Nvl2 | .NullIf && args[1..args.len()].any({ arg => arg.node is .Call { .. } })) {
+                return run_lazy(f, args, v.holds, columns, docs, mut patterns)?
+            }
             if f is .ArrayHas && args[0].node is .Column(field) && args[1].node is .Const(.Some(value)) {
                 if scan_has(columns, args[0], field, value, docs)? is .Some(found) { return found }
             }
@@ -121,7 +125,7 @@ priv fn run<C: artery.core.Columns>(v: Value, columns: C, docs: [u32], mut patte
     }
 }
 
-priv fn load<C: artery.core.Columns>(columns: C, kind: Kind, field: u32, docs: [u32]) -> Block {
+priv fn load<C: spike.core.Columns>(columns: C, kind: Kind, field: u32, docs: [u32]) -> Block {
     let b = Block {}
     let n = docs.len()
     let (word, nulls) = (std.u32.MAX, 0u64)
@@ -164,7 +168,7 @@ priv fn ascending(docs: [u32]) -> bool {
     true
 }
 
-priv fn apply(f: Func, of: Kind, holds: Kind, args: [Block], docs: u64, mut patterns: Patterns) -> Block fails { artery.core.Error } {
+priv fn apply(f: Func, of: Kind, holds: Kind, args: [Block], docs: u64, mut patterns: Patterns) -> Block fails { spike.core.Error } {
     let out = Block { one: true }
     for arg in args { out.one = out.one && arg.one }
     let n = if out.one { 1 } else { docs }
@@ -349,9 +353,9 @@ priv fn strict_order(kind: Kind, a: Block, i: u64, b: Block, j: u64) -> std.Orde
     if x != 0.0 { .Equal } else { (y.to_bits() >> 63).cmp(x.to_bits() >> 63) }
 }
 
-priv fn failed(what: str) -> artery.core.Error { .Invalid { what: what.clone() } }
+priv fn failed(what: str) -> spike.core.Error { .Invalid { what: what.clone() } }
 
-priv fn one_row(f: Func, of: Kind, holds: Kind, args: [Block], i: u64, mut out: Block, mut patterns: Patterns) -> bool fails { artery.core.Error } {
+priv fn one_row(f: Func, of: Kind, holds: Kind, args: [Block], i: u64, mut out: Block, mut patterns: Patterns) -> bool fails { spike.core.Error } {
     match f {
         .Not => out.ints.push(1 - args[0].int(i))
         .Is(op) => {
@@ -471,7 +475,7 @@ priv fn quote(text: [u8]) -> str {
     "'${std.text.from_utf8_lossy(text[0..end])}$more'"
 }
 
-priv fn cast_row(of: Kind, to: Target, from: Block, i: u64, mut out: Block) fails { artery.core.Error } {
+priv fn cast_row(of: Kind, to: Target, from: Block, i: u64, mut out: Block) fails { spike.core.Error } {
     match to {
         .Str => push_shown(of, from, i, mut out.bytes)
         .Bytes => append(mut out.bytes, from.text(i))
@@ -491,7 +495,7 @@ priv fn cast_row(of: Kind, to: Target, from: Block, i: u64, mut out: Block) fail
                     if v >= 0 { .Some(v.cast_unsigned()) } else { .None }
                 }
                 .F32 | .F64 => f64_to_u64_checked(from.float(i))
-                .Str => artery.core.parse_u64(trimmed(from.text(i)))
+                .Str => spike.core.parse_u64(trimmed(from.text(i)))
                 _ => .Some(from.int(i).cast_unsigned())
             }
             if u is .Some(val) {
@@ -566,7 +570,7 @@ priv fn read_int(text: [u8]) -> Option<i64> {
     let t = trimmed(text)
     let minus = t.len() > 0 && t[0] == '-'
     let digits = if minus || t.len() > 0 && t[0] == '+' { t[1..t.len()] } else { t }
-    let .Some(n) = artery.core.parse_u64(digits) else { return .None }
+    let .Some(n) = spike.core.parse_u64(digits) else { return .None }
     if minus && n == 1u64 << 63 { return .Some(std.i64.MIN) }
     if n > std.i64.MAX.to_u64() { return .None }
     .Some(if minus { -n.to_i64() } else { n.to_i64() })
@@ -580,7 +584,7 @@ priv fn read_float(text: [u8]) -> Option<f64> {
     let end = number_end(digits, 0)
     let x: f64 = if same_word(rest, "inf") || same_word(rest, "infinity") { std.f64.INFINITY } else if same_word(rest, "nan") { std.f64.NAN } else {
         if end != digits.len() || !(end > 0 && is_digit(digits[0]) || end > 1 && is_digit(digits[1])) { return .None }
-        artery.core.parse_f64(rest) ?? { return .None }
+        spike.core.parse_f64(rest) ?? { return .None }
     }
     .Some(if minus { -x } else { x })
 }

@@ -1,6 +1,6 @@
 /// The rows logged since the last segment. Searches scan them, so what a scan needs is kept beside
 /// them and only ever extended: a search after a small write pays for that write, not for every row.
-namespace artery.engine
+namespace spike.engine
 
 struct Logged {
     rows: Rows
@@ -9,13 +9,13 @@ struct Logged {
     gone: Vec<u32>
 }
 
-priv fn new_logged(schema: artery.core.Schema) -> Logged fails { artery.core.Error } {
+priv fn new_logged(schema: spike.core.Schema) -> Logged fails { spike.core.Error } {
     let vectors = [match field.kind { .Vector { dim, encoding, .. } => new_vector_log(dim, encoding)?, _ => new_vector_log(1)? } for field in schema.fields]
     let texts: Vec<Vec<TextRun>> = [[] for _ in schema.fields]
     Logged { rows: new_rows(schema.clone()), vectors, texts, gone: [] }
 }
 
-fn Logged.push(mut l: Logged, b: artery.core.Batch) fails { artery.core.Error } {
+fn Logged.push(mut l: Logged, b: spike.core.Batch) fails { spike.core.Error } {
     for i in 0..b.columns.len() {
         let .Vector { dim, values } = b.columns[i].data else { continue }
         let n = dim.to_u64()
@@ -24,35 +24,35 @@ fn Logged.push(mut l: Logged, b: artery.core.Batch) fails { artery.core.Error } 
     push_batch(mut l.rows, b)
 }
 
-fn Logged.live(l: Logged) -> artery.core.DocBits {
-    let bits = artery.core.DocBits.all(l.rows.len)
+fn Logged.live(l: Logged) -> spike.core.DocBits {
+    let bits = spike.core.DocBits.all(l.rows.len)
     for doc in l.gone { bits.remove(doc) }
     bits
 }
 
-fn Logged.present(l: Logged, field: u64) -> Option<artery.core.DocBits> {
+fn Logged.present(l: Logged, field: u64) -> Option<spike.core.DocBits> {
     let missing = l.rows.columns[field].missing
     if missing.is_empty() { return .None }
     let words = Vec.filled((l.rows.len.to_u64() + 63) / 64, ~0u64)
     for i in 0..missing.len() { words[i] = ~missing[i] }
-    .Some(artery.core.DocBits.from_words(move words, l.rows.len))
+    .Some(spike.core.DocBits.from_words(move words, l.rows.len))
 }
 
-priv struct TextRun { from: u32, docs: u32, index: artery.text.Encoded }
+priv struct TextRun { from: u32, docs: u32, index: spike.text.Encoded }
 
 @derive(Copy)
 priv struct Span { rows: view Rows, from: u32, docs: u32 }
 
-impl artery.core.Columns for Span {
+impl spike.core.Columns for Span {
     fn len(s: Self) -> u32 { s.docs }
-    fn is_null(s: Self, field: u32, doc: u32) -> bool { artery.core.Columns.is_null(s.rows, field, s.from + doc) }
-    fn bool_at(s: Self, field: u32, doc: u32) -> bool { artery.core.Columns.bool_at(s.rows, field, s.from + doc) }
-    fn int_at(s: Self, field: u32, doc: u32) -> i64 { artery.core.Columns.int_at(s.rows, field, s.from + doc) }
-    fn float_at(s: Self, field: u32, doc: u32) -> f64 { artery.core.Columns.float_at(s.rows, field, s.from + doc) }
-    fn bytes_at(s: Self, field: u32, doc: u32) -> [u8] { artery.core.Columns.bytes_at(s.rows, field, s.from + doc) }
+    fn is_null(s: Self, field: u32, doc: u32) -> bool { spike.core.Columns.is_null(s.rows, field, s.from + doc) }
+    fn bool_at(s: Self, field: u32, doc: u32) -> bool { spike.core.Columns.bool_at(s.rows, field, s.from + doc) }
+    fn int_at(s: Self, field: u32, doc: u32) -> i64 { spike.core.Columns.int_at(s.rows, field, s.from + doc) }
+    fn float_at(s: Self, field: u32, doc: u32) -> f64 { spike.core.Columns.float_at(s.rows, field, s.from + doc) }
+    fn bytes_at(s: Self, field: u32, doc: u32) -> [u8] { spike.core.Columns.bytes_at(s.rows, field, s.from + doc) }
 }
 
-@inline(never) fn Logged.index_text(mut l: Logged, field: u64, text_data: [u8]) fails { artery.core.Error } {
+@inline(never) fn Logged.index_text(mut l: Logged, field: u64, text_data: [u8]) fails { spike.core.Error } {
     let end = l.rows.len
     let runs = l.texts[field].len()
     let from = if runs == 0 { 0 } else { l.texts[field][runs - 1].from + l.texts[field][runs - 1].docs }
@@ -64,12 +64,13 @@ impl artery.core.Columns for Span {
     let lent: view Rows = l.rows
     let span = Span { rows: lent, from, docs: end - from }
     let rules = lent.schema.fields[field].text
-    let index = if SINGLE { artery.text.build(AnyColumns.Logged { span }, field.to_u32(), rules, text_data)? } else { artery.text.build(span, field.to_u32(), rules, text_data)? }
+    let index = if SINGLE { spike.text.build(AnyColumns.Logged { span }, field.to_u32(), rules, text_data)? } else { spike.text.build(span, field.to_u32(), rules, text_data)? }
     l.texts[field].truncate(runs)
     l.texts[field].push(TextRun { from, docs: end - from, index })
 }
 
-priv fn bits_in(bits: artery.core.DocBits, from: u32, docs: u32) -> artery.core.DocBits {
+
+priv fn bits_in(bits: spike.core.DocBits, from: u32, docs: u32) -> spike.core.DocBits {
     let words = bits.words()
     let (at, shift) = ((from / 64).to_u64(), from % 64)
     let out: Vec<u64> = Vec.with_capacity((docs.to_u64() + 63) / 64)
@@ -78,5 +79,5 @@ priv fn bits_in(bits: artery.core.DocBits, from: u32, docs: u32) -> artery.core.
         if shift != 0 && at + i + 1 < words.len() { word |= words[at + i + 1] << (64 - shift) }
         out.push(word)
     }
-    artery.core.DocBits.from_words(move out, docs)
+    spike.core.DocBits.from_words(move out, docs)
 }

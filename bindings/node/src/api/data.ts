@@ -1,5 +1,5 @@
 import type { Schema, Table as ArrowTable } from "apache-arrow";
-import { ArteryError } from "./errors.js";
+import { SpikeError } from "./errors.js";
 import { type Batch, bit, type Column, type ColumnField, encode, type Kind, numbersOf, type Rows, type Unit } from "./ipc.js";
 
 /** Rows to store: plain objects, or an Arrow table from any version of `apache-arrow`. */
@@ -46,7 +46,7 @@ export function newTable(data: Data, schema?: SchemaLike): Rows {
   if (isArrow(data)) return fromArrow(data, schema ? fieldsOf(schema) : fieldsOf(data.schema));
   checkRows(data);
   if (schema) return fromObjects(data, fieldsOf(schema));
-  if (data.length === 0) throw new ArteryError("Invalid", "At least one record or a schema needs to be provided");
+  if (data.length === 0) throw new SpikeError("Invalid", "At least one record or a schema needs to be provided");
   return fromObjects(data, infer(data));
 }
 
@@ -68,10 +68,25 @@ export function noRows(schema: SchemaLike): Rows {
   return { fields: fieldsOf(schema), batches: [] };
 }
 
-const ARROW = {
-  dictionary: -1, null: 1, int: 2, float: 3, binary: 4, text: 5, bool: 6, decimal: 7, date: 8, time: 9, timestamp: 10,
-  list: 12, struct: 13, fixedBinary: 15, fixedList: 16, map: 17, duration: 18, longBinary: 19, longText: 20,
-};
+const DICTIONARY = -1;
+const NULL = 1;
+const INT = 2;
+const FLOAT = 3;
+const BINARY = 4;
+const TEXT = 5;
+const BOOL = 6;
+const DECIMAL = 7;
+const DATE = 8;
+const TIME = 9;
+const TIMESTAMP = 10;
+const LIST = 12;
+const STRUCT = 13;
+const FIXED_BINARY = 15;
+const FIXED_LIST = 16;
+const MAP = 17;
+const DURATION = 18;
+const LONG_BINARY = 19;
+const LONG_TEXT = 20;
 
 interface ArrowType {
   typeId: number;
@@ -106,34 +121,34 @@ function fieldOf(f: ArrowField, path: string, inList: boolean): ColumnField {
 
 function kindOf(name: string, type: ArrowType, metadata: Map<string, string>, inList: boolean): Kind {
   switch (type.typeId) {
-    case ARROW.dictionary: return kindOf(name, type.dictionary!, metadata, inList);
-    case ARROW.null: return { type: "null" };
-    case ARROW.bool: return { type: "bool" };
-    case ARROW.text:
-    case ARROW.longText: return { type: "text" };
-    case ARROW.binary:
-    case ARROW.longBinary: return { type: "bytes" };
-    case ARROW.float: return { type: "float", bits: [16, 32, 64][type.precision!]! };
-    case ARROW.int: return { type: "int", bits: type.bitWidth!, signed: type.isSigned! };
-    case ARROW.date: return { type: "date", bits: type.unit === 0 ? 32 : 64 };
-    case ARROW.time: return { type: "time", unit: type.unit as Unit };
-    case ARROW.timestamp: return { type: "timestamp", unit: type.unit as Unit, zone: type.timezone ?? "" };
-    case ARROW.duration: return { type: "duration", unit: type.unit as Unit };
-    case ARROW.decimal: return { type: "decimal", bits: type.bitWidth ?? 128, precision: type.precision!, scale: type.scale! };
-    case ARROW.fixedBinary: return { type: "fixed", size: type.byteWidth! };
-    case ARROW.struct: return { type: "struct", fields: type.children!.map((f) => fieldOf(f, `${name}.${f.name}`, inList)) };
-    case ARROW.list: return { type: "list", size: 0, item: fieldOf(type.children![0]!, name, true) };
-    case ARROW.map: return { type: "list", size: 0, sorted: !!type.keysSorted, item: fieldOf(type.children![0]!, name, true) };
-    case ARROW.fixedList: {
+    case DICTIONARY: return kindOf(name, type.dictionary!, metadata, inList);
+    case NULL: return { type: "null" };
+    case BOOL: return { type: "bool" };
+    case TEXT:
+    case LONG_TEXT: return { type: "text" };
+    case BINARY:
+    case LONG_BINARY: return { type: "bytes" };
+    case FLOAT: return { type: "float", bits: [16, 32, 64][type.precision!]! };
+    case INT: return { type: "int", bits: type.bitWidth!, signed: type.isSigned! };
+    case DATE: return { type: "date", bits: type.unit === 0 ? 32 : 64 };
+    case TIME: return { type: "time", unit: type.unit as Unit };
+    case TIMESTAMP: return { type: "timestamp", unit: type.unit as Unit, zone: type.timezone ?? "" };
+    case DURATION: return { type: "duration", unit: type.unit as Unit };
+    case DECIMAL: return { type: "decimal", bits: type.bitWidth ?? 128, precision: type.precision!, scale: type.scale! };
+    case FIXED_BINARY: return { type: "fixed", size: type.byteWidth! };
+    case STRUCT: return { type: "struct", fields: type.children!.map((f) => fieldOf(f, `${name}.${f.name}`, inList)) };
+    case LIST: return { type: "list", size: 0, item: fieldOf(type.children![0]!, name, true) };
+    case MAP: return { type: "list", size: 0, sorted: !!type.keysSorted, item: fieldOf(type.children![0]!, name, true) };
+    case FIXED_LIST: {
       const item = type.children![0]!;
-      const ofBytes = item.type.typeId === ARROW.int && item.type.bitWidth === 8 && item.type.isSigned === false;
+      const ofBytes = item.type.typeId === INT && item.type.bitWidth === 8 && item.type.isSigned === false;
       if (!inList && ofBytes) return { type: "vector", dim: type.listSize!, bytes: true };
-      if (inList || item.type.typeId !== ARROW.float) return { type: "list", size: type.listSize!, item: fieldOf(item, name, true) };
-      if (item.type.precision === 0 && !metadata.has("artery.encoding")) metadata.set("artery.encoding", "f16");
+      if (inList || item.type.typeId !== FLOAT) return { type: "list", size: type.listSize!, item: fieldOf(item, name, true) };
+      if (item.type.precision === 0 && !metadata.has("spike.encoding")) metadata.set("spike.encoding", "f16");
       return { type: "vector", dim: type.listSize!, bytes: false };
     }
   }
-  throw new ArteryError("Unsupported", `Unsupported type ${String(type)} in '${name}'`);
+  throw new SpikeError("Unsupported", `Unsupported type ${String(type)} in '${name}'`);
 }
 
 function infer(rows: Record<string, unknown>[]): ColumnField[] {
@@ -144,7 +159,7 @@ function infer(rows: Record<string, unknown>[]): ColumnField[] {
 function inferField(name: string, path: string, values: unknown[], inList: boolean): ColumnField {
   const at = values.findIndex((value) => value !== null && value !== undefined);
   const kind = at < 0 ? null : inferKind(path, values, at, inList);
-  if (!kind) throw new ArteryError("Invalid", `Cannot infer data type for field ${path}`);
+  if (!kind) throw new SpikeError("Invalid", `Cannot infer data type for field ${path}`);
   return { name, kind, nullable: true, metadata: new Map() };
 }
 
@@ -174,7 +189,7 @@ function inferKind(path: string, values: unknown[], at: number, inList: boolean)
     const names = new Set(records.flatMap((one) => Object.keys(one)));
     return { type: "struct", fields: [...names].map((name) => inferField(name, `${path}.${name}`, records.map((one) => one[name]), inList)) };
   }
-  throw new ArteryError("Unsupported", `Cannot infer data type for field ${path} at row ${at}`);
+  throw new SpikeError("Unsupported", `Cannot infer data type for field ${path} at row ${at}`);
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -202,21 +217,21 @@ function numbers(value: unknown): ArrayLike<number> | null {
 /** A query vector as the engine takes it. Always a copy, so the caller may reuse theirs. */
 export function queryVector(value: unknown): Float32Array {
   const list = numbers(value);
-  if (!list || list.length === 0) throw new ArteryError("Invalid", "Empty vector");
+  if (!list || list.length === 0) throw new SpikeError("Invalid", "Empty vector");
   const out = new Float32Array(list.length);
   for (let i = 0; i < list.length; i++) out[i] = element(list[i], "vector");
   return out;
 }
 
 function element(value: unknown, what: string): number {
-  if (typeof value !== "number") throw new ArteryError("Invalid", `${what}: ${String(value)}`);
+  if (typeof value !== "number") throw new SpikeError("Invalid", `${what}: ${String(value)}`);
   return value;
 }
 
 function checkRows(rows: unknown): void {
-  if (!Array.isArray(rows)) throw new ArteryError("Invalid", "Expected rows");
+  if (!Array.isArray(rows)) throw new SpikeError("Invalid", "Expected rows");
   const at = rows.findIndex((row) => typeof row !== "object" || row === null || Array.isArray(row));
-  if (at >= 0) throw new ArteryError("Invalid", `Bad row ${at}`);
+  if (at >= 0) throw new SpikeError("Invalid", `Bad row ${at}`);
 }
 
 function fromObjects(rows: Record<string, unknown>[], fields: ColumnField[]): Rows {
@@ -224,7 +239,7 @@ function fromObjects(rows: Record<string, unknown>[], fields: ColumnField[]): Ro
   const known = new Set(fields.map((f) => f.name));
   rows.forEach((row, at) => {
     for (const name of Object.keys(row)) {
-      if (!known.has(name)) throw new ArteryError("Invalid", `Found field not in schema: ${name} at row ${at}`);
+      if (!known.has(name)) throw new SpikeError("Invalid", `Found field not in schema: ${name} at row ${at}`);
     }
   });
   const columns = fields.map((f) => fill(f, rows.length, (at) => rows[at]![f.name]));
@@ -234,9 +249,9 @@ function fromObjects(rows: Record<string, unknown>[], fields: ColumnField[]): Ro
 function fromArrow(table: ArrowTable, fields: ColumnField[]): Rows {
   const names = table.schema.fields.map((f) => String(f.name));
   const extra = names.find((name) => !fields.some((f) => f.name === name));
-  if (extra !== undefined) throw new ArteryError("Invalid", `Found field not in schema: ${extra}`);
+  if (extra !== undefined) throw new SpikeError("Invalid", `Found field not in schema: ${extra}`);
   const twice = names.find((name, i) => names.indexOf(name) !== i);
-  if (twice !== undefined) throw new ArteryError("Invalid", `Duplicate field ${twice}`);
+  if (twice !== undefined) throw new SpikeError("Invalid", `Duplicate field ${twice}`);
   const columns = fields.map((f) => {
     const i = names.indexOf(f.name);
     const source = i < 0 ? null : table.getChildAt(i);
@@ -245,19 +260,20 @@ function fromArrow(table: ArrowTable, fields: ColumnField[]): Rows {
   return { fields, batches: table.numRows === 0 ? [] : [{ rows: table.numRows, columns }] };
 }
 
-function fill({ name, kind }: ColumnField, rows: number, get: (row: number) => unknown, path = name): Column {
+function fill({ name, kind, nullable }: ColumnField, rows: number, get: (row: number) => unknown, path = name): Column {
   const valid = new Uint8Array((rows + 7) >> 3);
   let nulls = 0;
   const each = (put: (value: unknown, row: number) => boolean): void => {
     for (let row = 0; row < rows; row++) {
       const value = get(row);
       if (value === null || value === undefined) {
+        if (nullable === false) throw new SpikeError("Invalid", `Column '${path}' is not nullable`);
         nulls++;
         continue;
       }
       if (!put(value, row)) {
         const found = Array.isArray(value) ? "a list" : typeof value === "string" ? "a string" : String(value);
-        throw new ArteryError("Invalid", `Column '${path}' holds ${describe(kind)}, but row ${row} has ${found}`);
+        throw new SpikeError("Invalid", `Column '${path}' holds ${describe(kind)}, but row ${row} has ${found}`);
       }
       valid[row >> 3]! |= 1 << (row & 7);
     }
@@ -306,7 +322,7 @@ function fill({ name, kind }: ColumnField, rows: number, get: (row: number) => u
         }
         if (bytes) values.set(bytes, used);
         used += bytes ? bytes.length : encoder.encodeInto(value as string, values.subarray(used)).written;
-        if (used > 0x7fffffff) throw new ArteryError("Invalid", `${path}: over 2 GB`);
+        if (used > 0x7fffffff) throw new SpikeError("Invalid", `${path}: over 2 GB`);
         ends[row] = used;
         return true;
       });
@@ -331,11 +347,11 @@ function fill({ name, kind }: ColumnField, rows: number, get: (row: number) => u
         const list = numbers(value);
         if (!list) return false;
         if (list.length !== kind.dim) {
-          throw new ArteryError("Dimension", `${path}[${row}]: expected ${kind.dim}, got ${list.length}`);
+          throw new SpikeError("Dimension", `${path}[${row}]: expected ${kind.dim}, got ${list.length}`);
         }
         if (Array.isArray(list)) for (const n of list) element(n, path);
         if (kind.bytes && Array.prototype.some.call(list, (n: number) => !(n >= 0 && n <= 255 && Number.isInteger(n)))) {
-          throw new ArteryError("Invalid", `${path}[${row}]: must be 0 to 255`);
+          throw new SpikeError("Invalid", `${path}[${row}]: must be 0 to 255`);
         }
         values.set(list, row * kind.dim);
         return true;
@@ -347,7 +363,7 @@ function fill({ name, kind }: ColumnField, rows: number, get: (row: number) => u
       each((value, row) => {
         if (!isRecord(value)) return false;
         const extra = Object.keys(value).find((key) => !known.has(key));
-        if (extra !== undefined) throw new ArteryError("Invalid", `Found field not in schema: ${path}.${extra} at row ${row}`);
+        if (extra !== undefined) throw new SpikeError("Invalid", `Found field not in schema: ${path}.${extra} at row ${row}`);
         return true;
       });
       const inside = kind.fields.map((f) => fill(f, rows, (row) => (get(row) as Record<string, unknown> | null | undefined)?.[f.name], `${path}.${f.name}`));
@@ -376,7 +392,7 @@ function fill({ name, kind }: ColumnField, rows: number, get: (row: number) => u
       return done({ values: new Uint8Array(0), offsets, inside });
     }
   }
-  throw new ArteryError("Unsupported", `Column '${path}'`);
+  throw new SpikeError("Unsupported", `Column '${path}'`);
 }
 
 function setOffsets(offsets: Int32Array, ends: Int32Array): void {
@@ -552,6 +568,6 @@ async function arrow(): Promise<typeof import("apache-arrow")> {
   try {
     return await import("apache-arrow");
   } catch (cause) {
-    throw Object.assign(new ArteryError("Unsupported", "Needs apache-arrow"), { cause });
+    throw Object.assign(new SpikeError("Unsupported", "Needs apache-arrow"), { cause });
   }
 }

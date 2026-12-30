@@ -1,10 +1,10 @@
-# artery.storage
+# spike.storage
 
-Defines durable table persistence—manifests, WAL frames, segments, versions, branches, S3, and recovery—as the only ArteryDB package doing I/O through `std.sys.Fs` and a native-only S3 client. Callers consume mapped bytes and replayable operations rather than file handles.
+Defines durable table persistence—manifests, WAL frames, segments, versions, branches, S3, and recovery—as the only SpikeDB package doing I/O through `std.sys.Fs` and a native-only S3 client. Callers consume mapped bytes and replayable operations rather than file handles.
 
 ## Entry points
 
-- `package.blood` — declares `artery.storage`, its capabilities, and its `artery.core`, `artery.format`, `xml`, and `http` dependencies.
+- `package.blood` — declares `spike.storage`, its capabilities, and its `spike.core`, `spike.format`, `xml`, and `http` dependencies.
 - `storage.blood` — `Table` open/create/publish/append/refresh/replay, `Mapped` segment reads and verification, and shared-writer locks.
 - `tables.blood` — database-level table listing, drop/replace, and remote S3 table entry points.
 - `files.blood`, `replace.blood` — `std.sys.Fs` wrappers, error mapping, durable directory/lock helpers, and atomic file replacement.

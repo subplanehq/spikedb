@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Measures ArteryDB beside LanceDB, USearch and Qdrant Edge. See README.md.
+"""Measures SpikeDB beside LanceDB, USearch and Qdrant Edge. See README.md.
 
     python benchmarks/run.py                      # 99,000 Wikipedia passages, a few minutes per engine
     python benchmarks/run.py --data wiki-1m       # 999,000, the size the README's targets are about
@@ -237,7 +237,7 @@ def report(run: dict) -> str:
         ],
     )]
     lines += [f"\n{r['engine']}: {r['error']}" for r in run["results"] if "error" in r]
-    ours = next((r for r in good if r["engine"] == "arterydb"), None)
+    ours = next((r for r in good if r["engine"] == "spikedb"), None)
     if ours is not None:
         measured = {
             "vector p50": ours["queries"]["vector"]["p50"],
@@ -251,7 +251,7 @@ def report(run: dict) -> str:
             [name, f"< {target}", f"{measured[name]:.2f}", "met" if measured[name] < target else "**missed**"]
             for name, target in TARGETS.items()
         ]
-        lines += ["", "## ArteryDB against the README's targets", ""]
+        lines += ["", "## SpikeDB against the README's targets", ""]
         if setup["rows"] < 990_000 or setup["dim"] < 768:
             lines += ["The targets are for 1,000,000 rows of 768 dimensions. This run is smaller, so a *met* here proves little.", ""]
         lines += _table(["Target", "Goal", "Measured", ""], rows)
@@ -264,7 +264,7 @@ def _commit() -> str:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Benchmark ArteryDB against other embedded engines.")
+    parser = argparse.ArgumentParser(description="Benchmark SpikeDB against other embedded engines.")
     parser.add_argument("--data", choices=datasets.SOURCES, default="wiki-100k")
     parser.add_argument("--rows", type=int, default=100_000, help="for --data synthetic")
     parser.add_argument("--dim", type=int, default=768, help="for --data synthetic")

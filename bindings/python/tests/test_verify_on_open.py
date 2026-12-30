@@ -5,8 +5,8 @@ import struct
 
 import pytest
 
-import arterydb
-from arterydb.exceptions import CorruptError
+import spikedb
+from spikedb.exceptions import CorruptError
 
 
 def rows():
@@ -29,7 +29,7 @@ def corrupt_segment(root):
 
 
 def make_table(path):
-    db = arterydb.connect(path, auto_optimize=False)
+    db = spikedb.connect(path, auto_optimize=False)
     table = db.create_table("t", rows())
     table.optimize()
     table.close()
@@ -40,13 +40,13 @@ def test_verify_on_open_catches_damage_but_default_open_skips_sections(tmp_path)
     make_table(path)
     corrupt_segment(path)
 
-    lazy = arterydb.connect(path, auto_optimize=False)
+    lazy = spikedb.connect(path, auto_optimize=False)
     opened = lazy.open_table("t")
     with pytest.raises(CorruptError):
         opened.verify()
     opened.close()
 
-    strict = arterydb.connect(path, auto_optimize=False, verify_on_open=True)
+    strict = spikedb.connect(path, auto_optimize=False, verify_on_open=True)
     with pytest.raises(CorruptError):
         strict.open_table("t")
 
@@ -54,7 +54,7 @@ def test_verify_on_open_catches_damage_but_default_open_skips_sections(tmp_path)
 def test_verify_on_open_accepts_a_sound_table(tmp_path):
     path = tmp_path / "db"
     make_table(path)
-    db = arterydb.connect(path, auto_optimize=False, verify_on_open=True)
+    db = spikedb.connect(path, auto_optimize=False, verify_on_open=True)
     table = db.open_table("t")
     table.verify()
     assert table.count_rows() == 20
@@ -67,13 +67,13 @@ def test_verify_on_open_async(tmp_path):
     corrupt_segment(path)
 
     async def run():
-        lazy = await arterydb.connect_async(path, auto_optimize=False)
+        lazy = await spikedb.connect_async(path, auto_optimize=False)
         opened = await lazy.open_table("t")
         with pytest.raises(CorruptError):
             await opened.verify()
         opened.close()
 
-        strict = await arterydb.connect_async(path, auto_optimize=False, verify_on_open=True)
+        strict = await spikedb.connect_async(path, auto_optimize=False, verify_on_open=True)
         with pytest.raises(CorruptError):
             await strict.open_table("t")
 

@@ -1,5 +1,5 @@
 /// Patterns, kept from row to row because preparing one takes much longer than matching it.
-namespace artery.filter
+namespace spike.filter
 
 struct Patterns {
     like_text: Vec<u8> = []
@@ -18,7 +18,7 @@ fn Patterns.like(mut p: Patterns, pattern: [u8]) -> view Pattern {
     p.like_pattern
 }
 
-@inline(never) fn Patterns.prepare(mut p: Patterns, pattern: [u8], flags: [u8]) -> u64 fails { artery.core.Error } {
+@inline(never) fn Patterns.prepare(mut p: Patterns, pattern: [u8], flags: [u8]) -> u64 fails { spike.core.Error } {
     let text: Vec<u8> = []
     if flags.len() > 0 {
         text.push_str("(?")
@@ -40,20 +40,20 @@ fn Patterns.like(mut p: Patterns, pattern: [u8]) -> view Pattern {
     p.texts.len() - 1
 }
 
-@inline(never) fn Patterns.matches(mut p: Patterns, text: [u8], pattern: [u8], flags: [u8]) -> bool fails { artery.core.Error } {
+@inline(never) fn Patterns.matches(mut p: Patterns, text: [u8], pattern: [u8], flags: [u8]) -> bool fails { spike.core.Error } {
     if std.bytes.find_byte_opt(flags, 'g') is .Some(_) { fail failed("only regexp_replace takes the flag 'g'") }
     let i = p.prepare(pattern, flags)?
     regex.is_match_bytes(p.matchers[i], text)
 }
 
-@inline(never) fn Patterns.find_all(mut p: Patterns, text: [u8], pattern: [u8], flags: [u8]) -> Vec<u64> fails { artery.core.Error } {
+@inline(never) fn Patterns.find_all(mut p: Patterns, text: [u8], pattern: [u8], flags: [u8]) -> Vec<u64> fails { spike.core.Error } {
     let i = p.prepare(pattern, flags)?
     let out: Vec<u64> = []
     for found in p.matchers[i].captures_all(std.text.from_utf8_lossy(text)) { if found.get(0) is .Some(span) { out.push(span.lo) } }
     out
 }
 
-@inline(never) fn Patterns.groups(mut p: Patterns, text: [u8], pattern: [u8], flags: [u8], mut out: Block) -> bool fails { artery.core.Error } {
+@inline(never) fn Patterns.groups(mut p: Patterns, text: [u8], pattern: [u8], flags: [u8], mut out: Block) -> bool fails { spike.core.Error } {
     if std.bytes.find_byte_opt(flags, 'g') is .Some(_) { fail failed("only regexp_replace takes the flag 'g'") }
     let i = p.prepare(pattern, flags)?
     let whole = std.text.from_utf8_lossy(text)
@@ -67,7 +67,7 @@ fn Patterns.like(mut p: Patterns, pattern: [u8]) -> view Pattern {
     true
 }
 
-@inline(never) fn Patterns.replace(mut p: Patterns, text: [u8], pattern: [u8], to: [u8], flags: [u8], mut out: Vec<u8>) fails { artery.core.Error } {
+@inline(never) fn Patterns.replace(mut p: Patterns, text: [u8], pattern: [u8], to: [u8], flags: [u8], mut out: Vec<u8>) fails { spike.core.Error } {
     let i = p.prepare(pattern, [b for b in flags if b != 'g'])?
     let whole = std.text.from_utf8_lossy(text)
     let hay: [u8] = whole

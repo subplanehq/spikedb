@@ -28,7 +28,7 @@ def _normalize_uri(uri: str | os.PathLike) -> str:
     if text.startswith("s3://"):
         return text
     if "://" in text:
-        raise ValueError(f"ArteryDB does not open {text!r}; use a local path, file:// or s3://")
+        raise ValueError(f"SpikeDB does not open {text!r}; use a local path, file:// or s3://")
     return str(Path(text).expanduser().resolve())
 
 
@@ -64,7 +64,9 @@ class DBConnection:
 
     def table_names(self, page_token: str | None = None, limit: int | None = None) -> list[str]:
         """Table names, sorted: all of them, or the first `limit` after `page_token`."""
-        result = _native.call_out("artery_table_names", self._db.raw)
+        if limit is not None and limit < 0:
+            raise ValueError(f"limit must not be negative, not {limit}")
+        result = _native.call_out("spike_table_names", self._db.raw)
         names = json.loads(_native.take_result(result))
         if page_token is not None:
             names = [name for name in names if name > page_token]
@@ -91,8 +93,8 @@ class DBConnection:
         `on_bad_vectors` is for vectors that are missing, have the wrong length, or hold a NaN: `error`,
         `drop` the row, `fill` the gaps with `fill_value`, or store `null`.
 
-        A vector field's metadata may set `artery.encoding` (`f32`, `f16`, `i8`, `bit`) and
-        `artery.metric` (`l2`, `cosine`, `dot`). A uint8 vector has neither: it is compared by `hamming`.
+        A vector field's metadata may set `spike.encoding` (`f32`, `f16`, `i8`, `bit`) and
+        `spike.metric` (`l2`, `cosine`, `dot`). A uint8 vector has neither: it is compared by `hamming`.
         """
         if mode not in ("create", "overwrite"):
             raise ValueError(f"mode must be 'create' or 'overwrite', not {mode!r}")
@@ -127,6 +129,10 @@ class DBConnection:
     def drop_all_tables(self) -> None:
         for name in self.table_names():
             self.drop_table(name)
+
+    def close(self) -> None:
+        """Closes the database handle. Calling it again does nothing."""
+        self._db.close()
 
     def __getitem__(self, name: str) -> Table:
         return self.open_table(name)

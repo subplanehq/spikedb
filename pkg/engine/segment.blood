@@ -1,24 +1,24 @@
-namespace artery.engine
+namespace spike.engine
 
 priv const GRAPH_MIN_DOCS: u32 = 1024
 
-priv fn stored_vectors(m: artery.storage.Mapped, field: u32) -> artery.vector.Vectors from { m } fails { artery.core.Error } {
+priv fn stored_vectors(m: spike.storage.Mapped, field: u32) -> spike.vector.Vectors from { m } fails { spike.core.Error } {
     let rows = m.part(.Vectors, field)?
     let side = m.part(.VectorSide, field)?
-    let hollow = m.is_pieced() && rows.len() == artery.format.VECTOR_HEADER_BYTES
-    artery.vector.Vectors.open(rows, side, if hollow { 0 } else { m.head.docs })?
+    let hollow = m.is_pieced() && rows.len() == spike.format.VECTOR_HEADER_BYTES
+    spike.vector.Vectors.open(rows, side, if hollow { 0 } else { m.head.docs })?
 }
 
-priv fn is_hollow(v: artery.vector.Vectors) -> bool { v.len() == 0 }
+priv fn is_hollow(v: spike.vector.Vectors) -> bool { v.len() == 0 }
 
-priv fn decode_rows(v: artery.vector.Vectors, docs: [u32], mut out: Vec<f32>) {
+priv fn decode_rows(v: spike.vector.Vectors, docs: [u32], mut out: Vec<f32>) {
     if is_hollow(v) { for _ in 0..docs.len() * v.header.dim.to_u64() { out.push(0.0) } } else { for doc in docs { v.decode(doc, mut out) } }
 }
 
 @derive(Copy)
 priv struct SegmentSize { docs: u32, live: u32, text: u64 = 0, outdated: bool = false }
 
-priv fn stored_text(m: artery.storage.Mapped, schema: artery.core.Schema) -> u64 {
+priv fn stored_text(m: spike.storage.Mapped, schema: spike.core.Schema) -> u64 {
     let most: u64 = 0
     for f in 0..schema.fields.len() {
         if !(schema.fields[f].kind is .Str | .Bytes) { continue }
@@ -36,7 +36,7 @@ priv fn segment_sizes(t: Table) -> Vec<SegmentSize> {
         let (bytes, dropped) = t.store.segments()[i].dropped_bytes()
         sizes.push(SegmentSize {
             docs
-            live: match t.live[i] { .Some(bits) => artery.core.DocBits.count(bits), .None => docs }
+            live: match t.live[i] { .Some(bits) => spike.core.DocBits.count(bits), .None => docs }
             outdated: is_outdated(t.upgrades[i]) || (dropped > 0 && dropped * 5 >= bytes)
             text: stored_text(t.store.segments()[i], t.schema)
         })
@@ -69,7 +69,7 @@ priv fn group_all(sizes: [SegmentSize], fresh_text: u64, most: u64) -> Vec<Vec<u
 
 priv fn choose_merge(fresh: u64, fresh_text: u64, sizes: [SegmentSize]) -> Vec<u64> {
     let order = [(sizes[i].live.to_u64() << 32) | i for i in 0..sizes.len()]
-    artery.core.sort(mut order)
+    spike.core.sort(mut order)
     let gathered = fresh
     let text = fresh_text
     let joins = Vec.filled(sizes.len(), false)
@@ -88,17 +88,17 @@ priv fn choose_merge(fresh: u64, fresh_text: u64, sizes: [SegmentSize]) -> Vec<u
     [i for i in 0..joins.len() if joins[i]]
 }
 
-priv fn live_docs(live: Option<artery.core.DocBits>, docs: u32) -> Vec<u32> {
+priv fn live_docs(live: Option<spike.core.DocBits>, docs: u32) -> Vec<u32> {
     match live {
         .Some(bits) => docs_of(bits)
         .None => [d for d in 0..docs]
     }
 }
 
-priv fn docs_of(bits: artery.core.DocBits) -> Vec<u32> { first_docs(bits, artery.core.DocBits.count(bits).to_u64()) }
+priv fn docs_of(bits: spike.core.DocBits) -> Vec<u32> { first_docs(bits, spike.core.DocBits.count(bits).to_u64()) }
 
-priv fn first_docs(bits: artery.core.DocBits, most: u64) -> Vec<u32> {
-    let out: Vec<u32> = Vec.with_capacity(std.num.min(most, artery.core.DocBits.count(bits).to_u64()))
+priv fn first_docs(bits: spike.core.DocBits, most: u64) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(std.num.min(most, spike.core.DocBits.count(bits).to_u64()))
     let words = bits.words()
     for i in 0..words.len() {
         let w = words[i]
@@ -111,42 +111,42 @@ priv fn first_docs(bits: artery.core.DocBits, most: u64) -> Vec<u32> {
     out
 }
 
-priv struct VectorColumn { field: u32, encoding: artery.core.Encoding, data: artery.vector.Encoded }
+priv struct VectorColumn { field: u32, encoding: spike.core.Encoding, data: spike.vector.Encoded }
 
-priv fn codes_speed_builds(h: artery.format.VectorHeader) -> bool {
-    artery.vector.codes_help(h.encoding, h.dim) || (!(h.encoding is .Bit | .U8) && h.stride >= 512)
+priv fn codes_speed_builds(h: spike.format.VectorHeader) -> bool {
+    spike.vector.codes_help(h.encoding, h.dim) || (!(h.encoding is .Bit | .U8) && h.stride >= 512)
 }
 
 priv const CODES_TASK: u32 = 8192
 
-priv fn encode_codes(v: artery.vector.Vectors) -> std.bytes.Bytes needs { std.tasks.Tasks } {
-    if std.os.target() is .Wasm { return artery.vector.encode_codes(v) }
-    let maker = artery.vector.CodeMaker.new(v)
+priv fn encode_codes(v: spike.vector.Vectors) -> std.bytes.Bytes needs { std.tasks.Tasks } {
+    if std.os.target() is .Wasm { return spike.vector.encode_codes(v) }
+    let maker = spike.vector.CodeMaker.new(v)
     let starts: Vec<u32> = [i * CODES_TASK for i in 0..v.len() / CODES_TASK + 1]
     let parts = std.tasks.par_map_dynamic(starts, 1, { from => maker.rows(from, std.num.min(from + CODES_TASK, v.len())) })
     maker.finish(move parts)
 }
 
-priv fn encode_regions(codes: artery.vector.Codes) -> std.bytes.Bytes needs { std.tasks.Tasks } {
-    let maker = artery.vector.RegionMaker.new(codes)
+priv fn encode_regions(codes: spike.vector.Codes) -> std.bytes.Bytes needs { std.tasks.Tasks } {
+    let maker = spike.vector.RegionMaker.new(codes)
     let starts: Vec<u32> = [i * CODES_TASK for i in 0..codes.len() / CODES_TASK + 1]
     let parts = std.tasks.par_map_dynamic(starts, 1, { from => maker.rows(from, std.num.min(from + CODES_TASK, codes.len())) })
     maker.finish(move parts)
 }
 
-priv struct RowProbes { codes: artery.vector.Codes, vectors: artery.vector.Vectors }
+priv struct RowProbes { codes: spike.vector.Codes, vectors: spike.vector.Vectors }
 
-impl artery.graph.Probes<artery.vector.CodeScorer> for RowProbes {
-    fn probe(s: Self, doc: u32) -> artery.vector.CodeScorer { s.codes.query_row(s.vectors, doc) }
+impl spike.graph.Probes<spike.vector.CodeScorer> for RowProbes {
+    fn probe(s: Self, doc: u32) -> spike.vector.CodeScorer { s.codes.query_row(s.vectors, doc) }
 }
 
-priv fn build_segment(t: Table, merge: [u64], with_logged: bool, schema: artery.core.Schema, filter_fields: [Option<u32>]) -> Option<std.bytes.Bytes> needs { std.tasks.Tasks } fails { artery.core.Error } {
+priv fn build_segment(t: Table, merge: [u64], with_logged: bool, schema: spike.core.Schema, filter_fields: [Option<u32>]) -> Option<std.bytes.Bytes> needs { std.tasks.Tasks } fails { spike.core.Error } {
     let segments = t.store.segments()
     let rows = new_rows(schema.clone())
     let vectors: Vec<VectorColumn> = []
     for f in 0..schema.fields.len() {
         if schema.fields[f].kind is .Vector { dim, encoding, metric } {
-            let data = artery.vector.Encoded.new(dim, encoding, metric)?
+            let data = spike.vector.Encoded.new(dim, encoding, metric)?
             data.set_filter_field(filter_fields[f])
             vectors.push(VectorColumn { field: f.to_u32(), encoding, data: move data })
         }
@@ -175,12 +175,12 @@ priv fn build_segment(t: Table, merge: [u64], with_logged: bool, schema: artery.
     .Some(encode_rows(move rows, stored_schema(t, schema), move vectors, t.text_data())?)
 }
 
-priv fn push_stored(mut to: VectorColumn, from: artery.vector.Vectors, docs: [u32]) needs { std.tasks.Tasks } fails { artery.core.Error } {
+priv fn push_stored(mut to: VectorColumn, from: spike.vector.Vectors, docs: [u32]) needs { std.tasks.Tasks } fails { spike.core.Error } {
     if from.header.encoding == to.encoding && !is_hollow(from) {
         for doc in docs { to.data.push_row(from, doc)? }
         return
     }
-    let by: Option<artery.vector.Rounding> = if to.encoding is .I8 && docs.len() >= GRAPH_MIN_DOCS.to_u64() && !is_hollow(from) { artery.vector.Rounding.new(from, docs) } else { .None }
+    let by: Option<spike.vector.Rounding> = if to.encoding is .I8 && docs.len() >= GRAPH_MIN_DOCS.to_u64() && !is_hollow(from) { spike.vector.Rounding.new(from, docs) } else { .None }
     let .Some(rounding) = by else {
         push_plain(mut to.data, from, docs)?
         return
@@ -201,7 +201,7 @@ priv fn push_stored(mut to: VectorColumn, from: artery.vector.Vectors, docs: [u3
 
 priv const ROUNDING_TASK: u64 = 2048
 
-priv fn push_plain(mut to: artery.vector.Encoded, from: artery.vector.Vectors, docs: [u32]) fails { artery.core.Error } {
+priv fn push_plain(mut to: spike.vector.Encoded, from: spike.vector.Vectors, docs: [u32]) fails { spike.core.Error } {
     let values: Vec<f32> = []
     for doc in docs {
         values.clear()
@@ -210,7 +210,7 @@ priv fn push_plain(mut to: artery.vector.Encoded, from: artery.vector.Vectors, d
     }
 }
 
-priv fn round_rows(like: artery.vector.Encoded, from: artery.vector.Vectors, docs: [u32], by: artery.vector.Rounding) -> artery.vector.Encoded fails { artery.core.Error } {
+priv fn round_rows(like: spike.vector.Encoded, from: spike.vector.Vectors, docs: [u32], by: spike.vector.Rounding) -> spike.vector.Encoded fails { spike.core.Error } {
     let out = like.empty_like()?
     let values: Vec<f32> = []
     for doc in docs {
@@ -221,15 +221,15 @@ priv fn round_rows(like: artery.vector.Encoded, from: artery.vector.Vectors, doc
     out
 }
 
-priv fn encode_rows(move rows: Rows, stored: artery.core.Schema, move vectors: Vec<VectorColumn>, text_data: [u8]) -> std.bytes.Bytes needs { std.tasks.Tasks } fails { artery.core.Error } {
+priv fn encode_rows(move rows: Rows, stored: spike.core.Schema, move vectors: Vec<VectorColumn>, text_data: [u8]) -> std.bytes.Bytes needs { std.tasks.Tasks } fails { spike.core.Error } {
     let batch = into_batch(move rows)
     batch.schema = stored.clone()
     encode_batch(move batch, move vectors, text_data)?
 }
 
-priv fn encode_batch(move batch: artery.core.Batch, move vectors: Vec<VectorColumn>, text_data: [u8]) -> std.bytes.Bytes needs { std.tasks.Tasks } fails { artery.core.Error } {
+priv fn encode_batch(move batch: spike.core.Batch, move vectors: Vec<VectorColumn>, text_data: [u8]) -> std.bytes.Bytes needs { std.tasks.Tasks } fails { spike.core.Error } {
     let docs = batch.rows
-    let parts = artery.storage.encode_columns(batch)?
+    let parts = spike.storage.encode_columns(batch)?
     let fields = [f.to_u32() for f in 0..batch.columns.len()]
     let built = if std.os.target() is .Wasm { [try index_column(batch, f, text_data) for f in fields] } else {
         std.tasks.par_map_dynamic(fields, 1, { f => try index_column(batch, f, text_data) })
@@ -243,38 +243,38 @@ priv fn encode_batch(move batch: artery.core.Batch, move vectors: Vec<VectorColu
     for column in move vectors {
         let VectorColumn { field, data, .. } = move column
         if docs >= GRAPH_MIN_DOCS && data.len() > 0 {
-            let encoded = artery.vector.Vectors.open(data.rows, data.side, docs)?
+            let encoded = spike.vector.Vectors.open(data.rows, data.side, docs)?
             let groups: Vec<u32> = match encoded.header.filter_field { .Some(f) => value_groups(batch.columns[f.to_u64()], docs), .None => [] }
             if codes_speed_builds(encoded.header) {
                 let bytes = encode_codes(encoded)
-                let codes = artery.vector.Codes.open(bytes, encoded.header.dim, docs)?
-                let graph = if SINGLE { artery.graph.build_grouped(encoded, AnyProbes { codes: .Some(codes), vectors: encoded }, groups, artery.graph.BuildOptions {})? } else {
-                    artery.graph.build_grouped(encoded, RowProbes { codes, vectors: encoded }, groups, artery.graph.BuildOptions {})?
+                let codes = spike.vector.Codes.open(bytes, encoded.header.dim, docs)?
+                let graph = if SINGLE { spike.graph.build_grouped(encoded, AnyProbes { codes: .Some(codes), vectors: encoded }, groups, spike.graph.BuildOptions {})? } else {
+                    spike.graph.build_grouped(encoded, RowProbes { codes, vectors: encoded }, groups, spike.graph.BuildOptions {})?
                 }
-                parts.push(artery.format.Part { kind: .Graph, field, bytes: graph })
-                if artery.vector.codes_help(encoded.header.encoding, encoded.header.dim) {
-                    if !(std.os.target() is .Wasm) && artery.vector.regions_help(docs, encoded.header.encoding, encoded.header.dim) {
-                        parts.push(artery.format.Part { kind: .Regions, field, bytes: encode_regions(codes) })
+                parts.push(spike.format.Part { kind: .Graph, field, bytes: graph })
+                if spike.vector.codes_help(encoded.header.encoding, encoded.header.dim) {
+                    if !(std.os.target() is .Wasm) && spike.vector.regions_help(docs, encoded.header.encoding, encoded.header.dim) {
+                        parts.push(spike.format.Part { kind: .Regions, field, bytes: encode_regions(codes) })
                     }
-                    parts.push(artery.format.Part { kind: .TurnedCodes, field, bytes: move bytes })
+                    parts.push(spike.format.Part { kind: .TurnedCodes, field, bytes: move bytes })
                 }
             } else {
-                parts.push(artery.format.Part { kind: .Graph, field, bytes: if SINGLE || !groups.is_empty() { artery.graph.build_grouped(encoded, AnyProbes { codes: .None, vectors: encoded }, groups, artery.graph.BuildOptions {})? } else {
-                    artery.graph.build(encoded, artery.graph.BuildOptions {})?
+                parts.push(spike.format.Part { kind: .Graph, field, bytes: if SINGLE || !groups.is_empty() { spike.graph.build_grouped(encoded, AnyProbes { codes: .None, vectors: encoded }, groups, spike.graph.BuildOptions {})? } else {
+                    spike.graph.build(encoded, spike.graph.BuildOptions {})?
                 } })
             }
         }
-        parts.push(artery.format.Part { kind: .Vectors, field, bytes: move data.rows })
-        parts.push(artery.format.Part { kind: .VectorSide, field, bytes: move data.side })
+        parts.push(spike.format.Part { kind: .Vectors, field, bytes: move data.rows })
+        parts.push(spike.format.Part { kind: .VectorSide, field, bytes: move data.side })
     }
-    artery.format.encode_segment(docs, parts)
+    spike.format.encode_segment(docs, parts)
 }
 
-priv fn value_groups(c: artery.core.Column, docs: u32) -> Vec<u32> {
+priv fn value_groups(c: spike.core.Column, docs: u32) -> Vec<u32> {
     let out: Vec<u32> = Vec.with_capacity(docs.to_u64())
     for doc in 0..docs {
-        if c.valid is .Some(v) && !artery.core.DocBits.contains(v, doc) {
-            out.push(artery.graph.NO_GROUP)
+        if c.valid is .Some(v) && !spike.core.DocBits.contains(v, doc) {
+            out.push(spike.graph.NO_GROUP)
             continue
         }
         let i = doc.to_u64()
@@ -290,36 +290,36 @@ priv fn value_groups(c: artery.core.Column, docs: u32) -> Vec<u32> {
     out
 }
 
-priv fn index_column(batch: artery.core.Batch, field: u32, text_data: [u8]) -> Vec<artery.format.Part> fails { artery.core.Error } {
+priv fn index_column(batch: spike.core.Batch, field: u32, text_data: [u8]) -> Vec<spike.format.Part> fails { spike.core.Error } {
     let field_def = batch.schema.fields[field.to_u64()]
     let kind = field_def.kind
     if kind is .Vector { .. } { return [] }
     if kind is .Bytes {
         let list = batch.schema.fields[field.to_u64()]
-        let index = if SINGLE { artery.filter.build_list_index(AnyColumns.Given { batch }, field, list)? } else { artery.filter.build_list_index(batch, field, list)? }
-        return if move index is .Some(bytes) { [artery.format.Part { kind: .ListIndex, field, bytes }] } else { [] }
+        let index = if SINGLE { spike.filter.build_list_index(AnyColumns.Given { batch }, field, list)? } else { spike.filter.build_list_index(batch, field, list)? }
+        return if move index is .Some(bytes) { [spike.format.Part { kind: .ListIndex, field, bytes }] } else { [] }
     }
     if is_uint64(field_def) { return [] }
-    let parts = [artery.format.Part { kind: .ColumnIndex, field, bytes: if SINGLE { artery.filter.build_index(AnyColumns.Given { batch }, field, kind)? } else { artery.filter.build_index(batch, field, kind)? } }]
+    let parts = [spike.format.Part { kind: .ColumnIndex, field, bytes: if SINGLE { spike.filter.build_index(AnyColumns.Given { batch }, field, kind)? } else { spike.filter.build_index(batch, field, kind)? } }]
     if kind is .Str {
         let rules = batch.schema.fields[field.to_u64()].text
-        push_text(mut parts, field, if SINGLE { artery.text.build(AnyColumns.Given { batch }, field, rules, text_data)? } else { artery.text.build(batch, field, rules, text_data)? })
+        push_text(mut parts, field, if SINGLE { spike.text.build(AnyColumns.Given { batch }, field, rules, text_data)? } else { spike.text.build(batch, field, rules, text_data)? })
     }
     parts
 }
 
-priv fn push_text(mut parts: Vec<artery.format.Part>, field: u32, move index: artery.text.Encoded) {
-    let artery.text.Encoded { terms, postings, norms } = move index
-    parts.push(artery.format.Part { kind: .TextTerms, field, bytes: terms })
-    parts.push(artery.format.Part { kind: .TextPostings, field, bytes: postings })
-    parts.push(artery.format.Part { kind: .TextNorms, field, bytes: norms })
+priv fn push_text(mut parts: Vec<spike.format.Part>, field: u32, move index: spike.text.Encoded) {
+    let spike.text.Encoded { terms, postings, norms } = move index
+    parts.push(spike.format.Part { kind: .TextTerms, field, bytes: terms })
+    parts.push(spike.format.Part { kind: .TextPostings, field, bytes: postings })
+    parts.push(spike.format.Part { kind: .TextNorms, field, bytes: norms })
 }
 
-priv fn split_segment(m: artery.storage.Mapped, schema: artery.core.Schema, field: u32, text_data: [u8]) -> std.bytes.Bytes fails { artery.core.Error } {
+priv fn split_segment(m: spike.storage.Mapped, schema: spike.core.Schema, field: u32, text_data: [u8]) -> std.bytes.Bytes fails { spike.core.Error } {
     m.verify_rows()?
     let columns = m.columns()?
     let rules = schema.fields[field.to_u64()].text
-    let parts: Vec<artery.format.Part> = []
-    push_text(mut parts, field, if SINGLE { artery.text.build(AnyColumns.Stored { columns }, field, rules, text_data)? } else { artery.text.build(columns, field, rules, text_data)? })
+    let parts: Vec<spike.format.Part> = []
+    push_text(mut parts, field, if SINGLE { spike.text.build(AnyColumns.Stored { columns }, field, rules, text_data)? } else { spike.text.build(columns, field, rules, text_data)? })
     m.with_parts(schema, move parts)?
 }

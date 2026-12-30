@@ -1,4 +1,4 @@
-import { ArteryError } from "./errors.js";
+import { SpikeError } from "./errors.js";
 import { Builder, Reader, type Ref } from "./flat.js";
 
 /** Arrow's units of time, by its numbers for them: seconds, milli-, micro- and nanoseconds. */
@@ -219,7 +219,7 @@ export function decode(bytes: Uint8Array): Rows {
   let at = 0;
   while (at + 8 <= bytes.length) {
     const length = view.getInt32(at + 4, true);
-    if (view.getInt32(at, true) !== -1) throw new ArteryError("Corrupt", "Damaged result");
+    if (view.getInt32(at, true) !== -1) throw new SpikeError("Corrupt", "Damaged result");
     if (length === 0) break;
     const head = Reader.root(view, at + 8);
     const body = at + 8 + length;
@@ -262,7 +262,7 @@ function readKind(f: Reader, inList: boolean): Kind {
       return { type: "list", size, item };
     }
   }
-  throw new ArteryError("Unsupported", `Unknown type '${f.string(0)}'`);
+  throw new SpikeError("Unsupported", `Unknown type '${f.string(0)}'`);
 }
 
 function readBatch(fields: ColumnField[], head: Reader, bytes: Uint8Array, body: number): Batch {

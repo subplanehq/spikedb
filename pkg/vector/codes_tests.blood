@@ -1,6 +1,6 @@
-namespace artery.vector.codes.tests
+namespace spike.vector.codes.tests
 
-priv const METRICS: [artery.core.Metric; 3] = [.L2, .Cosine, .Dot]
+priv const METRICS: [spike.core.Metric; 3] = [.L2, .Cosine, .Dot]
 
 priv struct Points { rows: Vec<f32>, queries: Vec<f32>, dim: u64 }
 
@@ -20,16 +20,16 @@ test "the ten nearest are among the fifty that codes rank first" {
     for dim in DIMS {
         let p = points(mut rng, dim.to_u64(), 1000, 20)
         for metric in METRICS {
-            let e = artery.vector.encode(p.rows, dim, .F32, metric)?
-            let v = artery.vector.Vectors.open(e.rows, e.side, 1000)?
-            let bytes = artery.vector.encode_codes(v)
-            let codes = artery.vector.Codes.open(bytes, dim, 1000)?
+            let e = spike.vector.encode(p.rows, dim, .F32, metric)?
+            let v = spike.vector.Vectors.open(e.rows, e.side, 1000)?
+            let bytes = spike.vector.encode_codes(v)
+            let codes = spike.vector.Codes.open(bytes, dim, 1000)?
             let found: u64 = 0
             for q in 0..20u64 {
                 let query = p.queries.view_of()[q * p.dim..(q + 1) * p.dim]
-                let all = artery.core.AllDocs { n: 1000 }
-                let want = artery.core.flat_search(v.query(query, metric)?, all, 10)
-                let got = artery.core.flat_search(codes.query(query)?, all, 50)
+                let all = spike.core.AllDocs { n: 1000 }
+                let want = spike.core.flat_search(v.query(query, metric)?, all, 10)
+                let got = spike.core.flat_search(codes.query(query)?, all, 50)
                 for w in want { for g in got { if g.doc == w.doc { found += 1 } } }
             }
             assert found >= 190
@@ -53,12 +53,12 @@ test "a few strong directions do not blur the rest" {
     let strong: Vec<f32> = [rng.pick(2001).to_f32() / 1000.0 - 1.0 for _ in 0..dim * 12]
     let values: Vec<f32> = []
     for _ in 0..rows { values.append_copy(strong_row(mut rng, strong, dim)) }
-    let encodings: [artery.core.Encoding; 2] = [.F32, .I8]
+    let encodings: [spike.core.Encoding; 2] = [.F32, .I8]
     for encoding in encodings {
-        let e = artery.vector.encode(values, dim.to_u32(), encoding, .Cosine)?
-        let v = artery.vector.Vectors.open(e.rows, e.side, rows.to_u32())?
-        let bytes = artery.vector.encode_codes(v)
-        let codes = artery.vector.Codes.open(bytes, dim.to_u32(), rows.to_u32())?
+        let e = spike.vector.encode(values, dim.to_u32(), encoding, .Cosine)?
+        let v = spike.vector.Vectors.open(e.rows, e.side, rows.to_u32())?
+        let bytes = spike.vector.encode_codes(v)
+        let codes = spike.vector.Codes.open(bytes, dim.to_u32(), rows.to_u32())?
         let (error, spread): (f64, f64) = (0.0, 0.0)
         for _ in 0..20u64 {
             let query = strong_row(mut rng, strong, dim)
@@ -92,16 +92,16 @@ test "one direction with half the variance does not hide the nearest" {
     let asked = values.view_of()[rows * dim..].to_vec()
     values.truncate(rows * dim)
     for metric in METRICS {
-        let e = artery.vector.encode(values, dim.to_u32(), .F32, metric)?
-        let v = artery.vector.Vectors.open(e.rows, e.side, rows.to_u32())?
-        let bytes = artery.vector.encode_codes(v)
-        let codes = artery.vector.Codes.open(bytes, dim.to_u32(), rows.to_u32())?
+        let e = spike.vector.encode(values, dim.to_u32(), .F32, metric)?
+        let v = spike.vector.Vectors.open(e.rows, e.side, rows.to_u32())?
+        let bytes = spike.vector.encode_codes(v)
+        let codes = spike.vector.Codes.open(bytes, dim.to_u32(), rows.to_u32())?
         let found: u64 = 0
         for q in 0..40u64 {
             let query = asked.view_of()[q * dim..(q + 1) * dim]
-            let all = artery.core.AllDocs { n: rows.to_u32() }
-            let want = artery.core.flat_search(v.query(query, metric)?, all, 10)
-            for g in artery.core.flat_search(codes.query(query)?, all, 50) { for w in want { if g.doc == w.doc { found += 1 } } }
+            let all = spike.core.AllDocs { n: rows.to_u32() }
+            let want = spike.core.flat_search(v.query(query, metric)?, all, 10)
+            for g in spike.core.flat_search(codes.query(query)?, all, 50) { for w in want { if g.doc == w.doc { found += 1 } } }
         }
         assert found >= 390
     }
@@ -110,11 +110,11 @@ test "one direction with half the variance does not hide the nearest" {
 test "codes made in parts are the same" {
     let rng = std.tape.fresh(8)
     let p = points(mut rng, 200, 300, 1)
-    let e = artery.vector.encode(p.rows, 200, .I8, .L2)?
-    let v = artery.vector.Vectors.open(e.rows, e.side, 300)?
-    let maker = artery.vector.CodeMaker.new(v)
+    let e = spike.vector.encode(p.rows, 200, .I8, .L2)?
+    let v = spike.vector.Vectors.open(e.rows, e.side, 300)?
+    let maker = spike.vector.CodeMaker.new(v)
     let parts: Vec<std.bytes.Bytes> = [maker.rows(0, 7), maker.rows(7, 128), maker.rows(128, 300)]
-    let (joined, whole) = (maker.finish(move parts), artery.vector.encode_codes(v))
+    let (joined, whole) = (maker.finish(move parts), spike.vector.encode_codes(v))
     assert joined.len() == whole.len()
     for i in 0..whole.len() { assert joined.byte(i) == whole.byte(i) }
 }
@@ -124,10 +124,10 @@ test "estimates are on the scale of the exact distance and unbiased" {
     for dim in DIMS {
         let p = points(mut rng, dim.to_u64(), 400, 40)
         for metric in METRICS {
-            let e = artery.vector.encode(p.rows, dim, .I8, metric)?
-            let v = artery.vector.Vectors.open(e.rows, e.side, 400)?
-            let bytes = artery.vector.encode_codes(v)
-            let codes = artery.vector.Codes.open(bytes, dim, 400)?
+            let e = spike.vector.encode(p.rows, dim, .I8, metric)?
+            let v = spike.vector.Vectors.open(e.rows, e.side, 400)?
+            let bytes = spike.vector.encode_codes(v)
+            let codes = spike.vector.Codes.open(bytes, dim, 400)?
             let (error, spread, n) = (0.0f64, 0.0f64, 0.0f64)
             for q in 0..40u64 {
                 let query = p.queries.view_of()[q * p.dim..(q + 1) * p.dim]
@@ -149,10 +149,10 @@ test "dist_many, dist and a stored row as the query all agree" (seed: u64) {
     let rng = std.tape.fresh(seed)
     for dim in DIMS {
         let p = points(mut rng, dim.to_u64(), 60, 1)
-        let e = artery.vector.encode(p.rows, dim, .F16, .Cosine)?
-        let v = artery.vector.Vectors.open(e.rows, e.side, 60)?
-        let bytes = artery.vector.encode_codes(v)
-        let codes = artery.vector.Codes.open(bytes, dim, 60)?
+        let e = spike.vector.encode(p.rows, dim, .F16, .Cosine)?
+        let v = spike.vector.Vectors.open(e.rows, e.side, 60)?
+        let bytes = spike.vector.encode_codes(v)
+        let codes = spike.vector.Codes.open(bytes, dim, 60)?
         let row: Vec<f32> = []
         v.decode(7, mut row)
         let (a, b) = (codes.query(row)?, codes.query_row(v, 7))
@@ -171,10 +171,10 @@ test "rows without a finite length sort last and do not disturb the rest" {
         rows[4 * 100] = std.f32.NAN
         rows[9 * 100 + 5] = std.f32.INFINITY
         for i in 0..100u64 { rows[20 * 100 + i] = 0.0 }
-        let e = artery.vector.encode(rows, 100, .F32, metric)?
-        let v = artery.vector.Vectors.open(e.rows, e.side, 50)?
-        let bytes = artery.vector.encode_codes(v)
-        let codes = artery.vector.Codes.open(bytes, 100, 50)?
+        let e = spike.vector.encode(rows, 100, .F32, metric)?
+        let v = spike.vector.Vectors.open(e.rows, e.side, 50)?
+        let bytes = spike.vector.encode_codes(v)
+        let codes = spike.vector.Codes.open(bytes, 100, 50)?
         let s = codes.query(p.queries)?
         for d in 0..50u32 { assert s.dist(d).is_nan() == (d == 4 || d == 9) }
     }
@@ -183,46 +183,46 @@ test "rows without a finite length sort last and do not disturb the rest" {
 test "columns of one value, or of nothing, have codes" {
     for metric in METRICS {
         let same: Vec<f32> = Vec.filled(100 * 3, 0.5)
-        let e = artery.vector.encode(same, 100, .F32, metric)?
-        let v = artery.vector.Vectors.open(e.rows, e.side, 3)?
-        let bytes = artery.vector.encode_codes(v)
-        let s = artery.vector.Codes.open(bytes, 100, 3)?.query(same.view_of()[0..100])?
+        let e = spike.vector.encode(same, 100, .F32, metric)?
+        let v = spike.vector.Vectors.open(e.rows, e.side, 3)?
+        let bytes = spike.vector.encode_codes(v)
+        let s = spike.vector.Codes.open(bytes, 100, 3)?.query(same.view_of()[0..100])?
         assert (s.dist(0) - v.query(same.view_of()[0..100], metric)?.dist(0)).abs() < 0.001 && s.dist(0) == s.dist(2)
-        let none = artery.vector.Encoded.new(100, .F32, metric)?
-        let empty = artery.vector.encode_codes(artery.vector.Vectors.open(none.rows, none.side, 0)?)
-        assert artery.vector.Codes.open(empty, 100, 0)?.query(same.view_of()[0..100])?.len() == 0
+        let none = spike.vector.Encoded.new(100, .F32, metric)?
+        let empty = spike.vector.encode_codes(spike.vector.Vectors.open(none.rows, none.side, 0)?)
+        assert spike.vector.Codes.open(empty, 100, 0)?.query(same.view_of()[0..100])?.len() == 0
     }
 }
 
 test "damaged codes are refused or score something, and never trap" (seed: u64) {
     let rng = std.tape.fresh(seed)
     let p = points(mut rng, 70, 8, 1)
-    let e = artery.vector.encode(p.rows, 70, .F32, .L2)?
-    let good = artery.vector.encode_codes(artery.vector.Vectors.open(e.rows, e.side, 8)?)
-    assert (try artery.vector.Codes.open(good, 71, 8)) is .Err(.Corrupt { .. })
-    assert (try artery.vector.Codes.open(good, 70, 9)) is .Err(.Corrupt { .. })
-    assert (try artery.vector.Codes.open(good.view_of()[0..60], 70, 8)) is .Err(.Corrupt { .. })
-    assert (try artery.vector.Codes.open(good, 70, 8)?.query([1.0f32])) is .Err(.Dimension { want: 70, got: 1 })
+    let e = spike.vector.encode(p.rows, 70, .F32, .L2)?
+    let good = spike.vector.encode_codes(spike.vector.Vectors.open(e.rows, e.side, 8)?)
+    assert (try spike.vector.Codes.open(good, 71, 8)) is .Err(.Corrupt { .. })
+    assert (try spike.vector.Codes.open(good, 70, 9)) is .Err(.Corrupt { .. })
+    assert (try spike.vector.Codes.open(good.view_of()[0..60], 70, 8)) is .Err(.Corrupt { .. })
+    assert (try spike.vector.Codes.open(good, 70, 8)?.query([1.0f32])) is .Err(.Dimension { want: 70, got: 1 })
     let later = good.clone()
     later.set(16, 2)
-    assert (try artery.vector.Codes.open(later, 70, 8)) is .Err(.Version { found: 2, supported: 1 })
+    assert (try spike.vector.Codes.open(later, 70, 8)) is .Err(.Version { found: 2, supported: 1 })
     for _ in 0..200u64 {
         let bad = good.clone()
         let at = if rng.pick(2) == 0 { rng.pick(24) } else { rng.pick(good.len()) }
         bad.set(at, rng.pick(256).to_u8())
-        let .Ok(codes) = try artery.vector.Codes.open(bad, 70, 8) else { continue }
+        let .Ok(codes) = try spike.vector.Codes.open(bad, 70, 8) else { continue }
         let s = codes.query(p.queries)?
         for d in 0..8u32 { let _ = s.dist(d).black_box() }
     }
     for x in [std.f32.NAN, std.f32.INFINITY, 1.0e38] {
-        let s = artery.vector.Codes.open(good, 70, 8)?.query(Vec.filled(70, x))?
+        let s = spike.vector.Codes.open(good, 70, 8)?.query(Vec.filled(70, x))?
         let _ = s.dist(0).black_box()
     }
 }
 
 test "codes are only for columns much larger than they are" {
-    assert artery.vector.codes_help(.F32, 768) && artery.vector.codes_help(.F16, 768) && artery.vector.codes_help(.F32, 256)
-    assert artery.vector.codes_help(.I8, 768) && artery.vector.codes_help(.I8, 1024) && artery.vector.codes_help(.I8, 1536)
-    assert !artery.vector.codes_help(.I8, 384) && !artery.vector.codes_help(.F32, 128)
-    assert !artery.vector.codes_help(.Bit, 768) && !artery.vector.codes_help(.F32, 8)
+    assert spike.vector.codes_help(.F32, 768) && spike.vector.codes_help(.F16, 768) && spike.vector.codes_help(.F32, 256)
+    assert spike.vector.codes_help(.I8, 768) && spike.vector.codes_help(.I8, 1024) && spike.vector.codes_help(.I8, 1536)
+    assert !spike.vector.codes_help(.I8, 384) && !spike.vector.codes_help(.F32, 128)
+    assert !spike.vector.codes_help(.Bit, 768) && !spike.vector.codes_help(.F32, 8)
 }

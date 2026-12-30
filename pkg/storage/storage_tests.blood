@@ -1,4 +1,4 @@
-namespace artery.storage.tests
+namespace spike.storage.tests
 
 priv layer Replace(): std.sim.CutSweepTarget needs { std.sys.Fs, std.tasks.Tasks } {
     fn setup() fails { std.sys.IoError } {
@@ -13,12 +13,12 @@ priv layer Replace(): std.sim.CutSweepTarget needs { std.sys.Fs, std.tasks.Tasks
 }
 
 priv fn put(bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
-    try { artery.storage.replace_file("/db/CURRENT", bytes)? } catch {
+    try { spike.storage.replace_file("/db/CURRENT", bytes)? } catch {
         _ => fail std.sys.io_of(std.os.EIO, "/db/CURRENT")
     }
 }
 
-test "replacing a file survives a power loss at every step" { provide { std.sys.Clock.Live, std.sys.Env.Empty, http.Client.Stub(http.ClientStubConfig.empty()), artery.storage.StoreOps.Off } {
+test "replacing a file survives a power loss at every step" { provide { std.sys.Clock.Live, std.sys.Env.Empty, http.Client.Stub(http.ClientStubConfig.empty()), spike.storage.StoreOps.Off } {
     let sweep = provide { std.sim.SimDisk, std.sys.SimFs, Replace, std.tasks.PoolTasks } { std.sim.sim_fs_cut_sweep()? }
     assert sweep.baseline() && sweep.edges() > 0
     assert sweep.passed()
@@ -40,20 +40,20 @@ priv layer Careless(): std.sim.CutSweepTarget needs { std.sys.Fs, std.tasks.Task
     }
 }
 
-test "the power-loss sweep catches an overwrite in place" { provide { std.sys.Clock.Live, std.sys.Env.Empty, http.Client.Stub(http.ClientStubConfig.empty()), artery.storage.StoreOps.Off } {
+test "the power-loss sweep catches an overwrite in place" { provide { std.sys.Clock.Live, std.sys.Env.Empty, http.Client.Stub(http.ClientStubConfig.empty()), spike.storage.StoreOps.Off } {
     let sweep = provide { std.sim.SimDisk, std.sys.SimFs, Careless, std.tasks.PoolTasks } { std.sim.sim_fs_cut_sweep()? }
     assert sweep.baseline() && !sweep.passed()
  }}
 
-test "a mapped segment on the real file system opens without copying" { provide { http.Client.Stub(http.ClientStubConfig.empty()), artery.storage.StoreOps.Off } {
+test "a mapped segment on the real file system opens without copying" { provide { http.Client.Stub(http.ClientStubConfig.empty()), spike.storage.StoreOps.Off } {
     provide { std.sys.Host, std.tasks.PoolTasks } {
-        let dir = std.r#test.TempDir.with_prefix("artery")?
+        let dir = std.r#test.TempDir.with_prefix("spike")?
         defer std.r#test.TempDir.close_quiet(move dir)
-        let file = artery.format.encode_segment(1, [artery.format.Part { kind: .Schema, field: 0, bytes: std.bytes.Bytes.from_vec(b"s") }])
-        artery.storage.replace_file(dir.join("seg"), file)?
+        let file = spike.format.encode_segment(1, [spike.format.Part { kind: .Schema, field: 0, bytes: std.bytes.Bytes.from_vec(b"s") }])
+        spike.storage.replace_file(dir.join("seg"), file)?
         let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(dir.join("seg")))?
         defer std.ReadMap.close(move map)?
-        let head = artery.format.Segment.open(map.view_of())?
+        let head = spike.format.Segment.open(map.view_of())?
         assert head.bytes(map.view_of(), .Schema, 0)? == b"s"[..]
     }
  }}

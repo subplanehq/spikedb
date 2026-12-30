@@ -5,8 +5,8 @@ import decimal
 import pyarrow as pa
 import pytest
 
-import arterydb
-from arterydb import migrate
+import spikedb
+from spikedb import migrate
 
 lancedb = pytest.importorskip("lancedb")
 
@@ -19,7 +19,7 @@ def _ids(table, where=None):
 
 
 def _both(tmp_path, name, data):
-    a_tbl = arterydb.connect(tmp_path / "artery").create_table(name, data=data)
+    a_tbl = spikedb.connect(tmp_path / "spike").create_table(name, data=data)
     l_tbl = lancedb.connect(tmp_path / "lance").create_table(name, data=data)
     return a_tbl, l_tbl
 
@@ -98,14 +98,14 @@ def test_map_parity_element_at_and_migrate(tmp_path):
 
     sorted_type = pa.map_(pa.string(), pa.int64(), keys_sorted=True)
     sorted_rows = pa.table({"id": [1], "m": pa.array([[("a", 1), ("b", 2)]], sorted_type)})
-    s_tbl = arterydb.connect(tmp_path / "sorted").create_table("ms", sorted_rows)
+    s_tbl = spikedb.connect(tmp_path / "sorted").create_table("ms", sorted_rows)
     assert s_tbl.schema.field("m").type == sorted_type
     assert s_tbl.schema.field("m").type.keys_sorted is True
     s_tbl.optimize()
     assert s_tbl.to_arrow().to_pylist() == sorted_rows.to_pylist()
 
     assert migrate.main([str(tmp_path / "lance"), "--to", str(tmp_path / "migrated")]) == 0
-    migrated = arterydb.connect(tmp_path / "migrated").open_table("m")
+    migrated = spikedb.connect(tmp_path / "migrated").open_table("m")
     assert migrated.schema.field("m").type == map_type
     assert migrated.to_arrow().to_pylist() == rows.to_pylist()
 

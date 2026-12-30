@@ -1,15 +1,15 @@
 /// Adding, changing and dropping columns. Segments keep their files: a new column goes into a file of
 /// its own beside each, and storage notes which of the table's columns is where.
-namespace artery.engine
+namespace spike.engine
 
 priv enum Source {
     Column(u32)
     Fitted(u32)
     Rescaled { field: u32, from: i64, to: i64 }
     DecimalRescaled { field: u32, from_bits: u32, from_scale: i32 }
-    ListWidened { field: u32, from_item: artery.core.Field }
+    ListWidened { field: u32, from_item: spike.core.Field }
     Encoded(u32)
-    Value(artery.filter.Value)
+    Value(spike.filter.Value)
     Nulls
 }
 
@@ -19,18 +19,18 @@ pub struct ColumnChange {
     pub rename: Option<str> = .None
     pub nullable: Option<bool> = .None
     /// The type it is to have. The name and what else the field says do not matter.
-    pub to: Option<artery.core.Field> = .None
+    pub to: Option<spike.core.Field> = .None
 }
 
 /// Adds columns worked out from the ones there are, in order. The expressions cannot use each other.
-pub fn Table.add_columns(mut t: Table, new: [artery.core.Expression]) needs { std.sys.Fs, std.tasks.Tasks, artery.storage.StoreOps } fails { artery.core.Error } {
+pub fn Table.add_columns(mut t: Table, new: [spike.core.Expression]) needs { std.sys.Fs, std.tasks.Tasks, spike.storage.StoreOps } fails { spike.core.Error } {
     let _ = begin_write(mut t)?
     let done = try { add_values(mut t, new)? }
     t.store.end()
     done?
 }
 
-priv fn add_values(mut t: Table, new: [artery.core.Expression]) needs { std.sys.Fs, std.tasks.Tasks, artery.storage.StoreOps } fails { artery.core.Error } {
+priv fn add_values(mut t: Table, new: [spike.core.Expression]) needs { std.sys.Fs, std.tasks.Tasks, spike.storage.StoreOps } fails { spike.core.Error } {
     let (schema, from) = kept_columns(t)
     let old = t.store.schema().to_owned()
     for set in new {
@@ -38,7 +38,7 @@ priv fn add_values(mut t: Table, new: [artery.core.Expression]) needs { std.sys.
         let value = value_of(set, old)?
         if value.column() is .Some(c) {
             let was = old.fields[c.to_u64()].name.len()
-            for i in c..c + artery.core.field_span(old.fields, c.to_u64()).to_u32() {
+            for i in c..c + spike.core.field_span(old.fields, c.to_u64()).to_u32() {
                 let field = old.fields[i.to_u64()].clone()
                 field.name = "${set.name}${field.name[was..field.name.len()]}"
                 field.text.picked = false
@@ -55,7 +55,7 @@ priv fn add_values(mut t: Table, new: [artery.core.Expression]) needs { std.sys.
 }
 
 /// Adds columns that are null in every row there is.
-pub fn Table.add_null_columns(mut t: Table, new: [artery.core.Field]) needs { std.sys.Fs, std.tasks.Tasks, artery.storage.StoreOps } fails { artery.core.Error } {
+pub fn Table.add_null_columns(mut t: Table, new: [spike.core.Field]) needs { std.sys.Fs, std.tasks.Tasks, spike.storage.StoreOps } fails { spike.core.Error } {
     let _ = begin_write(mut t)?
     let done = try {
         let (schema, from) = kept_columns(t)
@@ -63,11 +63,11 @@ pub fn Table.add_null_columns(mut t: Table, new: [artery.core.Field]) needs { st
         while i < new.len() {
             check_column_name(new[i].name)?
             if !new[i].nullable { fail .Invalid { what: "'${new[i].name}' cannot be added without values unless it is nullable" } }
-            for j in i..i + artery.core.field_span(new, i) {
+            for j in i..i + spike.core.field_span(new, i) {
                 schema.fields.push(new[j].clone())
                 from.push(.Nulls)
             }
-            i += artery.core.field_span(new, i)
+            i += spike.core.field_span(new, i)
         }
         reshape(mut t, move schema, from)?
     }
@@ -78,38 +78,49 @@ pub fn Table.add_null_columns(mut t: Table, new: [artery.core.Field]) needs { st
 /// Drops columns. A name like `struct.field` drops that part of a struct, and the last part takes the
 /// struct with it. Their space is free again once `optimize` writes the segment anew, which it
 /// does when it is a fifth of the segment.
-pub fn Table.drop_columns(mut t: Table, names: [str]) needs { std.sys.Fs, std.tasks.Tasks, artery.storage.StoreOps } fails { artery.core.Error } {
+pub fn Table.drop_columns(mut t: Table, names: [str]) needs { std.sys.Fs, std.tasks.Tasks, spike.storage.StoreOps } fails { spike.core.Error } {
     let _ = begin_write(mut t)?
     let done = try {
         let old = t.store.schema().to_owned()
         let gone = Vec.filled(old.fields.len(), false)
         for name in names {
             let f = field_named(old, name)?
-            for i in f..f + artery.core.field_span(old.fields, f) { gone[i] = true }
+            for i in f..f + spike.core.field_span(old.fields, f) { gone[i] = true }
         }
         for back in 0..old.fields.len() {
             let i = old.fields.len() - 1 - back
             if gone[i] || !(old.fields[i].meaning is .Some(.Struct { .. })) { continue }
-            let (end, left) = (i + artery.core.field_span(t.store.schema().fields, i), 0u32)
+            let (end, left) = (i + spike.core.field_span(t.store.schema().fields, i), 0u32)
             for j in i + 1..end { if !gone[j] { left += 1 } }
             if left == 0 && end > i + 1 { gone[i] = true }
             old.fields[i].meaning = .Some(.Struct { fields: left })
         }
         if !gone.contains(false) { fail .Invalid { what: "a table needs at least one column" } }
         let kept = [i for i in 0..gone.len() if !gone[i]]
-        reshape(mut t, artery.core.Schema { fields: [old.fields[i].clone() for i in kept] }, [.Column(i.to_u32()) for i in kept])?
+        reshape(mut t, spike.core.Schema { fields: [old.fields[i].clone() for i in kept] }, [.Column(i.to_u32()) for i in kept])?
     }
     t.store.end()
     done?
 }
 
 /// Renames columns, changes their types to others of the same kind, and whether they may hold nulls.
-pub fn Table.alter_columns(mut t: Table, changes: [ColumnChange]) needs { std.sys.Fs, std.tasks.Tasks, artery.storage.StoreOps } fails { artery.core.Error } {
+pub fn Table.alter_columns(mut t: Table, changes: [ColumnChange]) needs { std.sys.Fs, std.tasks.Tasks, spike.storage.StoreOps } fails { spike.core.Error } {
     let _ = begin_write(mut t)?
     let done = try {
+        let original = t.store.schema().to_owned()
         let (schema, from) = kept_columns(t)
+        for i in 0..changes.len() {
+            for j in 0..i {
+                if changes[i].path == changes[j].path {
+                    fail .Invalid { what: "'${changes[i].path}' is changed twice" }
+                }
+            }
+        }
         for change in changes {
-            let f = field_named(t.store.schema(), change.path)?
+            let f = match original.index_of(change.path) {
+                .Some(i) if schema.fields[i.to_u64()].name == change.path => i.to_u64()
+                _ => field_named(schema, change.path)?
+            }
             if change.to is .Some(to) { from[f] = retype(t, f, mut schema.fields[f], to)? }
             if change.nullable is .Some(nullable) {
                 if !nullable && has_nulls(t, f)? { fail .Invalid { what: "'${change.path}' has nulls, so it has to stay nullable" } }
@@ -120,7 +131,7 @@ pub fn Table.alter_columns(mut t: Table, changes: [ColumnChange]) needs { std.sy
                 let inside = enclosing(schema.fields, f)
                 let place = match inside { .Some(s) => "${schema.fields[s].name}.", .None => "" }
                 let was = schema.fields[f].name.len()
-                for i in f..f + artery.core.field_span(schema.fields, f) {
+                for i in f..f + spike.core.field_span(schema.fields, f) {
                     let old = schema.fields[i].name.clone()
                     schema.fields[i].name = "$place$name${old[was..old.len()]}"
                 }
@@ -132,25 +143,25 @@ pub fn Table.alter_columns(mut t: Table, changes: [ColumnChange]) needs { std.sy
     done?
 }
 
-priv fn kept_columns(t: Table) -> (artery.core.Schema, Vec<Source>) {
+priv fn kept_columns(t: Table) -> (spike.core.Schema, Vec<Source>) {
     let schema = t.store.schema().to_owned()
     let from: Vec<Source> = [.Column(f.to_u32()) for f in 0..schema.fields.len()]
     (move schema, move from)
 }
 
-priv fn enclosing(fields: [artery.core.Field], f: u64) -> Option<u64> {
+priv fn enclosing(fields: [spike.core.Field], f: u64) -> Option<u64> {
     let found: Option<u64> = .None
-    for i in 0..f { if fields[i].meaning is .Some(.Struct { .. }) && i + artery.core.field_span(fields, i) > f { found = .Some(i) } }
+    for i in 0..f { if fields[i].meaning is .Some(.Struct { .. }) && i + spike.core.field_span(fields, i) > f { found = .Some(i) } }
     found
 }
 
-priv fn check_column_name(name: str) fails { artery.core.Error } {
+priv fn check_column_name(name: str) fails { spike.core.Error } {
     if name.is_empty() { fail .Invalid { what: "a column needs a name" } }
     if is_reserved(name) { fail .Invalid { what: "'$name' is a name search results use" } }
     for i in 0..name.len() { if name.byte(i) == '.' { fail .Invalid { what: "'$name' has a '.' in it, which leads to a field of a struct" } } }
 }
 
-priv fn has_nulls(t: Table, f: u64) -> bool fails { artery.core.Error } {
+priv fn has_nulls(t: Table, f: u64) -> bool fails { spike.core.Error } {
     let live = docs_of(t.logged.live())
     for doc in live { if is_missing(t.logged.rows.columns[f], doc) { return true } }
     for i in 0..t.live.len() {
@@ -164,42 +175,58 @@ priv fn has_nulls(t: Table, f: u64) -> bool fails { artery.core.Error } {
     false
 }
 
-priv fn retype(t: Table, f: u64, mut field: artery.core.Field, to: artery.core.Field) -> Source fails { artery.core.Error } {
-    let (from, source) = (field.clone(), Source.Column(f.to_u32()))
-    if from.kind == to.kind && from.meaning == to.meaning { return source }
-    if from.kind is .Vector { dim, encoding, metric } && to.kind is .Vector { dim: new_dim, encoding: new, .. } {
+priv fn retype(t: Table, f: u64, mut field: spike.core.Field, to: spike.core.Field) -> Source fails { spike.core.Error } {
+    let original = t.store.schema().fields[f].clone()
+    if field.kind == to.kind && field.meaning == to.meaning { return source_between(original, field, f) }
+    if field.kind is .Vector { dim, encoding, metric } && to.kind is .Vector { dim: new_dim, encoding: new, metric: new_metric } {
         if dim == new_dim && (encoding is .U8) == (new is .U8) {
-            let .Vector { encoding: now, metric: by, .. } = t.schema.fields[f].kind else { return source }
-            let _ = metric
-            field.kind = .Vector { dim, encoding: new, metric: by }
-            return if now == new { source } else { .Encoded(f.to_u32()) }
+            if metric != new_metric { fail .Invalid { what: "'${field.name}' cannot change its metric" } }
+            field.kind = .Vector { dim, encoding: new, metric }
+            return source_between(original, field, f)
         }
     }
-    if tick(from) is .Some(old) && tick(to) is .Some(new) && same_clock(from, to) {
+    if tick(field) is .Some(_) && tick(to) is .Some(_) && same_clock(field, to) {
         field.meaning = to.meaning.clone()
-        return if old == new { source } else { .Rescaled { field: f.to_u32(), from: old, to: new } }
+        return source_between(original, field, f)
     }
-    if from.meaning is .Some(.Decimal { bits: b1, scale: s1, .. }) && to.meaning is .Some(.Decimal { bits: b2, precision: p2, scale: s2 }) {
+    if field.meaning is .Some(.Decimal { .. }) && to.meaning is .Some(.Decimal { bits: b2, precision: p2, .. }) {
         let max_p: u32 = if b2 == 128 { 38 } else { 76 }
-        if p2 == 0 || p2 > max_p { fail .Invalid { what: "'${from.name}' cannot become ${describe(to)}: invalid precision" } }
+        if p2 == 0 || p2 > max_p { fail .Invalid { what: "'${field.name}' cannot become ${describe(to)}: invalid precision" } }
         field.meaning = to.meaning.clone()
-        return .DecimalRescaled { field: f.to_u32(), from_bits: b1, from_scale: s1 }
+        return source_between(original, field, f)
     }
-    if from.meaning is .Some(.List { size: s1, items: a }) && to.meaning is .Some(.List { size: s2, items: b }) {
+    if field.meaning is .Some(.List { size: s1, items: a }) && to.meaning is .Some(.List { size: s2, items: b }) {
+        if a.len() == 1 && b.len() == 1 && a[0].nullable != b[0].nullable {
+            fail .Invalid { what: "'${field.name}' cannot change whether its items are nullable" }
+        }
         if s1 == s2 && a.len() == 1 && b.len() == 1 && is_number(a[0]) && is_number(b[0]) && a[0].kind == b[0].kind {
-            if a[0].meaning == b[0].meaning { return source }
-            let target_item = artery.core.Field { name: a[0].name.clone(), kind: b[0].kind, nullable: a[0].nullable, meaning: b[0].meaning.clone() }
-            field.meaning = .Some(.List { size: s1, items: [target_item] })
-            return .ListWidened { field: f.to_u32(), from_item: a[0].clone() }
+            if a[0].meaning != b[0].meaning {
+                let target_item = spike.core.Field { name: a[0].name.clone(), kind: b[0].kind, nullable: b[0].nullable, meaning: b[0].meaning.clone() }
+                field.meaning = .Some(.List { size: s1, items: [target_item] })
+            }
+            return source_between(original, field, f)
         }
     }
-    let same = is_number(from) && is_number(to) && ((from.kind is .I64 && to.kind is .I64) || (from.kind is .F64 && to.kind is .F64))
-    if !same { fail .Invalid { what: "'${from.name}' is ${describe(from)}, which cannot become ${describe(to)}" } }
+    let same = is_number(field) && is_number(to) && ((field.kind is .I64 && to.kind is .I64) || (field.kind is .F64 && to.kind is .F64))
+    if !same { fail .Invalid { what: "'${field.name}' is ${describe(field)}, which cannot become ${describe(to)}" } }
     field.meaning = to.meaning.clone()
-    if to.meaning is .None && !is_uint64(from) { source } else { .Fitted(f.to_u32()) }
+    source_between(original, field, f)
 }
 
-priv fn tick(f: artery.core.Field) -> Option<i64> {
+priv fn source_between(original: spike.core.Field, final: spike.core.Field, f: u64) -> Source {
+    if original.kind == final.kind && original.meaning == final.meaning { return .Column(f.to_u32()) }
+    if original.kind is .Vector { .. } && final.kind is .Vector { .. } { return .Encoded(f.to_u32()) }
+    if tick(original) is .Some(old) && tick(final) is .Some(new) && old != new { return .Rescaled { field: f.to_u32(), from: old, to: new } }
+    if original.meaning is .Some(.Decimal { bits: ob, scale: os, .. }) && final.meaning is .Some(.Decimal { .. }) {
+        return .DecimalRescaled { field: f.to_u32(), from_bits: ob, from_scale: os }
+    }
+    if original.meaning is .Some(.List { size: os, items: oi }) && final.meaning is .Some(.List { size: fs, items: fi }) && oi.len() == 1 && fi.len() == 1 {
+        return if os == fs && oi[0].meaning == fi[0].meaning { .Column(f.to_u32()) } else { .ListWidened { field: f.to_u32(), from_item: oi[0].clone() } }
+    }
+    if final.meaning is .None && !is_uint64(original) { .Column(f.to_u32()) } else { .Fitted(f.to_u32()) }
+}
+
+priv fn tick(f: spike.core.Field) -> Option<i64> {
     match f.meaning {
         .Some(.Date { bits }) => .Some(if bits == 32 { 86_400_000_000_000 } else { 1_000_000 })
         .Some(.Time { unit } | .Timestamp { unit, .. } | .Duration { unit }) => .Some(match unit { .Second => 1_000_000_000, .Milli => 1_000_000, .Micro => 1000, .Nano => 1 })
@@ -207,7 +234,7 @@ priv fn tick(f: artery.core.Field) -> Option<i64> {
     }
 }
 
-priv fn same_clock(from: artery.core.Field, to: artery.core.Field) -> bool {
+priv fn same_clock(from: spike.core.Field, to: spike.core.Field) -> bool {
     match from.meaning {
         .Some(.Time { .. }) => to.meaning is .Some(.Time { .. })
         .Some(.Duration { .. }) => to.meaning is .Some(.Duration { .. })
@@ -219,12 +246,14 @@ priv fn same_clock(from: artery.core.Field, to: artery.core.Field) -> bool {
     }
 }
 
-priv fn zone_of(f: artery.core.Field) -> str { if f.meaning is .Some(.Timestamp { zone, .. }) { zone.clone() } else { "" } }
+priv fn zone_of(f: spike.core.Field) -> str { if f.meaning is .Some(.Timestamp { zone, .. }) { zone.clone() } else { "" } }
 
-priv fn rescale(move c: artery.core.Column, name: str, from: i64, to: i64) -> artery.core.Column fails { artery.core.Error } {
+priv fn rescale(move c: spike.core.Column, name: str, from: i64, to: i64) -> spike.core.Column fails { spike.core.Error } {
     let .I64(old) = c.data else { return c }
     let v = old.clone()
     for i in 0..v.len() {
+        let there = match c.valid { .Some(bits) => bits.contains(i.to_u32()), .None => true }
+        if !there { continue }
         if to > from {
             let steps = to / from
             if v[i] % steps != 0 { fail .Invalid { what: "'$name' has a time that is no whole number of the new unit" } }
@@ -237,7 +266,7 @@ priv fn rescale(move c: artery.core.Column, name: str, from: i64, to: i64) -> ar
     c
 }
 
-priv fn reshape(mut t: Table, move schema: artery.core.Schema, from: [Source]) needs { std.sys.Fs, std.tasks.Tasks, artery.storage.StoreOps } fails { artery.core.Error } {
+priv fn reshape(mut t: Table, move schema: spike.core.Schema, from: [Source]) needs { std.sys.Fs, std.tasks.Tasks, spike.storage.StoreOps } fails { spike.core.Error } {
     schema.validate()?
     let dead = dead_segments(t)
     if dead.len() == t.live.len() {
@@ -258,13 +287,13 @@ priv fn reshape(mut t: Table, move schema: artery.core.Schema, from: [Source]) n
     let drop = [t.store.segments()[i].id for i in dead]
     let deleted = deleted_rows(t, dead)
     t.stale = true
-    t.store.change_columns(artery.storage.NewColumns { schema, from: kept, add }, ops, drop, deleted)?
-    let _ = try reload(mut t, ops)
+    t.store.change_columns(spike.storage.NewColumns { schema, from: kept, add }, ops, drop, deleted)?
+    reload(mut t, ops)?
 }
 
-priv fn logged_rows(t: Table, schema: artery.core.Schema, from: [Source]) -> Vec<artery.storage.Op> fails { artery.core.Error } {
+priv fn logged_rows(t: Table, schema: spike.core.Schema, from: [Source]) -> Vec<spike.storage.Op> fails { spike.core.Error } {
     let docs = docs_of(t.logged.live())
-    let ops: Vec<artery.storage.Op> = []
+    let ops: Vec<spike.storage.Op> = []
     let at: u64 = 0
     while at < docs.len() {
         let some = docs.view_of()[at..std.num.min(at + TIDY_BATCH, docs.len())]
@@ -285,20 +314,20 @@ priv fn logged_rows(t: Table, schema: artery.core.Schema, from: [Source]) -> Vec
     ops
 }
 
-@inline(never) priv fn logged_as(t: Table, from: Source, field: artery.core.Field, docs: [u32]) -> artery.core.Column fails { artery.core.Error } {
+@inline(never) priv fn logged_as(t: Table, from: Source, field: spike.core.Field, docs: [u32]) -> spike.core.Column fails { spike.core.Error } {
     match from {
         .Value(v) => if SINGLE { v.eval(in_memory(t.logged.rows), docs)? } else { v.eval(t.logged.rows, docs)? }
         .Nulls => null_column(field.kind, docs.len().to_u32())
         .Column(f) | .Encoded(f) => logged_column(t, f, docs)?
-        .Fitted(f) => fit_type(logged_column(t, f, docs)?, t.store.schema().fields[f.to_u64()], field)?
+        .Fitted(f) => fit_from(logged_column(t, f, docs)?, t.store.schema().fields[f.to_u64()], field)?
         .Rescaled { field: f, from: old, to } => rescale(logged_column(t, f, docs)?, field.name, old, to)?
         .DecimalRescaled { field: f, from_bits, from_scale } => rescale_decimal_col(logged_column(t, f, docs)?, field.name, from_bits, from_scale, field.meaning)?
         .ListWidened { field: f, from_item } => widen_list_col(logged_column(t, f, docs)?, field.name, from_item, field.meaning)?
     }
 }
 
-priv fn logged_column(t: Table, f: u32, docs: [u32]) -> artery.core.Column fails { artery.core.Error } {
-    let rows = new_rows(artery.core.Schema { fields: [t.schema.fields[f.to_u64()].clone()] })
+priv fn logged_column(t: Table, f: u32, docs: [u32]) -> spike.core.Column fails { spike.core.Error } {
+    let rows = new_rows(spike.core.Schema { fields: [t.schema.fields[f.to_u64()].clone()] })
     push_column(mut rows, 0, in_memory(t.logged.rows), f, docs)?
     if t.schema.fields[f.to_u64()].kind is .Vector { .. } { decode_rows(t.logged.vectors[f.to_u64()].open()?, docs, mut rows.columns[0].values) }
     rows.len = docs.len().to_u32()
@@ -306,18 +335,7 @@ priv fn logged_column(t: Table, f: u32, docs: [u32]) -> artery.core.Column fails
     taken(mut batch.columns[0])
 }
 
-priv fn fit_type(move c: artery.core.Column, from: artery.core.Field, field: artery.core.Field) -> artery.core.Column fails { artery.core.Error } {
-    let before: Vec<f64> = match c.data { .F64(v) => v.clone(), _ => [] }
-    let out = fit_from(move c, from, field)?
-    if out.data is .F64(after) {
-        for i in 0..after.len() {
-            if after[i].abs() > std.f64.MAX && before[i].abs() <= std.f64.MAX { fail .Invalid { what: "'${field.name}' has a value too large for ${describe(field)}" } }
-        }
-    }
-    out
-}
-
-priv fn rescale_decimal_col(move c: artery.core.Column, name: str, from_bits: u32, from_scale: i32, to_meaning: Option<artery.core.Meaning>) -> artery.core.Column fails { artery.core.Error } {
+priv fn rescale_decimal_col(move c: spike.core.Column, name: str, from_bits: u32, from_scale: i32, to_meaning: Option<spike.core.Meaning>) -> spike.core.Column fails { spike.core.Error } {
     let .Some(.Decimal { bits: to_bits, precision: to_precision, scale: to_scale }) = to_meaning else { return c }
     let .Str { ends, bytes } = c.data else { return c }
     let (out_ends, out_bytes): (Vec<u32>, Vec<u8>) = ([], [])
@@ -326,7 +344,7 @@ priv fn rescale_decimal_col(move c: artery.core.Column, name: str, from_bits: u3
         let end = ends[row].to_u64()
         let there = match c.valid { .Some(bits) => bits.contains(row.to_u32()), .None => true }
         if there {
-            let turned = match (try artery.filter.rescale_decimal(bytes[start..end], from_bits, from_scale, to_bits, to_precision, to_scale)) {
+            let turned = match (try spike.filter.rescale_decimal(bytes[start..end], from_bits, from_scale, to_bits, to_precision, to_scale)) {
                 .Ok(v) => v
                 .Err(.Invalid { what }) => fail .Invalid { what: "'$name': $what" }
                 .Err(e) => fail e
@@ -336,7 +354,7 @@ priv fn rescale_decimal_col(move c: artery.core.Column, name: str, from_bits: u3
         out_ends.push(out_bytes.len().to_u32())
         start = end
     }
-    artery.core.Column { data: .Str { ends: out_ends, bytes: out_bytes }, valid: c.valid.clone() }
+    spike.core.Column { data: .Str { ends: out_ends, bytes: out_bytes }, valid: c.valid.clone() }
 }
 
 priv fn put_le(mut out: Vec<u8>, n: u64, width: u64) {
@@ -350,11 +368,11 @@ priv fn read_le_int(raw: [u8], signed: bool) -> i64 {
     (bits << empty).cast_signed() >> empty.to_i64()
 }
 
-priv fn widen_list_col(move c: artery.core.Column, name: str, from_item: artery.core.Field, to_meaning: Option<artery.core.Meaning>) -> artery.core.Column fails { artery.core.Error } {
+priv fn widen_list_col(move c: spike.core.Column, name: str, from_item: spike.core.Field, to_meaning: Option<spike.core.Meaning>) -> spike.core.Column fails { spike.core.Error } {
     let .Some(.List { size, items }) = to_meaning else { return c }
     let to_item = items[0]
-    let from_w = artery.core.cell_width(from_item) ?? 0
-    let to_w = artery.core.cell_width(to_item) ?? 0
+    let from_w = spike.core.cell_width(from_item) ?? 0
+    let to_w = spike.core.cell_width(to_item) ?? 0
     let from_signed = match from_item.meaning { .Some(.Int { signed, .. }) => signed, _ => true }
     let .Str { ends, bytes } = c.data else { return c }
     let (out_ends, out_bytes): (Vec<u32>, Vec<u8>) = ([], [])
@@ -363,7 +381,7 @@ priv fn widen_list_col(move c: artery.core.Column, name: str, from_item: artery.
         let end = ends[row].to_u64()
         let there = match c.valid { .Some(bits) => bits.contains(row.to_u32()), .None => true }
         if there {
-            let r = artery.core.CellReader.new(bytes[start..end])
+            let r = spike.core.CellReader.new(bytes[start..end])
             let (n, optional) = r.list(size)?
             if size == 0 { put_le(mut out_bytes, n, 4) }
             out_bytes.push(if optional { 1 } else { 0 })
@@ -380,14 +398,14 @@ priv fn widen_list_col(move c: artery.core.Column, name: str, from_item: artery.
                     put_le(mut out_bytes, val.cast_unsigned(), to_w)
                 } else {
                     let x: f64 = match from_w {
-                        2 => artery.kernel.f16_at(raw, 0).to_f64()
+                        2 => spike.kernel.f16_at(raw, 0).to_f64()
                         4 => std.f32.from_bits(std.bytes.load_u32_le(raw, 0)).to_f64()
                         _ => std.f64.from_bits(std.bytes.load_u64_le(raw, 0))
                     }
                     match to_w {
                         2 => {
-                            let h = artery.kernel.narrow_f16(x.to_f32())
-                            let back = artery.kernel.widen_f16(h).to_f64()
+                            let h = spike.kernel.narrow_f16(x.to_f32())
+                            let back = spike.kernel.widen_f16(h).to_f64()
                             if back.abs() > std.f64.MAX && x.abs() <= std.f64.MAX {
                                 fail .Invalid { what: "'$name' has a value too large for ${describe(to_item)}" }
                             }
@@ -411,10 +429,10 @@ priv fn widen_list_col(move c: artery.core.Column, name: str, from_item: artery.
         out_ends.push(out_bytes.len().to_u32())
         start = end
     }
-    artery.core.Column { data: .Str { ends: out_ends, bytes: out_bytes }, valid: c.valid.clone() }
+    spike.core.Column { data: .Str { ends: out_ends, bytes: out_bytes }, valid: c.valid.clone() }
 }
 
-priv fn made_column(t: Table, i: u64, field: artery.core.Field, from: Source, docs: [u32]) -> artery.core.Column fails { artery.core.Error } {
+priv fn made_column(t: Table, i: u64, field: spike.core.Field, from: Source, docs: [u32]) -> spike.core.Column fails { spike.core.Error } {
     let m = t.store.segments()[i]
     let columns = m.columns()?
     match from {
@@ -426,7 +444,7 @@ priv fn made_column(t: Table, i: u64, field: artery.core.Field, from: Source, do
         }
         .Column(f) | .Encoded(f) | .Fitted(f) | .Rescaled { field: f, .. } | .DecimalRescaled { field: f, .. } | .ListWidened { field: f, .. } => {
             m.verify_column(f)?
-            let rows = new_rows(artery.core.Schema { fields: [t.schema.fields[f.to_u64()].clone()] })
+            let rows = new_rows(spike.core.Schema { fields: [t.schema.fields[f.to_u64()].clone()] })
             push_column(mut rows, 0, .Stored { columns }, f, docs)?
             rows.len = docs.len().to_u32()
             let batch = into_batch(move rows)
@@ -435,25 +453,25 @@ priv fn made_column(t: Table, i: u64, field: artery.core.Field, from: Source, do
                 .Rescaled { from: old, to: new, .. } => rescale(move c, field.name, old, new)?
                 .DecimalRescaled { from_bits, from_scale, .. } => rescale_decimal_col(move c, field.name, from_bits, from_scale, field.meaning)?
                 .ListWidened { from_item, .. } => widen_list_col(move c, field.name, from_item, field.meaning)?
-                _ => fit_type(move c, t.store.schema().fields[f.to_u64()], field)?
+                _ => fit_from(move c, t.store.schema().fields[f.to_u64()], field)?
             }
         }
         .Nulls => null_column(field.kind, docs.len().to_u32())
     }
 }
 
-priv fn build_piece(t: Table, i: u64, schema: artery.core.Schema, from: [Source], fresh: [u64]) -> std.bytes.Bytes needs { std.tasks.Tasks } fails { artery.core.Error } {
+priv fn build_piece(t: Table, i: u64, schema: spike.core.Schema, from: [Source], fresh: [u64]) -> std.bytes.Bytes needs { std.tasks.Tasks } fails { spike.core.Error } {
     let n = t.store.segments()[i].head.docs
     let live = live_docs(t.live[i], n)
-    let own = artery.core.Schema { fields: [schema.fields[c].clone() for c in fresh] }
-    let columns: Vec<artery.core.Column> = []
+    let own = spike.core.Schema { fields: [schema.fields[c].clone() for c in fresh] }
+    let columns: Vec<spike.core.Column> = []
     let vectors: Vec<VectorColumn> = []
     for at in 0..fresh.len() {
         let field = own.fields[at]
         let source = from[fresh[at]]
         if field.kind is .Vector { dim, encoding, metric } {
-            let to = VectorColumn { field: at.to_u32(), encoding, data: artery.vector.Encoded.new(dim, encoding, metric)? }
-            let valid: Option<artery.core.DocBits> = .Some(artery.core.DocBits.none(n))
+            let to = VectorColumn { field: at.to_u32(), encoding, data: spike.vector.Encoded.new(dim, encoding, metric)? }
+            let valid: Option<spike.core.DocBits> = .Some(spike.core.DocBits.none(n))
             if source is .Encoded(f) {
                 let old = column_vectors(t, i, f)?
                 if !is_hollow(old) {
@@ -469,19 +487,19 @@ priv fn build_piece(t: Table, i: u64, schema: artery.core.Schema, from: [Source]
                     }
                 }
             }
-            columns.push(artery.core.Column { data: .Vector { dim, values: [] }, valid: move valid })
+            columns.push(spike.core.Column { data: .Vector { dim, values: [] }, valid: move valid })
             vectors.push(move to)
         } else {
             columns.push(spread(made_column(t, i, field, source, live)?, field, live, n)?)
         }
     }
-    let batch = artery.core.Batch { schema: own, rows: n, columns }
+    let batch = spike.core.Batch { schema: own, rows: n, columns }
     encode_batch(move batch, move vectors, t.text_data())?
 }
 
-priv fn spread(move c: artery.core.Column, field: artery.core.Field, docs: [u32], n: u32) -> artery.core.Column fails { artery.core.Error } {
+priv fn spread(move c: spike.core.Column, field: spike.core.Field, docs: [u32], n: u32) -> spike.core.Column fails { spike.core.Error } {
     if docs.len() == n.to_u64() { return c }
-    let given = artery.core.Batch { schema: artery.core.Schema { fields: [field.clone()] }, rows: docs.len().to_u32(), columns: [move c] }
+    let given = spike.core.Batch { schema: spike.core.Schema { fields: [field.clone()] }, rows: docs.len().to_u32(), columns: [move c] }
     let rows = new_rows(given.schema.clone())
     let at: u64 = 0
     for doc in 0..n {

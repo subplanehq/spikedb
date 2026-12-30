@@ -1,12 +1,12 @@
-# artery.format
+# spike.format
 
-Defines the on-disk bytes of ArteryDB segment containers, vector row layouts, and log frames, all
+Defines the on-disk bytes of SpikeDB segment containers, vector row layouts, and log frames, all
 decoded and validated from borrowed byte slices. This package does no I/O and depends only on
-`artery.core`; `artery.storage` owns files, while kernels and indexes interpret these layouts.
+`spike.core`; `spike.storage` owns files, while kernels and indexes interpret these layouts.
 
 ## Entry points
 
-- `package.blood` — declares `artery.format` and its dependency on `artery.core`.
+- `package.blood` — declares `spike.format` and its dependency on `spike.core`.
 - `segment.blood` — `Segment` header/section table, `SectionKind` tags, plan/encode/open/verify,
   and in-memory `encode_segment`.
 - `vectors.blood` — 64-byte `VectorHeader`, `row_stride`, encoding/metric validation, and vector

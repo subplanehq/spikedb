@@ -5,7 +5,7 @@ import math
 import pyarrow as pa
 import pytest
 
-import arterydb
+import spikedb
 
 lancedb = pytest.importorskip("lancedb")
 
@@ -224,7 +224,7 @@ REFUSED_SELECT = ["nope", "a + s", "lower(a, 1)", "a / 0", "a / a", "cast(s as i
 @pytest.fixture(scope="module")
 def tables(tmp_path_factory):
     theirs = lancedb.connect(tmp_path_factory.mktemp("lance")).create_table("t", ROWS)
-    db = arterydb.connect(tmp_path_factory.mktemp("artery"))
+    db = spikedb.connect(tmp_path_factory.mktemp("spike"))
     logged, stored = db.create_table("logged", ROWS), db.create_table("stored", ROWS)
     stored.optimize()
     return theirs, logged, stored
@@ -277,7 +277,7 @@ def test_expressions_over_a_search(tables):
 
 def test_columns_of_any_type_under_another_name(tmp_path):
     rows = pa.table({"id": [1, 2], "at": pa.array([5, None], pa.date32()), "l": [[1], None], "m": [{"a": {"b": 1}, "c": "x"}, None]})
-    table = arterydb.connect(tmp_path).create_table("t", rows)
+    table = spikedb.connect(tmp_path).create_table("t", rows)
     found = table.search().select({"m": "m", "day": "at", "n": "m.a.b + 1", "list": "l", "inner": "m.a", "m2": "m"}).to_arrow()
     assert found["day"].combine_chunks() == rows["at"].combine_chunks()
     assert found.drop(["day"]).to_pylist() == [
@@ -287,7 +287,7 @@ def test_columns_of_any_type_under_another_name(tmp_path):
 
 
 def test_a_deleted_row_cannot_fail_a_query(tmp_path):
-    for module in (lancedb, arterydb):
+    for module in (lancedb, spikedb):
         table = module.connect(tmp_path / module.__name__).create_table("t", ROWS.select(["id", "a"]))
         table.delete("a = 0")
         assert table.count_rows("100 / a > 9") == 2

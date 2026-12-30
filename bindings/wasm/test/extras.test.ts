@@ -2,16 +2,16 @@ import assert from "node:assert/strict";
 import { readdir, readFile } from "node:fs/promises";
 import { test } from "node:test";
 import { Binary, Decimal, Field, FixedSizeBinary, Map_ as ArrowMap, Schema, Struct, Uint64, Utf8, Int64 } from "apache-arrow";
-import * as arterydb from "arterydb-wasm";
+import * as spikedb from "spikedb-wasm";
 import { suite } from "../../node/test/suite.ts";
 
 const file = (name: string) => readFile(new URL(`../dist/${name}`, import.meta.url));
-const core = await WebAssembly.compile(await file("arterydb.wasm"));
-const text = await WebAssembly.compile(await file("arterydb-text.wasm"));
-const extras = await WebAssembly.compile(await file("arterydb-extras.wasm"));
-const regex = await WebAssembly.compile(await file("arterydb-regex.wasm"));
+const core = await WebAssembly.compile(await file("spikedb.wasm"));
+const text = await WebAssembly.compile(await file("spikedb-text.wasm"));
+const extras = await WebAssembly.compile(await file("spikedb-extras.wasm"));
+const regex = await WebAssembly.compile(await file("spikedb-regex.wasm"));
 const all = { text, extras, regex };
-await arterydb.init(core, all);
+await spikedb.init(core, all);
 
 async function renamed(name: string): Promise<Uint8Array> {
   const bytes = await file(name);
@@ -20,10 +20,10 @@ async function renamed(name: string): Promise<Uint8Array> {
   return bytes;
 }
 
-const storages = new Map<string, arterydb.MemoryStorage>();
-suite(arterydb as never, (name) => {
-  if (!storages.has(name)) storages.set(name, new arterydb.MemoryStorage());
-  return arterydb.connect(name, { storage: storages.get(name)! }) as never;
+const storages = new Map<string, spikedb.MemoryStorage>();
+suite(spikedb as never, (name) => {
+  if (!storages.has(name)) storages.set(name, new spikedb.MemoryStorage());
+  return spikedb.connect(name, { storage: storages.get(name)! }) as never;
 });
 
 const DOCS = [
@@ -33,21 +33,21 @@ const DOCS = [
 ];
 const HARD = [{ id: 1, tags: ["a", "b"], at: new Date(5000) }, { id: 2, tags: [], at: new Date(6000) }];
 
-async function copy(): Promise<arterydb.MemoryStorage> {
-  const to = new arterydb.MemoryStorage();
+async function copy(): Promise<spikedb.MemoryStorage> {
+  const to = new spikedb.MemoryStorage();
   for (const [path, bytes] of made.entries()) to.write(path, bytes);
   return to;
 }
-const made = new arterydb.MemoryStorage();
+const made = new spikedb.MemoryStorage();
 {
-  const db = await arterydb.connect("db", { storage: made });
+  const db = await spikedb.connect("db", { storage: made });
   await (await db.createTable("docs", DOCS)).close();
   await (await db.createTable("hard", HARD)).close();
   const indexed = await db.createTable("indexed", DOCS);
   await indexed.optimize();
   await indexed.close();
   const placed = await db.createTable("placed", DOCS);
-  await placed.createIndex("text", { config: arterydb.Index.fts({ withPosition: true, customStopWords: ["crash"] }) });
+  await placed.createIndex("text", { config: spikedb.Index.fts({ withPosition: true, customStopWords: ["crash"] }) });
   await placed.close();
   const extraSchema = new Schema([
     new Field("id", new Int64(), false),
@@ -66,9 +66,9 @@ const made = new arterydb.MemoryStorage();
   ], { schema: extraSchema })).close();
 }
 
-type Step = (db: arterydb.Connection) => Promise<unknown>;
-const rows = async (table: arterydb.Table) => JSON.stringify(await table.query().toArray(), (_, v) => (typeof v === "bigint" ? `${v}n` : v));
-const on = (name: string, step: (table: arterydb.Table) => Promise<unknown>): Step => async (db) => step(await db.openTable(name));
+type Step = (db: spikedb.Connection) => Promise<unknown>;
+const rows = async (table: spikedb.Table) => JSON.stringify(await table.query().toArray(), (_, v) => (typeof v === "bigint" ? `${v}n` : v));
+const on = (name: string, step: (table: spikedb.Table) => Promise<unknown>): Step => async (db) => step(await db.openTable(name));
 
 const ANEW = "adding and deleting until the log is written anew";
 
@@ -128,17 +128,17 @@ const RARE: Record<string, Step> = {
   "deleting by an expression": on("indexed", async (t) => { await t.delete("id + 1 = 3"); return rows(t); }),
   "optimizing": on("docs", async (t) => { await t.optimize(); return rows(t); }),
   "optimizing again": on("indexed", async (t) => { await t.add(DOCS); await t.optimize(); return rows(t); }),
-  "an index": on("docs", async (t) => { await t.createIndex("vector", { config: arterydb.Index.graph() }); return rows(t); }),
+  "an index": on("docs", async (t) => { await t.createIndex("vector", { config: spikedb.Index.graph() }); return rows(t); }),
   "updating": on("indexed", async (t) => [await t.update({ values: { tag: "new" }, where: "id = 2" }), await rows(t)]),
   "merging": on("docs", async (t) => [
     await t.mergeInsert("id").whenMatchedUpdateAll().whenNotMatchedInsertAll().execute([{ ...DOCS[0]!, tag: "x" }, { ...DOCS[1]!, id: 9 }]), await rows(t),
   ]),
   "a phrase": on("placed", async (t) => (await t.search('"mapped graph"').toArray()).map((r) => r.id)),
   "adding to a table with positions": on("placed", async (t) => { await t.add(DOCS); return (await t.search("memory").toArray()).map((r) => r.id).sort(); }),
-  "all words": on("indexed", async (t) => (await t.search(new arterydb.MatchQuery("memory graph", "text", { operator: arterydb.Operator.And })).toArray()).map((r) => r.id)),
-  "nearly the word": on("docs", async (t) => (await t.search(new arterydb.MatchQuery("grapf", "text", { fuzziness: 1 })).toArray()).map((r) => r.id)),
-  "a boolean search": on("docs", async (t) => (await t.search(new arterydb.BooleanQuery([
-    [arterydb.Occur.Must, new arterydb.MatchQuery("memory", "text")], [arterydb.Occur.MustNot, new arterydb.MatchQuery("crash", "text")],
+  "all words": on("indexed", async (t) => (await t.search(new spikedb.MatchQuery("memory graph", "text", { operator: spikedb.Operator.And })).toArray()).map((r) => r.id)),
+  "nearly the word": on("docs", async (t) => (await t.search(new spikedb.MatchQuery("grapf", "text", { fuzziness: 1 })).toArray()).map((r) => r.id)),
+  "a boolean search": on("docs", async (t) => (await t.search(new spikedb.BooleanQuery([
+    [spikedb.Occur.Must, new spikedb.MatchQuery("memory", "text")], [spikedb.Occur.MustNot, new spikedb.MatchQuery("crash", "text")],
   ])).toArray()).map((r) => r.id)),
   "computed columns": on("indexed", (t) => t.query().select({ twice: "id * 2" }).toArray()),
   "replacing a table": async (db) => rows(await db.createTable("docs", [DOCS[2]!], { mode: "overwrite" })),
@@ -151,13 +151,13 @@ const RARE: Record<string, Step> = {
     await t.query().nearestTo([1, 0]).fullTextSearch("memory").limit(1).where("tag = 'storage'").postfilter().toArray(),
   ]),
   "returnScore all": on("indexed", async (t) => {
-    const r = await arterydb.rerankers.RRFReranker.create(60, "all");
+    const r = await spikedb.rerankers.RRFReranker.create(60, "all");
     return (await t.query().nearestTo([1, 0]).fullTextSearch("memory").select(["id"]).rerank(r).toArray())
       .map((row) => [row.id, typeof row._rowid, row._distance, row._score === null, typeof row._relevance_score]);
   }),
   "orderBy": on("indexed", async (t) => (await t.query().orderBy([{ column: "id", ascending: false }]).limit(2).select(["id"]).toArray()).map((r) => r.id)),
   "combined fields": on("indexed", async (t) =>
-    (await t.search(new arterydb.CombinedFieldsQuery("memory storage", ["text", "tag"], { operator: arterydb.Operator.And })).select(["id"]).toArray()).map((r) => r.id)),
+    (await t.search(new spikedb.CombinedFieldsQuery("memory storage", ["text", "tag"], { operator: spikedb.Operator.And })).select(["id"]).toArray()).map((r) => r.id)),
   "indexStats": on("indexed", (t) => t.indexStats("vector_idx")),
   "UInt64 filter and orderBy": on("extra", async (t) => [
     await t.countRows("u = 18446744073709551615"),
@@ -180,7 +180,7 @@ const REGEX: Record<string, Step> = {
   "deleting by a regular expression": on("indexed", async (t) => { await t.delete("tag !~ 'sys'"); return rows(t); }),
 };
 
-const started = async () => arterydb.connect("db", { storage: await copy() });
+const started = async () => spikedb.connect("db", { storage: await copy() });
 const ready = async () => {
   const db = await started();
   await (await db.openTable("docs")).query().select({ x: "regexp_count(tag, 's')" }).toArray();
@@ -193,7 +193,7 @@ for (const [name, step] of Object.entries({ ...PLAIN, ...TEXT, ...RARE, ...REGEX
   });
 }
 
-const BAD: Record<string, [source: (name: string) => arterydb.ModuleSource | Promise<Uint8Array>, why: RegExp]> = {
+const BAD: Record<string, [source: (name: string) => spikedb.ModuleSource | Promise<Uint8Array>, why: RegExp]> = {
   "missing": [(name) => new URL(`file:///nowhere/${name}`), /nowhere/],
   "damaged": [() => new Uint8Array([1, 2, 3]), /CompileError/],
   "another file": [() => core, /another file/],
@@ -203,50 +203,50 @@ const BAD: Record<string, [source: (name: string) => arterydb.ModuleSource | Pro
 for (const [what, [source, why]] of Object.entries(BAD)) {
   for (const name of ["text", "extras", "regex"]) {
     test(`with the ${name} file ${what}, calls that need it say so and change nothing, and the rest work`, async () => {
-      const bad = (await source(`arterydb-${name}.wasm`)) as arterydb.ModuleSource;
+      const bad = (await source(`spikedb-${name}.wasm`)) as spikedb.ModuleSource;
       const [fail, work] = name === "text" ? [{ ...TEXT, ...RARE, ...REGEX }, PLAIN]
         : name === "extras" ? [{ ...RARE, ...REGEX }, { ...PLAIN, ...TEXT }] : [REGEX, { ...PLAIN, ...TEXT, ...RARE }];
       const want: Record<string, unknown> = {};
       for (const [call, step] of Object.entries(work)) want[call] = await step(await started());
-      await arterydb.init(core, { ...all, [name]: bad });
+      await spikedb.init(core, { ...all, [name]: bad });
       try {
         for (const [call, step] of Object.entries(work)) assert.deepEqual(await step(await started()), want[call], call);
         for (const [call, step] of Object.entries(fail)) {
           const storage = await copy();
           const before = storage.entries();
-          const db = await arterydb.connect("db", { storage });
-          await assert.rejects(step(db), (error: arterydb.ArteryError) =>
-            error.kind === "Io" && error.message.includes(`arterydb-${name}.wasm`) && why.test(error.message), call);
+          const db = await spikedb.connect("db", { storage });
+          await assert.rejects(step(db), (error: spikedb.SpikeError) =>
+            error.kind === "Io" && error.message.includes(`spikedb-${name}.wasm`) && why.test(error.message), call);
           if (!["optimizing again", "text search in new rows", ANEW].includes(call)) assert.deepEqual(storage.entries(), before, call);
           assert.deepEqual(await db.tableNames(), ["docs", "extra", "hard", "indexed", "placed"], call);
         }
         const table = await (await started()).openTable("docs");
         await assert.rejects(REGEX["a regular expression in a filter"]!(await started()), { kind: "Io" });
-        await arterydb.init(core, all);
+        await spikedb.init(core, all);
         await table.optimize();
         assert.equal(await table.countRows(), 3);
         assert.equal((await table.search("graph").toArray()).length, 1);
       } finally {
-        await arterydb.init(core, all);
+        await spikedb.init(core, all);
       }
     });
   }
 }
 
 test("a text search does not load the extras", async () => {
-  await arterydb.init(core, { ...all, extras: new URL("file:///nowhere") });
+  await spikedb.init(core, { ...all, extras: new URL("file:///nowhere") });
   try {
     assert.equal((await (await (await started()).openTable("indexed")).search("graph").toArray()).length, 1);
   } finally {
-    await arterydb.init(core, all);
+    await spikedb.init(core, all);
   }
 });
 
 test("calls keep their order while a file is on its way", async () => {
   let arrive!: () => void;
   const arrived = new Promise<void>((resolve) => (arrive = resolve));
-  const slow = arrived.then(async () => new Response(await file("arterydb-extras.wasm")));
-  await arterydb.init(core, { extras: slow });
+  const slow = arrived.then(async () => new Response(await file("spikedb-extras.wasm")));
+  await spikedb.init(core, { extras: slow });
   try {
     const table = await (await started()).openTable("docs");
     const calls = [
@@ -267,58 +267,58 @@ test("calls keep their order while a file is on its way", async () => {
     const answers = await Promise.all(calls);
     assert.deepEqual([0, 1, 2, 4, 5, 7].map((i) => answers[i]), [3, { version: 2, rowsUpdated: 3 }, 3, { version: 4, rowsUpdated: 2 }, 2, 0]);
   } finally {
-    await arterydb.init(core, all);
+    await spikedb.init(core, all);
   }
 });
 
 test("preload gets every file", async () => {
   let asked = 0;
-  const source = Promise.resolve().then(async () => (asked++, new Response(await file("arterydb-extras.wasm"))));
-  await arterydb.init(core, { extras: source });
-  await arterydb.preload();
+  const source = Promise.resolve().then(async () => (asked++, new Response(await file("spikedb-extras.wasm"))));
+  await spikedb.init(core, { extras: source });
+  await spikedb.preload();
   assert.equal(asked, 1);
   assert.equal((await RARE["computed columns"]!(await started()) as unknown[]).length, 3);
-  await arterydb.init(core, { extras: new URL("file:///nowhere") });
-  await assert.rejects(arterydb.preload(), /nowhere/);
-  await arterydb.init(core, all);
+  await spikedb.init(core, { extras: new URL("file:///nowhere") });
+  await assert.rejects(spikedb.preload(), /nowhere/);
+  await spikedb.init(core, all);
 });
 
-async function saved(sample: string, table: string): Promise<arterydb.MemoryStorage> {
+async function saved(sample: string, table: string): Promise<spikedb.MemoryStorage> {
   const from = new URL(`../../../pkg/engine/samples/${sample}/${table}.artery/`, import.meta.url);
-  const to = new arterydb.MemoryStorage();
+  const to = new spikedb.MemoryStorage();
   for (const name of await readdir(from)) to.write(`db/${table}.artery/${name}`, await readFile(new URL(name, from)));
   return to;
 }
 
 test("writes to a table with an old log, also when the extras come late", async () => {
   const storage = await saved("2-rules", "sample");
-  await arterydb.init(core, { ...all, extras: new URL("file:///nowhere") });
+  await spikedb.init(core, { ...all, extras: new URL("file:///nowhere") });
   try {
     const before = storage.entries();
-    const table = await (await arterydb.connect("db", { storage })).openTable("sample");
+    const table = await (await spikedb.connect("db", { storage })).openTable("sample");
     const [rows, version] = [await table.countRows(), await table.version()];
     await assert.rejects(table.delete("true"), { kind: "Io" });
     assert.deepEqual([...storage.entries()].map(([path]) => path), [...before].map(([path]) => path));
-    await arterydb.init(core, all);
+    await spikedb.init(core, all);
     assert.equal(await table.countRows(), rows);
     assert.equal((await table.delete("true")).version, version + 1);
-    assert.equal(await (await (await arterydb.connect("db", { storage })).openTable("sample")).countRows(), 0);
+    assert.equal(await (await (await spikedb.connect("db", { storage })).openTable("sample")).countRows(), 0);
   } finally {
-    await arterydb.init(core, all);
+    await spikedb.init(core, all);
   }
 });
 
 test("a table with old versions from elsewhere loses them at the next publish", async () => {
   const storage = await saved("versions-2", "docs");
   const files = () => [...storage.entries()].map(([path]) => path).filter((path) => path.includes("wal-"));
-  const table = await (await arterydb.connect("db", { storage })).openTable("docs");
+  const table = await (await spikedb.connect("db", { storage })).openTable("docs");
   const [rows, version] = [await table.countRows(), await table.version()];
   assert.equal(files().filter((path) => path.endsWith(".log")).length, 4);
   await table.optimize();
   assert.equal(await table.countRows(), rows);
   assert.equal(await table.version(), version + 1);
   await table.close();
-  const again = await (await arterydb.connect("db", { storage })).openTable("docs");
+  const again = await (await spikedb.connect("db", { storage })).openTable("docs");
   assert.equal(await again.countRows(), rows);
   assert.equal(files().filter((path) => path.endsWith(".log")).length, 1);
 });

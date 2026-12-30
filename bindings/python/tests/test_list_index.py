@@ -7,10 +7,10 @@ import random
 import pyarrow as pa
 import pytest
 
-import arterydb
+import spikedb
 
-SEED = int(os.environ.get("ARTERYDB_FUZZ_SEED", "1"))
-ROUNDS = int(os.environ.get("ARTERYDB_LIST_ROUNDS", "30"))
+SEED = int(os.environ.get("SPIKEDB_FUZZ_SEED", "1"))
+ROUNDS = int(os.environ.get("SPIKEDB_LIST_ROUNDS", "30"))
 ROWS = 4000
 
 
@@ -43,7 +43,7 @@ def test_which_lists_have_an_index(tmp_path):
         "prices": pa.array([[1.5]], pa.list_(pa.float64())),
         "nested": pa.array([[["a"]]], pa.list_(pa.list_(pa.string()))),
     })
-    table = arterydb.connect(tmp_path).create_table("t", rows)
+    table = spikedb.connect(tmp_path).create_table("t", rows)
     table.create_scalar_index("tags", index_type="LABEL_LIST")
     assert [(index.name, index.index_type) for index in table.list_indices()] == [("tags_idx", "LabelList"), ("days_idx", "LabelList")]
     assert table.count_rows("array_has(prices, 1.5) and array_has(tags, 'a') and array_length(nested) = 1") == 1
@@ -70,7 +70,7 @@ def test_index_and_scan_agree(tmp_path, kind, fixed):
         return [None if rng.random() < 0.05 else item(number()) for _ in range(3 if fixed else rng.randrange(6))]
 
     rows = pa.table({"id": range(ROWS), "l": pa.array([items() for _ in range(ROWS)], pa.list_(of, 3) if fixed else pa.list_(of))})
-    db = arterydb.connect(tmp_path / "artery")
+    db = spikedb.connect(tmp_path / "spike")
     logged, stored = db.create_table("logged", rows), db.create_table("stored", rows)
     stored.optimize()
     stored.delete("id % 10 = 3")

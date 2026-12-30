@@ -75,6 +75,8 @@ test("the first byte that is not ASCII is found from any place on", () => {
     const found = bytes.subarray(from, to).findIndex((b) => b > 127);
     assert.equal(small.past_ascii(put(A + 1, bytes), from, to), found < 0 ? to : from + found);
   }
+  assert.equal(small.past_ascii(A, 9, 4), 4);
+  assert.equal(small.past_ascii(A, 4, 4), 4);
 });
 
 test("malformed UTF-8 is found where a strict decoder finds it", () => {

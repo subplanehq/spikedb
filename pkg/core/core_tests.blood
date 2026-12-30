@@ -1,11 +1,11 @@
-namespace artery.core.tests
+namespace spike.core.tests
 
 test "top-k keeps the best values, best first" (seed: u64) {
     let rng = std.tape.fresh(seed)
-    let all: Vec<artery.core.Near> = []
-    let top = artery.core.TopK.new<artery.core.Near>(10)
+    let all: Vec<spike.core.Near> = []
+    let top = spike.core.TopK.new<spike.core.Near>(10)
     for doc in 0..200u32 {
-        let near = artery.core.Near { doc, dist: rng.pick(50).to_f32() }
+        let near = spike.core.Near { doc, dist: rng.pick(50).to_f32() }
         all.push(near)
         let _ = top.push(near)
     }
@@ -14,22 +14,22 @@ test "top-k keeps the best values, best first" (seed: u64) {
 }
 
 test "top-k handles k of zero and fewer values than k" {
-    let none = artery.core.TopK.new<artery.core.Near>(0)
-    assert !none.push(artery.core.Near { doc: 1, dist: 0.0 })
+    let none = spike.core.TopK.new<spike.core.Near>(0)
+    assert !none.push(spike.core.Near { doc: 1, dist: 0.0 })
     assert none.finish().is_empty()
-    let few = artery.core.TopK.new<artery.core.Near>(5)
-    assert few.push(artery.core.Near { doc: 1, dist: 2.0 })
-    assert few.push(artery.core.Near { doc: 2, dist: 1.0 })
+    let few = spike.core.TopK.new<spike.core.Near>(5)
+    assert few.push(spike.core.Near { doc: 1, dist: 2.0 })
+    assert few.push(spike.core.Near { doc: 2, dist: 1.0 })
     assert !few.is_full()
     assert few.finish()[0].doc == 2
 }
 
 test "near ranks low distances first, match ranks high scores first, and NaN is always last" {
     let nan = 0.0f32 / 0.0f32
-    let near = [artery.core.Near { doc: 0, dist: nan }, artery.core.Near { doc: 1, dist: 2.0 }, artery.core.Near { doc: 2, dist: 1.0 }].to_vec()
+    let near = [spike.core.Near { doc: 0, dist: nan }, spike.core.Near { doc: 1, dist: 2.0 }, spike.core.Near { doc: 2, dist: 1.0 }].to_vec()
     near.sort()
     assert [n.doc for n in near] == [2u32, 1, 0].to_vec()
-    let hits = [artery.core.Match { doc: 0, score: nan }, artery.core.Match { doc: 1, score: 1.0 }, artery.core.Match { doc: 2, score: 2.0 }, artery.core.Match { doc: 3, score: 1.0 }].to_vec()
+    let hits = [spike.core.Match { doc: 0, score: nan }, spike.core.Match { doc: 1, score: 1.0 }, spike.core.Match { doc: 2, score: 2.0 }, spike.core.Match { doc: 3, score: 1.0 }].to_vec()
     hits.sort()
     assert [m.doc for m in hits] == [2u32, 1, 3, 0].to_vec()
 }
@@ -38,7 +38,7 @@ test "document bits agree with a plain list of booleans" (seed: u64) {
     let rng = std.tape.fresh(seed)
     let n = rng.pick(200).to_u32() + 1
     let model: Vec<bool> = Vec.filled(n.to_u64(), false)
-    let bits = artery.core.DocBits.none(n)
+    let bits = spike.core.DocBits.none(n)
     for _ in 0..100u64 {
         let doc = rng.pick(n.to_u64())
         match rng.pick(5) {
@@ -56,8 +56,8 @@ test "document bits agree with a plain list of booleans" (seed: u64) {
 }
 
 test "intersect and union keep the count right" {
-    let a = artery.core.DocBits.none(130)
-    let b = artery.core.DocBits.none(130)
+    let a = spike.core.DocBits.none(130)
+    let b = spike.core.DocBits.none(130)
     for doc in 0..130u32 {
         if doc % 2 == 0 { a.insert(doc) }
         if doc % 3 == 0 { b.insert(doc) }
@@ -70,27 +70,27 @@ test "intersect and union keep the count right" {
 }
 
 test "document bits can be built from words" {
-    let bits = artery.core.DocBits.from_words([~0u64, ~0u64].to_vec(), 70)
+    let bits = spike.core.DocBits.from_words([~0u64, ~0u64].to_vec(), 70)
     assert bits.len() == 70 && bits.count() == 70 && bits.contains(69) && !bits.contains(70)
     bits.invert()
     assert bits.count() == 0
-    assert artery.core.DocBits.from_words([], 0).count() == 0
+    assert spike.core.DocBits.from_words([], 0).count() == 0
 }
 
 @derive(Copy) struct Line { n: u32, at: u32 }
 
-impl artery.core.Scorer for Line {
+impl spike.core.Scorer for Line {
     fn len(s: Self) -> u32 { s.n }
     fn dist(s: Self, doc: u32) -> f32 { (doc.to_i64() - s.at.to_i64()).abs().to_f32() }
 }
 
 test "flat search respects the document set" {
-    let odd = artery.core.DocBits.none(100)
+    let odd = spike.core.DocBits.none(100)
     for doc in 0..50u32 { odd.insert(doc * 2 + 1) }
     let line = Line { n: 100, at: 40 }
-    let all = artery.core.flat_search(line, artery.core.AllDocs { n: 100 }, 3)
+    let all = spike.core.flat_search(line, spike.core.AllDocs { n: 100 }, 3)
     assert [h.doc for h in all] == [40u32, 39, 41].to_vec()
-    let some = artery.core.flat_search(line, odd, 3)
+    let some = spike.core.flat_search(line, odd, 3)
     assert [h.doc for h in some] == [39u32, 41, 37].to_vec()
     let out: [f32; 2] = [0.0; 2]
     line.dist_many([40u32, 44], mut out)
@@ -98,33 +98,33 @@ test "flat search respects the document set" {
 }
 
 test "row ids and tags round-trip" {
-    let id = artery.core.RowId { segment: 7, doc: 4_000_000_000 }
-    assert artery.core.RowId.from_u64(id.to_u64()) == id
+    let id = spike.core.RowId { segment: 7, doc: 4_000_000_000 }
+    assert spike.core.RowId.from_u64(id.to_u64()) == id
     for tag in 0..5u32 {
-        assert artery.core.Encoding.from_tag(tag) is .Some(e) && e.tag() == tag
+        assert spike.core.Encoding.from_tag(tag) is .Some(e) && e.tag() == tag
     }
     for tag in 0..4u32 {
-        assert artery.core.Metric.from_tag(tag) is .Some(m) && m.tag() == tag
+        assert spike.core.Metric.from_tag(tag) is .Some(m) && m.tag() == tag
     }
-    assert artery.core.Encoding.Bit.row_bytes(9) == 2 && artery.core.Encoding.F16.row_bytes(3) == 6
+    assert spike.core.Encoding.Bit.row_bytes(9) == 2 && spike.core.Encoding.F16.row_bytes(3) == 6
 }
 
-priv fn sample() -> artery.core.Batch {
-    let known = artery.core.DocBits.all(3)
+priv fn sample() -> spike.core.Batch {
+    let known = spike.core.DocBits.all(3)
     known.remove(1)
-    artery.core.Batch {
-        schema: artery.core.Schema {
+    spike.core.Batch {
+        schema: spike.core.Schema {
             fields: [
-                artery.core.Field { name: "id", kind: .I64 }
-                artery.core.Field { name: "tag", kind: .Str, nullable: true }
-                artery.core.Field { name: "vector", kind: .Vector { dim: 2, encoding: .F32 } }
+                spike.core.Field { name: "id", kind: .I64 }
+                spike.core.Field { name: "tag", kind: .Str, nullable: true }
+                spike.core.Field { name: "vector", kind: .Vector { dim: 2, encoding: .F32 } }
             ]
         }
         rows: 3
         columns: [
-            artery.core.Column { data: .I64([10i64, 20, 30].to_vec()) }
-            artery.core.Column { data: .Str { ends: [7u32, 7, 14].to_vec(), bytes: b"systemsstorage" }, valid: .Some(known) }
-            artery.core.Column { data: .Vector { dim: 2, values: [1.0f32, 0.0, 0.0, 1.0, 1.0, 1.0].to_vec() } }
+            spike.core.Column { data: .I64([10i64, 20, 30].to_vec()) }
+            spike.core.Column { data: .Str { ends: [7u32, 7, 14].to_vec(), bytes: b"systemsstorage" }, valid: .Some(known) }
+            spike.core.Column { data: .Vector { dim: 2, values: [1.0f32, 0.0, 0.0, 1.0, 1.0, 1.0].to_vec() } }
         ]
     }
 }
@@ -144,7 +144,7 @@ test "a batch that breaks its schema is refused" {
     assert (try short.validate()) is .Err(.Invalid { .. })
 
     let narrow = sample()
-    narrow.columns[2] = artery.core.Column { data: .Vector { dim: 3, values: Vec.filled(9, 0.0f32) } }
+    narrow.columns[2] = spike.core.Column { data: .Vector { dim: 3, values: Vec.filled(9, 0.0f32) } }
     assert (try narrow.validate()) is .Err(.Dimension { want: 2, got: 3 })
 
     let nulls = sample()
@@ -152,13 +152,13 @@ test "a batch that breaks its schema is refused" {
     assert (try nulls.validate()) is .Err(.Invalid { .. })
 
     let backwards = sample()
-    backwards.columns[1] = artery.core.Column { data: .Str { ends: [7u32, 3, 14].to_vec(), bytes: b"systemsstorage" } }
+    backwards.columns[1] = spike.core.Column { data: .Str { ends: [7u32, 3, 14].to_vec(), bytes: b"systemsstorage" } }
     assert (try backwards.validate()) is .Err(.Invalid { .. })
 
     let cut = sample()
-    cut.columns[1] = artery.core.Column { data: .Str { ends: [1u32, 3, 4].to_vec(), bytes: std.bytes.of_str("aéb") } }
+    cut.columns[1] = spike.core.Column { data: .Str { ends: [1u32, 3, 4].to_vec(), bytes: std.bytes.of_str("aéb") } }
     cut.validate()?
-    cut.columns[1] = artery.core.Column { data: .Str { ends: [2u32, 3, 4].to_vec(), bytes: std.bytes.of_str("aéb") } }
+    cut.columns[1] = spike.core.Column { data: .Str { ends: [2u32, 3, 4].to_vec(), bytes: std.bytes.of_str("aéb") } }
     assert (try cut.validate()) is .Err(.Invalid { .. })
 
     let twice = sample()
@@ -168,16 +168,16 @@ test "a batch that breaks its schema is refused" {
 
 @derive(Copy) struct Thirds { n: u32 }
 
-impl artery.core.DocSet for Thirds {
+impl spike.core.DocSet for Thirds {
     fn contains(s: Self, doc: u32) -> bool { doc < s.n && doc % 3 == 0 }
     fn count(s: Self) -> u32 { (s.n + 2) / 3 }
 }
 
 test "document sets read back a word at a time" {
     for n in [0u32, 1, 63, 64, 65, 200] {
-        let all = artery.core.AllDocs { n }
+        let all = spike.core.AllDocs { n }
         let thirds = Thirds { n }
-        let bits = artery.core.DocBits.none(n)
+        let bits = spike.core.DocBits.none(n)
         for doc in 0..n { if thirds.contains(doc) { bits.insert(doc) } }
         for i in 0..5u32 {
             for bit in 0..64u32 {
@@ -191,9 +191,9 @@ test "document sets read back a word at a time" {
     }
 }
 
-struct Plain { batch: artery.core.Batch }
+struct Plain { batch: spike.core.Batch }
 
-impl artery.core.Columns for Plain {
+impl spike.core.Columns for Plain {
     fn len(s: Self) -> u32 { s.batch.rows }
     fn is_null(s: Self, field: u32, doc: u32) -> bool { s.batch.is_null(field, doc) }
     fn bool_at(s: Self, field: u32, doc: u32) -> bool { s.batch.bool_at(field, doc) }
@@ -205,17 +205,17 @@ impl artery.core.Columns for Plain {
 test "columns read back a block at a time" {
     for rows in [0u32, 1, 63, 64, 65, 200] {
         let n = rows.to_u64()
-        let known = artery.core.DocBits.all(rows)
+        let known = spike.core.DocBits.all(rows)
         for doc in 0..rows { if doc % 3 == 1 { known.remove(doc) } }
-        let batch = artery.core.Batch {
-            schema: artery.core.Schema {
-                fields: [artery.core.Field { name: "i", kind: .I64 }, artery.core.Field { name: "f", kind: .F64, nullable: true }, artery.core.Field { name: "b", kind: .Bool }]
+        let batch = spike.core.Batch {
+            schema: spike.core.Schema {
+                fields: [spike.core.Field { name: "i", kind: .I64 }, spike.core.Field { name: "f", kind: .F64, nullable: true }, spike.core.Field { name: "b", kind: .Bool }]
             }
             rows
             columns: [
-                artery.core.Column { data: .I64([i.to_i64() * 7 for i in 0..n]) }
-                artery.core.Column { data: .F64([i.to_f64() / 2.0 for i in 0..n]), valid: .Some(move known) }
-                artery.core.Column { data: .Bool([i % 5 == 2 for i in 0..n]) }
+                spike.core.Column { data: .I64([i.to_i64() * 7 for i in 0..n]) }
+                spike.core.Column { data: .F64([i.to_f64() / 2.0 for i in 0..n]), valid: .Some(move known) }
+                spike.core.Column { data: .Bool([i % 5 == 2 for i in 0..n]) }
             ]
         }
         let plain = Plain { batch: batch.clone() }
@@ -244,71 +244,81 @@ test "columns read back a block at a time" {
 }
 
 test "either set answers as the one it stands for" {
-    let bits = artery.core.DocBits.none(130)
+    let bits = spike.core.DocBits.none(130)
     for doc in [0u32, 63, 64, 100, 129] { bits.insert(doc) }
-    let all = artery.core.AnyDocs.All { n: 130 }
-    let some = artery.core.AnyDocs.Some { bits }
+    let all = spike.core.AnyDocs.All { n: 130 }
+    let some = spike.core.AnyDocs.Some { bits }
     assert all.count() == 130 && some.count() == 5
     for doc in 0..140u32 {
-        assert all.contains(doc) == artery.core.AllDocs { n: 130 }.contains(doc)
+        assert all.contains(doc) == spike.core.AllDocs { n: 130 }.contains(doc)
         assert some.contains(doc) == bits.contains(doc)
     }
     for i in 0..4u32 {
-        assert all.word(i) == artery.core.AllDocs { n: 130 }.word(i)
+        assert all.word(i) == spike.core.AllDocs { n: 130 }.word(i)
         assert some.word(i) == bits.word(i)
     }
 }
 
-priv fn list_of(item: artery.core.Field, size: u32) -> artery.core.Field { artery.core.Field { name: "l", kind: .Bytes, meaning: .Some(.List { size, items: [item.clone()] }) } }
+priv fn list_of(item: spike.core.Field, size: u32) -> spike.core.Field { spike.core.Field { name: "l", kind: .Bytes, meaning: .Some(.List { size, items: [item.clone()] }) } }
 
-priv fn is_cell(field: artery.core.Field, cell: [u8]) -> bool {
-    let column = artery.core.Column { data: .Str { ends: [cell.len().to_u32()], bytes: cell.to_vec() } }
+priv fn is_cell(field: spike.core.Field, cell: [u8]) -> bool {
+    let column = spike.core.Column { data: .Str { ends: [cell.len().to_u32()], bytes: cell.to_vec() } }
     (try column.validate(field, 1)) is .Ok(_)
 }
 
-priv fn marker(n: u32) -> artery.core.Field { artery.core.Field { name: "a", kind: .Bool, meaning: .Some(.Struct { fields: n }) } }
+priv fn marker(n: u32) -> spike.core.Field { spike.core.Field { name: "a", kind: .Bool, meaning: .Some(.Struct { fields: n }) } }
 
 test "a cell is read only if it is whole and nothing is left over" {
-    let small = artery.core.Field { name: "item", kind: .I64, nullable: true, meaning: .Some(.Int { bits: 16, signed: true }) }
+    let small = spike.core.Field { name: "item", kind: .I64, nullable: true, meaning: .Some(.Int { bits: 16, signed: true }) }
     let good = b"\x02\0\0\0\x01\x01\x05\0\0"
     assert is_cell(list_of(small, 0), good)
     assert is_cell(list_of(small, 2), good[4..])
     for cut in 0..good.len() { assert !is_cell(list_of(small, 0), good[..cut]) }
     assert !is_cell(list_of(small, 0), b"\x02\0\0\0\x01\x01\x05\0\0\0")
     assert is_cell(list_of(small, 0), b"\x02\0\0\0\0\x05\0\x06\0")
-    assert !is_cell(list_of(artery.core.Field { name: "item", kind: .I64, meaning: small.meaning }, 0), good)
-    let nothing = artery.core.Field { name: "item", kind: .Bool, nullable: true, meaning: .Some(.Null) }
+    assert !is_cell(list_of(spike.core.Field { name: "item", kind: .I64, meaning: small.meaning }, 0), good)
+    let nothing = spike.core.Field { name: "item", kind: .Bool, nullable: true, meaning: .Some(.Null) }
     assert !is_cell(list_of(nothing, 0), b"\xff\xff\xff\xff\0")
     assert is_cell(list_of(nothing, 0), b"\x02\0\0\0\x01\0\0")
-    let text = artery.core.Field { name: "item", kind: .Str }
+    let text = spike.core.Field { name: "item", kind: .Str }
     assert is_cell(list_of(text, 0), b"\x01\0\0\0\0\x02\0\0\0hi")
     assert !is_cell(list_of(text, 0), b"\x01\0\0\0\0\x01\0\0\0\xff")
 }
 
 test "a schema says how its structs and lists fit together" {
-    let x = artery.core.Field { name: "a.x", kind: .I64 }
-    assert (try artery.core.Schema { fields: [marker(1), x.clone()] }.validate()) is .Ok(_)
-    assert (try artery.core.Schema { fields: [marker(2), x.clone()] }.validate()) is .Err(_)
-    assert (try artery.core.Schema { fields: [marker(1), artery.core.Field { name: "b", kind: .I64 }] }.validate()) is .Err(_)
-    assert (try artery.core.Schema { fields: [artery.core.Field { name: "f", kind: .Str, meaning: .Some(.Date { bits: 32 }) }] }.validate()) is .Err(_)
-    assert (try artery.core.Schema { fields: [list_of(artery.core.Field { name: "v", kind: .Vector { dim: 2, encoding: .F32, metric: .L2 } }, 0)] }.validate()) is .Err(_)
-    assert artery.core.field_span([marker(1), x], 0) == 2
+    let x = spike.core.Field { name: "a.x", kind: .I64 }
+    assert (try spike.core.Schema { fields: [marker(1), x.clone()] }.validate()) is .Ok(_)
+    assert (try spike.core.Schema { fields: [marker(2), x.clone()] }.validate()) is .Err(_)
+    assert (try spike.core.Schema { fields: [marker(1), spike.core.Field { name: "b", kind: .I64 }] }.validate()) is .Err(_)
+    assert (try spike.core.Schema { fields: [spike.core.Field { name: "f", kind: .Str, meaning: .Some(.Date { bits: 32 }) }] }.validate()) is .Err(_)
+    assert (try spike.core.Schema { fields: [list_of(spike.core.Field { name: "v", kind: .Vector { dim: 2, encoding: .F32, metric: .L2 } }, 0)] }.validate()) is .Err(_)
+    assert spike.core.field_span([marker(1), x], 0) == 2
 }
 
 test "text rules keep their tags" {
-    assert artery.core.TextRules.plain().tag() == 0 && artery.core.TextRules {}.tag() == 0x0028_201c
-    assert artery.core.TextRules.from_tag(0x0028_001c, 0) == .Some(artery.core.TextRules { stops_won: true }) && artery.core.TextRules.from_tag(0x2000, 0) is .None
-    for tag in 0u32..0x60 { assert artery.core.TextRules.from_tag(tag | (7 << 16), 0) is .Some(rules) && rules.tag() == tag | (7 << 16) }
-    assert artery.core.TextRules.from_tag(0x4000, 0) is .None && artery.core.TextRules.from_tag(18 << 7, 0) is .None && artery.core.TextRules.from_tag(0, 1) is .None
-    assert artery.core.TextRules.from_tag(0x8000, 0) is .Some(placed) && placed.positions && placed.tag() == 0x8000
-    let words: [artery.core.WordRule; 5] = [
-        .Grams { min: 1, max: 255, prefix: true }, .Grams { min: 3, max: 3, prefix: false }, .Code { rules: artery.core.CodeRules {} }
-        .Code { rules: artery.core.CodeRules { split: true, split_digits: false, keep_whole: false, operators: true } }, .Whole
+    assert spike.core.TextRules.plain().tag() == 0 && spike.core.TextRules {}.tag() == 0x0028_201c
+    assert spike.core.TextRules.from_tag(0x0028_001c, 0) == .Some(spike.core.TextRules { stops_won: true }) && spike.core.TextRules.from_tag(0x2000, 0) is .None
+    for tag in 0u32..0x60 { assert spike.core.TextRules.from_tag(tag | (7 << 16), 0) is .Some(rules) && rules.tag() == tag | (7 << 16) }
+    assert spike.core.TextRules.from_tag(0x4000, 0) is .None && spike.core.TextRules.from_tag(18 << 7, 0) is .None && spike.core.TextRules.from_tag(0, 1) is .None
+    assert spike.core.TextRules.from_tag(0x8000, 0) is .Some(placed) && placed.positions && placed.tag() == 0x8000
+    let words: [spike.core.WordRule; 5] = [
+        .Grams { min: 1, max: 255, prefix: true }, .Grams { min: 3, max: 3, prefix: false }, .Code { rules: spike.core.CodeRules {} }
+        .Code { rules: spike.core.CodeRules { split: true, split_digits: false, keep_whole: false, operators: true } }, .Whole
     ]
     for i in 0..words.len() {
-        let rules = artery.core.TextRules { words: words[i], language: artery.core.Language.from_tag(17 - i.to_u32()) ?? .English }
-        assert artery.core.TextRules.from_tag(rules.tag(), rules.details()) == .Some(rules)
+        let rules = spike.core.TextRules { words: words[i], language: spike.core.Language.from_tag(17 - i.to_u32()) ?? .English }
+        assert spike.core.TextRules.from_tag(rules.tag(), rules.details()) == .Some(rules)
     }
-    assert artery.core.TextRules { language: .Turkish }.tag() == 0x0028_001c | (17 << 7)
-    assert artery.core.Language.named("turkish") == .Some(.Turkish) && artery.core.Language.named("Turkish") is .None
+    assert spike.core.TextRules { language: .Turkish }.tag() == 0x0028_001c | (17 << 7)
+    assert spike.core.Language.named("turkish") == .Some(.Turkish) && spike.core.Language.named("Turkish") is .None
+}
+
+test "fixed values may take no bytes, and empty lists of them do not trap" {
+    let one = spike.core.Field { name: "item", kind: .Bytes, meaning: .Some(.Fixed { size: 0 }) }
+    assert (try spike.core.Schema { fields: [one] }.validate()) is .Ok(_)
+    let two = spike.core.Field { name: "item", kind: .Bytes, meaning: .Some(.Fixed { size: 0 }) }
+    assert (try spike.core.Schema { fields: [list_of(two, 0)] }.validate()) is .Ok(_)
+    let three = spike.core.Field { name: "item", kind: .Bytes, meaning: .Some(.Fixed { size: 0 }) }
+    assert is_cell(list_of(three, 0), b"\0\0\0\0\0")
+    assert is_cell(list_of(spike.core.Field { name: "item", kind: .Bytes, meaning: .Some(.Fixed { size: 3 }) }, 0), b"\x01\0\0\0\0abc")
 }

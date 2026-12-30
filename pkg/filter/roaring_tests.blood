@@ -1,4 +1,4 @@
-namespace artery.filter
+namespace spike.filter
 
 test "bitmaps are written as the bitmap package writes them" (seed: u64) {
     let rng = std.tape.fresh(seed)
@@ -25,4 +25,105 @@ test "bitmaps are written as the bitmap package writes them" (seed: u64) {
         assert writer.docs(docs, mut a) == want.len() && writer.words(words, mut b) == want.len()
         assert a.view_of() == want && b.view_of() == want
     }
+}
+
+priv fn array_set(lows: [u16]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_u32_le(bitmap.SERIAL_COOKIE_NO_RUN)
+    out.push_u32_le(1)
+    out.push_u16_le(0)
+    out.push_u16_le((lows.len() - 1).to_u16())
+    out.push_u32_le(0)
+    for low in lows { out.push_u16_le(low) }
+    out.view_of().to_vec()
+}
+
+priv fn run_set(runs: [(u16, u16)], card_minus_one: u16) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_u32_le(bitmap.SERIAL_COOKIE)
+    out.push_byte(1)
+    out.push_u16_le(0)
+    out.push_u16_le(card_minus_one)
+    out.push_u16_le(runs.len().to_u16())
+    for (start, more) in runs {
+        out.push_u16_le(start)
+        out.push_u16_le(more)
+    }
+    out.view_of().to_vec()
+}
+
+priv fn bitset_set() -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_u32_le(bitmap.SERIAL_COOKIE_NO_RUN)
+    out.push_u32_le(1)
+    out.push_u16_le(0)
+    out.push_u16_le(bitmap.ARRAY_MAX_LEN.to_u16())
+    out.push_u32_le(0)
+    for _ in 0..bitmap.BITSET_BYTES { out.push_byte(0) }
+    out.view_of().to_vec()
+}
+
+priv fn encode_docs(docs: [u32]) -> Vec<u8> {
+    let writer = RoaringWriter.new()
+    let out = std.bytes.Bytes.new()
+    let _ = writer.docs(docs, mut out)
+    out.view_of().to_vec()
+}
+
+priv fn flips(set: [u8]) -> bool {
+    let words: Vec<u64> = Vec.filled(bitmap.BITSET_WORDS, 0)
+    flip_roaring(set, mut words)
+}
+
+priv fn lists(set: [u8], docs: u32) -> bool {
+    let out: Vec<u32> = []
+    list_roaring(set, docs, mut out)
+}
+
+test "valid bitmaps flip and list every document" {
+    let good = array_set([1u16, 5].to_vec())
+    assert flips(good.view_of())
+    assert lists(good.view_of(), 10)
+    let words: Vec<u64> = Vec.filled(bitmap.BITSET_WORDS, 0)
+    assert flip_roaring(good.view_of(), mut words)
+    assert words[0] == (1u64 << 1 | 1u64 << 5)
+    let out: Vec<u32> = []
+    assert list_roaring(good.view_of(), 10, mut out) && out == [1u32, 5].to_vec()
+}
+
+test "corrupt bitmaps are refused without trapping" {
+    let good = array_set([1u16, 5].to_vec())
+    let words: Vec<u64> = Vec.filled(64, 0)
+    assert !flip_roaring(good.view_of(), mut words)
+    assert !lists(good.view_of(), 5)
+    let trailing = good.clone()
+    trailing.push(0)
+    assert !flips(trailing.view_of())
+    assert !lists(trailing.view_of(), 10)
+    let unsorted = array_set([2u16, 1].to_vec())
+    assert !flips(unsorted.view_of())
+    assert !lists(unsorted.view_of(), 10)
+    let repeated = array_set([1u16, 1].to_vec())
+    assert !flips(repeated.view_of())
+    assert !lists(repeated.view_of(), 10)
+    let bits = bitset_set()
+    assert !flips(bits.view_of())
+    assert !lists(bits.view_of(), 100_000)
+    let short_card = run_set([(0u16, 1u16)].to_vec(), 50)
+    assert !flips(short_card.view_of())
+    assert !lists(short_card.view_of(), 100_000)
+    let overlapping = run_set([(2u16, 1u16), (1u16, 0u16)].to_vec(), 2)
+    assert !flips(overlapping.view_of())
+    assert !lists(overlapping.view_of(), 100_000)
+    let past = run_set([(65535u16, 1u16)].to_vec(), 1)
+    assert !flips(past.view_of())
+    assert !lists(past.view_of(), 100_000)
+    let two = encode_docs([1u32, 65537].to_vec())
+    let duplicate = two.clone()
+    duplicate[12] = duplicate[8]
+    duplicate[13] = duplicate[9]
+    assert !flips(duplicate.view_of())
+    assert !lists(duplicate.view_of(), 100_000)
+    let far = encode_docs([65537u32].to_vec())
+    assert !lists(far.view_of(), 10)
 }

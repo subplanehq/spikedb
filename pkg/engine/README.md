@@ -1,8 +1,8 @@
-# artery.engine
+# spike.engine
 
-`artery.engine` owns databases, tables, immutable segments, logged writes, column changes, branches,
-versions, and query planning and execution, joining every other ArteryDB package. It reaches disk only
-through `artery.storage`; the tables in `samples/` are immutable compatibility fixtures that every
+`spike.engine` owns databases, tables, immutable segments, logged writes, column changes, branches,
+versions, and query planning and execution, joining every other SpikeDB package. It reaches disk only
+through `spike.storage`; the tables in `samples/` are immutable compatibility fixtures that every
 future version must keep opening, so never edit or delete them.
 
 ## Entry points

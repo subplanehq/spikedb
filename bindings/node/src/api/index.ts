@@ -1,6 +1,6 @@
 export { Connection, type CreateTableOptions, type TableNamesOptions } from "./connection.js";
 export { type Data, List, type SchemaLike, Vector } from "./data.js";
-export { ArteryError, type ErrorKind } from "./errors.js";
+export { SpikeError, type ErrorKind } from "./errors.js";
 export {
   BooleanQuery, BoostQuery, CombinedFieldsQuery, FullTextQuery, FullTextQueryType, type MatchOptions, MatchQuery, MultiMatchQuery, Occur, Operator, PhraseQuery,
 } from "./fulltext.js";

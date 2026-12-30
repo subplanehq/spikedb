@@ -114,6 +114,35 @@ function load(storage: BrowserStorage): Record<string, string> {
   );
 }
 
+test("ignores unrelated files and never truncates files without a pool header", async () => {
+  const unrelated = Uint8Array.of(1, 2, 3, 4, 5);
+  const extra = new Disk();
+  extra.current = unrelated.slice();
+  extra.durable = unrelated.slice();
+  disks.set("notes.txt", extra);
+  const numeric = new Disk();
+  numeric.current = unrelated.slice();
+  numeric.durable = unrelated.slice();
+  disks.set("0", numeric);
+  const storage = await BrowserStorage.open();
+  assert.deepEqual(disks.get("notes.txt")!.current, unrelated);
+  assert.deepEqual(disks.get("0")!.current, unrelated);
+  const fs = new FileSystem(storage);
+  fs.mkdir("/db");
+  save(fs, "/db/a", "one");
+  assert.deepEqual(load(storage), { "/db/a": "one" });
+  assert.ok(disks.size > 2);
+  storage.close();
+  assert.deepEqual(disks.get("notes.txt")!.current, unrelated);
+  assert.deepEqual(disks.get("0")!.current, unrelated);
+});
+
+test("refuses bad storage names", async () => {
+  for (const name of ["", ".", "..", "a/b", "a\\b", "parent/child", "x..y"]) {
+    await assert.rejects(BrowserStorage.open(name), { kind: "Invalid" }, name);
+  }
+});
+
 test("files are there after a restart, and freed ones are reused empty", async () => {
   const storage = await BrowserStorage.open();
   const fs = new FileSystem(storage);

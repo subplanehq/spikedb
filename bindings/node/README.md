@@ -1,11 +1,11 @@
-# arterydb
+# spikedb
 
 Vector, text and hybrid search inside your Node process, with the LanceDB API.
 
 ```typescript
-import * as arterydb from "arterydb";
+import * as spikedb from "spikedb";
 
-const db = await arterydb.connect("./my_local_db");
+const db = await spikedb.connect("./my_local_db");
 const table = await db.createTable("documents", [
   { id: 1, text: "Zero-copy memory mapped HNSW", vector: [0.12, 0.84], tag: "systems" },
   { id: 2, text: "Deterministic crash recovery", vector: [0.45, 0.21], tag: "storage" },
@@ -103,5 +103,5 @@ npm ci && npm run build && npm test
 ```
 
 `src/api` is the API, shared with `bindings/wasm`. It calls the engine through `src/api/driver.ts`, which
-`src/driver.ts` implements with the addon in `native/addon.c`. `ARTERYDB_LIBRARY` names another build of
+`src/driver.ts` implements with the addon in `native/addon.c`. `SPIKEDB_LIBRARY` names another build of
 the engine to load.

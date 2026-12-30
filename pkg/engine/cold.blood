@@ -1,30 +1,30 @@
 /// The first searches of a table whose segments are still on disk. A search touches a few hundred
 /// scattered pages of the mapped file, and waits for the disk at each one that is not in memory. These
 /// ask for pages many at a time first, and the search proper then finds them there.
-namespace artery.engine
+namespace spike.engine
 
 priv const COLD_SEARCHES: u32 = 16
 
-priv fn read_parts(m: artery.storage.Mapped, kind: artery.format.SectionKind, field: u32, parts: [(u64, u64)]) needs { std.sys.Fs } {
+priv fn read_parts(m: spike.storage.Mapped, kind: spike.format.SectionKind, field: u32, parts: [(u64, u64)]) needs { std.sys.Fs } {
     for part in parts { m.read_part_ahead(kind, field, part.0, part.1) }
 }
 
-priv fn codes_kind(m: artery.storage.Mapped, field: u32) -> artery.format.SectionKind {
+priv fn codes_kind(m: spike.storage.Mapped, field: u32) -> spike.format.SectionKind {
     if m.has(.TurnedCodes, field) { .TurnedCodes } else { .VectorCodes }
 }
 
 priv fn warm_up(
-    m: artery.storage.Mapped,
+    m: spike.storage.Mapped,
     field: u32,
-    graph: artery.graph.Graph,
-    vectors: artery.vector.Vectors,
-    exact: artery.vector.QueryScorer,
-    codes: Option<artery.vector.Codes>,
-    coarse: Option<artery.vector.CodeScorer>,
+    graph: spike.graph.Graph,
+    vectors: spike.vector.Vectors,
+    exact: spike.vector.QueryScorer,
+    codes: Option<spike.vector.Codes>,
+    coarse: Option<spike.vector.CodeScorer>,
     ef: u32,
-) needs { std.sys.Fs } fails { artery.core.Error } {
-    read_parts(m, .Graph, field, artery.graph.Explorer.prelude(graph))
-    let walk = artery.graph.Explorer.new(graph, if coarse is .Some(_) { ef.saturating_add(ef / 2) } else { ef })
+) needs { std.sys.Fs } fails { spike.core.Error } {
+    read_parts(m, .Graph, field, spike.graph.Explorer.prelude(graph))
+    let walk = spike.graph.Explorer.new(graph, if coarse is .Some(_) { ef.saturating_add(ef / 2) } else { ef })
     loop {
         let docs = walk.documents(graph)?.to_vec()
         if codes is .Some(stored) && coarse is .Some(scorer) {
@@ -41,14 +41,14 @@ priv fn warm_up(
     if coarse is .Some(_) { read_rows(m, field, vectors, walk.found()) }
 }
 
-priv fn read_rows(m: artery.storage.Mapped, field: u32, vectors: artery.vector.Vectors, docs: [u32]) needs { std.sys.Fs } {
+priv fn read_rows(m: spike.storage.Mapped, field: u32, vectors: spike.vector.Vectors, docs: [u32]) needs { std.sys.Fs } {
     if is_hollow(vectors) { return }
     let places = [vectors.places(doc) for doc in docs]
     read_parts(m, .Vectors, field, [p.0 for p in places])
     read_parts(m, .VectorSide, field, [p.1 for p in places])
 }
 
-priv fn warm_values(t: Table, picked: [u64], hits: [artery.core.RowId]) needs { std.sys.Fs } fails { artery.core.Error } {
+priv fn warm_values(t: Table, picked: [u64], hits: [spike.core.RowId]) needs { std.sys.Fs } fails { spike.core.Error } {
     let segments = t.store.segments()
     for i in 0..segments.len() {
         let m = segments[i]

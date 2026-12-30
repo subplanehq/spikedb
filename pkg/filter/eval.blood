@@ -1,7 +1,7 @@
-namespace artery.filter
+namespace spike.filter
 
 /// The rows `expr` keeps, by scanning columns.
-pub fn eval<C: artery.core.Columns>(expr: Expr, columns: C) -> artery.core.DocBits fails { artery.core.Error } {
+pub fn eval<C: spike.core.Columns>(expr: Expr, columns: C) -> spike.core.DocBits fails { spike.core.Error } {
     let none: Vec<Index> = []
     eval_indexed(expr, columns, none, .None)?
 }
@@ -13,7 +13,7 @@ pub fn eval<C: artery.core.Columns>(expr: Expr, columns: C) -> artery.core.DocBi
 ///
 /// Fails `Corrupt` if an index is damaged or belongs to other columns, and `Invalid` where an expression
 /// cannot be worked out.
-pub fn eval_indexed<C: artery.core.Columns>(expr: Expr, columns: C, indexes: [Index], live: Option<artery.core.DocBits>) -> artery.core.DocBits fails { artery.core.Error } {
+pub fn eval_indexed<C: spike.core.Columns>(expr: Expr, columns: C, indexes: [Index], live: Option<spike.core.DocBits>) -> spike.core.DocBits fails { spike.core.Error } {
     let docs = columns.len()
     for index in indexes {
         if index.docs != docs { fail .Corrupt { what: "column index covers ${index.docs} rows, expected $docs", at: 8 } }
@@ -21,7 +21,7 @@ pub fn eval_indexed<C: artery.core.Columns>(expr: Expr, columns: C, indexes: [In
     let rows: Vec<u64> = match live { .Some(bits) => bits.words().to_vec(), .None => Vec.filled(words_for(docs), ~0u64) }
     clear_tail(mut rows, docs)
     narrow(expr, true, columns, indexes, mut rows)?
-    artery.core.DocBits.from_words(move rows, docs)
+    spike.core.DocBits.from_words(move rows, docs)
 }
 
 priv fn find_index(indexes: [Index], field: u32) -> Option<Index> {
@@ -29,7 +29,7 @@ priv fn find_index(indexes: [Index], field: u32) -> Option<Index> {
     .None
 }
 
-priv fn narrow<C: artery.core.Columns>(expr: Expr, want: bool, columns: C, indexes: [Index], mut rows: Vec<u64>) fails { artery.core.Error } {
+priv fn narrow<C: spike.core.Columns>(expr: Expr, want: bool, columns: C, indexes: [Index], mut rows: Vec<u64>) fails { spike.core.Error } {
     match expr {
         .Compare { op, field, value } => narrow_leaf(compare_leaf(op, field, value, want), columns, indexes, mut rows)?
         .In { field, values } => narrow_leaf(in_leaf(field, values, want)?, columns, indexes, mut rows)?
@@ -61,7 +61,7 @@ priv fn narrow<C: artery.core.Columns>(expr: Expr, want: bool, columns: C, index
 
 priv const TEST_WORDS: u64 = 16
 
-@inline(never) priv fn narrow_test<C: artery.core.Columns>(value: Value, want: bool, columns: C, mut rows: Vec<u64>) fails { artery.core.Error } {
+@inline(never) priv fn narrow_test<C: spike.core.Columns>(value: Value, want: bool, columns: C, mut rows: Vec<u64>) fails { spike.core.Error } {
     let patterns = Patterns {}
     let docs: Vec<u32> = []
     for part in 0..(rows.len() + TEST_WORDS - 1) / TEST_WORDS {
@@ -83,7 +83,7 @@ priv const TEST_WORDS: u64 = 16
     }
 }
 
-priv fn narrow_all<C: artery.core.Columns>(parts: [Expr], want: bool, columns: C, indexes: [Index], mut rows: Vec<u64>) fails { artery.core.Error } {
+priv fn narrow_all<C: spike.core.Columns>(parts: [Expr], want: bool, columns: C, indexes: [Index], mut rows: Vec<u64>) fails { spike.core.Error } {
     let ranges: Vec<Leaf> = []
     let rest: Vec<u64> = []
     for i in 0..parts.len() {
@@ -141,7 +141,7 @@ priv fn is_indexed(expr: Expr, indexes: [Index]) -> bool {
     }
 }
 
-priv fn narrow_any<C: artery.core.Columns>(parts: [Expr], want: bool, columns: C, indexes: [Index], mut rows: Vec<u64>) fails { artery.core.Error } {
+priv fn narrow_any<C: spike.core.Columns>(parts: [Expr], want: bool, columns: C, indexes: [Index], mut rows: Vec<u64>) fails { spike.core.Error } {
     let lists: Vec<(u32, Vec<Literal>)> = []
     let rest: Vec<u64> = []
     for i in 0..parts.len() {
@@ -183,7 +183,7 @@ priv fn listed(expr: Expr, want: bool) -> Option<(u32, Vec<Literal>)> {
     }
 }
 
-priv fn narrow_leaf<C: artery.core.Columns>(leaf: Leaf, columns: C, indexes: [Index], mut rows: Vec<u64>) fails { artery.core.Error } {
+priv fn narrow_leaf<C: spike.core.Columns>(leaf: Leaf, columns: C, indexes: [Index], mut rows: Vec<u64>) fails { spike.core.Error } {
     if find_index(indexes, leaf.field) is .Some(index) {
         narrow_by_index(index, leaf, columns, mut rows)?
     } else {
@@ -191,7 +191,7 @@ priv fn narrow_leaf<C: artery.core.Columns>(leaf: Leaf, columns: C, indexes: [In
     }
 }
 
-priv fn scan_check<C: artery.core.Columns>(check: Check, want: bool, field: u32, columns: C, mut rows: Vec<u64>) {
+priv fn scan_check<C: spike.core.Columns>(check: Check, want: bool, field: u32, columns: C, mut rows: Vec<u64>) {
     match check {
         .Never => if want {
             for r in mut rows { r = 0 }
@@ -232,7 +232,7 @@ priv fn scan_check<C: artery.core.Columns>(check: Check, want: bool, field: u32,
 
 priv const FEW_KEYS: u64 = 24
 
-@inline priv fn scan_blocks<C: artery.core.Columns>(columns: C, kind: NumberKind, field: u32, want: bool, mut rows: Vec<u64>, passing: |[i64]| -> u64) {
+@inline priv fn scan_blocks<C: spike.core.Columns>(columns: C, kind: NumberKind, field: u32, want: bool, mut rows: Vec<u64>, passing: |[i64]| -> u64) {
     let docs = columns.len()
     let block: Vec<i64> = Vec.filled(64, 0)
     let floats: Vec<f64> = if kind is .F64 { Vec.filled(64, 0.0) } else { [] }
@@ -275,7 +275,7 @@ priv fn range_word(block: [i64], lo: i64, hi: i64) -> u64 {
     out
 }
 
-priv fn passes<C: artery.core.Columns>(check: Check, field: u32, columns: C, doc: u32) -> bool {
+priv fn passes<C: spike.core.Columns>(check: Check, field: u32, columns: C, doc: u32) -> bool {
     match check {
         .Never => false
         .Range(r) => in_range(key_at(columns, r.kind, field, doc), r)
@@ -293,7 +293,7 @@ priv fn passes<C: artery.core.Columns>(check: Check, field: u32, columns: C, doc
 
 @inline priv fn in_range(key: i64, r: Range) -> bool { r.lo <= key && key <= r.hi }
 
-@inline priv fn scan_non_null<C: artery.core.Columns>(columns: C, field: u32, mut rows: Vec<u64>, keep: |u32| -> bool) {
+@inline priv fn scan_non_null<C: spike.core.Columns>(columns: C, field: u32, mut rows: Vec<u64>, keep: |u32| -> bool) {
     for w in 0..rows.len() {
         let left = rows[w] & ~columns.null_word(field, w.to_u32())
         let base = (w * 64).to_u32()

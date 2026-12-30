@@ -1,26 +1,26 @@
-namespace artery.capi
+namespace spike.capi
 
-priv fn every_type() -> artery.core.Batch {
-    let field = artery.core.Field { name: "flag", kind: .Bool, nullable: true }
-    let valid = artery.core.DocBits.all(3)
+priv fn every_type() -> spike.core.Batch {
+    let field = spike.core.Field { name: "flag", kind: .Bool, nullable: true }
+    let valid = spike.core.DocBits.all(3)
     valid.remove(1)
-    artery.core.Batch {
-        schema: artery.core.Schema {
+    spike.core.Batch {
+        schema: spike.core.Schema {
             fields: [
                 field
-                artery.core.Field { name: "n", kind: .I64 }
-                artery.core.Field { name: "x", kind: .F64, nullable: true }
-                artery.core.Field { name: "word", kind: .Str, nullable: true }
-                artery.core.Field { name: "v", kind: .Vector { dim: 2, encoding: .I8, metric: .Cosine }, nullable: true }
+                spike.core.Field { name: "n", kind: .I64 }
+                spike.core.Field { name: "x", kind: .F64, nullable: true }
+                spike.core.Field { name: "word", kind: .Str, nullable: true }
+                spike.core.Field { name: "v", kind: .Vector { dim: 2, encoding: .I8, metric: .Cosine }, nullable: true }
             ]
         }
         rows: 3
         columns: [
-            artery.core.Column { data: .Bool([true, false, true]) }
-            artery.core.Column { data: .I64([-1, 0, 1 << 60]) }
-            artery.core.Column { data: .F64([0.5, 0.0, -2.0]), valid: .Some(valid.clone()) }
-            artery.core.Column { data: .Str { ends: [2, 2, 5], bytes: b"hiyou".to_vec() }, valid: .Some(valid.clone()) }
-            artery.core.Column { data: .Vector { dim: 2, values: [1.0, 2.0, 0.0, 0.0, 5.0, 6.0] }, valid: .Some(valid.clone()) }
+            spike.core.Column { data: .Bool([true, false, true]) }
+            spike.core.Column { data: .I64([-1, 0, 1 << 60]) }
+            spike.core.Column { data: .F64([0.5, 0.0, -2.0]), valid: .Some(valid.clone()) }
+            spike.core.Column { data: .Str { ends: [2, 2, 5], bytes: b"hiyou".to_vec() }, valid: .Some(valid.clone()) }
+            spike.core.Column { data: .Vector { dim: 2, values: [1.0, 2.0, 0.0, 0.0, 5.0, 6.0] }, valid: .Some(valid.clone()) }
         ]
     }
 }
@@ -31,15 +31,15 @@ test "rows survive a trip through Arrow" {
     got.validate()?
     assert got.schema == sent.schema && got.rows == 3
     for f in 0..5u32 {
-        for row in 0..3u32 { assert artery.core.Columns.is_null(got, f, row) == artery.core.Columns.is_null(sent, f, row) }
+        for row in 0..3u32 { assert spike.core.Columns.is_null(got, f, row) == spike.core.Columns.is_null(sent, f, row) }
     }
-    assert artery.core.Columns.bool_at(got, 0, 2) && !artery.core.Columns.bool_at(got, 0, 1)
-    assert artery.core.Columns.int_at(got, 1, 2) == 1 << 60 && artery.core.Columns.int_at(got, 1, 0) == -1
-    assert artery.core.Columns.float_at(got, 2, 2) == -2.0
-    assert artery.core.Columns.bytes_at(got, 3, 2) == b"you"[..]
-    let .Vector { values, .. } = got.columns[4].data else { fail artery.core.Error.Poisoned }
+    assert spike.core.Columns.bool_at(got, 0, 2) && !spike.core.Columns.bool_at(got, 0, 1)
+    assert spike.core.Columns.int_at(got, 1, 2) == 1 << 60 && spike.core.Columns.int_at(got, 1, 0) == -1
+    assert spike.core.Columns.float_at(got, 2, 2) == -2.0
+    assert spike.core.Columns.bytes_at(got, 3, 2) == b"you"[..]
+    let .Vector { values, .. } = got.columns[4].data else { fail spike.core.Error.Poisoned }
     assert values == [1.0, 2.0, 0.0, 0.0, 5.0, 6.0]
-    assert read_arrow(schema_stream(sent.schema))?.schema == sent.schema
+    assert read_arrow(schema_stream(sent.schema)?)?.schema == sent.schema
 }
 
 test "bad Arrow bytes are refused, never trapped on" {
@@ -54,12 +54,12 @@ test "bad Arrow bytes are refused, never trapped on" {
     }
 }
 
-priv fn field_of(name: str, kind: artery.core.ColumnType, move meaning: Option<artery.core.Meaning>) -> artery.core.Field {
-    artery.core.Field { name: name.clone(), kind, nullable: true, meaning }
+priv fn field_of(name: str, kind: spike.core.ColumnType, move meaning: Option<spike.core.Meaning>) -> spike.core.Field {
+    spike.core.Field { name: name.clone(), kind, nullable: true, meaning }
 }
 
-priv fn nested() -> artery.core.Batch {
-    let items: Vec<artery.core.Field> = [
+priv fn nested() -> spike.core.Batch {
+    let items: Vec<spike.core.Field> = [
         field_of("item", .Bool, .Some(.Struct { fields: 3 }))
         field_of("item.at", .I64, .Some(.Timestamp { unit: .Milli, zone: "" }))
         field_of("item.tags", .Bytes, .Some(.List { size: 0, items: [field_of("item", .Str, .None)] }))
@@ -68,10 +68,10 @@ priv fn nested() -> artery.core.Batch {
     let point = b"\x02\0\0\0\x01\x01\x01\x07\0\0\0\0\0\0\0\x01\x01\0\0\0\0\x02\0\0\0hi\x01\x01\0"
     let cells = point.to_vec()
     cells.push_bytes([0, 0, 0, 0, 0])
-    let some = artery.core.DocBits.all(3)
+    let some = spike.core.DocBits.all(3)
     some.remove(1)
-    artery.core.Batch {
-        schema: artery.core.Schema {
+    spike.core.Batch {
+        schema: spike.core.Schema {
             fields: [
                 field_of("points", .Bytes, .Some(.List { size: 0, items }))
                 field_of("moved", .Bool, .Some(.Struct { fields: 2 }))
@@ -81,10 +81,10 @@ priv fn nested() -> artery.core.Batch {
         }
         rows: 3
         columns: [
-            artery.core.Column { data: .Str { ends: [point.len().to_u32(), point.len().to_u32(), point.len().to_u32() + 5], bytes: cells }, valid: .Some(some.clone()) }
-            artery.core.Column { data: .Bool([true, true, true]), valid: .Some(some.clone()) }
-            artery.core.Column { data: .I64([-3, 0, 4]), valid: .Some(some.clone()) }
-            artery.core.Column { data: .Str { ends: [1, 1, 1], bytes: [0xff] }, valid: .Some(some) }
+            spike.core.Column { data: .Str { ends: [point.len().to_u32(), point.len().to_u32(), point.len().to_u32() + 5], bytes: cells }, valid: .Some(some.clone()) }
+            spike.core.Column { data: .Bool([true, true, true]), valid: .Some(some.clone()) }
+            spike.core.Column { data: .I64([-3, 0, 4]), valid: .Some(some.clone()) }
+            spike.core.Column { data: .Str { ends: [1, 1, 1], bytes: [0xff] }, valid: .Some(some) }
         ]
     }
 }
@@ -97,12 +97,12 @@ test "lists and structs survive a trip through Arrow, and damage to them is not 
     got.validate()?
     assert got.schema == sent.schema
     for f in 0..4u32 {
-        for row in 0..3u32 { assert artery.core.Columns.is_null(got, f, row) == (row == 1) }
+        for row in 0..3u32 { assert spike.core.Columns.is_null(got, f, row) == (row == 1) }
     }
     for f in [0u32, 3] {
-        for row in [0u32, 2] { assert artery.core.Columns.bytes_at(got, f, row) == artery.core.Columns.bytes_at(sent, f, row) }
+        for row in [0u32, 2] { assert spike.core.Columns.bytes_at(got, f, row) == spike.core.Columns.bytes_at(sent, f, row) }
     }
-    assert artery.core.Columns.int_at(got, 2, 0) == -3 && artery.core.Columns.int_at(got, 2, 2) == 4
+    assert spike.core.Columns.int_at(got, 2, 0) == -3 && spike.core.Columns.int_at(got, 2, 2) == 4
     for at in 0..good.len() {
         for flip in [0x01u8, 0x55, 0xff] {
             let bad = good.view_of().to_vec()
@@ -134,7 +134,7 @@ test "narrow integers widen and sliced text starts at its first offset" {
 test "query options are read, and misspelt ones refused" {
     let q = read_query(std.bytes.of_str(r#"{"vector": [1, 2.5], "text": "a \"b\"", "limit": 3, "metric": "dot", "select": [], "compute": {"n": "id + 1"}, "ef": null, "fusion": {"linear": {"weight": 0.25}}}"#), .None)?
     assert q.vector == .Some([1.0, 2.5]) && q.text is .Some(.Match { text: "a \"b\"", all: false, .. }) && q.limit == 3 && q.ef == 64
-    assert q.metric == .Some(.Dot) && q.select == .Some([]) && q.compute == [artery.core.Expression { name: "n", sql: "id + 1" }] && q.fusion == .Linear { weight: 0.25 }
+    assert q.metric == .Some(.Dot) && q.select == .Some([]) && q.compute == [spike.core.Expression { name: "n", sql: "id + 1" }] && q.fusion == .Linear { weight: 0.25 }
     assert read_query([], .Some([1.0]))?.vector == .Some([1.0])
     let wrong = ["{\"limt\": 3}", "{\"limit\": -1}", "{\"limit\": 5000000000}", "[1]", "{\"metric\": \"l1\"}", "{\"fusion\": {}}"]
     for w in wrong { assert (try read_query(std.bytes.of_str(w), .None)) is .Err(.Invalid { .. }) }
@@ -142,13 +142,13 @@ test "query options are read, and misspelt ones refused" {
 
 test "text searches are read, and refused where parts do not go together" {
     let read = [
-        ("\"\\\"a b\\\"\"", artery.core.Words.Phrase { text: "a b", column: .None, slop: 0 })
-        ("{\"match\":\"a\"}", artery.core.Words.any("a"))
-        ("{\"operator\":\"and\",\"match\":\"a\",\"column\":\"c\",\"boost\":2,\"fuzziness\":1,\"prefix_length\":3,\"max_expansions\":4}", artery.core.Words.Match { text: "a", column: .Some("c"), boost: 2.0, all: true, fuzzy: artery.core.Fuzzy { edits: 1, prefix: 3, most: 4 } })
-        ("{\"phrase\":\"a\",\"slop\":2,\"column\":\"c\"}", artery.core.Words.Phrase { text: "a", column: .Some("c"), slop: 2 })
-        ("{\"best_of\":[{\"match\":\"a\"}]}", artery.core.Words.Best([artery.core.Words.any("a")]))
-        ("{\"positive\":\"a\",\"negative\":\"b\",\"negative_boost\":0.25}", artery.core.Words.Less { yes: artery.core.Words.any("a"), less: artery.core.Words.any("b"), by: 0.25 })
-        ("{\"must\":[\"a\"],\"must_not\":[\"b\"]}", artery.core.Words.Boolean { must: [artery.core.Words.any("a")], should: [], never: [artery.core.Words.any("b")] })
+        ("\"\\\"a b\\\"\"", spike.core.Words.Phrase { text: "a b", column: .None, slop: 0 })
+        ("{\"match\":\"a\"}", spike.core.Words.any("a"))
+        ("{\"operator\":\"and\",\"match\":\"a\",\"column\":\"c\",\"boost\":2,\"fuzziness\":1,\"prefix_length\":3,\"max_expansions\":4}", spike.core.Words.Match { text: "a", column: .Some("c"), boost: 2.0, all: true, fuzzy: spike.core.Fuzzy { edits: 1, prefix: 3, most: 4 } })
+        ("{\"phrase\":\"a\",\"slop\":2,\"column\":\"c\"}", spike.core.Words.Phrase { text: "a", column: .Some("c"), slop: 2 })
+        ("{\"best_of\":[{\"match\":\"a\"}]}", spike.core.Words.Best([spike.core.Words.any("a")]))
+        ("{\"positive\":\"a\",\"negative\":\"b\",\"negative_boost\":0.25}", spike.core.Words.Less { yes: spike.core.Words.any("a"), less: spike.core.Words.any("b"), by: 0.25 })
+        ("{\"must\":[\"a\"],\"must_not\":[\"b\"]}", spike.core.Words.Boolean { must: [spike.core.Words.any("a")], should: [], never: [spike.core.Words.any("b")] })
     ]
     for i in 0..read.len() { assert read_query(std.bytes.of_str("{\"text\":${read[i].0}}"), .None)?.text == .Some(read[i].1.clone()) }
     let deep = "\"a\""
@@ -169,22 +169,22 @@ test "options for changing rows are read, and wrong ones refused" {
     assert read_merge_options(std.bytes.of_str("{\"update_where\": \"a = 1\"}"))?.update_where == .Some("a = 1")
     assert read_update_options([])?.0 is .None && read_update_options(std.bytes.of_str("{\"where\": \"\"}"))?.0 is .None
     let (filter, sets) = read_update_options(std.bytes.of_str(r#"{"where": "a = 1", "set": {"b": "a + 1"}}"#))?
-    assert filter == .Some("a = 1") && sets == [artery.core.Expression { name: "b", sql: "a + 1" }]
+    assert filter == .Some("a = 1") && sets == [spike.core.Expression { name: "b", sql: "a + 1" }]
     assert (try read_update_options(std.bytes.of_str("{\"filter\": \"a = 1\"}"))) is .Err(.Invalid { .. })
 }
 
 test "text index options are read, and refused where they mean nothing" {
     let o = read_index_options(std.bytes.of_str(r#"{"column": "t", "text": {"words": "spaces", "stem": false, "fold_accents": true, "lower_case": null, "max_len": 0}}"#))?
-    assert o.text == .Some(artery.core.TextRules { words: .Spaces, stem: false, max_len: 0 })
+    assert o.text == .Some(spike.core.TextRules { words: .Spaces, stem: false, max_len: 0 })
     let own = read_index_options(b"{\"column\": \"t\", \"text\": {\"positions\": true, \"stop_words\": [\"b\", \"a\", \"b\"]}}")?
-    assert own.text == .Some(artery.core.TextRules { positions: true, stop_words: .Some(["a", "b"]) })
-    assert read_index_options(b"{\"column\": \"t\", \"text\": {}}")?.text == .Some(artery.core.TextRules {})
+    assert own.text == .Some(spike.core.TextRules { positions: true, stop_words: .Some(["a", "b"]) })
+    assert read_index_options(b"{\"column\": \"t\", \"text\": {}}")?.text == .Some(spike.core.TextRules {})
     let french = read_index_options(b"{\"column\": \"t\", \"text\": {\"language\": \"french\", \"words\": \"code\", \"split_names\": true}}")?
-    assert french.text == .Some(artery.core.TextRules { language: .French, words: .Code { rules: artery.core.CodeRules { split: true } } })
+    assert french.text == .Some(spike.core.TextRules { language: .French, words: .Code { rules: spike.core.CodeRules { split: true } } })
     let grams = read_index_options(b"{\"column\": \"t\", \"text\": {\"max_gram\": 999, \"words\": \"grams\"}}")?
-    assert grams.text == .Some(artery.core.TextRules { words: .Grams { min: 3, max: 255, prefix: false } })
+    assert grams.text == .Some(spike.core.TextRules { words: .Grams { min: 3, max: 255, prefix: false } })
     let icu = read_index_options(b"{\"column\": \"t\", \"text\": {\"words\": \"icu_split\"}}")?
-    assert icu.text == .Some(artery.core.TextRules { words: .Icu { split: true } })
+    assert icu.text == .Some(spike.core.TextRules { words: .Icu { split: true } })
     let wrong = [
         "{\"column\": \"t\", \"text\": {\"language\": \"klingon\"}}", "{\"column\": \"t\", \"text\": {\"min_gram\": 2}}"
         "{\"column\": \"t\", \"text\": {\"words\": \"grams\", \"operators\": true}}", "{\"column\": \"t\", \"text\": {\"words\": \"grams\", \"min_gram\": 4}}"
@@ -219,25 +219,25 @@ test "postfilter and return_score options are parsed and validated" {
 }
 
 test "nullable Float32 score columns preserve validity bitmap through Arrow IPC" {
-    let d_valid = artery.core.DocBits.all(3)
+    let d_valid = spike.core.DocBits.all(3)
     d_valid.remove(1)
-    let s_valid = artery.core.DocBits.all(3)
+    let s_valid = spike.core.DocBits.all(3)
     s_valid.remove(0)
-    let batch = artery.core.Batch {
-        schema: artery.core.Schema {
+    let batch = spike.core.Batch {
+        schema: spike.core.Schema {
             fields: [
-                artery.core.Field { name: "id", kind: .I64 }
-                artery.core.Field { name: "_distance", kind: .F64, nullable: true }
-                artery.core.Field { name: "_score", kind: .F64, nullable: true }
-                artery.core.Field { name: "_relevance_score", kind: .F64 }
+                spike.core.Field { name: "id", kind: .I64 }
+                spike.core.Field { name: "_distance", kind: .F64, nullable: true }
+                spike.core.Field { name: "_score", kind: .F64, nullable: true }
+                spike.core.Field { name: "_relevance_score", kind: .F64 }
             ]
         }
         rows: 3
         columns: [
-            artery.core.Column { data: .I64([1, 2, 3]) }
-            artery.core.Column { data: .F64([0.25, 0.0, 1.5]), valid: .Some(move d_valid) }
-            artery.core.Column { data: .F64([0.0, 2.5, 3.0]), valid: .Some(move s_valid) }
-            artery.core.Column { data: .F64([0.5, 0.75, 1.0]) }
+            spike.core.Column { data: .I64([1, 2, 3]) }
+            spike.core.Column { data: .F64([0.25, 0.0, 1.5]), valid: .Some(move d_valid) }
+            spike.core.Column { data: .F64([0.0, 2.5, 3.0]), valid: .Some(move s_valid) }
+            spike.core.Column { data: .F64([0.5, 0.75, 1.0]) }
         ]
     }
     let bytes = batch_stream(batch)?
@@ -246,16 +246,16 @@ test "nullable Float32 score columns preserve validity bitmap through Arrow IPC"
     assert got.schema.fields[1].meaning == .Some(.Float { bits: 32 }) && got.schema.fields[1].nullable
     assert got.schema.fields[2].meaning == .Some(.Float { bits: 32 }) && got.schema.fields[2].nullable
     assert got.schema.fields[3].meaning == .Some(.Float { bits: 32 }) && !got.schema.fields[3].nullable
-    assert !artery.core.Columns.is_null(got, 1, 0) && artery.core.Columns.is_null(got, 1, 1) && !artery.core.Columns.is_null(got, 1, 2)
-    assert artery.core.Columns.is_null(got, 2, 0) && !artery.core.Columns.is_null(got, 2, 1) && !artery.core.Columns.is_null(got, 2, 2)
-    assert artery.core.Columns.float_at(got, 1, 0) == 0.25 && artery.core.Columns.float_at(got, 1, 2) == 1.5
-    assert artery.core.Columns.float_at(got, 2, 1) == 2.5 && artery.core.Columns.float_at(got, 2, 2) == 3.0
-    assert artery.core.Columns.float_at(got, 3, 1) == 0.75
+    assert !spike.core.Columns.is_null(got, 1, 0) && spike.core.Columns.is_null(got, 1, 1) && !spike.core.Columns.is_null(got, 1, 2)
+    assert spike.core.Columns.is_null(got, 2, 0) && !spike.core.Columns.is_null(got, 2, 1) && !spike.core.Columns.is_null(got, 2, 2)
+    assert spike.core.Columns.float_at(got, 1, 0) == 0.25 && spike.core.Columns.float_at(got, 1, 2) == 1.5
+    assert spike.core.Columns.float_at(got, 2, 1) == 2.5 && spike.core.Columns.float_at(got, 2, 2) == 3.0
+    assert spike.core.Columns.float_at(got, 3, 1) == 0.75
 }
 
 test "index stats JSON encodes found, nulls, and escapes strings" {
     assert json_of_index_stats(.None).view_of() == std.bytes.of_str(r#"{"found":false}"#)
-    let g = json_of_index_stats(.Some(artery.engine.IndexStats {
+    let g = json_of_index_stats(.Some(spike.engine.IndexStats {
         name: "v_\"idx\""
         column: "v"
         index_type: "Graph"
@@ -266,7 +266,7 @@ test "index stats JSON encodes found, nulls, and escapes strings" {
         num_indices: 1
     }))
     assert g.view_of() == std.bytes.of_str(r#"{"found":true,"name":"v_\"idx\"","column":"v","index_type":"Graph","distance_type":"cosine","encoding":"i8","num_indexed_rows":10,"num_unindexed_rows":2,"num_indices":1}"#)
-    let b = json_of_index_stats(.Some(artery.engine.IndexStats {
+    let b = json_of_index_stats(.Some(spike.engine.IndexStats {
         name: "id_idx"
         column: "id"
         index_type: "BTree"
@@ -282,8 +282,8 @@ test "index stats JSON encodes found, nulls, and escapes strings" {
 test "order_by and combined text options are parsed and validated" {
     let q = read_query(std.bytes.of_str(r#"{"order_by": ["a", {"column": "b", "ascending": false, "nulls_first": true}]}"#), .None)?
     assert q.order_by == [
-        artery.core.OrderTerm { sql: "a", ascending: true, nulls_first: false }
-        artery.core.OrderTerm { sql: "b", ascending: false, nulls_first: true }
+        spike.core.OrderTerm { sql: "a", ascending: true, nulls_first: false }
+        spike.core.OrderTerm { sql: "b", ascending: false, nulls_first: true }
     ]
     for bad in [
         r#"{"order_by": "a"}"#
@@ -310,11 +310,11 @@ test "order_by and combined text options are parsed and validated" {
     }
 }
 
-priv fn map_entries_fields(val_nullable: bool) -> Vec<artery.core.Field> {
+priv fn map_entries_fields(val_nullable: bool) -> Vec<spike.core.Field> {
     [
-        artery.core.Field { name: "entries", kind: .Bool, nullable: false, meaning: .Some(.Struct { fields: 2 }) }
-        artery.core.Field { name: "entries.key", kind: .Str, nullable: false }
-        artery.core.Field { name: "entries.value", kind: .I64, nullable: val_nullable }
+        spike.core.Field { name: "entries", kind: .Bool, nullable: false, meaning: .Some(.Struct { fields: 2 }) }
+        spike.core.Field { name: "entries.key", kind: .Str, nullable: false }
+        spike.core.Field { name: "entries.value", kind: .I64, nullable: val_nullable }
     ]
 }
 
@@ -345,10 +345,10 @@ test "UInt64 and Map<Utf8, Int64> survive Arrow IPC round-trip without trapping 
     let m_bytes = m0.clone()
     m_bytes.push_bytes(m2)
     let m_ends: Vec<u32> = [m0.len().to_u32(), m0.len().to_u32(), (m0.len() + m2.len()).to_u32()]
-    let valid = artery.core.DocBits.all(3)
+    let valid = spike.core.DocBits.all(3)
     valid.remove(1)
-    let sent = artery.core.Batch {
-        schema: artery.core.Schema {
+    let sent = spike.core.Batch {
+        schema: spike.core.Schema {
             fields: [
                 field_of("u", .I64, .Some(.Int { bits: 64, signed: false }))
                 field_of("m", .Bytes, .Some(.Map { sorted: false, items: map_entries_fields(true) }))
@@ -357,9 +357,9 @@ test "UInt64 and Map<Utf8, Int64> survive Arrow IPC round-trip without trapping 
         }
         rows: 3
         columns: [
-            artery.core.Column { data: .I64([x.cast_signed() for x in u_vals]) }
-            artery.core.Column { data: .Str { ends: m_ends.clone(), bytes: m_bytes.clone() }, valid: .Some(valid.clone()) }
-            artery.core.Column { data: .Str { ends: m_ends, bytes: m_bytes }, valid: .Some(valid) }
+            spike.core.Column { data: .I64([x.cast_signed() for x in u_vals]) }
+            spike.core.Column { data: .Str { ends: m_ends.clone(), bytes: m_bytes.clone() }, valid: .Some(valid.clone()) }
+            spike.core.Column { data: .Str { ends: m_ends, bytes: m_bytes }, valid: .Some(valid) }
         ]
     }
     sent.validate()?
@@ -368,15 +368,15 @@ test "UInt64 and Map<Utf8, Int64> survive Arrow IPC round-trip without trapping 
     got.validate()?
     assert got.schema == sent.schema && got.rows == 3
     for row in 0..3u32 {
-        assert artery.core.Columns.int_at(got, 0, row).cast_unsigned() == u_vals[row.to_u64()]
-        assert artery.core.Columns.is_null(got, 1, row) == (row == 1)
-        assert artery.core.Columns.is_null(got, 2, row) == (row == 1)
+        assert spike.core.Columns.int_at(got, 0, row).cast_unsigned() == u_vals[row.to_u64()]
+        assert spike.core.Columns.is_null(got, 1, row) == (row == 1)
+        assert spike.core.Columns.is_null(got, 2, row) == (row == 1)
         if row != 1 {
-            assert artery.core.Columns.bytes_at(got, 1, row) == artery.core.Columns.bytes_at(sent, 1, row)
-            assert artery.core.Columns.bytes_at(got, 2, row) == artery.core.Columns.bytes_at(sent, 2, row)
+            assert spike.core.Columns.bytes_at(got, 1, row) == spike.core.Columns.bytes_at(sent, 1, row)
+            assert spike.core.Columns.bytes_at(got, 2, row) == spike.core.Columns.bytes_at(sent, 2, row)
         }
     }
-    assert read_arrow(schema_stream(sent.schema))?.schema == sent.schema
+    assert read_arrow(schema_stream(sent.schema)?)?.schema == sent.schema
     for at in 0..good.len() {
         let bad = good.view_of().to_vec()
         bad[at] ^= 0x55
@@ -384,5 +384,72 @@ test "UInt64 and Map<Utf8, Int64> survive Arrow IPC round-trip without trapping 
             if (try b.validate()) is .Ok(_) { let _ = try batch_stream(b) }
         }
     }
+}
+
+
+test "Arrow batches reject zero fields with rows, bad decimals and huge zero-buffer rows" {
+    let empty = spike.core.Batch { schema: spike.core.Schema { fields: [] }, rows: 5, columns: [] }
+    assert (try read_arrow(batch_stream(empty)?)) is .Err(.Invalid { .. })
+    let zero_binary = spike.core.Schema {
+        fields: [spike.core.Field { name: "b", kind: .Bytes, meaning: .Some(.Fixed { size: 0 }) }]
+    }
+    assert (try read_arrow(schema_stream(zero_binary)?)) is .Ok(_)
+    for (bits, precision, scale) in [(128u32, 0u32, 0i32), (128, 39, 2), (256, 77, 2), (128, 10, 11), (256, 76, -77)] {
+        let bad = spike.core.Schema {
+            fields: [spike.core.Field { name: "d", kind: .Bytes, meaning: .Some(.Decimal { bits, precision, scale }) }]
+        }
+        assert (try read_arrow(schema_stream(bad)?)) is .Err(.Invalid { .. })
+    }
+    let good = spike.core.Schema {
+        fields: [
+            spike.core.Field { name: "d", kind: .Bytes, meaning: .Some(.Decimal { bits: 128, precision: 38, scale: -38 }) }
+            spike.core.Field { name: "w", kind: .Bytes, meaning: .Some(.Decimal { bits: 256, precision: 76, scale: 76 }) }
+        ]
+    }
+    assert (try read_arrow(schema_stream(good)?)) is .Ok(_)
+    let huge = spike.core.Batch {
+        schema: spike.core.Schema {
+            fields: [spike.core.Field { name: "n", kind: .Bool, nullable: true, meaning: .Some(.Null) }]
+        }
+        rows: (MAX_BLANK + 1).to_u32()
+        columns: [spike.core.Column { data: .Bool([]) }]
+    }
+    assert (try read_arrow(batch_stream(huge)?)) is .Err(.Invalid { .. })
+}
+
+test "a call takes as many rows and list values as the Arrow data holds" {
+    let rows = (MAX_BLANK + 1).to_u32()
+    let many = spike.core.Batch {
+        schema: spike.core.Schema { fields: [spike.core.Field { name: "n", kind: .Bool }] }
+        rows
+        columns: [spike.core.Column { data: .Bool([true for _ in 0..rows]) }]
+    }
+    assert read_arrow(batch_stream(many)?)?.rows == rows
+    let item = spike.core.Field { name: "item", kind: .I64, meaning: .Some(.Int { bits: 8, signed: false }) }
+    let cell = std.bytes.Bytes.new()
+    cell.push_u32_le(rows)
+    cell.push_byte(0)
+    cell.resize(5 + rows.to_u64(), 7)
+    let long = spike.core.Batch {
+        schema: spike.core.Schema { fields: [spike.core.Field { name: "l", kind: .Bytes, meaning: .Some(.List { size: 0, items: [item] }) }] }
+        rows: 1
+        columns: [spike.core.Column { data: .Str { ends: [cell.len().to_u32()], bytes: [b for b in cell.view_of()] } }]
+    }
+    long.validate()?
+    assert spike.core.Columns.bytes_at(read_arrow(batch_stream(long)?)?, 0, 0).len == spike.core.Columns.bytes_at(long, 0, 0).len
+}
+
+test "option parsing rejects unknown null keys, duplicates, bad uints, and escapes versions" {
+    assert (try read_query(std.bytes.of_str(r#"{"limt": null}"#), .None)) is .Err(.Invalid { .. })
+    assert (try read_query(std.bytes.of_str(r#"{"limit": 1, "limit": 2}"#), .None)) is .Err(.Invalid { .. })
+    assert (try read_query(std.bytes.of_str(r#"{"limit": null, "text": null}"#), .None)) is .Ok(_)
+    assert (try read_merge_options(std.bytes.of_str(r#"{"bogus": null}"#))) is .Err(.Invalid { .. })
+    assert (try read_merge_options(std.bytes.of_str(r#"{"update": null}"#))) is .Ok(_)
+    assert (try read_index_options(std.bytes.of_str(r#"{"column": "t", "text": {"bogus": null}}"#))) is .Err(.Invalid { .. })
+    assert (try read_index_options(std.bytes.of_str(r#"{"column": "t", "text": {"lower_case": null}}"#))) is .Ok(_)
+    assert (try read_branch_checkout(std.bytes.of_str(r#"{"name": "b", "version": 01}"#))) is .Err(.Invalid { .. })
+    assert (try read_tag_options(std.bytes.of_str(r#"{"tag": "v", "version": 4294967296}"#))) is .Ok(_)
+    let out = json_of_versions([(1, 2)], [("a\"b\\c", 1)])
+    assert out.view_of() == std.bytes.of_str(r#"{"versions":[[1,2]],"tags":{"a\"b\\c":1}}"#)
 }
 

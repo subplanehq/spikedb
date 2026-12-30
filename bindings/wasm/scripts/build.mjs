@@ -19,6 +19,7 @@ await build({
   format: "esm",
   target: "es2022",
   external: ["apache-arrow"],
+  mangleProps: /^(wasm|fs|stopped|coming|parts|store|users|closing|forget|old|shared|overwrite|embed|driver|handle|isClosed|params|plain|wanted|skipped|rowId|rr|rq|range|source|view|used|widest|slot|dirs|cursor|blob|change|usable|tables|live|history|nextFd|bytes|bits|item|dim|signed|rows|table|vector|ref|refs|reserve|align|finish|root|pairs|string|size|flags|lock|options|allowedRowIds|project|pick|run|limitOf|load|valid|inside|offsets|sorted|zone|dir|openOne|needParent|running|closeAll|share|key|closeShared|withFields|release|use|grow|lastError|addFiles|withOld|kind|replaceNow|i8|i16|i32|i64|changeColumns|read|truncate|flush|reload)$/,
 });
 const binaryen = (tool, from, to, ...passes) => execFileSync(process.execPath, [
   at(`../node_modules/binaryen/bin/${tool}`),
@@ -28,7 +29,7 @@ const binaryen = (tool, from, to, ...passes) => execFileSync(process.execPath, [
 
 const whole = at("../dist/whole.wasm");
 const text = at("../dist/whole.wat");
-const { module: linked, ranges } = sorted(readFileSync(at("../../../target/arterydb.wasm")));
+const { module: linked, ranges } = sorted(readFileSync(at("../../../target/spikedb.wasm")));
 writeFileSync(whole, linked);
 binaryen(
   "wasm-opt", whole, whole, "-g",
@@ -38,7 +39,7 @@ binaryen(
 binaryen("wasm-dis", whole, text);
 const script = readFileSync(at("../src/engine.ts"), "utf8");
 const isUsed = (name) => new RegExp(`^  ${name}\\b`, "m").test(script);
-const files = { core: "arterydb.wasm", text: "arterydb-text.wasm", extras: "arterydb-extras.wasm", regex: "arterydb-regex.wasm" };
+const files = { core: "spikedb.wasm", text: "spikedb-text.wasm", extras: "spikedb-extras.wasm", regex: "spikedb-regex.wasm" };
 for (const [file, part] of Object.entries(split(readFileSync(text, "utf8"), ranges, isUsed))) {
   const module = at(`../dist/${files[file]}`);
   writeFileSync(text, part);
@@ -51,4 +52,6 @@ rmSync(text);
 
 const size = (file) => gzipSync(readFileSync(at(`../dist/${file}`)), { level: 9 }).length;
 const [bundle, engine, search, extras, regex] = ["index.js", ...Object.values(files)].map(size);
-console.log(`gzipped: ${engine} bytes of WebAssembly + ${bundle} of JavaScript = ${engine + bundle} (target ${TARGET}), and when needed ${search} for text search, ${extras} of extras and ${regex} for regular expressions`);
+const total = engine + bundle;
+console.log(`gzipped: ${engine} bytes of WebAssembly + ${bundle} of JavaScript = ${total} (target ${TARGET}), and when needed ${search} for text search, ${extras} of extras and ${regex} for regular expressions`);
+if (total >= TARGET) throw new Error(`gzipped engine and bundle are ${total} bytes, over the ${TARGET} byte budget`);

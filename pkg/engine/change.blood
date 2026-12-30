@@ -1,6 +1,6 @@
 /// Changing rows: `update` and `merge`. A changed row is deleted and logged again with its new values,
 /// in one operation, so nobody ever sees it missing or twice.
-namespace artery.engine
+namespace spike.engine
 
 priv const CHANGE_BATCH: u64 = 65_536
 
@@ -8,7 +8,7 @@ priv const CHANGE_BATCH: u64 = 65_536
 /// batch of one row, or if that has no columns those of the expressions in `sets`, which see each row as it
 /// was. Fails `Invalid`, and changes nothing, if a value does not fit its column.
 @inline(never)
-pub fn Table.update(mut t: Table, filter: Option<str>, move values: artery.core.Batch, sets: [artery.core.Expression]) -> u64 needs { std.sys.Fs, std.tasks.Tasks, artery.storage.StoreOps } fails { artery.core.Error } {
+pub fn Table.update(mut t: Table, filter: Option<str>, move values: spike.core.Batch, sets: [spike.core.Expression]) -> u64 needs { std.sys.Fs, std.tasks.Tasks, spike.storage.StoreOps } fails { spike.core.Error } {
     if values.columns.is_empty() == sets.is_empty() || (sets.is_empty() && values.rows != 1) {
         fail .Invalid { what: "an update needs one value or one expression for each column to set" }
     }
@@ -21,7 +21,7 @@ pub fn Table.update(mut t: Table, filter: Option<str>, move values: artery.core.
             for j in 0..i { if sets[i].name == sets[j].name { fail .Invalid { what: "'${sets[i].name}' is set twice" } } }
         }
         let ids = matching_rows(t, filter)?
-        let batches: Vec<artery.core.Batch> = []
+        let batches: Vec<spike.core.Batch> = []
         let at: u64 = 0
         while at < ids.len() {
             let some = ids.view_of()[at..std.num.min(at + CHANGE_BATCH, ids.len())]
@@ -42,22 +42,22 @@ pub fn Table.update(mut t: Table, filter: Option<str>, move values: artery.core.
 
 priv struct Set { field: u64, from: SetFrom }
 
-priv enum SetFrom { Nulls, Column(u64), Value(artery.filter.Value) }
+priv enum SetFrom { Nulls, Column(u64), Value(spike.filter.Value) }
 
-priv fn plan_set(schema: artery.core.Schema, set: artery.core.Expression) -> Set fails { artery.core.Error } {
+priv fn plan_set(schema: spike.core.Schema, set: spike.core.Expression) -> Set fails { spike.core.Error } {
     let name = set.name.clone()
     let .Some(f) = schema.index_of(name) else { fail .Invalid { what: "the table has no column '$name'" } }
     let field = schema.fields[f.to_u64()]
     let i: u64 = 0
     while i < f.to_u64() {
-        let end = i + artery.core.field_span(schema.fields, i)
+        let end = i + spike.core.field_span(schema.fields, i)
         if end > f.to_u64() { fail .Unsupported { what: "setting '$name', which is part of the struct '${schema.fields[i].name}'" } }
         i = end
     }
     let value = value_of(set, schema)?
     if value.column() is .Some(c) {
         let given = schema.fields[c.to_u64()]
-        let span = artery.core.field_span(schema.fields, c.to_u64())
+        let span = spike.core.field_span(schema.fields, c.to_u64())
         let same = given.kind == field.kind && given.meaning == field.meaning
         if same && (span == 1 || c == f) { return Set { field: f.to_u64(), from: .Column(c.to_u64()) } }
     }
@@ -65,7 +65,7 @@ priv fn plan_set(schema: artery.core.Schema, set: artery.core.Expression) -> Set
     Set { field: f.to_u64(), from }
 }
 
-priv fn value_of(set: artery.core.Expression, schema: artery.core.Schema) -> artery.filter.Value fails { artery.core.Error } {
+priv fn value_of(set: spike.core.Expression, schema: spike.core.Schema) -> spike.filter.Value fails { spike.core.Error } {
     match (try expression(set.sql, schema)) {
         .Ok(v) => v
         .Err(.Parse { what, at }) => fail .Parse { what: "in the value of '${set.name}': $what", at }
@@ -73,21 +73,21 @@ priv fn value_of(set: artery.core.Expression, schema: artery.core.Schema) -> art
     }
 }
 
-priv fn make_values(t: Table, sets: [Set], ids: [artery.core.RowId]) -> artery.core.Batch fails { artery.core.Error } {
+priv fn make_values(t: Table, sets: [Set], ids: [spike.core.RowId]) -> spike.core.Batch fails { spike.core.Error } {
     let schema = t.store.schema().to_owned()
     let used: Vec<u32> = []
     for s in sets { if s.from is .Value(v) { v.add_columns(mut used) } }
     let read = sparse_rows(t, schema, [(f.to_u64(), f.to_u64()) for f in used], ids)?
     let n = ids.len().to_u32()
     let docs = [doc for doc in 0..n]
-    let (fields, columns): (Vec<artery.core.Field>, Vec<artery.core.Column>) = ([], [])
+    let (fields, columns): (Vec<spike.core.Field>, Vec<spike.core.Column>) = ([], [])
     for s in sets {
-        for i in 0..artery.core.field_span(schema.fields, s.field) {
+        for i in 0..spike.core.field_span(schema.fields, s.field) {
             let field = schema.fields[s.field + i].clone()
             let column = match s.from {
                 .Nulls => null_column(field.kind, n)
                 .Column(c) => {
-                    let one = sparse_rows(t, artery.core.Schema { fields: [field.clone()] }, [(0, c + i)], ids)?
+                    let one = sparse_rows(t, spike.core.Schema { fields: [field.clone()] }, [(0, c + i)], ids)?
                     taken(mut one.columns[0])
                 }
                 .Value(v) => if SINGLE { v.eval(AnyColumns.Given { batch: read }, docs)? } else { v.eval(read, docs)? }
@@ -97,11 +97,11 @@ priv fn make_values(t: Table, sets: [Set], ids: [artery.core.RowId]) -> artery.c
             columns.push(move column)
         }
     }
-    artery.core.Batch { schema: artery.core.Schema { fields }, rows: n, columns }
+    spike.core.Batch { schema: spike.core.Schema { fields }, rows: n, columns }
 }
 
-priv fn sparse_rows(t: Table, schema: artery.core.Schema, picked: [(u64, u64)], ids: [artery.core.RowId]) -> artery.core.Batch fails { artery.core.Error } {
-    let read = new_rows(artery.core.Schema { fields: [schema.fields[p.0].clone() for p in picked] })
+priv fn sparse_rows(t: Table, schema: spike.core.Schema, picked: [(u64, u64)], ids: [spike.core.RowId]) -> spike.core.Batch fails { spike.core.Error } {
+    let read = new_rows(spike.core.Schema { fields: [schema.fields[p.0].clone() for p in picked] })
     gather_rows(t, [p.1 for p in picked], ids, mut read)?
     let out = new_rows(schema.clone())
     for i in 0..picked.len() { std.mem.swap(mut out.columns[picked[i].0], mut read.columns[i]) }
@@ -130,7 +130,7 @@ pub struct Merged { pub updated: u64 = 0, pub inserted: u64 = 0, pub deleted: u6
 
 /// Merges `rows` into the table, all of it or, if it fails, nothing. Fails `Invalid` if several new
 /// rows match a row that is to be updated.
-pub fn Table.merge(mut t: Table, how: Merge, move rows: artery.core.Batch) -> Merged needs { std.sys.Fs, std.tasks.Tasks, artery.storage.StoreOps } fails { artery.core.Error } {
+pub fn Table.merge(mut t: Table, how: Merge, move rows: spike.core.Batch) -> Merged needs { std.sys.Fs, std.tasks.Tasks, spike.storage.StoreOps } fails { spike.core.Error } {
     if !(how.update || how.insert || how.delete) { fail .Invalid { what: "the merge is not set to change anything" } }
     let _ = begin_write(mut t)?
     let done = try { t.merge_locked(how, move rows)? }
@@ -138,7 +138,7 @@ pub fn Table.merge(mut t: Table, how: Merge, move rows: artery.core.Batch) -> Me
     done?
 }
 
-@inline(never) priv fn Table.merge_locked(mut t: Table, how: Merge, move rows: artery.core.Batch) -> Merged needs { std.sys.Fs, artery.storage.StoreOps, std.tasks.Tasks } fails { artery.core.Error } {
+@inline(never) priv fn Table.merge_locked(mut t: Table, how: Merge, move rows: spike.core.Batch) -> Merged needs { std.sys.Fs, spike.storage.StoreOps, std.tasks.Tasks } fails { spike.core.Error } {
     let source = fit_some(move rows, t.store.schema())?
     check_values(t, source)?
     let keys = merge_keys(t.schema, source.schema, how.on)?
@@ -152,7 +152,7 @@ pub fn Table.merge(mut t: Table, how: Merge, move rows: artery.core.Batch) -> Me
     }
     if how.insert { check_insertable(source.schema, t.schema)? }
 
-    let gone: Vec<artery.core.RowId> = []
+    let gone: Vec<spike.core.RowId> = []
     let from: Vec<u32> = []
     if how.update {
         for (id, row) in found.pairs {
@@ -164,7 +164,7 @@ pub fn Table.merge(mut t: Table, how: Merge, move rows: artery.core.Batch) -> Me
     if how.insert {
         for row in 0..source.rows { if !found.known.contains(row) { from.push(row) } }
     }
-    let batches: Vec<artery.core.Batch> = []
+    let batches: Vec<spike.core.Batch> = []
     let at: u64 = 0
     while at < from.len() {
         let end = std.num.min(at + CHANGE_BATCH, from.len())
@@ -178,15 +178,15 @@ pub fn Table.merge(mut t: Table, how: Merge, move rows: artery.core.Batch) -> Me
     out
 }
 
-priv fn pairs_where(t: Table, source: artery.core.Batch, pairs: [(artery.core.RowId, u32)], text: str) -> Vec<(artery.core.RowId, u32)> fails { artery.core.Error } {
+priv fn pairs_where(t: Table, source: spike.core.Batch, pairs: [(spike.core.RowId, u32)], text: str) -> Vec<(spike.core.RowId, u32)> fails { spike.core.Error } {
     let stored = t.store.schema().to_owned()
-    let fields: Vec<artery.core.Field> = []
-    for f in stored.fields { fields.push(artery.core.Field { name: "target.${f.name}", ..f.clone() }) }
-    for f in source.schema.fields { fields.push(artery.core.Field { name: "source.${f.name}", ..f.clone() }) }
+    let fields: Vec<spike.core.Field> = []
+    for f in stored.fields { fields.push(spike.core.Field { name: "target.${f.name}", ..f.clone() }) }
+    for f in source.schema.fields { fields.push(spike.core.Field { name: "source.${f.name}", ..f.clone() }) }
     let alone = [i for i in 0..stored.fields.len() if source.schema.index_of(stored.fields[i].name) is .None]
     for i in alone { fields.push(stored.fields[i].clone()) }
-    let schema = artery.core.Schema { fields }
-    let expr = match (try artery.filter.parse(text, schema)) {
+    let schema = spike.core.Schema { fields }
+    let expr = match (try spike.filter.parse(text, schema)) {
         .Ok(e) => e
         .Err(.Parse { what, at }) => fail .Parse { what: "in the condition for updating, where columns go by target.name and source.name: $what", at }
         .Err(e) => fail e
@@ -195,28 +195,28 @@ priv fn pairs_where(t: Table, source: artery.core.Batch, pairs: [(artery.core.Ro
     fields_of(expr, mut used)
     let (first, last) = (stored.fields.len(), stored.fields.len() + source.schema.fields.len())
     let picked = [(f.to_u64(), if f.to_u64() < first { f.to_u64() } else { alone[f.to_u64() - last] }) for f in used if f.to_u64() < first || f.to_u64() >= last]
-    let out: Vec<(artery.core.RowId, u32)> = []
+    let out: Vec<(spike.core.RowId, u32)> = []
     let at: u64 = 0
     while at < pairs.len() {
         let some = pairs[at..std.num.min(at + CHANGE_BATCH, pairs.len())]
         let both = sparse_rows(t, schema, picked, [p.0 for p in some])?
         for f in used {
             if f.to_u64() < first || f.to_u64() >= last { continue }
-            let one = new_rows(artery.core.Schema { fields: [schema.fields[f.to_u64()].clone()] })
+            let one = new_rows(spike.core.Schema { fields: [schema.fields[f.to_u64()].clone()] })
             push_given(mut one, 0, source, f - first.to_u32(), [p.1 for p in some])?
             one.len = both.rows
             let made = into_batch(move one)
             both.columns[f.to_u64()] = taken(mut made.columns[0])
         }
-        let none: Vec<artery.filter.Index> = []
-        let yes = if SINGLE { artery.filter.eval_indexed(expr, AnyColumns.Given { batch: both }, none, .None)? } else { artery.filter.eval_indexed(expr, both, none, .None)? }
+        let none: Vec<spike.filter.Index> = []
+        let yes = if SINGLE { spike.filter.eval_indexed(expr, AnyColumns.Given { batch: both }, none, .None)? } else { spike.filter.eval_indexed(expr, both, none, .None)? }
         for doc in docs_of(yes) { out.push(some[doc.to_u64()]) }
         at += some.len()
     }
     out
 }
 
-priv fn fields_of(e: artery.filter.Expr, mut out: Vec<u32>) {
+priv fn fields_of(e: spike.filter.Expr, mut out: Vec<u32>) {
     match e {
         .Compare { field, .. } | .In { field, .. } | .IsNull { field } | .Like { field, .. } => { if !out.contains(field) { out.push(field) } }
         .And(parts) | .Or(parts) => { for part in parts { fields_of(part, mut out) } }
@@ -225,7 +225,7 @@ priv fn fields_of(e: artery.filter.Expr, mut out: Vec<u32>) {
     }
 }
 
-priv fn push_given(mut r: Rows, to: u64, given: artery.core.Batch, from: u32, docs: [u32]) fails { artery.core.Error } {
+priv fn push_given(mut r: Rows, to: u64, given: spike.core.Batch, from: u32, docs: [u32]) fails { spike.core.Error } {
     push_column(mut r, to, .Given { batch: given }, from, docs)?
     if given.columns[from.to_u64()].data is .Vector { dim, values } {
         let n = dim.to_u64()
@@ -235,15 +235,15 @@ priv fn push_given(mut r: Rows, to: u64, given: artery.core.Batch, from: u32, do
 }
 
 priv struct Matches {
-    pairs: Vec<(artery.core.RowId, u32)>
-    others: Vec<artery.core.RowId>
-    known: artery.core.DocBits
+    pairs: Vec<(spike.core.RowId, u32)>
+    others: Vec<spike.core.RowId>
+    known: spike.core.DocBits
 }
 
 @derive(Copy)
-priv struct MergeKey { field: u32, source: u32, kind: artery.core.ColumnType }
+priv struct MergeKey { field: u32, source: u32, kind: spike.core.ColumnType }
 
-priv fn merge_keys(schema: artery.core.Schema, source: artery.core.Schema, on: [str]) -> Vec<MergeKey> fails { artery.core.Error } {
+priv fn merge_keys(schema: spike.core.Schema, source: spike.core.Schema, on: [str]) -> Vec<MergeKey> fails { spike.core.Error } {
     if on.is_empty() { fail .Invalid { what: "a merge needs at least one column to match rows by" } }
     let out: Vec<MergeKey> = []
     for name in on {
@@ -256,39 +256,39 @@ priv fn merge_keys(schema: artery.core.Schema, source: artery.core.Schema, on: [
     out
 }
 
-priv fn check_insertable(given: artery.core.Schema, schema: artery.core.Schema) fails { artery.core.Error } {
+priv fn check_insertable(given: spike.core.Schema, schema: spike.core.Schema) fails { spike.core.Error } {
     for field in schema.fields {
         if !field.nullable && given.index_of(field.name) is .None { fail .Invalid { what: "no value for column '${field.name}'" } }
     }
 }
 
-priv fn fit_some(move rows: artery.core.Batch, schema: artery.core.Schema) -> artery.core.Batch fails { artery.core.Error } {
-    let fields: Vec<artery.core.Field> = []
+priv fn fit_some(move rows: spike.core.Batch, schema: spike.core.Schema) -> spike.core.Batch fails { spike.core.Error } {
+    let fields: Vec<spike.core.Field> = []
     let i: u64 = 0
     while i < schema.fields.len() {
-        let end = i + artery.core.field_span(schema.fields, i)
+        let end = i + spike.core.field_span(schema.fields, i)
         let given = [f for f in i..end].any({ f => rows.schema.index_of(schema.fields[f].name) is .Some(_) })
         if given { for f in i..end { fields.push(schema.fields[f].clone()) } }
         i = end
     }
-    let out = conform(move rows, artery.core.Schema { fields })?
+    let out = conform(move rows, spike.core.Schema { fields })?
     out.validate()?
     out
 }
 
-priv fn check_values(t: Table, given: artery.core.Batch) fails { artery.core.Error } {
-    check_texts(given, artery.text.MAX_TEXT)?
-    let fields: Vec<artery.core.Field> = []
+priv fn check_values(t: Table, given: spike.core.Batch) fails { spike.core.Error } {
+    check_texts(given, spike.text.MAX_TEXT)?
+    let fields: Vec<spike.core.Field> = []
     for field in given.schema.fields {
         if t.schema.index_of(field.name) is .Some(f) { fields.push(t.schema.fields[f.to_u64()].clone()) }
     }
-    check_vectors(given, artery.core.Schema { fields })?
+    check_vectors(given, spike.core.Schema { fields })?
 }
 
-priv fn changed_rows(t: Table, old: [artery.core.RowId], given: artery.core.Batch, from: [u32]) -> artery.core.Batch fails { artery.core.Error } {
+priv fn changed_rows(t: Table, old: [spike.core.RowId], given: spike.core.Batch, from: [u32]) -> spike.core.Batch fails { spike.core.Error } {
     let schema = t.store.schema().to_owned()
     let kept = [f for f in 0..schema.fields.len() if given.schema.index_of(schema.fields[f].name) is .None]
-    let olds = new_rows(artery.core.Schema { fields: [schema.fields[f].clone() for f in kept] })
+    let olds = new_rows(spike.core.Schema { fields: [schema.fields[f].clone() for f in kept] })
     gather_rows(t, kept, old, mut olds)?
     let out = new_rows(move schema)
     for i in 0..kept.len() {
@@ -317,19 +317,27 @@ priv fn push_nulls(mut r: Rows, f: u64, n: u32) {
     }
 }
 
-priv fn write_change(mut t: Table, move gone: Vec<artery.core.RowId>, move batches: Vec<artery.core.Batch>) needs { std.sys.Fs, artery.storage.StoreOps, std.tasks.Tasks } fails { artery.core.Error } {
+priv fn write_change(mut t: Table, move gone: Vec<spike.core.RowId>, move batches: Vec<spike.core.Batch>) needs { std.sys.Fs, spike.storage.StoreOps, std.tasks.Tasks } fails { spike.core.Error } {
     let any_gone = !gone.is_empty()
     if !any_gone && batches.is_empty() { return }
-    t.stale = true
-    if any_gone { mark_deleted(t.store, t.logged.rows.len, gone, mut t.live, mut t.logged.gone)? }
-    let ops: Vec<artery.storage.Op> = []
+    check_rooms(t.logged.rows, batches)?
+    let ops: Vec<spike.storage.Op> = []
     for rows in move batches {
-        check_room(t.logged.rows, rows)?
-        t.logged.push(rows)?
         ops.push(if ops.is_empty() && any_gone { .Change { gone: std.mem.replace(mut gone, []), rows: move rows } } else { .Insert(move rows) })
     }
     if ops.is_empty() { ops.push(.Delete(move gone)) }
-    let _ = if ops.len() == 1 { t.store.append(ops[0])? } else { t.store.append_all(ops)? }
+    if ops.len() == 1 { let _ = t.store.append(ops[0])? } else { let _ = t.store.append_all(ops)? }
+    t.stale = true
+    for op in move ops {
+        match move op {
+            .Insert(rows) => t.logged.push(rows)?
+            .Delete(ids) => mark_deleted(t.store, t.logged.rows.len, ids, mut t.live, mut t.logged.gone)?
+            .Change { gone: ids, rows } => {
+                mark_deleted(t.store, t.logged.rows.len, ids, mut t.live, mut t.logged.gone)?
+                t.logged.push(rows)?
+            }
+        }
+    }
     t.stale = false
     if any_gone { tidy_if_worn(mut t) }
 }
@@ -338,7 +346,7 @@ priv struct KeyIndex { heads: Vec<u32>, next: Vec<u32>, hashes: Vec<u64> }
 
 priv const NO_ROW: u32 = 0xffff_ffff
 
-priv fn KeyIndex.new(rows: artery.core.Batch, keys: [MergeKey]) -> KeyIndex {
+priv fn KeyIndex.new(rows: spike.core.Batch, keys: [MergeKey]) -> KeyIndex {
     let (fields, kinds) = ([k.source for k in keys], [k.kind for k in keys])
     let size: u64 = 16
     while size < rows.rows.to_u64() * 2 { size *= 2 }
@@ -355,7 +363,7 @@ priv fn KeyIndex.new(rows: artery.core.Batch, keys: [MergeKey]) -> KeyIndex {
     out
 }
 
-priv fn key_hash<C: artery.core.Columns>(c: C, fields: [u32], kinds: [artery.core.ColumnType], doc: u32) -> Option<u64> {
+priv fn key_hash<C: spike.core.Columns>(c: C, fields: [u32], kinds: [spike.core.ColumnType], doc: u32) -> Option<u64> {
     let out: u64 = 1
     for i in 0..fields.len() {
         if c.is_null(fields[i], doc) { return .None }
@@ -372,13 +380,13 @@ priv fn key_hash<C: artery.core.Columns>(c: C, fields: [u32], kinds: [artery.cor
 
 priv fn float_key(x: f64) -> u64 { if x.is_nan() { ~0u64 } else { (x + 0.0).to_bits() } }
 
-priv fn same_key<C: artery.core.Columns>(c: C, doc: u32, rows: artery.core.Batch, row: u32, keys: [MergeKey]) -> bool {
+priv fn same_key<C: spike.core.Columns>(c: C, doc: u32, rows: spike.core.Batch, row: u32, keys: [MergeKey]) -> bool {
     for k in keys {
         let same = match k.kind {
-            .Bool => c.bool_at(k.field, doc) == artery.core.Columns.bool_at(rows, k.source, row)
-            .I64 => c.int_at(k.field, doc) == artery.core.Columns.int_at(rows, k.source, row)
-            .F64 => float_key(c.float_at(k.field, doc)) == float_key(artery.core.Columns.float_at(rows, k.source, row))
-            .Str | .Bytes => c.bytes_at(k.field, doc) == artery.core.Columns.bytes_at(rows, k.source, row)
+            .Bool => c.bool_at(k.field, doc) == spike.core.Columns.bool_at(rows, k.source, row)
+            .I64 => c.int_at(k.field, doc) == spike.core.Columns.int_at(rows, k.source, row)
+            .F64 => float_key(c.float_at(k.field, doc)) == float_key(spike.core.Columns.float_at(rows, k.source, row))
+            .Str | .Bytes => c.bytes_at(k.field, doc) == spike.core.Columns.bytes_at(rows, k.source, row)
             .Vector { .. } => false
         }
         if !same { return false }
@@ -389,12 +397,12 @@ priv fn same_key<C: artery.core.Columns>(c: C, doc: u32, rows: artery.core.Batch
 priv const LOOKUP_KEYS: u32 = 256
 priv const LOOKUP_DOCS: u32 = 16_384
 
-priv fn find_matches(t: Table, how: Merge, source: artery.core.Batch, keys: [MergeKey], index: KeyIndex) -> Matches fails { artery.core.Error } {
+priv fn find_matches(t: Table, how: Merge, source: spike.core.Batch, keys: [MergeKey], index: KeyIndex) -> Matches fails { spike.core.Error } {
     let segments = t.store.segments()
-    let out = Matches { pairs: [], others: [], known: artery.core.DocBits.none(source.rows) }
-    let lookup: Option<artery.filter.Expr> = if how.delete || source.rows > LOOKUP_KEYS { .None } else { lookup_of(source, keys[0]) }
+    let out = Matches { pairs: [], others: [], known: spike.core.DocBits.none(source.rows) }
+    let lookup: Option<spike.filter.Expr> = if how.delete || source.rows > LOOKUP_KEYS { .None } else { lookup_of(source, keys[0]) }
     let live = allowed_rows(t, .None)?
-    let doomed: Vec<Option<artery.core.DocBits>> = if how.delete { allowed_rows(t, how.delete_where)? } else { [] }
+    let doomed: Vec<Option<spike.core.DocBits>> = if how.delete { allowed_rows(t, how.delete_where)? } else { [] }
     for i in 0..live.len() {
         let id = source_id(t, i)
         let docs = source_docs(t, i)
@@ -402,39 +410,39 @@ priv fn find_matches(t: Table, how: Merge, source: artery.core.Batch, keys: [Mer
         if i < segments.len() && docs >= LOOKUP_DOCS && lookup is .Some(expr) {
             among = .Some(filter_segment(segments[i], t.schema, expr, live[i])?)
         }
-        let doomed_here: Option<artery.core.DocBits> = if !how.delete { .Some(artery.core.DocBits.none(docs)) } else { doomed[i].clone() }
+        let doomed_here: Option<spike.core.DocBits> = if !how.delete { .Some(spike.core.DocBits.none(docs)) } else { doomed[i].clone() }
         if i < segments.len() {
             let columns = segments[i].columns()?
-            if SINGLE { match_rows(AnyColumns.Stored { columns }, id, among, doomed_here, how.update, source, keys, index, mut out)?
-            } else { match_rows(columns, id, among, doomed_here, how.update, source, keys, index, mut out)? }
-        } else if SINGLE { match_rows(in_memory(t.logged.rows), id, among, doomed_here, how.update, source, keys, index, mut out)?
-        } else { match_rows(t.logged.rows, id, among, doomed_here, how.update, source, keys, index, mut out)? }
+            if SINGLE { match_rows(AnyColumns.Stored { columns }, id, among, doomed_here, how.update, source, keys, index, mut out)
+            } else { match_rows(columns, id, among, doomed_here, how.update, source, keys, index, mut out) }
+        } else if SINGLE { match_rows(in_memory(t.logged.rows), id, among, doomed_here, how.update, source, keys, index, mut out)
+        } else { match_rows(t.logged.rows, id, among, doomed_here, how.update, source, keys, index, mut out) }
     }
     out
 }
 
-priv fn lookup_of(source: artery.core.Batch, key: MergeKey) -> Option<artery.filter.Expr> {
-    let values: Vec<artery.filter.Literal> = []
+priv fn lookup_of(source: spike.core.Batch, key: MergeKey) -> Option<spike.filter.Expr> {
+    let values: Vec<spike.filter.Literal> = []
     for row in 0..source.rows {
-        if artery.core.Columns.is_null(source, key.source, row) { continue }
+        if spike.core.Columns.is_null(source, key.source, row) { continue }
         match key.kind {
-            .I64 => values.push(.I64(artery.core.Columns.int_at(source, key.source, row)))
-            .Str => values.push(.Str((std.bytes.to_str(artery.core.Columns.bytes_at(source, key.source, row)) ?? "").clone()))
+            .I64 => values.push(.I64(spike.core.Columns.int_at(source, key.source, row)))
+            .Str => values.push(.Str((std.bytes.to_str(spike.core.Columns.bytes_at(source, key.source, row)) ?? "").clone()))
             _ => return .None
         }
     }
     if values.is_empty() { .None } else { .Some(.In { field: key.field, values }) }
 }
 
-priv fn match_rows<C: artery.core.Columns>(
-    c: C, segment: u32, among: Option<artery.core.DocBits>, doomed: Option<artery.core.DocBits>, update: bool,
-    source: artery.core.Batch, keys: [MergeKey], index: KeyIndex, mut out: Matches,
-) fails { artery.core.Error } {
+priv fn match_rows<C: spike.core.Columns>(
+    c: C, segment: u32, among: Option<spike.core.DocBits>, doomed: Option<spike.core.DocBits>, update: bool,
+    source: spike.core.Batch, keys: [MergeKey], index: KeyIndex, mut out: Matches,
+) {
     let fields = [k.field for k in keys]
     let kinds = [k.kind for k in keys]
     let mask = index.heads.len() - 1
     for doc in live_docs(among, c.len()) {
-        let id = artery.core.RowId { segment, doc }
+        let id = spike.core.RowId { segment, doc }
         let matched = false
         if key_hash(c, fields, kinds, doc) is .Some(hash) {
             let row = index.heads[hash & mask]
@@ -451,7 +459,7 @@ priv fn match_rows<C: artery.core.Columns>(
     }
 }
 
-priv fn key_names(schema: artery.core.Schema, keys: [MergeKey]) -> str {
+priv fn key_names(schema: spike.core.Schema, keys: [MergeKey]) -> str {
     let out = ""
     for i in 0..keys.len() {
         if i > 0 { out.push(", ") }

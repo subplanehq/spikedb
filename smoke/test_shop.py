@@ -46,7 +46,7 @@ def arrow(catalog, rows=slice(None)):
 def table(engine, shared_db, catalog):
     table = shared_db.create_table("products", data=arrow(catalog))
     table.create_fts_index("title")
-    if engine == "arterydb":
+    if engine == "spikedb":
         table.create_index(metric="cosine")
     else:
         table.create_index(metric="cosine", index_type="IVF_HNSW_SQ", num_partitions=1, vector_column_name="vector")

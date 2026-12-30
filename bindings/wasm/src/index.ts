@@ -34,10 +34,10 @@ class Loaded {
   }
 }
 
-const core = new Loaded(() => new URL("./arterydb.wasm", import.meta.url));
-const text = new Loaded(() => new URL("./arterydb-text.wasm", import.meta.url));
-const extras = new Loaded(() => new URL("./arterydb-extras.wasm", import.meta.url));
-const regex = new Loaded(() => new URL("./arterydb-regex.wasm", import.meta.url));
+const core = new Loaded(() => new URL("./spikedb.wasm", import.meta.url));
+const text = new Loaded(() => new URL("./spikedb-text.wasm", import.meta.url));
+const extras = new Loaded(() => new URL("./spikedb-extras.wasm", import.meta.url));
+const regex = new Loaded(() => new URL("./spikedb-regex.wasm", import.meta.url));
 const files: Files = { text: text.get, extras: extras.get, regex: regex.get };
 const engines = new WeakMap<Store, Engine>();
 const shared = new MemoryStorage();
@@ -46,7 +46,7 @@ const shared = new MemoryStorage();
  * Loads the engine from somewhere other than beside this script. Call it before the first `connect`.
  * Edge runtimes, which compile modules when you deploy, pass the modules they import.
  *
- * `more` has `arterydb-text.wasm`, `arterydb-extras.wasm` and `arterydb-regex.wasm`, which are only loaded
+ * `more` has `spikedb-text.wasm`, `spikedb-extras.wasm` and `spikedb-regex.wasm`, which are only loaded
  * when a call needs them. Those not given are looked for beside this script.
  */
 export async function init(source: ModuleSource, more: { text?: ModuleSource; extras?: ModuleSource; regex?: ModuleSource } = {}): Promise<void> {

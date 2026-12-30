@@ -4,7 +4,7 @@ import { availableParallelism } from "node:os";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { Changes, Driver } from "./api/driver.js";
-import { ArteryError, errorOf } from "./api/errors.js";
+import { SpikeError, errorOf } from "./api/errors.js";
 import { History, type HistoryDriver } from "./api/versions.js";
 
 const ABI_VERSION = 1;
@@ -29,12 +29,12 @@ const Op = {
 const here = (path: string): string => fileURLToPath(new URL(path, import.meta.url));
 
 function findLibrary(): string {
-  const override = process.env.ARTERYDB_LIBRARY;
+  const override = process.env.SPIKEDB_LIBRARY;
   if (override) return resolve(override);
-  const names: Partial<Record<NodeJS.Platform, string>> = { darwin: "libarterydb.dylib", win32: "arterydb.dll" };
-  const name = names[process.platform] ?? "libarterydb.so";
+  const names: Partial<Record<NodeJS.Platform, string>> = { darwin: "libspikedb.dylib", win32: "spikedb.dll" };
+  const name = names[process.platform] ?? "libspikedb.so";
   const found = [here(`../lib/${name}`), here(`../../../target/${name}`)].find(existsSync);
-  if (!found) throw new Error(`${name} not found; run tools/build.sh or set ARTERYDB_LIBRARY`);
+  if (!found) throw new Error(`${name} not found; run tools/build.sh or set SPIKEDB_LIBRARY`);
   return found;
 }
 
@@ -63,7 +63,7 @@ export class NativeDriver implements Driver, HistoryDriver {
   private readonly busy = new Map<bigint, Queue>();
 
   constructor() {
-    this.addon = createRequire(import.meta.url)(here("../lib/arterydb.node")) as Addon;
+    this.addon = createRequire(import.meta.url)(here("../lib/spikedb.node")) as Addon;
     const path = findLibrary();
     const version = this.addon.load(path, Math.max(availableParallelism(), LEAST_THREADS));
     if (version !== ABI_VERSION) throw new Error(`${path} has ABI version ${version}, expected ${ABI_VERSION}`);
@@ -106,8 +106,8 @@ export class NativeDriver implements Driver, HistoryDriver {
   resolve(uri: string): string {
     if (uri.startsWith("file://")) return fileURLToPath(uri);
     if (uri.startsWith("s3://")) return uri;
-    if (/^[a-z][a-z0-9+.-]+:\/\//i.test(uri)) {
-      throw new ArteryError("Unsupported", `ArteryDB opens local paths, file:// and s3://, not ${uri}`);
+    if (/^[a-z][a-z0-9+.-]*:\/\//i.test(uri)) {
+      throw new SpikeError("Unsupported", `SpikeDB opens local paths, file:// and s3://, not ${uri}`);
     }
     return resolve(uri);
   }

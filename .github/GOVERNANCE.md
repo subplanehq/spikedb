@@ -1,12 +1,12 @@
 # Governance
 
-How change enters ArteryDB: who decides, what a change needs before code lands,
+How change enters SpikeDB: who decides, what a change needs before code lands,
 and what local gates enforce. The practical how-to is in
 [CONTRIBUTING.md](../CONTRIBUTING.md).
 
 ## Roles
 
-ArteryDB has a single maintainer, who triages issues, accepts or declines
+SpikeDB has a single maintainer, who triages issues, accepts or declines
 proposals, reviews and merges pull requests, and sets direction. Everyone
 else is a contributor. There is no GitHub CI: the local gates are binding on
 the maintainer too.

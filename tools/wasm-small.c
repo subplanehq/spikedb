@@ -27,7 +27,7 @@ SHARED int32_t wasm_has_part(int32_t part) {
     missed |= part;
     return 0;
 }
-__attribute__((export_name("artery_parts"))) int32_t artery_parts(int32_t there) {
+__attribute__((export_name("spike_parts"))) int32_t spike_parts(int32_t there) {
     int32_t asked = missed;
     missed = 0;
     ready |= there;
@@ -68,6 +68,7 @@ SHARED void wasm_push_number(Text *text, uint64_t n, uint32_t minus) {
 }
 
 SHARED uint32_t wasm_past_ascii(const uint8_t *s, uint32_t i, uint32_t n) {
+    if (i >= n) return n;
     while (n - i >= 16 && !wasm_i8x16_bitmask(wasm_v128_load(s + i))) i += 16;
     while (i < n && s[i] < 0x80) i++;
     return i;
@@ -131,10 +132,11 @@ SHARED void wasm_hash_new(Hash *h, uint64_t seed) {
 }
 
 SHARED void wasm_hash_add(Hash *h, const uint8_t *bytes, uint64_t len) {
-    uint32_t have = h->total & 31, left = len;
+    uint32_t have = (uint32_t)(h->total & 31);
+    uint64_t left = len;
     h->total += len;
     uint64_t a = h->lanes[0], b = h->lanes[1], c = h->lanes[2], d = h->lanes[3];
-    while (have + left >= 32) {
+    while (left >= 32 - have) {
         const uint8_t *from = bytes;
         if (have) {
             __builtin_memcpy(h->rest + have, bytes, 32 - have);
@@ -146,7 +148,7 @@ SHARED void wasm_hash_add(Hash *h, const uint8_t *bytes, uint64_t len) {
         have = 0;
     }
     h->lanes[0] = a, h->lanes[1] = b, h->lanes[2] = c, h->lanes[3] = d;
-    __builtin_memcpy(h->rest + have, bytes, left);
+    __builtin_memcpy(h->rest + have, bytes, (uint32_t)left);
 }
 
 SHARED uint64_t wasm_hash_end(const Hash *h) {

@@ -7,10 +7,11 @@ import { after, test } from "node:test";
 import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 import { Worker } from "node:worker_threads";
-import * as arterydb from "arterydb";
+import * as spikedb from "spikedb";
+import { connectWith } from "../dist/api/connection.js";
 import { suite } from "./suite.ts";
 
-const root = mkdtempSync(join(tmpdir(), "arterydb-"));
+const root = mkdtempSync(join(tmpdir(), "spikedb-"));
 after(() => {
   try {
     rmSync(root, { recursive: true, force: true });
@@ -19,20 +20,20 @@ after(() => {
   }
 });
 
-suite(arterydb, (name) => arterydb.connect(join(root, name)));
+suite(spikedb, (name) => spikedb.connect(join(root, name)));
 
 test("finds Chinese words by dictionary", async () => {
-  const table = await (await arterydb.connect(join(root, "icu"))).createTable("t", [{ text: "南京市长江大桥 foo.bar" }]);
+  const table = await (await spikedb.connect(join(root, "icu"))).createTable("t", [{ text: "南京市长江大桥 foo.bar" }]);
   const count = async (words: string) => (await table.search(words, "fts").toArray()).length;
-  await table.createIndex("text", { config: arterydb.Index.fts({ baseTokenizer: "icu" }) });
+  await table.createIndex("text", { config: spikedb.Index.fts({ baseTokenizer: "icu" }) });
   assert.deepEqual([await count("长江"), await count("南京"), await count("bar")], [1, 0, 0]);
-  await table.createIndex("text", { config: arterydb.Index.fts({ baseTokenizer: "icu/split" }) });
+  await table.createIndex("text", { config: spikedb.Index.fts({ baseTokenizer: "icu/split" }) });
   assert.equal(await count("bar"), 1);
   await table.close();
 });
 
 test("goes back to old versions, names them and cleans them up", async () => {
-  const db = await arterydb.connect(join(root, "versions"));
+  const db = await spikedb.connect(join(root, "versions"));
   const table = await db.createTable("t", [{ id: 1, vector: [1, 0] }]);
   assert.equal((await table.add([{ id: 2, vector: [0, 1] }])).version, 2);
   assert.equal((await table.delete("id = 1")).version, 3);
@@ -94,7 +95,7 @@ const ONE_AT_A_TIME = process.platform === "win32" && "one connection at a time 
 
 test("a table that another process replaces goes on with its new columns", { skip: ONE_AT_A_TIME }, async () => {
   const at = join(root, "replaced");
-  const table = await (await arterydb.connect(at)).createTable("docs", [{ id: 1, vector: [1, 0] }]);
+  const table = await (await spikedb.connect(at)).createTable("docs", [{ id: 1, vector: [1, 0] }]);
   const script = `
     import { connect } from ${JSON.stringify(new URL("../dist/index.js", import.meta.url).href)};
     await (await connect(process.argv[1])).createTable("docs", [{ name: "a" }], { mode: "overwrite" });`;
@@ -109,7 +110,7 @@ test("a table that another process replaces goes on with its new columns", { ski
 test("tables replaced by other processes are whole for whoever reads and writes them", { skip: ONE_AT_A_TIME }, async () => {
   const at = join(root, "contended");
   const whole = (writer: number) => Array.from({ length: 20 }, (_, i) => ({ id: i, writer, vector: [i, writer] }));
-  const table = await (await arterydb.connect(at)).createTable("docs", whole(0));
+  const table = await (await spikedb.connect(at)).createTable("docs", whole(0));
   const script = `
     import { connect } from ${JSON.stringify(new URL("../dist/index.js", import.meta.url).href)};
     const [, at, writer] = process.argv;
@@ -141,7 +142,7 @@ test("tables replaced by other processes are whole for whoever reads and writes 
 });
 
 test("another process finds what this one wrote", { skip: ONE_AT_A_TIME }, async () => {
-  const db = await arterydb.connect({ uri: pathToFileURL(join(root, "handover")).href });
+  const db = await spikedb.connect({ uri: pathToFileURL(join(root, "handover")).href });
   const table = await db.createTable("docs", [{ id: 1, vector: [1, 0] }]);
   const script = `
     import { connect } from ${JSON.stringify(new URL("../dist/index.js", import.meta.url).href)};
@@ -157,7 +158,7 @@ test("another process finds what this one wrote", { skip: ONE_AT_A_TIME }, async
 });
 
 test("calls made together with searches and optimize never see part of a write or lose one", async () => {
-  const db = await arterydb.connect(join(root, "together"));
+  const db = await spikedb.connect(join(root, "together"));
   const batch = (writer: number, n: number) =>
     [0, 1, 2, 3, 4].map((i) => ({ id: writer * 1000 + n * 5 + i, batch: writer * 100 + n, vector: [writer, n, i] }));
   const table = await db.createTable("t", batch(0, 0));
@@ -189,7 +190,7 @@ test("calls made together with searches and optimize never see part of a write o
 });
 
 test("worker threads share a table", { skip: ONE_AT_A_TIME }, async () => {
-  const db = await arterydb.connect(join(root, "workers"));
+  const db = await spikedb.connect(join(root, "workers"));
   const table = await db.createTable("t", [{ id: 0, vector: [0, 0] }]);
   const script = `
     const { workerData } = require("node:worker_threads");
@@ -208,7 +209,7 @@ test("worker threads share a table", { skip: ONE_AT_A_TIME }, async () => {
 });
 
 test("more calls than threads all get their own answer", async () => {
-  const db = await arterydb.connect(join(root, "many"));
+  const db = await spikedb.connect(join(root, "many"));
   const rows = Array.from({ length: 200 }, (_, id) => ({ id, vector: [id, 1] }));
   const table = await db.createTable("t", rows);
   for (let round = 0; round < 5; round++) {
@@ -243,7 +244,7 @@ test("tables run optimize by themselves, unless told not to", { skip: process.pl
   const rows = Array.from({ length: 10_000 }, (_, id) => ({ id, vector: [Math.sin(id), Math.cos(id)] }));
   const versions = [];
   for (const autoOptimize of [undefined, false]) {
-    const db = await arterydb.connect(join(root, `tidy-${autoOptimize}`), { autoOptimize });
+    const db = await spikedb.connect(join(root, `tidy-${autoOptimize}`), { autoOptimize });
     const table = await db.createTable("t", rows.slice(0, 10));
     await table.add(rows.slice(10));
     const end = Date.now() + (autoOptimize === false ? 1500 : 30_000);
@@ -255,15 +256,15 @@ test("tables run optimize by themselves, unless told not to", { skip: process.pl
 });
 
 test("only opens directories on this machine", async () => {
-  await assert.rejects(arterydb.connect("http://bucket/db"), { kind: "Unsupported" });
+  await assert.rejects(spikedb.connect("http://bucket/db"), { kind: "Unsupported" });
 });
 
 test("embedding registry persists metadata, auto-embeds on write, reopens, and searches", async () => {
   const { Field, Int32, Schema, Utf8 } = await import("apache-arrow");
-  const registry = arterydb.getRegistry();
+  const registry = spikedb.getRegistry();
   const seen: string[][] = [];
 
-  class KeywordEmbed extends arterydb.EmbeddingFunction<string, { dim: number }> {
+  class KeywordEmbed extends spikedb.EmbeddingFunction<string, { dim: number }> {
     ndims(): number {
       return this.options.dim;
     }
@@ -281,15 +282,15 @@ test("embedding registry persists metadata, auto-embeds on write, reopens, and s
     }
   }
 
-  arterydb.register("keyword-test")(KeywordEmbed);
+  spikedb.register("keyword-test")(KeywordEmbed);
   const fn = registry.get<KeywordEmbed>("keyword-test")!.create({ dim: 2 });
-  const schema = arterydb.LanceSchema({
+  const schema = spikedb.LanceSchema({
     id: new Field("id", new Int32(), false),
     text: fn.sourceField(new Utf8()),
     vector: fn.vectorField(),
   });
 
-  const db = await arterydb.connect(join(root, "embeddings"));
+  const db = await spikedb.connect(join(root, "embeddings"));
   const table = await db.createTable("pets", [
     { id: 1, text: "sleepy cat" },
     { id: 2, text: "happy dog" },
@@ -297,7 +298,7 @@ test("embedding registry persists metadata, auto-embeds on write, reopens, and s
   ], { schema });
 
   const tableSchema = await table.schema();
-  const vecMeta = tableSchema.fields.find((f) => f.name === "vector")?.metadata.get(arterydb.EMBEDDING_METADATA_KEY);
+  const vecMeta = tableSchema.fields.find((f) => f.name === "vector")?.metadata.get(spikedb.EMBEDDING_METADATA_KEY);
   assert.ok(vecMeta);
   assert.deepEqual(JSON.parse(vecMeta), { name: "keyword-test", sourceColumn: "text", vectorColumn: "vector", options: { dim: 2 } });
 
@@ -332,7 +333,7 @@ test("embedding registry persists metadata, auto-embeds on write, reopens, and s
   await empty.add([{ id: 10, text: "tiny cat" }]);
   assert.deepEqual((await empty.search("cat", "vector").limit(1).toArray()).map((r) => r.id), [10]);
 
-  class SimpleEmbed extends arterydb.EmbeddingFunction<string> {
+  class SimpleEmbed extends spikedb.EmbeddingFunction<string> {
     ndims(): number { return 2; }
     override async embed(batch: string[]): Promise<number[][]> {
       return batch.map((s) => (s.includes("x") ? [1, 0] : [0, 1]));
@@ -340,7 +341,7 @@ test("embedding registry persists metadata, auto-embeds on write, reopens, and s
   }
   registry.register("simple-test")(SimpleEmbed);
   const simple = registry.get("simple-test")!.create();
-  const sSchema = arterydb.LanceSchema({ id: new Int32(), body: simple.sourceField(new Utf8()), vec: simple.vectorField() });
+  const sSchema = spikedb.LanceSchema({ id: new Int32(), body: simple.sourceField(new Utf8()), vec: simple.vectorField() });
   const st = await db.createTable("simple", [{ id: 1, body: "x" }, { id: 2, body: "y" }], { schema: sSchema });
   assert.deepEqual((await st.search("x", "vector").limit(1).toArray()).map((r) => r.id), [1]);
 
@@ -357,7 +358,7 @@ test("embedding registry persists metadata, auto-embeds on write, reopens, and s
 });
 
 test("branches fork copy-on-write, diff and cherry-pick", async () => {
-  const db = await arterydb.connect(join(root, "branches"));
+  const db = await spikedb.connect(join(root, "branches"));
   const table = await db.createTable("t", [1, 2, 3].map((id) => ({ id, text: `row ${id}`, vector: [id, 1] })));
   assert.equal(table.currentBranch(), null);
   const branches = await table.branches();
@@ -365,6 +366,10 @@ test("branches fork copy-on-write, diff and cherry-pick", async () => {
 
   const dev = await branches.create("dev");
   assert.equal(dev.currentBranch(), "dev");
+  await assert.rejects(dev.add([{ id: 4, text: "row 4", vector: [4, 1] }], { mode: "overwrite" }), {
+    kind: "Invalid",
+    message: "overwrite is not supported on a branch",
+  });
   await dev.add([{ id: 4, text: "row 4", vector: [4, 1] }]);
   await dev.delete("id = 2");
   await dev.optimize();
@@ -433,9 +438,44 @@ test("branches fork copy-on-write, diff and cherry-pick", async () => {
   await assert.rejects(b2.create("main"), { kind: "Invalid" });
 });
 
+test("rejects single-letter URI schemes as unsupported", async () => {
+  await assert.rejects(spikedb.connect("a://bucket/path"), { kind: "Unsupported" });
+});
+
+test("connectWith disconnects the database handle when setup fails", async () => {
+  let disconnected: bigint[] = [];
+  const driver = {
+    resolve: (uri: string) => uri,
+    connect: async () => 42n,
+    setVerifyOnOpen: async () => {
+      throw new Error("verify failed");
+    },
+    disconnect: async (db: bigint) => {
+      disconnected.push(db);
+    },
+  } as never;
+  await assert.rejects(connectWith(driver, "db", undefined, undefined, { verifyOnOpen: true }), /verify failed/);
+  assert.deepEqual(disconnected, [42n]);
+  disconnected = [];
+  await assert.rejects(connectWith(driver, "db", async () => {
+    throw new Error("setup failed");
+  }), /setup failed/);
+  assert.deepEqual(disconnected, [42n]);
+  const failing = {
+    resolve: (uri: string) => uri,
+    connect: async () => 7n,
+    disconnect: async () => {
+      throw new Error("disconnect failed");
+    },
+  } as never;
+  await assert.rejects(connectWith(failing, "db", async () => {
+    throw new Error("setup failed");
+  }), /setup failed/);
+});
+
 test("verifyOnOpen catches a damaged segment while default open skips sections", async () => {
   const dir = join(root, "verify-on-open");
-  const table = await (await arterydb.connect(dir)).createTable("t", [{ id: 1, text: "unmistakable", vector: [1, 0] }]);
+  const table = await (await spikedb.connect(dir)).createTable("t", [{ id: 1, text: "unmistakable", vector: [1, 0] }]);
   await table.optimize();
   await table.close();
   const folder = join(dir, "t.artery");
@@ -447,10 +487,10 @@ test("verifyOnOpen catches a damaged segment while default open skips sections",
   data[at] = data[at]! ^ 0x10;
   writeFileSync(path, data);
 
-  const lazy = await (await arterydb.connect(dir)).openTable("t");
+  const lazy = await (await spikedb.connect(dir)).openTable("t");
   await assert.rejects(lazy.verify(), { kind: "Corrupt" });
   await lazy.close();
 
-  const strict = await arterydb.connect(dir, { verifyOnOpen: true });
+  const strict = await spikedb.connect(dir, { verifyOnOpen: true });
   await assert.rejects(strict.openTable("t"), { kind: "Corrupt" });
 });

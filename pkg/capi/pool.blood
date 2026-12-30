@@ -1,8 +1,8 @@
-/// Open tables behind one handle. An [[artery.engine.Table]] does one thing at a time, so a handle
+/// Open tables behind one handle. An [[spike.engine.Table]] does one thing at a time, so a handle
 /// has several of the same table: one for each search under way, and one each for a write and for an
 /// index build, so that neither holds up searches. They find each other's writes as those of another
 /// process.
-namespace artery.capi
+namespace spike.capi
 
 @derive(Copy, Eq)
 priv enum Lane {
@@ -17,7 +17,7 @@ priv fn lane_of(number: u32) -> Option<Lane> {
 
 priv linear struct Pool {
     process: u32
-    idle: Vec<artery.engine.Table>
+    idle: Vec<spike.engine.Table>
     tidying: bool
     asked: bool
     cleans: bool
@@ -27,7 +27,7 @@ priv linear struct Pool {
 }
 
 priv struct Lanes {
-    db: artery.engine.Database
+    db: spike.engine.Database
     name: str
     branch: Option<str>
     version: Option<u64>
@@ -43,7 +43,7 @@ priv const TIDY_ROWS: u64 = 10_000
 priv const SLACK: u64 = KEEP / 7
 
 priv fn Lanes.of(l: Lanes, lane: Lane) -> view std.sync.Semaphore {
-    if !artery.storage.CAN_SHARE { return l.read }
+    if !spike.storage.CAN_SHARE { return l.read }
     match lane { .Read => l.read, .Write => l.write, .Build => l.build, .Publish => l.publish }
 }
 
@@ -51,12 +51,13 @@ priv fn this_process() -> u32 { if ONE_THREAD { 0 } else { std.os.current_pid() 
 
 priv fn is_other(process: u32) -> bool { !ONE_THREAD && process != this_process() }
 
-priv fn new_pool(db: artery.engine.Database, name: str, branch: Option<str>, version: Option<u64>, tidies: bool, move t: artery.engine.Table) -> u64 needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, Shim, artery.storage.StoreOps } fails { artery.core.Error } {
-    let idle: Vec<artery.engine.Table> = Vec.new_linear()
-    let most = if !artery.storage.CAN_SHARE { 1 } else { std.num.max(std.tasks.Tasks.width(), 2) }
+priv fn new_pool(db: spike.engine.Database, name: str, branch: Option<str>, version: Option<u64>, tidies: bool, move t: spike.engine.Table) -> u64 needs { std.sys.Fs, std.tasks.Tasks, Shim, spike.storage.StoreOps } fails { spike.core.Error } {
+    let idle: Vec<spike.engine.Table> = Vec.new_linear()
+    let most = if !spike.storage.CAN_SHARE { 1 } else { std.num.max(std.tasks.Tasks.width(), 2) }
     idle.reserve(most + 2)
-    let may_tidy = tidies && !ONE_THREAD && artery.storage.CAN_SHARE
+    let may_tidy = tidies && !ONE_THREAD && spike.storage.CAN_SHARE
     let worn = may_tidy && t.wants_optimize(TIDY_ROWS)
+    let opened_version = t.version()
     idle.push_linear(move t)
     let lanes = std.sync.Shared.new(Lanes {
         db: db.clone()
@@ -72,6 +73,7 @@ priv fn new_pool(db: artery.engine.Database, name: str, branch: Option<str>, ver
     })
     match move std.hot.try_box_new_shared_with_key(Pool { process: this_process(), idle, tidying: false, asked: false, cleans: false, tidy_rows: TIDY_ROWS, closing: false, shared: lanes }, TABLE) {
         .Ok(h) => {
+            if !ONE_THREAD { Shim.note_version(opened_version) }
             if worn { ask_to_tidy(h, false) }
             h
         }
@@ -82,10 +84,10 @@ priv fn new_pool(db: artery.engine.Database, name: str, branch: Option<str>, ver
     }
 }
 
-priv fn end_pool(move p: Pool) needs {std.sys.Fs, artery.storage.StoreOps} fails { artery.core.Error } {
+priv fn end_pool(move p: Pool) needs {std.sys.Fs, spike.storage.StoreOps} fails { spike.core.Error } {
     let Pool { process, idle, shared, .. } = move p
     std.sync.Shared.release(move shared)
-    let failed: Option<artery.core.Error> = .None
+    let failed: Option<spike.core.Error> = .None
     idle.drain_with { move t =>
         if is_other(process) { t.abandon() } else if (try t.close()) is .Err(e) { failed = .Some(e.clone()) }
     }
@@ -100,15 +102,20 @@ priv fn claim<T: std.Storable + ?Discard>(h: u64, key: std.hot.BoxKey<T>) -> (st
         match move std.hot.try_box_lease(h, key) {
             .Claimed(held) => return move held
             .Invalid => fail BadHandle {}
-            .Busy => { if !ONE_THREAD && tried >= CLAIM_SPINS { let _ = try std.tasks.sleep(std.time.nanos(50_000)) } }
+            .Busy => if !ONE_THREAD && tried >= CLAIM_SPINS {
+                match move (try std.tasks.sleep(std.time.nanos(50_000))) {
+                    .Ok(_) => ()
+                    .Err(_) => ()
+                }
+            }
         }
     }
     fail BadHandle {}
 }
 
-priv fn close_pool(h: u64) needs { std.sys.Fs, std.tasks.Tasks, artery.storage.StoreOps } fails { artery.core.Error, BadHandle } {
+priv fn close_pool(h: u64) needs { std.sys.Fs, std.tasks.Tasks, spike.storage.StoreOps } fails { spike.core.Error, BadHandle } {
     let (lease, p) = claim(h, TABLE)?
-    if !ONE_THREAD && artery.storage.CAN_SHARE && !is_other(p.process) {
+    if !ONE_THREAD && spike.storage.CAN_SHARE && !is_other(p.process) {
         p.closing = true
         let lanes = p.shared.share()
         std.hot.box_restore(move lease, move p)
@@ -125,7 +132,7 @@ priv fn close_pool(h: u64) needs { std.sys.Fs, std.tasks.Tasks, artery.storage.S
 
 priv const ONE_THREAD: bool = std.os.target() is .Wasm
 
-priv fn with_table(h: u64, lane: Lane, move call: TableCall) -> u64 needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, Shim, artery.storage.StoreOps } fails { artery.core.Error, BadHandle } {
+priv fn with_table(h: u64, lane: Lane, move call: TableCall) -> u64 needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, Shim, spike.storage.StoreOps } fails { spike.core.Error, BadHandle } {
     let (lease, p) = claim(h, TABLE)?
     if is_other(p.process) {
         std.hot.box_restore(move lease, move p)
@@ -134,7 +141,7 @@ priv fn with_table(h: u64, lane: Lane, move call: TableCall) -> u64 needs { std.
     let lanes = p.shared.share()
     let tidy_rows = p.tidy_rows
     let at_once = ONE_THREAD || std.sync.Shared.with(lanes, { l => l.of(lane).try_acquire_one() })
-    let found: Option<artery.engine.Table> = if at_once { last(mut p.idle) } else { .None }
+    let found: Option<spike.engine.Table> = if at_once { last(mut p.idle) } else { .None }
     std.hot.box_restore(move lease, move p)
     defer std.sync.Shared.release(move lanes)
     if !ONE_THREAD && !at_once {
@@ -153,19 +160,24 @@ priv fn with_table(h: u64, lane: Lane, move call: TableCall) -> u64 needs { std.
     let t = match move found {
         .Some(t) => move t
         .None => {
-            let waited: Option<artery.engine.Table> = if ONE_THREAD || at_once { .None } else { take_idle(h)? }
+            let waited: Option<spike.engine.Table> = if ONE_THREAD || at_once { .None } else { take_idle(h)? }
             match move waited { .Some(t) => move t, .None => open_another(lanes)? }
         }
     }
     let done = try { if !ONE_THREAD && call is .Tidy { tidy_up(h, lanes, mut t)? } else { run_on(mut t, move call)? } }
     let worn = !ONE_THREAD && lane is .Write && std.sync.Shared.with(lanes, { l => l.tidies }) && done is .Ok(_) && is_worn(t, tidy_rows)
     if !ONE_THREAD && done is .Ok(_) { Shim.note_version(t.version()) }
-    if done is .Err(.Poisoned) { let _ = try t.close() } else { give_back(h, move t) }
+    if done is .Err(.Poisoned) {
+        match move (try t.close()) {
+            .Ok(_) => ()
+            .Err(_) => ()
+        }
+    } else { give_back(h, move t) }
     if worn { ask_to_tidy(h, true) }
     done?
 }
 
-priv fn with_branch_table(h: u64, lane: Lane, move call: BranchCall) -> u64 needs { std.sys.Fs, artery.storage.StoreOps, std.sys.Clock, std.tasks.Tasks, Shim } fails { artery.core.Error, BadHandle } {
+priv fn with_branch_table(h: u64, lane: Lane, move call: BranchCall) -> u64 needs { std.sys.Fs, spike.storage.StoreOps, std.sys.Clock, std.tasks.Tasks, Shim } fails { spike.core.Error, BadHandle } {
     let (lease, p) = claim(h, TABLE)?
     if is_other(p.process) {
         std.hot.box_restore(move lease, move p)
@@ -174,7 +186,7 @@ priv fn with_branch_table(h: u64, lane: Lane, move call: BranchCall) -> u64 need
     let lanes = p.shared.share()
     let tidy_rows = p.tidy_rows
     let at_once = ONE_THREAD || std.sync.Shared.with(lanes, { l => l.of(lane).try_acquire_one() })
-    let found: Option<artery.engine.Table> = if at_once { last(mut p.idle) } else { .None }
+    let found: Option<spike.engine.Table> = if at_once { last(mut p.idle) } else { .None }
     std.hot.box_restore(move lease, move p)
     defer std.sync.Shared.release(move lanes)
     if !ONE_THREAD && !at_once {
@@ -193,7 +205,7 @@ priv fn with_branch_table(h: u64, lane: Lane, move call: BranchCall) -> u64 need
     let t = match move found {
         .Some(t) => move t
         .None => {
-            let waited: Option<artery.engine.Table> = if ONE_THREAD || at_once { .None } else { take_idle(h)? }
+            let waited: Option<spike.engine.Table> = if ONE_THREAD || at_once { .None } else { take_idle(h)? }
             match move waited { .Some(t) => move t, .None => open_another(lanes)? }
         }
     }
@@ -210,7 +222,7 @@ priv fn with_branch_table(h: u64, lane: Lane, move call: BranchCall) -> u64 need
     done?
 }
 
-priv fn is_worn(t: artery.engine.Table, rows: u64) -> bool needs { std.sys.Clock } {
+priv fn is_worn(t: spike.engine.Table, rows: u64) -> bool needs { std.sys.Clock } {
     t.wants_optimize(rows) || t.has_versions_before(std.u64.saturating_sub(time(), KEEP + SLACK))
 }
 
@@ -236,14 +248,14 @@ priv fn tidied(h: u64, well: bool) -> bool needs { std.tasks.Tasks } {
     again
 }
 
-priv fn tidy(h: u64) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, Shim, artery.storage.StoreOps } {
+priv fn tidy(h: u64) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, Shim, spike.storage.StoreOps } {
     loop {
         let done: Option<u64> = try with_table(h, .Build, .Tidy)
         if !tidied(h, done is .Some(_)) { return }
     }
 }
 
-priv fn tidy_up(h: u64, lanes: std.sync.Shared<Lanes>, mut t: artery.engine.Table) -> u64 needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, Shim, artery.storage.StoreOps } fails { artery.core.Error } {
+priv fn tidy_up(h: u64, lanes: std.sync.Shared<Lanes>, mut t: spike.engine.Table) -> u64 needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, Shim, spike.storage.StoreOps } fails { spike.core.Error } {
     t.refresh()?
     let before = std.u64.saturating_sub(time(), KEEP)
     if may_clean(h) && t.has_versions_before(before) {
@@ -294,14 +306,14 @@ priv fn end_publishing(lanes: std.sync.Shared<Lanes>) needs { Shim } {
     std.sync.Shared.with(lanes, { l => l.publish.release(1) })
 }
 
-priv fn with_table_context(h: u64) -> (artery.engine.Database, str, Option<str>, bool) needs { std.tasks.Tasks } fails { BadHandle } {
+priv fn with_table_context(h: u64) -> (spike.engine.Database, str, Option<str>, bool) needs { std.tasks.Tasks } fails { BadHandle } {
     let (lease, p) = claim(h, TABLE)?
     let out = std.sync.Shared.with(p.shared, { l => (l.db.clone(), l.name.clone(), l.branch.clone(), l.auto) })
     std.hot.box_restore(move lease, move p)
     out
 }
 
-priv fn open_another(lanes: std.sync.Shared<Lanes>) -> artery.engine.Table needs { std.sys.Fs, artery.storage.StoreOps, std.tasks.Tasks } fails { artery.core.Error } {
+priv fn open_another(lanes: std.sync.Shared<Lanes>) -> spike.engine.Table needs { std.sys.Fs, spike.storage.StoreOps, std.tasks.Tasks } fails { spike.core.Error } {
     if ONE_THREAD {
         let (db, name) = std.sync.Shared.with(lanes, { l => (l.db.clone(), l.name.clone()) })
         return db.open_table(name)?
@@ -328,36 +340,43 @@ priv fn free_lane(h: u64, lane: Lane) needs { std.tasks.Tasks } {
     std.hot.box_restore(move lease, move p)
 }
 
-priv fn last(mut idle: Vec<artery.engine.Table>) -> Option<artery.engine.Table> {
+priv fn last(mut idle: Vec<spike.engine.Table>) -> Option<spike.engine.Table> {
     match move (try idle.pop_linear()) { .Ok(t) => .Some(move t), .Err(_) => .None }
 }
 
-priv fn take_idle(h: u64) -> Option<artery.engine.Table> needs { std.tasks.Tasks } fails { BadHandle } {
+priv fn take_idle(h: u64) -> Option<spike.engine.Table> needs { std.tasks.Tasks } fails { BadHandle } {
     let (lease, p) = claim(h, TABLE)?
     let found = last(mut p.idle)
     std.hot.box_restore(move lease, move p)
     found
 }
 
-priv fn give_back(h: u64, move t: artery.engine.Table) needs {std.sys.Fs, std.tasks.Tasks, artery.storage.StoreOps} {
+priv fn give_back(h: u64, move t: spike.engine.Table) needs {std.sys.Fs, std.tasks.Tasks, spike.storage.StoreOps} {
     match move (try claim(h, TABLE)) {
         .Ok(held) => {
             let (lease, p) = move held
             let now = t.generation()
             p.idle.push_linear(move t)
             std.hot.box_restore(move lease, move p)
-            if !ONE_THREAD { while take_older(h, now) is .Some(old) { let _ = try old.close() } }
+            if !ONE_THREAD {
+                while take_older(h, now) is .Some(old) {
+                    match move (try old.close()) {
+                        .Ok(_) => ()
+                        .Err(_) => ()
+                    }
+                }
+            }
         }
         .Err(_) => t.abandon()
     }
 }
 
-priv fn take_older(h: u64, now: u64) -> Option<artery.engine.Table> needs { std.tasks.Tasks } {
+priv fn take_older(h: u64, now: u64) -> Option<spike.engine.Table> needs { std.tasks.Tasks } {
     let .Ok(held) = move (try claim(h, TABLE)) else { return .None }
     let (lease, p) = move held
     let at = p.idle.view_linear().find_index({ t => t.generation() != now })
     if at is .Some(i) { p.idle.swap(i, p.idle.len() - 1) }
-    let found: Option<artery.engine.Table> = if at is .Some(_) { last(mut p.idle) } else { .None }
+    let found: Option<spike.engine.Table> = if at is .Some(_) { last(mut p.idle) } else { .None }
     std.hot.box_restore(move lease, move p)
     found
 }

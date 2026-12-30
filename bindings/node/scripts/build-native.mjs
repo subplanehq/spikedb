@@ -11,12 +11,12 @@ const { include_dir: headers, def_paths: defs } = createRequire(import.meta.url)
 
 mkdirSync(at("../lib"), { recursive: true });
 const flags = ["-std=gnu11", "-O2", "-Wall", "-Wextra", "-Werror", "-shared", `-I${headers}`];
-const files = [at("../native/addon.c"), "-o", at("../lib/arterydb.node")];
+const files = [at("../native/addon.c"), "-o", at("../lib/spikedb.node")];
 const unix = ["-fPIC", "-fvisibility=hidden"];
-let engine = "libarterydb.so";
+let engine = "libspikedb.so";
 if (process.platform === "win32") {
-  engine = "arterydb.dll";
-  const scratch = mkdtempSync(join(tmpdir(), "arterydb-"));
+  engine = "spikedb.dll";
+  const scratch = mkdtempSync(join(tmpdir(), "spikedb-"));
   const machine = process.arch === "arm64" ? "arm64" : "i386:x86-64";
   const libraries = [defs.js_native_api_def, defs.node_api_def].map((def, i) => {
     const library = join(scratch, `${i}.lib`);
@@ -26,13 +26,13 @@ if (process.platform === "win32") {
   run(process.env.CC ?? "clang", [...flags, "-D_CRT_SECURE_NO_WARNINGS", ...files, ...libraries]);
   rmSync(scratch, { recursive: true });
 } else if (process.platform === "darwin") {
-  engine = "libarterydb.dylib";
+  engine = "libspikedb.dylib";
   run(process.env.CC ?? "cc", [...flags, ...unix, ...files, "-undefined", "dynamic_lookup"]);
 } else {
   run(process.env.CC ?? "cc", [...flags, ...unix, ...files, "-ldl"]);
 }
 
-for (const name of [engine, "arterydb-icu-1.dat", "arterydb-icu-1.LICENSE.txt"]) {
+for (const name of [engine, "spikedb-icu-1.dat", "spikedb-icu-1.LICENSE.txt"]) {
   const built = at(`../../../target/${name}`);
   if (existsSync(built)) copyFileSync(built, at(`../lib/${name}`));
 }

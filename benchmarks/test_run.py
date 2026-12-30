@@ -9,7 +9,7 @@ from pathlib import Path
 def test_a_small_run_reports_every_measurement(tmp_path):
     out = tmp_path / "small"
     sizes = ["--data", "synthetic", "--rows", "2000", "--dim", "32", "--queries", "50", "--cold-runs", "1"]
-    command = [sys.executable, str(Path(__file__).with_name("run.py")), *sizes, "--engines", "arterydb"]
+    command = [sys.executable, str(Path(__file__).with_name("run.py")), *sizes, "--engines", "spikedb"]
     subprocess.run([*command, "--work", str(tmp_path / "work"), "--out", str(out)], check=True)
     [result] = json.loads(out.with_suffix(".json").read_text())["results"]
     assert "error" not in result
@@ -21,11 +21,11 @@ def test_a_small_run_reports_every_measurement(tmp_path):
 def test_a_built_table_keeps_only_the_files_of_its_last_version(tmp_path):
     sys.path.insert(0, str(Path(__file__).parent))
     import data as datasets
-    from engines import ArteryDB
+    from engines import SpikeDB
 
     data = datasets.load(tmp_path, "synthetic", 2000, 32, 10, 5, 1)
     path = tmp_path / "build"
-    ArteryDB().build(path, data)
+    SpikeDB().build(path, data)
     files = {p.name: p.stat().st_size for p in (path / "bench.artery").iterdir() if p.is_file()}
     assert len([name for name in files if name.startswith("MANIFEST-")]) == 1
     assert len([name for name in files if name.startswith("seg-")]) == 1

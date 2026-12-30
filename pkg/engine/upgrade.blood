@@ -1,6 +1,6 @@
 /// Segments written by earlier versions. Their rows are always read; what this version stores
 /// differently is worked out when the table opens, and written the new way by the next `optimize`.
-namespace artery.engine
+namespace spike.engine
 
 priv struct Upgrade {
     sides: Vec<Option<std.bytes.Bytes>>
@@ -11,18 +11,18 @@ priv fn is_outdated(u: Upgrade) -> bool { !u.no_graph.is_empty() }
 
 priv fn skips_graph(u: Upgrade, field: u32) -> bool { is_outdated(u) && u.no_graph[field.to_u64()] }
 
-priv fn find_upgrades(store: artery.storage.Table, schema: artery.core.Schema) -> Vec<Upgrade> fails { artery.core.Error } {
+priv fn find_upgrades(store: spike.storage.Table, schema: spike.core.Schema) -> Vec<Upgrade> fails { spike.core.Error } {
     let out: Vec<Upgrade> = []
     for m in store.segments() {
         if needs_upgrade(m, schema)? {
-            artery.core.need_extras()?
+            spike.core.need_extras()?
             out.push(find_upgrade(m, schema)?)
         } else { out.push(Upgrade { sides: [], no_graph: [] }) }
     }
     out
 }
 
-priv fn needs_upgrade(m: artery.storage.Mapped, schema: artery.core.Schema) -> bool fails { artery.core.Error } {
+priv fn needs_upgrade(m: spike.storage.Mapped, schema: spike.core.Schema) -> bool fails { spike.core.Error } {
     for f in 0..schema.fields.len().to_u32() {
         if schema.fields[f.to_u64()].kind is .Vector { .. } {
             if m.head.version == 1 { return true }
@@ -35,7 +35,7 @@ priv fn needs_upgrade(m: artery.storage.Mapped, schema: artery.core.Schema) -> b
     false
 }
 
-@inline(never) priv fn find_upgrade(m: artery.storage.Mapped, schema: artery.core.Schema) -> Upgrade fails { artery.core.Error } {
+@inline(never) priv fn find_upgrade(m: spike.storage.Mapped, schema: spike.core.Schema) -> Upgrade fails { spike.core.Error } {
     let sides: Vec<Option<std.bytes.Bytes>> = []
     let no_graph: Vec<bool> = []
     for f in 0..schema.fields.len().to_u32() {
@@ -51,19 +51,19 @@ priv fn needs_upgrade(m: artery.storage.Mapped, schema: artery.core.Schema) -> b
     if no_graph.contains(true) { Upgrade { sides, no_graph } } else { Upgrade { sides: [], no_graph: [] } }
 }
 
-priv fn has_old_graph(m: artery.storage.Mapped, field: u32) -> bool fails { artery.core.Error } {
+priv fn has_old_graph(m: spike.storage.Mapped, field: u32) -> bool fails { spike.core.Error } {
     if !m.has(.Graph, field) { return false }
-    match (try artery.graph.Graph.open(m.part(.Graph, field)?, m.head.docs)) {
+    match (try spike.graph.Graph.open(m.part(.Graph, field)?, m.head.docs)) {
         .Ok(_) => false
         .Err(.Version { .. }) => true
         .Err(_) => m.head.version == 1
     }
 }
 
-priv fn column_vectors(t: Table, i: u64, field: u32) -> artery.vector.Vectors from { t } fails { artery.core.Error } {
+priv fn column_vectors(t: Table, i: u64, field: u32) -> spike.vector.Vectors from { t } fails { spike.core.Error } {
     let segments = t.store.segments()
     if is_outdated(t.upgrades[i]) && t.upgrades[i].sides[field.to_u64()] is .Some(side) {
-        return artery.vector.Vectors.open(segments[i].part(.Vectors, field)?, side, segments[i].head.docs)?
+        return spike.vector.Vectors.open(segments[i].part(.Vectors, field)?, side, segments[i].head.docs)?
     }
     stored_vectors(segments[i], field)?
 }

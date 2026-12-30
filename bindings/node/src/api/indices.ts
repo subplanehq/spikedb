@@ -1,9 +1,9 @@
-import { ArteryError } from "./errors.js";
+import { SpikeError } from "./errors.js";
 import type { DistanceType } from "./query.js";
 
 export type Encoding = "f32" | "f16" | "i8" | "bit" | "u8";
 
-/** LanceDB's options for its many index types. Only `distanceType` means anything to ArteryDB. */
+/** LanceDB's options for its many index types. Only `distanceType` means anything to SpikeDB. */
 export interface VectorIndexOptions {
   distanceType?: DistanceType;
   [option: string]: unknown;
@@ -32,7 +32,7 @@ export interface FtsOptions {
 const WORDS = { simple: "letters", whitespace: "spaces", raw: "whole", ngram: "grams", code: "code", icu: "icu", "icu/split": "icu_split" };
 
 /**
- * How to index a column. ArteryDB has one vector index, a graph, so LanceDB's kinds choose how
+ * How to index a column. SpikeDB has one vector index, a graph, so LanceDB's kinds choose how
  * vectors are stored: exactly for `ivfFlat`, and in 8 bits an element for the compressed kinds.
  */
 export class Index {
@@ -60,7 +60,7 @@ export class Index {
   }
   static fts(options: FtsOptions = {}): Index {
     const { baseTokenizer = "simple", language = "English", maxTokenLength = 40 } = options;
-    if (!Object.hasOwn(WORDS, baseTokenizer)) throw new ArteryError("Unsupported", `ArteryDB has no '${baseTokenizer}' tokenizer`);
+    if (!Object.hasOwn(WORDS, baseTokenizer)) throw new SpikeError("Unsupported", `SpikeDB has no '${baseTokenizer}' tokenizer`);
     const plain = baseTokenizer === "ngram" || baseTokenizer === "code";
     const { ngramMinLength, ngramMaxLength, prefixOnly, splitIdentifiers, splitOnNumerics, preserveOriginal, indexOperators } = options;
     return new Index(undefined, undefined, undefined, {

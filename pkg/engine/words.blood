@@ -1,30 +1,34 @@
-/// Text searches: what each part of [[artery.core.Words]] finds in the text indexes of a table, and how the
+/// Text searches: what each part of [[spike.core.Words]] finds in the text indexes of a table, and how the
 /// parts are put together.
-namespace artery.engine
+namespace spike.engine
 
-priv struct TextPart { field: u64, source: u64, segment: u32, from: u32, docs: u32, non_null: u32, index: artery.text.Index }
+priv struct TextPart { field: u64, source: u64, segment: u32, from: u32, docs: u32, non_null: u32, index: spike.text.Index }
 
 struct TextSearch {
-    schema: view artery.core.Schema
+    schema: view spike.core.Schema
     column: Option<str>
     parts: Vec<TextPart>
     text_data: [u8]
-    allowed: view Vec<Option<artery.core.DocBits>>
+    allowed: view Vec<Option<spike.core.DocBits>>
 }
 
-priv fn is_plain(words: artery.core.Words) -> bool { words is .Match { all, fuzzy, .. } && !all && fuzzy.edits == 0 }
+priv fn is_plain(words: spike.core.Words) -> bool { words is .Match { all, fuzzy, .. } && !all && fuzzy.edits == 0 }
 
-@inline(never) fn add_text_fields(schema: artery.core.Schema, words: artery.core.Words, column: Option<str>, mut out: Vec<u64>) fails { artery.core.Error } {
+@inline(never) fn add_text_fields(schema: spike.core.Schema, words: spike.core.Words, column: Option<str>, mut out: Vec<u64>) fails { spike.core.Error } {
     if !is_plain(words) {
-        artery.core.need_extras()?
+        spike.core.need_extras()?
         return add_rare_fields(schema, words, column, mut out)?
     }
-    if words is .Match { column: own, .. } { for f in text_fields(schema, if own is .Some(_) { own.clone() } else { column.clone() })? { if !out.contains(f) { out.push(f) } } }
+    if words is .Match { boost, column: own, .. } {
+        if !(boost >= 0.0 && boost <= std.f32.MAX) { fail .Invalid { what: "a boost must be 0 or more" } }
+        for f in text_fields(schema, if own is .Some(_) { own.clone() } else { column.clone() })? { if !out.contains(f) { out.push(f) } }
+    }
 }
 
-@inline(never) priv fn add_rare_fields(schema: artery.core.Schema, words: artery.core.Words, column: Option<str>, mut out: Vec<u64>) fails { artery.core.Error } {
+@inline(never) priv fn add_rare_fields(schema: spike.core.Schema, words: spike.core.Words, column: Option<str>, mut out: Vec<u64>) fails { spike.core.Error } {
     match words {
-        .Match { column: own, .. } => {
+        .Match { boost, column: own, .. } => {
+            if !(boost >= 0.0 && boost <= std.f32.MAX) { fail .Invalid { what: "a boost must be 0 or more" } }
             for f in text_fields(schema, if own is .Some(_) { own.clone() } else { column.clone() })? { if !out.contains(f) { out.push(f) } }
         }
         .Phrase { column: own, .. } => {
@@ -56,11 +60,11 @@ priv fn is_plain(words: artery.core.Words) -> bool { words is .Match { all, fuzz
             for w in boosts {
                 if !(w >= 1.0 && w <= std.f32.MAX) { fail .Invalid { what: "combined text search boosts must be at least 1" } }
             }
-            let first_rules: Option<artery.core.TextRules> = .None
+            let first_rules: Option<spike.core.TextRules> = .None
             for name in columns {
                 let f = field_named(schema, name)?
                 if !(schema.fields[f].kind is .Str) { fail .Invalid { what: "'$name' is not a string column" } }
-                let norm_rules = artery.core.TextRules { picked: false, positions: false, ..schema.fields[f].text.clone() }
+                let norm_rules = spike.core.TextRules { picked: false, positions: false, ..schema.fields[f].text.clone() }
                 match first_rules {
                     .None => { first_rules = .Some(move norm_rules) }
                     .Some(want) => if want != norm_rules {
@@ -73,8 +77,8 @@ priv fn is_plain(words: artery.core.Words) -> bool { words is .Match { all, fuzz
     }
 }
 
-priv fn open_text(m: artery.storage.Mapped, field: u32) -> artery.text.Index from { m } fails { artery.core.Error } {
-    artery.text.Index.open(
+priv fn open_text(m: spike.storage.Mapped, field: u32) -> spike.text.Index from { m } fails { spike.core.Error } {
+    spike.text.Index.open(
         m.part(.TextTerms, field)?,
         m.part(.TextPostings, field)?,
         m.part(.TextNorms, field)?,
@@ -91,31 +95,31 @@ priv fn logged_non_null(l: Logged, field: u64, from: u32, docs: u32) -> u32 {
     count
 }
 
-@inline(never) fn text_parts(t: Table, fields: [u64]) -> Vec<TextPart> from { t } fails { artery.core.Error } {
+@inline(never) fn text_parts(t: Table, fields: [u64]) -> Vec<TextPart> from { t } fails { spike.core.Error } {
     let segments = t.store.segments()
     let out: Vec<TextPart> = []
     for field in fields {
         for i in 0..segments.len() {
             let docs = segments[i].head.docs
             let non_null = match stored_present(segments[i], field.to_u32())? {
-                .Some(bits) => artery.core.DocBits.count(bits)
+                .Some(bits) => spike.core.DocBits.count(bits)
                 .None => docs
             }
             out.push(TextPart { field, source: i, segment: segments[i].id, from: 0, docs, non_null, index: open_text(segments[i], field.to_u32())? })
         }
         for run in t.logged.texts[field] {
-            let index = artery.text.Index.open(run.index.terms, run.index.postings, run.index.norms, run.docs)?
+            let index = spike.text.Index.open(run.index.terms, run.index.postings, run.index.norms, run.docs)?
             let non_null = logged_non_null(t.logged, field, run.from, run.docs)
-            out.push(TextPart { field, source: segments.len(), segment: artery.storage.LOG_SEGMENT, from: run.from, docs: run.docs, non_null, index })
+            out.push(TextPart { field, source: segments.len(), segment: spike.storage.LOG_SEGMENT, from: run.from, docs: run.docs, non_null, index })
         }
     }
     out
 }
 
-@inline(never) fn TextSearch.run(s: TextSearch, words: artery.core.Words, k: u32) -> Vec<(artery.core.RowId, f32)> fails { artery.core.Error } {
+@inline(never) fn TextSearch.run(s: TextSearch, words: spike.core.Words, k: u32) -> Vec<(spike.core.RowId, f32)> fails { spike.core.Error } {
     if k == 0 { return [] }
-    let hits: Vec<artery.core.Scored> = if words is .Match { .. } | .Phrase { .. } { s.find(words, .Some(k))? } else { s.combine(words)? }
-    let top: artery.core.TopK<artery.core.Scored> = artery.core.TopK.new(k.to_u64())
+    let hits: Vec<spike.core.Scored> = if words is .Match { .. } | .Phrase { .. } { s.find(words, .Some(k))? } else { s.combine(words)? }
+    let top: spike.core.TopK<spike.core.Scored> = spike.core.TopK.new(k.to_u64())
     for hit in hits { top.push(hit) }
     [(hit.row, hit.score) for hit in top.finish()]
 }
@@ -129,7 +133,7 @@ priv enum Join {
     Never
 }
 
-@inline(never) priv fn TextSearch.combine(s: TextSearch, words: artery.core.Words) -> Vec<artery.core.Scored> fails { artery.core.Error } {
+@inline(never) priv fn TextSearch.combine(s: TextSearch, words: spike.core.Words) -> Vec<spike.core.Scored> fails { spike.core.Error } {
     match words {
         .Match { .. } | .Phrase { .. } => s.find(words, .None)?
         .Best(of) => s.fold(of, .Best)?
@@ -145,16 +149,16 @@ priv enum Join {
 }
 
 @derive(Copy)
-priv struct CombinedHit { row: artery.core.RowId, term: u32, tf: f64 }
+priv struct CombinedHit { row: spike.core.RowId, term: u32, tf: f64 }
 
-@inline(never) priv fn TextSearch.combined(s: TextSearch, text: str, columns: [str], boosts: [f32], all: bool) -> Vec<artery.core.Scored> fails { artery.core.Error } {
+@inline(never) priv fn TextSearch.combined(s: TextSearch, text: str, columns: [str], boosts: [f32], all: bool) -> Vec<spike.core.Scored> fails { spike.core.Error } {
     if columns.is_empty() { fail .Invalid { what: "a combined text search needs at least one column" } }
     let weights: Vec<f32> = if boosts.is_empty() { Vec.filled(columns.len(), 1.0f32) } else { boosts.to_vec() }
     if weights.len() != columns.len() { fail .Invalid { what: "combined text search boosts must match the number of columns" } }
     for w in weights { if !(w >= 1.0 && w <= std.f32.MAX) { fail .Invalid { what: "combined text search boosts must be at least 1" } } }
     let fields: Vec<u64> = []
     for name in columns { fields.push(field_named(s.schema, name)?) }
-    let raw_terms = artery.text.tokenize(text, s.schema.fields[fields[0]].text, s.text_data)?
+    let raw_terms = spike.text.tokenize(text, s.schema.fields[fields[0]].text, s.text_data)?
     let terms: Vec<str> = []
     for term in raw_terms {
         if !terms.any({ have => have == term }) { terms.push(term.clone()) }
@@ -212,21 +216,21 @@ priv struct CombinedHit { row: artery.core.RowId, term: u32, tf: f64 }
                         .None => true
                     }
                     if keep {
-                        entries.push(CombinedHit { row: artery.core.RowId { segment: part.segment, doc }, term: ti.to_u32(), tf: w * tf.to_f64() })
+                        entries.push(CombinedHit { row: spike.core.RowId { segment: part.segment, doc }, term: ti.to_u32(), tf: w * tf.to_f64() })
                     }
                 }
             }
         }
     }
     if entries.is_empty() { return [] }
-    artery.core.sort_by(mut entries) { a, b =>
+    spike.core.sort_by(mut entries) { a, b =>
         let by = a.row.cmp(b.row)
         if by is .Equal { a.term.cmp(b.term) } else { by }
     }
 
     let k1 = 1.2f64
     let b = 0.75f64
-    let out: Vec<artery.core.Scored> = []
+    let out: Vec<spike.core.Scored> = []
     let i: u64 = 0
     while i < entries.len() {
         let row = entries[i].row
@@ -263,21 +267,21 @@ priv struct CombinedHit { row: artery.core.RowId, term: u32, tf: f64 }
                 }
                 score += idfs[term.to_u64()] * (k1 + 1.0) * tf / (tf + norm)
             }
-            out.push(artery.core.Scored { row, score: score.to_f32() })
+            out.push(spike.core.Scored { row, score: score.to_f32() })
         }
         i = end
     }
     out
 }
 
-priv fn TextSearch.fold(s: TextSearch, of: Vec<artery.core.Words>, how: Join) -> Vec<artery.core.Scored> fails { artery.core.Error } {
+priv fn TextSearch.fold(s: TextSearch, of: Vec<spike.core.Words>, how: Join) -> Vec<spike.core.Scored> fails { spike.core.Error } {
     let out = s.combine(of[0])?
     for i in 1..of.len() { out = join(out, s.combine(of[i])?, how) }
     out
 }
 
-priv fn join(a: [artery.core.Scored], b: [artery.core.Scored], how: Join) -> Vec<artery.core.Scored> {
-    let out: Vec<artery.core.Scored> = []
+priv fn join(a: [spike.core.Scored], b: [spike.core.Scored], how: Join) -> Vec<spike.core.Scored> {
+    let out: Vec<spike.core.Scored> = []
     let (i, j): (u64, u64) = (0, 0)
     while i < a.len() || j < b.len() {
         let first = i < a.len() && (j == b.len() || a[i].row <= b[j].row)
@@ -294,16 +298,16 @@ priv fn join(a: [artery.core.Scored], b: [artery.core.Scored], how: Join) -> Vec
             .With { by } => if first { x + by * y } else { continue }
             .Never => if first && !second { x } else { continue }
         }
-        out.push(artery.core.Scored { row, score })
+        out.push(spike.core.Scored { row, score })
     }
     out
 }
 
-priv fn TextSearch.find(s: TextSearch, words: artery.core.Words, k: Option<u32>) -> Vec<artery.core.Scored> fails { artery.core.Error } {
+priv fn TextSearch.find(s: TextSearch, words: spike.core.Words, k: Option<u32>) -> Vec<spike.core.Scored> fails { spike.core.Error } {
     let (column, boost) = match words { .Match { column, boost, .. } => (column.clone(), boost), .Phrase { column, .. } => (column.clone(), 1.0f32), _ => return [] }
     if !(boost >= 0.0 && boost <= std.f32.MAX) { fail .Invalid { what: "a boost must be 0 or more" } }
     let fields = text_fields(s.schema, if column is .Some(_) { column } else { s.column.clone() })?
-    let hits: Vec<artery.core.Scored> = []
+    let hits: Vec<spike.core.Scored> = []
     let start: u64 = 0
     while start < s.parts.len() {
         let end = start
@@ -314,13 +318,13 @@ priv fn TextSearch.find(s: TextSearch, words: artery.core.Words, k: Option<u32>)
     let ordered = true
     for i in 1..hits.len() { ordered = ordered && hits[i - 1].row < hits[i].row }
     if ordered { return hits }
-    artery.core.sort_by(mut hits) { a, b => if a.row == b.row { a.cmp(b) } else { a.row.cmp(b.row) } }
+    spike.core.sort_by(mut hits) { a, b => if a.row == b.row { a.cmp(b) } else { a.row.cmp(b.row) } }
     [hits[i] for i in 0..hits.len() if i == 0 || hits[i].row != hits[i - 1].row]
 }
 
-priv fn TextSearch.find_in(s: TextSearch, words: artery.core.Words, start: u64, end: u64, k: Option<u32>, boost: f32, mut hits: Vec<artery.core.Scored>) fails { artery.core.Error } {
+priv fn TextSearch.find_in(s: TextSearch, words: spike.core.Words, start: u64, end: u64, k: Option<u32>, boost: f32, mut hits: Vec<spike.core.Scored>) fails { spike.core.Error } {
     let .Some(wanted) = s.terms_of(words, start, end)? else { return }
-    let stats = artery.text.Stats { found: Vec.filled(wanted.terms.len(), 0) }
+    let stats = spike.text.Stats { found: Vec.filled(wanted.terms.len(), 0) }
     for i in start..end { s.parts[i].index.add_stats(wanted.terms, mut stats)? }
     for i in start..end {
         let TextPart { source, segment, from, docs, index, .. } = s.parts[i]
@@ -333,34 +337,34 @@ priv fn TextSearch.find_in(s: TextSearch, words: artery.core.Words, start: u64, 
             }
             .None => matches_in(index, wanted, stats, .All { n: docs }, k)?
         }
-        for x in found { hits.push(artery.core.Scored { row: artery.core.RowId { segment, doc: from + x.doc }, score: x.score * boost }) }
+        for x in found { hits.push(spike.core.Scored { row: spike.core.RowId { segment, doc: from + x.doc }, score: x.score * boost }) }
     }
 }
 
-priv fn TextSearch.terms_of(s: TextSearch, words: artery.core.Words, start: u64, end: u64) -> Option<artery.text.Wanted> fails { artery.core.Error } {
+priv fn TextSearch.terms_of(s: TextSearch, words: spike.core.Words, start: u64, end: u64) -> Option<spike.text.Wanted> fails { spike.core.Error } {
     if !is_plain(words) { return s.rare_terms_of(words, start, end)? }
     let .Match { text, .. } = words else { return .None }
-    let terms = artery.text.tokenize(text, s.schema.fields[s.parts[start].field].text, s.text_data)?
-    artery.core.sort(mut terms)
-    if terms.is_empty() { .None } else { .Some(artery.text.Wanted { places: Vec.filled(terms.len(), 0), terms, how: .Any }) }
+    let terms = spike.text.tokenize(text, s.schema.fields[s.parts[start].field].text, s.text_data)?
+    spike.core.sort(mut terms)
+    if terms.is_empty() { .None } else { .Some(spike.text.Wanted { places: Vec.filled(terms.len(), 0), terms, how: .Any }) }
 }
 
-@inline(never) priv fn TextSearch.rare_terms_of(s: TextSearch, words: artery.core.Words, start: u64, end: u64) -> Option<artery.text.Wanted> fails { artery.core.Error } {
-    let rules: view artery.core.TextRules = s.schema.fields[s.parts[start].field].text
+@inline(never) priv fn TextSearch.rare_terms_of(s: TextSearch, words: spike.core.Words, start: u64, end: u64) -> Option<spike.text.Wanted> fails { spike.core.Error } {
+    let rules: view spike.core.TextRules = s.schema.fields[s.parts[start].field].text
     let places: Vec<u32> = []
     if words is .Phrase { text, slop, .. } {
-        let terms = artery.text.tokenize_at(text, rules, s.text_data, mut places)?
-        return if terms.is_empty() { .None } else { .Some(artery.text.Wanted { terms, places, how: .Phrase { slop } }) }
+        let terms = spike.text.tokenize_at(text, rules, s.text_data, mut places)?
+        return if terms.is_empty() { .None } else { .Some(spike.text.Wanted { terms, places, how: .Phrase { slop } }) }
     }
     let .Match { text, all, fuzzy, .. } = words else { return .None }
-    let how: artery.text.How = if all { .All } else { .Any }
+    let how: spike.text.How = if all { .All } else { .Any }
     if fuzzy.edits == 0 {
-        let terms = artery.text.tokenize_at(text, rules, s.text_data, mut places)?
-        return if terms.is_empty() { .None } else { .Some(artery.text.Wanted { terms, places, how }) }
+        let terms = spike.text.tokenize_at(text, rules, s.text_data, mut places)?
+        return if terms.is_empty() { .None } else { .Some(spike.text.Wanted { terms, places, how }) }
     }
-    let as_is = artery.core.TextRules { lower_case: false, ..artery.core.TextRules.plain() }
-    let near = artery.text.tokenize_at(text, as_is, s.text_data, mut places)?
-    let out = artery.text.Wanted { terms: [], places: [], how }
+    let as_is = spike.core.TextRules { lower_case: false, ..spike.core.TextRules.plain() }
+    let near = spike.text.tokenize_at(text, as_is, s.text_data, mut places)?
+    let out = spike.text.Wanted { terms: [], places: [], how }
     let i: u64 = 0
     while i < near.len() {
         let room = fuzzy.most.to_u64() - out.terms.len()
@@ -370,7 +374,7 @@ priv fn TextSearch.terms_of(s: TextSearch, words: artery.core.Words, start: u64,
             for part in start..end { found.append_move(s.parts[part].index.near(near[i], fuzzy.edits, fuzzy.prefix, room)?) }
             i += 1
         }
-        artery.core.sort(mut found)
+        spike.core.sort(mut found)
         let had = out.terms.len()
         for term in found {
             if out.terms.len() - had == room { break }
@@ -380,16 +384,16 @@ priv fn TextSearch.terms_of(s: TextSearch, words: artery.core.Words, start: u64,
         }
         if all && out.terms.len() == had { return .None }
     }
-    if !all { artery.core.sort(mut out.terms) }
+    if !all { spike.core.sort(mut out.terms) }
     if out.terms.is_empty() { .None } else { .Some(out) }
 }
 
-priv fn matches_in(index: artery.text.Index, wanted: artery.text.Wanted, stats: artery.text.Stats, docs: artery.core.AnyDocs, k: Option<u32>) -> Vec<artery.core.Match> fails { artery.core.Error } {
-    let bm25 = artery.text.Bm25 {}
+priv fn matches_in(index: spike.text.Index, wanted: spike.text.Wanted, stats: spike.text.Stats, docs: spike.core.AnyDocs, k: Option<u32>) -> Vec<spike.core.Match> fails { spike.core.Error } {
+    let bm25 = spike.text.Bm25 {}
     if wanted.how is .Any && k is .Some(best) {
         if SINGLE { return index.search(wanted.terms, stats, bm25, docs, best)? }
         return match docs {
-            .All { n } => index.search(wanted.terms, stats, bm25, artery.core.AllDocs { n }, best)?
+            .All { n } => index.search(wanted.terms, stats, bm25, spike.core.AllDocs { n }, best)?
             .Some { bits } => index.search(wanted.terms, stats, bm25, bits, best)?
         }
     }

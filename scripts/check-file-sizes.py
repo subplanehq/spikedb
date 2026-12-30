@@ -12,19 +12,13 @@ from pathlib import Path
 MAX_LINES = 800
 ROOTS = (
     "pkg",
-    "bindings/python/arterydb",
+    "bindings/python/spikedb",
     "bindings/node/src",
     "bindings/wasm/src",
 )
 EXTENSIONS = (".blood", ".py", ".ts", ".c")
 
-LEGACY_MAX_LINES: dict[str, int] = {
-    "pkg/capi/capi.blood": 937,
-    "pkg/engine/engine.blood": 1010,
-    "pkg/storage/s3.blood": 1393,
-    "pkg/storage/storage.blood": 1772,
-    "pkg/text/search.blood": 1127,
-}
+LEGACY_MAX_LINES: dict[str, int] = {}
 
 
 def is_production(rel: str) -> bool:
@@ -103,7 +97,7 @@ class SelfTest(unittest.TestCase):
         accepted = [
             "pkg/core/core.blood",
             "pkg/storage/storage.blood",
-            "bindings/python/arterydb/client.py",
+            "bindings/python/spikedb/client.py",
             "bindings/node/src/index.ts",
             "bindings/wasm/src/browser.ts",
             "pkg/capi/capi.blood",
@@ -113,7 +107,7 @@ class SelfTest(unittest.TestCase):
             "pkg/core/tests/bar.py",
             "pkg/core/foo_tests.blood",
             "pkg/engine/foo_bench.blood",
-            "bindings/python/arterydb/foo_test.py",
+            "bindings/python/spikedb/foo_test.py",
             "bindings/node/src/foo.test.ts",
             "pkg/text/snowball.blood",
             "pkg/text/languages.blood",

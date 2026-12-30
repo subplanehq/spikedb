@@ -1,15 +1,15 @@
-namespace artery.fusion
+namespace spike.fusion
 
 /// A row returned by [[fuse_all]], carrying its fused score plus each leg's raw score when present.
 @derive(Copy, Eq, Show)
 pub struct Fused {
-    pub row: artery.core.RowId
+    pub row: spike.core.RowId
     pub score: f32
     pub distance: Option<f32>
     pub text_score: Option<f32>
 }
 
-priv fn validate_fusion(how: artery.core.Fusion) fails { artery.core.Error } {
+priv fn validate_fusion(how: spike.core.Fusion) fails { spike.core.Error } {
     match how {
         .Rrf { k } => if !(k >= 0.0 && k < 1.0e30) { fail .Invalid { what: "the RRF constant must be 0 or more" } }
         .Linear { weight } => if !(weight >= 0.0 && weight <= 1.0) { fail .Invalid { what: "the fusion weight must be between 0 and 1" } }
@@ -25,35 +25,39 @@ priv fn validate_fusion(how: artery.core.Fusion) fails { artery.core.Error } {
 /// first place counts.
 @inline(never)
 pub fn fuse(
-    vector: [(artery.core.RowId, f32)],
-    text: [(artery.core.RowId, f32)],
-    how: artery.core.Fusion,
+    vector: [(spike.core.RowId, f32)],
+    text: [(spike.core.RowId, f32)],
+    how: spike.core.Fusion,
     limit: u32,
-) -> Vec<artery.core.Scored> fails { artery.core.Error } {
+) -> Vec<spike.core.Scored> fails { spike.core.Error } {
     validate_fusion(how)?
     let totals = Totals.new(vector.len() + text.len())
     let (vlow, vhigh) = if how is .Linear { .. } { linear_bounds(vector, true) } else { (0.0f64, 0.0f64) }
+    let vrank: u64 = 0
     for i in 0..vector.len() {
         let at = totals.place_of(vector[i].0)
         if at == totals.rows.len() {
-            totals.rows.push(Total { row: vector[i].0, sum: score_at(how, i, vector[i].1, true, vlow, vhigh) })
+            totals.rows.push(Total { row: vector[i].0, sum: score_at(how, vrank, vector[i].1, true, vlow, vhigh) })
+            vrank += 1
         }
     }
     let (tlow, thigh) = if how is .Linear { .. } { linear_bounds(text, false) } else { (0.0f64, 0.0f64) }
+    let trank: u64 = 0
     for i in 0..text.len() {
         let at = totals.place_of(text[i].0)
         if at == totals.rows.len() { totals.rows.push(Total { row: text[i].0 }) }
         if !totals.rows[at].in_text {
-            totals.rows[at].sum += score_at(how, i, text[i].1, false, tlow, thigh)
+            totals.rows[at].sum += score_at(how, trank, text[i].1, false, tlow, thigh)
             totals.rows[at].in_text = true
+            trank += 1
         }
     }
-    let top = artery.core.TopK.new<artery.core.Scored>(limit.to_u64())
+    let top = spike.core.TopK.new<spike.core.Scored>(limit.to_u64())
     let worst = -1.0f32
     for t in totals.rows {
         let score = t.sum.to_f32()
         if score < worst { continue }
-        if top.push(artery.core.Scored { row: t.row, score }) && top.is_full() {
+        if top.push(spike.core.Scored { row: t.row, score }) && top.is_full() {
             if top.worst() is .Some(last) { worst = last.score }
         }
     }
@@ -63,25 +67,28 @@ pub fn fuse(
 /// Like [[fuse]], also preserving each row's raw vector distance and text score (or `.None` when absent).
 @inline(never)
 pub fn fuse_all(
-    vector: [(artery.core.RowId, f32)],
-    text: [(artery.core.RowId, f32)],
-    how: artery.core.Fusion,
+    vector: [(spike.core.RowId, f32)],
+    text: [(spike.core.RowId, f32)],
+    how: spike.core.Fusion,
     limit: u32,
-) -> Vec<Fused> fails { artery.core.Error } {
+) -> Vec<Fused> fails { spike.core.Error } {
     validate_fusion(how)?
     let totals = Totals.new(vector.len() + text.len())
     let distances: Vec<Option<f32>> = Vec.with_capacity(vector.len() + text.len())
     let text_scores: Vec<Option<f32>> = Vec.with_capacity(vector.len() + text.len())
     let (vlow, vhigh) = if how is .Linear { .. } { linear_bounds(vector, true) } else { (0.0f64, 0.0f64) }
+    let vrank: u64 = 0
     for i in 0..vector.len() {
         let at = totals.place_of(vector[i].0)
         if at == totals.rows.len() {
-            totals.rows.push(Total { row: vector[i].0, sum: score_at(how, i, vector[i].1, true, vlow, vhigh) })
+            totals.rows.push(Total { row: vector[i].0, sum: score_at(how, vrank, vector[i].1, true, vlow, vhigh) })
             distances.push(.Some(vector[i].1))
             text_scores.push(.None)
+            vrank += 1
         }
     }
     let (tlow, thigh) = if how is .Linear { .. } { linear_bounds(text, false) } else { (0.0f64, 0.0f64) }
+    let trank: u64 = 0
     for i in 0..text.len() {
         let at = totals.place_of(text[i].0)
         if at == totals.rows.len() {
@@ -90,17 +97,18 @@ pub fn fuse_all(
             text_scores.push(.None)
         }
         if !totals.rows[at].in_text {
-            totals.rows[at].sum += score_at(how, i, text[i].1, false, tlow, thigh)
+            totals.rows[at].sum += score_at(how, trank, text[i].1, false, tlow, thigh)
             totals.rows[at].in_text = true
             text_scores[at] = .Some(text[i].1)
+            trank += 1
         }
     }
-    let top = artery.core.TopK.new<artery.core.Scored>(limit.to_u64())
+    let top = spike.core.TopK.new<spike.core.Scored>(limit.to_u64())
     let worst = -1.0f32
     for t in totals.rows {
         let score = t.sum.to_f32()
         if score < worst { continue }
-        if top.push(artery.core.Scored { row: t.row, score }) && top.is_full() {
+        if top.push(spike.core.Scored { row: t.row, score }) && top.is_full() {
             if top.worst() is .Some(last) { worst = last.score }
         }
     }
@@ -113,7 +121,7 @@ pub fn fuse_all(
 }
 
 @derive(Copy)
-priv struct Total { row: artery.core.RowId, sum: f64 = 0.0, in_text: bool = false }
+priv struct Total { row: spike.core.RowId, sum: f64 = 0.0, in_text: bool = false }
 
 priv struct Totals { rows: Vec<Total>, slots: Vec<u32> }
 
@@ -124,7 +132,7 @@ priv fn Totals.new(most: u64) -> Totals {
 }
 
 @overflow(wrap)
-priv fn Totals.place_of(mut t: Totals, row: artery.core.RowId) -> u64 {
+priv fn Totals.place_of(mut t: Totals, row: spike.core.RowId) -> u64 {
     let mask = t.slots.len() - 1
     let at = ((row.to_u64() * 0x9e37_79b9_7f4a_7c15) >> 32) & mask
     while t.slots[at] != 0 {
@@ -136,7 +144,7 @@ priv fn Totals.place_of(mut t: Totals, row: artery.core.RowId) -> u64 {
     t.rows.len()
 }
 
-priv fn linear_bounds(list: [(artery.core.RowId, f32)], near: bool) -> (f64, f64) {
+priv fn linear_bounds(list: [(spike.core.RowId, f32)], near: bool) -> (f64, f64) {
     let inf = 1.0f64 / 0.0
     let low = inf
     let high = -inf
@@ -150,7 +158,7 @@ priv fn linear_bounds(list: [(artery.core.RowId, f32)], near: bool) -> (f64, f64
     (low, high)
 }
 
-@inline priv fn score_at(how: artery.core.Fusion, i: u64, raw: f32, near: bool, low: f64, high: f64) -> f64 {
+@inline priv fn score_at(how: spike.core.Fusion, i: u64, raw: f32, near: bool, low: f64, high: f64) -> f64 {
     match how {
         .Rrf { k } => 1.0 / (k.to_f64() + (i + 1).to_f64())
         .Linear { weight } => {
@@ -162,5 +170,6 @@ priv fn linear_bounds(list: [(artery.core.RowId, f32)], near: bool) -> (f64, f64
 }
 
 priv fn scaled(v: f64, low: f64, high: f64) -> f64 {
-    if v >= high { 1.0 } else if v > low { (v - low) / (high - low) } else { 0.0 }
+    if low > high { if v == 1.0 / 0.0 { 1.0 } else { 0.0 } }
+    else if v >= high { 1.0 } else if v > low { (v - low) / (high - low) } else { 0.0 }
 }

@@ -1,4 +1,4 @@
-"""Copy-on-write table branches, run against LanceDB itself and against ArteryDB."""
+"""Copy-on-write table branches, run against LanceDB itself and against SpikeDB."""
 
 import asyncio
 import datetime
@@ -11,7 +11,7 @@ ERRORS = (ValueError, RuntimeError)
 NOW = datetime.timedelta(0)
 
 
-@pytest.fixture(params=["lancedb", "arterydb"])
+@pytest.fixture(params=["lancedb", "spikedb"])
 def module(request):
     if request.param == "lancedb":
         pytest.importorskip("lancedb")
@@ -126,9 +126,9 @@ def test_duplicate_main_and_checkout_errors(db):
     for wrong in wrongs:
         with pytest.raises(ERRORS):
             wrong()
-    from arterydb.exceptions import InvalidInputError
-    import arterydb
-    db2 = arterydb.connect(db.uri if hasattr(db, "uri") else str(db))
+    from spikedb.exceptions import InvalidInputError
+    import spikedb
+    db2 = spikedb.connect(db.uri if hasattr(db, "uri") else str(db))
     t2 = db2.create_table("t2", rows(1))
     for name in ("a/b", "a\b", "CON", "com1.txt", "lpt9"):
         with pytest.raises(InvalidInputError):
@@ -204,7 +204,7 @@ def test_gc_and_cleanup_keep_branch_files(module, db, tmp_path):
     table.branches.delete("dev")
     assert table.branches.list() == {}
     assert ids(table)[-1] == 200
-    if module.__name__ == "arterydb":
+    if module.__name__ == "spikedb":
         folder = tmp_path / "db" / "t.artery"
         names = sorted(p.name for p in folder.iterdir())
         assert not any(name.startswith("BRANCH-") for name in names)
@@ -233,8 +233,8 @@ def test_branches_persist_across_reopen(module, tmp_path):
 
 
 def test_diff_and_cherry_pick(tmp_path):
-    arterydb = importlib.import_module("arterydb")
-    db = arterydb.connect(tmp_path / "db")
+    spikedb = importlib.import_module("spikedb")
+    db = spikedb.connect(tmp_path / "db")
     table = db.create_table("t", rows(1, 2, 3))
     dev = table.branches.create("dev")
     dev.add(rows(4))
@@ -273,8 +273,8 @@ def test_diff_and_cherry_pick(tmp_path):
 
 
 def test_diff_and_cherry_pick_conflicts(tmp_path):
-    arterydb = importlib.import_module("arterydb")
-    db = arterydb.connect(tmp_path / "db")
+    spikedb = importlib.import_module("spikedb")
+    db = spikedb.connect(tmp_path / "db")
     table = db.create_table("t", rows(1, 2, 3))
 
     schema_branch = table.branches.create("schema")
@@ -310,10 +310,10 @@ def test_diff_and_cherry_pick_conflicts(tmp_path):
 
 
 def test_async_branches(tmp_path):
-    arterydb = importlib.import_module("arterydb")
+    spikedb = importlib.import_module("spikedb")
 
     async def run():
-        db = await arterydb.connect_async(tmp_path / "db")
+        db = await spikedb.connect_async(tmp_path / "db")
         table = await db.create_table("t", rows(1, 2))
         assert await table.current_branch() is None
         assert await table.branches.list() == {}
@@ -342,8 +342,8 @@ def test_async_branches(tmp_path):
 
 def test_branch_methods_match_on_tables(tmp_path):
     """The branch's own Table handles flags, tags, versions and checkout work against its history."""
-    arterydb = importlib.import_module("arterydb")
-    db = arterydb.connect(tmp_path / "db")
+    spikedb = importlib.import_module("spikedb")
+    db = spikedb.connect(tmp_path / "db")
     table = db.create_table("t", rows(1, 2))
     dev = table.branches.create("dev")
     dev.add(rows(3))

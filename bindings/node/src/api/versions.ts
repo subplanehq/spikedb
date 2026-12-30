@@ -1,4 +1,4 @@
-import { ArteryError } from "./errors.js";
+import { SpikeError } from "./errors.js";
 
 /** One state of a table. Each write that changes something makes the next, and the first is 1. */
 export interface Version {
@@ -43,14 +43,14 @@ export class History {
   }
 
   async restore(table: bigint, version: number | string | undefined, shown: bigint): Promise<void> {
-    if (version === undefined && shown === table) throw new ArteryError("Invalid", "Check out a version before restore, or name one");
+    if (version === undefined && shown === table) throw new SpikeError("Invalid", "Check out a version before restore, or name one");
     const number = version === undefined ? await this.driver.version(shown) : await versionNamed(this.driver, table, version);
     await this.driver.restore(table, number);
   }
 
   async optimize(table: bigint, cleanupOlderThan: Date): Promise<void> {
     const before = cleanupOlderThan.getTime();
-    if (Number.isNaN(before)) throw new ArteryError("Invalid", "cleanupOlderThan is not a valid date");
+    if (Number.isNaN(before)) throw new SpikeError("Invalid", "cleanupOlderThan is not a valid date");
     const clean = () => this.driver.clean(table, Math.max(Date.now() - before, 0) * MICROS);
     await clean();
     await this.driver.optimizeOnly(table);
@@ -94,10 +94,10 @@ export class Tags {
 
 async function versionNamed(driver: HistoryDriver, table: bigint, version: number | string): Promise<number> {
   if (typeof version === "number") {
-    if (!Number.isSafeInteger(version) || version < 0) throw new ArteryError("Invalid", `${version} is not a version`);
+    if (!Number.isSafeInteger(version) || version < 0) throw new SpikeError("Invalid", `${version} is not a version`);
     return version;
   }
   const { tags } = await driver.versions(table);
-  if (!Object.hasOwn(tags, version)) throw new ArteryError("NotFound", `There is no version called '${version}'`);
+  if (!Object.hasOwn(tags, version)) throw new SpikeError("NotFound", `There is no version called '${version}'`);
   return tags[version]!;
 }

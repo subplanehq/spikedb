@@ -1,15 +1,15 @@
 /// Generic code is compiled again for every type it is used with, which is fast to run and slow to
 /// download. For WebAssembly these types stand in for all the others, so there is one of each.
-namespace artery.engine
+namespace spike.engine
 
 const SINGLE: bool = std.os.target() is .Wasm
 
 @derive(Copy)
-priv enum AnyColumns { Logged { span: Span }, Given { batch: view artery.core.Batch }, Stored { columns: view artery.storage.SegmentColumns } }
+priv enum AnyColumns { Logged { span: Span }, Given { batch: view spike.core.Batch }, Stored { columns: view spike.storage.SegmentColumns } }
 
 priv fn in_memory(r: Rows) -> AnyColumns { .Logged { span: Span { rows: r, from: 0, docs: r.len } } }
 
-impl artery.core.Columns for AnyColumns {
+impl spike.core.Columns for AnyColumns {
     fn len(s: Self) -> u32 {
         match s {
             .Logged { span } => span.len()
@@ -83,11 +83,11 @@ impl artery.core.Columns for AnyColumns {
 }
 
 priv enum SearchScorer {
-    Exact { scorer: artery.vector.QueryScorer }
-    Coarse { scorer: artery.vector.CodeScorer }
+    Exact { scorer: spike.vector.QueryScorer }
+    Coarse { scorer: spike.vector.CodeScorer }
 }
 
-impl artery.core.Scorer for SearchScorer {
+impl spike.core.Scorer for SearchScorer {
     fn len(s: Self) -> u32 {
         match s { .Exact { scorer } => scorer.len(), .Coarse { scorer } => scorer.len() }
     }
@@ -103,11 +103,11 @@ impl artery.core.Scorer for SearchScorer {
 }
 
 priv enum BuildScorer {
-    Coarse { scorer: artery.vector.CodeScorer }
-    Row { vectors: artery.vector.Vectors, doc: u32 }
+    Coarse { scorer: spike.vector.CodeScorer }
+    Row { vectors: spike.vector.Vectors, doc: u32 }
 }
 
-impl artery.core.Scorer for BuildScorer {
+impl spike.core.Scorer for BuildScorer {
     fn len(s: Self) -> u32 {
         match s { .Coarse { scorer } => scorer.len(), .Row { vectors, .. } => vectors.len() }
     }
@@ -122,9 +122,9 @@ impl artery.core.Scorer for BuildScorer {
     }
 }
 
-priv struct AnyProbes { codes: Option<artery.vector.Codes>, vectors: artery.vector.Vectors }
+priv struct AnyProbes { codes: Option<spike.vector.Codes>, vectors: spike.vector.Vectors }
 
-impl artery.graph.Probes<BuildScorer> for AnyProbes {
+impl spike.graph.Probes<BuildScorer> for AnyProbes {
     fn probe(s: Self, doc: u32) -> BuildScorer {
         match s.codes {
             .Some(codes) => .Coarse { scorer: codes.query_row(s.vectors, doc) }

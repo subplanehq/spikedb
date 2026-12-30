@@ -1,9 +1,9 @@
-# ArteryDB for Python
+# SpikeDB for Python
 
 Vector, full-text and hybrid search inside your process, with the LanceDB API.
 
 ```python
-import arterydb as lancedb
+import spikedb as lancedb
 
 db = lancedb.connect("./my_local_db")
 table = db.create_table("documents", data=[
@@ -24,13 +24,14 @@ results = (
 ## Moving from LanceDB
 
 ```sh
-pip install 'arterydb[migrate]'
-arterydb-migrate ./my_local_db
+tools/build.sh
+python3 -m pip install -e 'bindings/python[migrate]'
+spikedb-migrate ./my_local_db
 ```
 
-This writes a `<name>.artery` beside each `<name>.lance`, keeps the metric of each vector index and the settings of each text index, and compares the copied values with the originals. The LanceDB files are not touched. Then change the import. From a checkout, the command is `tools/migrate ./my_local_db`.
+This writes a `<name>.artery` beside each `<name>.lance`, keeps the metric of each vector index and the settings of each text index, and compares the copied values with the originals. The LanceDB files are not touched. Then change the import. `tools/migrate ./my_local_db` does the same without installing. The package is not on PyPI yet, so install it from a checkout.
 
-`--encoding i8` stores vectors in a quarter of the space at some cost in recall, and `--to DIR` writes elsewhere. `arterydb-migrate --help` lists the rest.
+`--encoding i8` stores vectors in a quarter of the space at some cost in recall, and `--to DIR` writes elsewhere. `spikedb-migrate --help` lists the rest.
 
 ## Connections
 
@@ -49,8 +50,8 @@ several. `auto_optimize=False` leaves background optimizing to you.
 - **Branches:** `table.branches` has `list`, `create`, `checkout`, `delete`, `diff` and `cherry_pick`, and `current_branch()` names the branch. Branches are copy-on-write forks sharing segments; they can fork from main or another branch, a version or a tag, and a pinned `checkout(name, version)` is read-only.
 - **Indexes:** `create_index` in its older and its newer (`config=`) form, `create_scalar_index`, `create_fts_index`, `list_indices` and `index_stats`.
 - **Searches:** `search` with one vector, several vectors, text or an embedding string, then `where` (prefilter by default, `prefilter=False` for postfilter), `limit`, `offset`, `order_by`, `select`, `metric`, `distance_range`, `ef`, `with_row_id`, `rerank` (built-in or custom rerankers, `return_score="all"`), and `to_list`, `to_arrow`, `to_batches`, `to_pandas`, `to_polars` or `to_pydantic`.
-- **Text queries:** `arterydb.query` has `MatchQuery`, `PhraseQuery`, `BoostQuery`, `MultiMatchQuery`, `CombinedFieldsQuery` and `BooleanQuery`.
-- **Models and embeddings:** `arterydb.pydantic` has `LanceModel` and `Vector`; `arterydb.embeddings` has the registry, `TextEmbeddingFunction`, `SourceField`/`VectorField` and lazy `openai`, `sentence-transformers`, `ollama` and `huggingface` adapters. Configs persist in table metadata, missing or all-null vectors are embedded on write, and string searches embed the query for `auto`, `vector` or `hybrid` (not `fts`). `table.embedding_functions` lists the configs.
+- **Text queries:** `spikedb.query` has `MatchQuery`, `PhraseQuery`, `BoostQuery`, `MultiMatchQuery`, `CombinedFieldsQuery` and `BooleanQuery`.
+- **Models and embeddings:** `spikedb.pydantic` has `LanceModel` and `Vector`; `spikedb.embeddings` has the registry, `TextEmbeddingFunction`, `SourceField`/`VectorField` and lazy `openai`, `sentence-transformers`, `ollama` and `huggingface` adapters. Configs persist in table metadata, missing or all-null vectors are embedded on write, and string searches embed the query for `auto`, `vector` or `hybrid` (not `fts`). `table.embedding_functions` lists the configs.
 - **Async:** `connect_async`, and tables with `query()`, `vector_search()` and `search()`, plus async `tags`, `branches`, `index_stats`, `embedding_functions`, `verify` and `optimize`. Each call runs in a worker thread.
 - **Threads and processes:** several can use one table at the same time, and searches go on during `optimize`. Threads past the number of cores take turns, so they add little speed and cost little. A list of vectors in one `search` is spread over the cores by itself. On Windows, one process has a table open at a time and its calls take turns.
 
@@ -67,15 +68,15 @@ several. `auto_optimize=False` leaves background optimizing to you.
 - Every column but `UInt64`, bytes, fixed-size binary, decimals, nulls, structs and maps is indexed. In lists of texts, whole numbers, dates or times that is for `array_has`, `array_has_any` and `array_has_all`; other lists are read for every filter. So `create_scalar_index` only indexes the newest rows, and `list_indices` lists every such column. A table made by a version without the index for lists gets it from `create_index()`. `index_stats` accepts a column name or `<column>_idx` and returns `IndexStatistics` (`num_indexed_rows`, `num_unindexed_rows`, `index_type`, `distance_type`, `num_indices`) or `None`; `list_indices` carries the same counts.
 - Text search works before `create_fts_index`, in every string column. After it, only the columns you called it for are searched unless `fts_columns` names another.
 - `create_fts_index` has all 18 of LanceDB's languages, and its tokenizers `simple`, `whitespace`, `raw`, `ngram`, `code`, `icu` and `icu/split`. Asking for another, such as `jieba/default`, warns. `custom_stop_words` and `with_position` do what they do there. It takes several columns at once, and calling it again replaces the settings without `replace=True`.
-- `arterydb.query` has `MatchQuery`, `PhraseQuery`, `BoostQuery`, `MultiMatchQuery`, `CombinedFieldsQuery` and `BooleanQuery`, with the results and scores of LanceDB 0.42.1. That includes what its documentation does not say: `fuzziness=None` allows no differences, and with any other number the words of the query are not turned into stems. A phrase that names no column searches all indexed ones, where LanceDB fails, and `fts_columns` also holds for the parts of such a query that name no column. `CombinedFieldsQuery` requires finite boosts of at least 1, and all listed columns must share the same tokenizer rules.
-- `arterydb.rerankers` has `RRFReranker` and `LinearCombinationReranker`, and `Reranker` subclasses can implement `rerank_hybrid`, `rerank_vector` or `rerank_fts`; they return `pyarrow.Table`s with `_relevance_score`. `RRFReranker` and `LinearCombinationReranker(fill=1.0)` run in the library, other rerankers run in Python. With `return_score="all"` results keep `_rowid`, nullable `_distance` and `_score`, and `_relevance_score`. Reranking a vector search needs `query_string` when the query is not text.
+- `spikedb.query` has `MatchQuery`, `PhraseQuery`, `BoostQuery`, `MultiMatchQuery`, `CombinedFieldsQuery` and `BooleanQuery`, with the results and scores of LanceDB 0.42.1. That includes what its documentation does not say: `fuzziness=None` allows no differences, and with any other number the words of the query are not turned into stems. A phrase that names no column searches all indexed ones, where LanceDB fails, and `fts_columns` also holds for the parts of such a query that name no column. `CombinedFieldsQuery` requires finite boosts of at least 1, and all listed columns must share the same tokenizer rules.
+- `spikedb.rerankers` has `RRFReranker` and `LinearCombinationReranker`, and `Reranker` subclasses can implement `rerank_hybrid`, `rerank_vector` or `rerank_fts`; they return `pyarrow.Table`s with `_relevance_score`. `RRFReranker` and `LinearCombinationReranker(fill=1.0)` run in the library, other rerankers run in Python. With `return_score="all"` results keep `_rowid`, nullable `_distance` and `_score`, and `_relevance_score`. Reranking a vector search needs `query_string` when the query is not text.
 - In English, accents are removed before stemming, so "resume" also finds "résumé", which it does not in LanceDB.
 - Accents and vowel signs written as characters of their own belong to the word they are in, which matters most in Tamil and Hindi: LanceDB splits words there. Chinese characters and hiragana are a word each, unless you choose `icu`, which knows the words of Chinese, Japanese, Thai, Lao, Khmer and Burmese.
 - A table made before manifest version 6 leaves out the word "won", by mistake, until you call `create_fts_index`.
-- A table made by a version of ArteryDB without these rules keeps matching exact words until you call `create_fts_index`.
+- A table made by a version of SpikeDB without these rules keeps matching exact words until you call `create_fts_index`.
 - Tables run `optimize()` by themselves, in the background on one core, once 10,000 new or deleted rows wait for it. `connect(path, auto_optimize=False)` leaves it to you. Until it is done new rows are found by scanning, so call `optimize()` after a large `add` if you want fast searches right away: it uses every core. It makes a new version and can change `_rowid`s, so do not keep those. On Windows it does not run by itself.
 - `create_index(filter_column="tag")` makes vector searches that filter on `tag = '...'` faster, for about 60 bytes a row and a slower `optimize`. It is off by default.
-- `nprobes`, `refine_factor`, `fast_search` and `bypass_vector_index` are accepted and do nothing, as are the settings of LanceDB's index types, such as `num_partitions`. ArteryDB does not have those index types; `ef` is the setting that trades speed for recall.
+- `nprobes`, `refine_factor`, `fast_search` and `bypass_vector_index` are accepted and do nothing, as are the settings of LanceDB's index types, such as `num_partitions`. SpikeDB does not have those index types; `ef` is the setting that trades speed for recall.
 - Filters run before ranking; `where(..., prefilter=False)` applies them after ranking.
 - Not here yet: URI schemes other than `file://` and `s3://`, union columns, and `add(mode="overwrite")` on a branch. `optimize`'s `delete_unverified` and `retrain`, and `cleanup_old_versions(delete_unverified=...)`, do nothing.
 - With a filter that few rows pass, a search of a large table begins with the rows that lie near the query and stops when going on brings little, later the higher `ef` is. Builds before 25 December 2026 scored every row that passed, so at the same `ef` such a search is now faster but can find a little less: at 1 row in 100 of a million, 98% of the nearest at `ef(64)` instead of 99%, and 99% again at `ef(256)`.

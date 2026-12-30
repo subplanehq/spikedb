@@ -2,8 +2,8 @@
 import pyarrow as pa
 import pytest
 
-import arterydb
-from arterydb import migrate
+import spikedb
+from spikedb import migrate
 
 lancedb = pytest.importorskip("lancedb")
 pytest.importorskip("lance")
@@ -35,8 +35,8 @@ def test_one_command_then_only_the_import_changes(source, capsys):
         table = module.connect(source).open_table("docs")
         return table.search([7.0, 1.0, -3.0]).where("ok").limit(5).to_list()
 
-    assert nearest(arterydb) == nearest(lancedb)
-    assert arterydb.connect(source).open_table("docs").to_arrow().to_pylist() == ROWS
+    assert nearest(spikedb) == nearest(lancedb)
+    assert spikedb.connect(source).open_table("docs").to_arrow().to_pylist() == ROWS
 
 
 def test_deleted_rows_and_nulls(source, tmp_path):
@@ -44,7 +44,7 @@ def test_deleted_rows_and_nulls(source, tmp_path):
     table.delete("id < 100")
     table.add([{"id": 1000, "vector": [1.0, 2.0, 3.0]}])
     assert migrate.main([str(source / "docs.lance"), "--to", str(tmp_path / "new")]) == 0
-    copied = arterydb.connect(tmp_path / "new").open_table("docs")
+    copied = spikedb.connect(tmp_path / "new").open_table("docs")
     assert copied.to_arrow().to_pylist() == table.to_arrow().to_pylist()
 
 
@@ -52,8 +52,8 @@ def test_the_index_metric_carries_over(source):
     table = lancedb.connect(source).open_table("docs")
     table.create_index(metric="cosine", num_partitions=1, num_sub_vectors=1)
     assert migrate.main([str(source)]) == 0
-    copied = arterydb.connect(source).open_table("docs")
-    assert copied.schema.field("vector").metadata[b"artery.metric"] == b"cosine"
+    copied = spikedb.connect(source).open_table("docs")
+    assert copied.schema.field("vector").metadata[b"spike.metric"] == b"cosine"
     [nearest] = copied.search([0.0, 1.0, 0.0]).limit(1).to_list()
     assert nearest["_distance"] == pytest.approx(0.0, abs=1e-6) and nearest["id"] == 0
 
@@ -62,7 +62,7 @@ def test_text_settings_carry_over(source):
     table = lancedb.connect(source).create_table("notes", [{"file": "hr.pdf", "text": "Refunds"}, {"file": "b", "text": "hr"}])
     table.create_index("text", config=lancedb.index.FTS(stem=False, max_token_length=None))
     assert migrate.main([str(source)]) == 0
-    copied = arterydb.connect(source).open_table("notes")
+    copied = spikedb.connect(source).open_table("notes")
     for query, files in (("hr", ["b"]), ("refund", []), ("refunds", ["hr.pdf"])):
         for t in (table, copied):
             assert [row["file"] for row in t.search(query, query_type="fts").to_list()] == files
@@ -72,7 +72,7 @@ def test_positions_and_stop_words_carry_over(tmp_path):
     table = lancedb.connect(tmp_path).create_table("notes", [{"text": "quick the brown"}, {"text": "quick brown"}])
     table.create_index("text", config=lancedb.index.FTS(with_position=True, custom_stop_words=["brown"]))
     assert migrate.main([str(tmp_path)]) == 0
-    copied = arterydb.connect(tmp_path).open_table("notes")
+    copied = spikedb.connect(tmp_path).open_table("notes")
     for query, found in (("brown", 0), ("the", 1), ('"quick the"', 1), ('"the quick"', 0), ('"quick brown"', 2)):
         for t in (table, copied):
             assert len(t.search(query, query_type="fts").to_list()) == found, query
@@ -93,15 +93,15 @@ def test_tokenizers_carry_over(tmp_path):
         for word in words:
             found = [
                 sorted(row["text"] for row in each.open_table(name).search(word, query_type="fts").to_list())
-                for each in (db, arterydb.connect(tmp_path))
+                for each in (db, spikedb.connect(tmp_path))
             ]
             assert found[0] == found[1]
 
 
 def test_a_smaller_encoding_keeps_the_nearest_row(source):
     assert migrate.main([str(source), "--encoding", "i8"]) == 0
-    copied = arterydb.connect(source).open_table("docs")
-    assert copied.schema.field("vector").metadata[b"artery.encoding"] == b"i8"
+    copied = spikedb.connect(source).open_table("docs")
+    assert copied.schema.field("vector").metadata[b"spike.encoding"] == b"i8"
     assert copied.search([299.0, 1.0, -149.5]).limit(1).to_list()[0]["id"] == 299
 
 
@@ -115,9 +115,9 @@ def test_vectors_of_bytes_stay_bytes(tmp_path, encoding):
     def nearest(module):
         return [row["_distance"] for row in module.connect(path).open_table("t").search([9, 9]).limit(5).to_list()]
 
-    copied = arterydb.connect(path).open_table("t")
+    copied = spikedb.connect(path).open_table("t")
     assert copied.schema.field("vector").type == pa.list_(pa.uint8(), 2) and copied.to_arrow().to_pylist() == rows
-    assert nearest(arterydb) == nearest(lancedb)
+    assert nearest(spikedb) == nearest(lancedb)
 
 
 MAP = pa.map_(pa.string(), pa.int64())
@@ -135,7 +135,7 @@ def test_uint64_and_map_migrate_natively(tmp_path):
     )
     lancedb.connect(path).create_table("t", data=rows)
     assert migrate.main([str(path)]) == 0
-    copied = arterydb.connect(path).open_table("t")
+    copied = spikedb.connect(path).open_table("t")
     assert copied.schema.field("u").type == pa.uint64()
     assert copied.schema.field("m").type == MAP
     assert copied.to_arrow().to_pylist() == rows.to_pylist()
@@ -168,7 +168,7 @@ def test_unsupported_columns_stop_the_table_unless_skipped(tmp_path, monkeypatch
 
     assert migrate.main([str(path), "--skip-unsupported"]) == 0
     assert "without u" in capsys.readouterr().out
-    assert arterydb.connect(path).open_table("t").schema.names == ["id", "vector"]
+    assert spikedb.connect(path).open_table("t").schema.names == ["id", "vector"]
 
 
 def test_a_failed_run_leaves_nothing_behind(source, monkeypatch, capsys):
@@ -188,7 +188,7 @@ def test_empty_table(tmp_path):
     schema = pa.schema([("id", pa.int64()), ("vector", pa.list_(pa.float32(), 4))])
     lancedb.connect(tmp_path).create_table("empty", schema=schema)
     assert migrate.main([str(tmp_path)]) == 0
-    assert arterydb.connect(tmp_path).open_table("empty").count_rows() == 0
+    assert spikedb.connect(tmp_path).open_table("empty").count_rows() == 0
 
 
 def test_names_what_is_missing(tmp_path, source, capsys):

@@ -1,7 +1,7 @@
 /// Old versions, against a list of what the table held after each write.
-namespace artery.engine
+namespace spike.engine
 
-priv fn check_history(db: Database, mut t: Table, history: [Vec<i64>]) needs { std.sys.Fs, std.tasks.Tasks, artery.storage.StoreOps } fails { artery.core.Error } {
+priv fn check_history(db: Database, mut t: Table, history: [Vec<i64>]) needs { std.sys.Fs, std.tasks.Tasks, spike.storage.StoreOps } fails { spike.core.Error } {
     t.refresh()?
     assert t.version() == history.len()
     let last: u64 = 0
@@ -18,10 +18,10 @@ priv fn check_history(db: Database, mut t: Table, history: [Vec<i64>]) needs { s
     assert last == history.len()
 }
 
-test "every version keeps its rows whatever two tables do after it" (seed: u64) { provide { artery.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+test "every version keeps its rows whatever two tables do after it" (seed: u64) { provide { spike.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
     let rng = std.tape.fresh(seed)
     provide { std.sys.Host, std.tasks.PoolTasks } {
-        let dir = std.r#test.TempDir.with_prefix("artery")?
+        let dir = std.r#test.TempDir.with_prefix("spike")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let db = connect(dir.join("db"))?
         let a = db.create_table("docs", sample(0, 30))?
@@ -86,9 +86,9 @@ test "every version keeps its rows whatever two tables do after it" (seed: u64) 
     }
  } }}
 
-test "an old version stays readable while it is open, also once it is cleaned up" { provide { artery.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+test "an old version stays readable while it is open, also once it is cleaned up" { provide { spike.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
     provide { std.sys.Host, std.tasks.PoolTasks } {
-        let dir = std.r#test.TempDir.with_prefix("artery")?
+        let dir = std.r#test.TempDir.with_prefix("spike")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let db = connect(dir.join("db"))?
         let t = db.create_table("docs", sample(0, 90))?
@@ -111,7 +111,7 @@ test "an old version stays readable while it is open, also once it is cleaned up
     }
  } }}
 
-priv fn write_versions(db: Database) needs { std.sys.Fs, std.tasks.Tasks, artery.storage.StoreOps } fails { artery.core.Error } {
+priv fn write_versions(db: Database) needs { std.sys.Fs, std.tasks.Tasks, spike.storage.StoreOps } fails { spike.core.Error } {
     let t = Database { now: 1_000_000, ..db.clone() }.create_table("docs", sample(0, 80))?
     defer t.close()?
     t.set_time(1_000_000)
@@ -120,12 +120,12 @@ priv fn write_versions(db: Database) needs { std.sys.Fs, std.tasks.Tasks, artery
     t.set_time(2_000_000)
     assert t.delete("id < 10")? == 10
     t.set_tag("small", .Some(4), false)?
-    t.add_columns([artery.core.Expression { name: "twice", sql: "id * 2" }])?
+    t.add_columns([spike.core.Expression { name: "twice", sql: "id * 2" }])?
     t.restore(2)?
     t.add(sample(90, 95))?
 }
 
-priv fn check_versions(db: Database) needs { std.sys.Fs, std.tasks.Tasks, artery.storage.StoreOps } fails { artery.core.Error } {
+priv fn check_versions(db: Database) needs { std.sys.Fs, std.tasks.Tasks, spike.storage.StoreOps } fails { spike.core.Error } {
     let t = db.open_table("docs")?
     defer t.close()?
     check_history(db, mut t, [span(0, 80), span(0, 90), span(0, 90), span(10, 90), span(10, 90), span(0, 90), span(0, 95)])?
@@ -138,23 +138,23 @@ priv fn check_versions(db: Database) needs { std.sys.Fs, std.tasks.Tasks, artery
     check_answers(mut t, 95)?
 }
 
-test "a table with old versions passes the check that saved ones have to" { provide { artery.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+test "a table with old versions passes the check that saved ones have to" { provide { spike.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
     provide { std.sys.Host, std.tasks.PoolTasks } {
-        let dir = std.r#test.TempDir.with_prefix("artery")?
+        let dir = std.r#test.TempDir.with_prefix("spike")?
         defer std.r#test.TempDir.close_quiet(move dir)
-        let db = connect(std.sys.Env.var_non_empty("ARTERY_VERSIONS_SAMPLE") ?? dir.join("db")?)?
+        let db = connect(std.sys.Env.var_non_empty("SPIKE_VERSIONS_SAMPLE") ?? dir.join("db")?)?
         write_versions(db)?
         check_versions(db)?
     }
  } }}
 
-test "saved tables with old versions still pass" { provide { artery.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+test "saved tables with old versions still pass" { provide { spike.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let seen: u32 = 0
         for writer in std.sys.Fs.list(SAMPLES)? {
             if !writer.name.starts_with("versions-") { continue }
             seen += 1
-            let dir = std.r#test.TempDir.with_prefix("artery")?
+            let dir = std.r#test.TempDir.with_prefix("spike")?
             defer std.r#test.TempDir.close_quiet(move dir)
             copy_table("$SAMPLES/${writer.name}/docs.artery", dir.join("docs.artery")?)?
             let db = connect(dir.path())?

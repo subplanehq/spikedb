@@ -1,7 +1,7 @@
 /// Searches for more than any of some words: all of them, or all of them as a phrase. As in [[Index.search]]
 /// documents are taken in windows of 4096. The rarest words come first, and the others are added up or
 /// looked up, whichever is less work, for the documents that have those.
-namespace artery.text
+namespace spike.text
 
 /// Words to look for.
 pub struct Wanted {
@@ -28,8 +28,8 @@ priv struct Group { from: u64, to: u64, docs: u64, place: u32 }
 /// The documents in `docs` that match, each with the sum of its scores for all of the terms: the best `k`,
 /// best first, or without a `k` all, in order.
 @inline(never)
-pub fn Index.matches<D: artery.core.DocSet>(index: Index, wanted: Wanted, stats: Stats, bm25: Bm25, docs: D, k: Option<u32>) -> Vec<artery.core.Match> fails { artery.core.Error } {
-    let out: Vec<artery.core.Match> = []
+pub fn Index.matches<D: spike.core.DocSet>(index: Index, wanted: Wanted, stats: Stats, bm25: Bm25, docs: D, k: Option<u32>) -> Vec<spike.core.Match> fails { spike.core.Error } {
+    let out: Vec<spike.core.Match> = []
     if wanted.how is .Phrase { .. } && index.layout < WITH_PLACES { fail .Invalid { what: "a phrase in a column without positions" } }
     if wanted.places.len() != wanted.terms.len() { fail .Invalid { what: "terms without places" } }
     if k == .Some(0) || docs.count() == 0 { return out }
@@ -52,9 +52,9 @@ pub fn Index.matches<D: artery.core.DocSet>(index: Index, wanted: Wanted, stats:
     }
     if cursors.is_empty() || (!any && groups[groups.len() - 1].docs == 0) { return out }
     let order = [i for i in 0..groups.len()]
-    artery.core.sort_by(mut order) { a, b => groups[a].docs.cmp(groups[b].docs) }
+    spike.core.sort_by(mut order) { a, b => groups[a].docs.cmp(groups[b].docs) }
 
-    let best = artery.core.TopK.new<u64>((k ?? 1).to_u64())
+    let best = spike.core.TopK.new<u64>((k ?? 1).to_u64())
     let floor = -1.0f32
     let page = Page { low: 0 }
     let (sofar, here, ends): (Vec<u32>, Vec<u32>, Vec<u32>) = ([], [], [])
@@ -117,7 +117,7 @@ pub fn Index.matches<D: artery.core.DocSet>(index: Index, wanted: Wanted, stats:
                 if score <= floor { continue }
                 if wanted.how is .Phrase { slop } && !is_phrase(mut cursors, groups, doc, slop, mut sofar, mut here, mut ends)? { continue }
                 if k is .None {
-                    out.push(artery.core.Match { doc, score })
+                    out.push(spike.core.Match { doc, score })
                     continue
                 }
                 if best.push(((~score.to_bits()).to_u64() << 32) | doc.to_u64()) && best.is_full() {
@@ -127,12 +127,12 @@ pub fn Index.matches<D: artery.core.DocSet>(index: Index, wanted: Wanted, stats:
         }
         page.clear()
     }
-    if k is .Some(_) { return [artery.core.Match { doc: (key & 0xffff_ffff).to_u32(), score: std.f32.from_bits(~(key >> 32).to_u32()) } for key in best.finish()] }
+    if k is .Some(_) { return [spike.core.Match { doc: (key & 0xffff_ffff).to_u32(), score: std.f32.from_bits(~(key >> 32).to_u32()) } for key in best.finish()] }
     out
 }
 
 @overflow(wrap)
-priv fn Cursor.mark(mut c: Cursor, norms: [u8], scale: Scale, from: u32, to: u32, mut page: Page, mut marks: [u64; 64]) fails { artery.core.Error } {
+priv fn Cursor.mark(mut c: Cursor, norms: [u8], scale: Scale, from: u32, to: u32, mut page: Page, mut marks: [u64; 64]) fails { spike.core.Error } {
     if c.spans == 0 { return }
     if c.dense {
         c.add_counts(norms, scale, from, to, mut page)?
@@ -159,7 +159,7 @@ priv fn Cursor.mark(mut c: Cursor, norms: [u8], scale: Scale, from: u32, to: u32
     }
 }
 
-priv fn Cursor.score_in(mut c: Cursor, doc: u32, norm: f32, scale: Scale) -> Option<f32> fails { artery.core.Error } {
+priv fn Cursor.score_in(mut c: Cursor, doc: u32, norm: f32, scale: Scale) -> Option<f32> fails { spike.core.Error } {
     if c.spans == 0 { return .None }
     if c.dense {
         let tf = c.count_in(doc)?
@@ -169,13 +169,13 @@ priv fn Cursor.score_in(mut c: Cursor, doc: u32, norm: f32, scale: Scale) -> Opt
     c.find(doc, norm, scale)?
 }
 
-priv fn is_phrase(mut cursors: Vec<Cursor>, groups: [Group], doc: u32, slop: u32, mut sofar: Vec<u32>, mut here: Vec<u32>, mut ends: Vec<u32>) -> bool fails { artery.core.Error } {
+priv fn is_phrase(mut cursors: Vec<Cursor>, groups: [Group], doc: u32, slop: u32, mut sofar: Vec<u32>, mut here: Vec<u32>, mut ends: Vec<u32>) -> bool fails { spike.core.Error } {
     for g in 0..groups.len() {
         here.clear()
         for c in groups[g].from..groups[g].to {
             let had = here.len()
             cursors[c].places_in(doc, mut here)?
-            if had > 0 && here.len() > had { artery.core.sort(mut here) }
+            if had > 0 && here.len() > had { spike.core.sort(mut here) }
         }
         if g == 0 {
             std.mem.swap(mut sofar, mut here)
@@ -195,7 +195,7 @@ priv fn is_phrase(mut cursors: Vec<Cursor>, groups: [Group], doc: u32, slop: u32
     !sofar.is_empty()
 }
 
-priv fn Cursor.places_in(mut c: Cursor, doc: u32, mut out: Vec<u32>) fails { artery.core.Error } {
+priv fn Cursor.places_in(mut c: Cursor, doc: u32, mut out: Vec<u32>) fails { spike.core.Error } {
     let (chunk, before, n): (u64, u64, u64) = (0, 0, 0)
     if c.dense {
         n = c.count_in(doc)?.to_u64()
@@ -242,7 +242,7 @@ priv fn Cursor.places_in(mut c: Cursor, doc: u32, mut out: Vec<u32>) fails { art
     }
 }
 
-priv fn Cursor.counts_before(c: Cursor, doc: u32) -> u64 fails { artery.core.Error } {
+priv fn Cursor.counts_before(c: Cursor, doc: u32) -> u64 fails { spike.core.Error } {
     let d = doc.to_u64()
     let line = c.data + d / CODED * CODES
     let (byte, shift) = code_place(d)
@@ -319,7 +319,7 @@ priv fn gaps_between(docs: [u64], places: [u32], mut at: u64, mut values: Vec<u3
 
 /// Appends every `(doc, tf)` posting of `term` in ascending document order.
 @inline(never)
-pub fn Index.term_postings(index: Index, term: str, mut out: Vec<(u32, u32)>) fails { artery.core.Error } {
+pub fn Index.term_postings(index: Index, term: str, mut out: Vec<(u32, u32)>) fails { spike.core.Error } {
     let .Some(found) = index.find(term)? else { return }
     let scale = Scale { norm: [0.0; 256], unit: 1.0, round: 0.0, inverse: [0.0; 256] }
     let c = Cursor.open(index, found, 1.0, scale)?

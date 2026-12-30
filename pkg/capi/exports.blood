@@ -1,0 +1,392 @@
+namespace spike.capi
+
+priv layer std.sys.Fs.NotingLocks: std.sys.Fs needs { std.sys.Fs, Shim } {
+    fn lock(fd: std.os.Fd, how: std.os.FlockMode) fails { std.sys.IoError } {
+        let raw = fd.borrow().raw_fd()
+        std.sys.Fs.lock(fd, how)?
+        if how is .Unlock {
+            Shim.forget_lock(raw)
+        } else if Shim.note_lock(raw) == 0 {
+            fail std.sys.io_of(std.os.ENOMEM, "")
+        }
+    }
+    ..
+}
+
+priv layer std.tasks.Tasks.OneCore: std.tasks.Tasks needs { std.tasks.Tasks, Shim } {
+    fn width() -> u64 { if Shim.waiting() > 0 { std.tasks.Tasks.width() } else { 1 } }
+    ..
+}
+
+@export("spike_abi_version")
+pub fn abi_version() -> u32 { ABI_VERSION }
+
+@export("spike_last_error")
+pub fn last_error(out: Option<std.ffi.MutPtr<u8>>, cap: std.ffi.CSize) -> std.ffi.CSize {
+    provide { Shim } { Shim.get_error(out, cap) }
+}
+
+/// Not part of the C ABI: `shim.c` calls it for [[guarded]].
+@export("spike_internal_run")
+pub fn run_call(op: u32, handle: u64, a: [u8], b: [u8], vector: [f32], mut out: u64) -> i32 {
+    if op.to_u64() >= OPS.len() { return provide { Shim } { bad_handle() } }
+    let chosen = OPS[op.to_u64()]
+    if std.os.target() is .Wasm { return provide { WebFiles, Shim } { run(Call { op: chosen, handle, a, b, vector }, mut out) } }
+    if !spike.storage.CAN_SHARE { return provide { NativeFiles, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), Shim } { run(Call { op: chosen, handle, a, b, vector }, mut out) } }
+    provide { NativeFiles, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), Shim } {
+        provide { std.sys.Fs.NotingLocks } {
+            if chosen is .Tidy { provide { std.tasks.Tasks.OneCore } {
+                tidy(handle)
+                0
+            } } else { run(Call { op: chosen, handle, a, b, vector }, mut out) }
+        }
+    }
+}
+
+/// Not part of the C ABI: `shim.c` calls it on a thread of its own.
+@export("spike_internal_tidy")
+pub fn run_tidy(table: u64) -> i32 {
+    if ONE_THREAD || !spike.storage.CAN_SHARE { return provide { Shim } { unsupported() } }
+    let none: u64 = 0
+    provide { std.tasks.PoolTasks, Shim } { guarded(.Tidy, table, [], [], [], mut none) }
+}
+
+@export("spike_connect")
+pub fn connect(path: [u8], mut db: u64) -> i32 {
+    if provide { Shim } { Shim.can_run() } == 0 { return provide { Shim } { unsupported() } }
+    provide { std.tasks.PoolTasks, Shim } { guarded(.Connect, 0, path, [], [], mut db) }
+}
+
+@export("spike_connect_with")
+pub fn connect_with(uri: [u8], options: [u8], mut db: u64) -> i32 {
+    if provide { Shim } { Shim.can_run() } == 0 { return provide { Shim } { unsupported() } }
+    provide { std.tasks.PoolTasks, Shim } { guarded(.ConnectWith, 0, uri, options, [], mut db) }
+}
+
+@export("spike_disconnect")
+pub fn disconnect(db: u64) -> i32 {
+    provide { Shim } {
+        if std.hot.try_box_drop<Connection>(db) { 0 } else { bad_handle() }
+    }
+}
+
+/// Whether tables opened from `db` after this tidy themselves, which they do unless told otherwise.
+@export("spike_set_auto_optimize")
+pub fn set_auto_optimize(db: u64, on: u32) -> i32 {
+    if ONE_THREAD { return provide { Shim } { unsupported() } }
+    provide { std.tasks.PoolTasks, Shim } {
+        match move (try claim(db, DATABASE)) {
+            .Ok(held) => {
+                let (lease, c) = move held
+                c.tidies = on != 0
+                std.hot.box_restore(move lease, move c)
+                0
+            }
+            .Err(_) => bad_handle()
+        }
+    }
+}
+
+/// Whether tables opened from `db` after this check every segment's sections while opening. Off by default.
+@export("spike_set_verify_on_open")
+pub fn set_verify_on_open(db: u64, on: u32) -> i32 {
+    if ONE_THREAD { return provide { Shim } { unsupported() } }
+    provide { std.tasks.PoolTasks, Shim } {
+        match move (try claim(db, DATABASE)) {
+            .Ok(held) => {
+                let (lease, c) = move held
+                c.db.set_verify_on_open(on != 0)
+                std.hot.box_restore(move lease, move c)
+                0
+            }
+            .Err(_) => bad_handle()
+        }
+    }
+}
+
+@export("spike_table_names")
+pub fn table_names(db: u64, mut result: u64) -> i32 { provide { std.tasks.PoolTasks, Shim } { guarded(.TableNames, db, [], [], [], mut result) } }
+
+@export("spike_create_table")
+pub fn create_table(db: u64, name: [u8], arrow: [u8], mut table: u64) -> i32 {
+    provide { std.tasks.PoolTasks, Shim } { guarded(.CreateTable, db, name, arrow, [], mut table) }
+}
+
+@export("spike_replace_table")
+pub fn replace_table(db: u64, name: [u8], arrow: [u8], mut table: u64) -> i32 {
+    provide { std.tasks.PoolTasks, Shim } { guarded(.ReplaceTable, db, name, arrow, [], mut table) }
+}
+
+@export("spike_open_table")
+pub fn open_table(db: u64, name: [u8], mut table: u64) -> i32 {
+    provide { std.tasks.PoolTasks, Shim } { guarded(.OpenTable, db, name, [], [], mut table) }
+}
+
+@export("spike_drop_table")
+pub fn drop_table(db: u64, name: [u8]) -> i32 {
+    let none: u64 = 0
+    provide { std.tasks.PoolTasks, Shim } { guarded(.DropTable, db, name, [], [], mut none) }
+}
+
+@export("spike_table_close")
+pub fn table_close(table: u64) -> i32 {
+    let none: u64 = 0
+    provide { std.tasks.PoolTasks, Shim } { guarded(.Close, table, [], [], [], mut none) }
+}
+
+@export("spike_table_schema")
+pub fn table_schema(table: u64, mut result: u64) -> i32 { provide { std.tasks.PoolTasks, Shim } { guarded(.Schema, table, [], [], [], mut result) } }
+
+@export("spike_table_add")
+pub fn table_add(table: u64, arrow: [u8]) -> i32 {
+    let none: u64 = 0
+    provide { std.tasks.PoolTasks, Shim } { guarded(.Add, table, arrow, [], [], mut none) }
+}
+
+@export("spike_table_delete")
+pub fn table_delete(table: u64, filter: [u8], mut deleted: u64) -> i32 {
+    provide { std.tasks.PoolTasks, Shim } { guarded(.Delete, table, filter, [], [], mut deleted) }
+}
+
+/// `arrow` is one row with a value for each column to set, or empty if the options have expressions.
+@export("spike_table_update")
+pub fn table_update(table: u64, options: [u8], arrow: [u8], mut result: u64) -> i32 {
+    provide { std.tasks.PoolTasks, Shim } { guarded(.Update, table, options, arrow, [], mut result) }
+}
+
+@export("spike_table_merge")
+pub fn table_merge(table: u64, options: [u8], arrow: [u8], mut result: u64) -> i32 {
+    provide { std.tasks.PoolTasks, Shim } { guarded(.Merge, table, options, arrow, [], mut result) }
+}
+
+/// Adds, drops or alters columns. `arrow` has no rows, only the fields of columns to add or the types that
+/// the options name, and is empty where there are none.
+@export("spike_table_change_columns")
+pub fn table_change_columns(table: u64, options: [u8], arrow: [u8]) -> i32 {
+    let none: u64 = 0
+    provide { std.tasks.PoolTasks, Shim } { guarded(.Columns, table, options, arrow, [], mut none) }
+}
+
+/// An empty filter counts every row.
+@export("spike_table_count")
+pub fn table_count(table: u64, filter: [u8], mut rows: u64) -> i32 {
+    provide { std.tasks.PoolTasks, Shim } { guarded(.Count, table, filter, [], [], mut rows) }
+}
+
+@export("spike_table_optimize")
+pub fn table_optimize(table: u64) -> i32 {
+    let none: u64 = 0
+    provide { std.tasks.PoolTasks, Shim } { guarded(.Optimize, table, [], [], [], mut none) }
+}
+
+/// [[table_optimize]], but it leaves old versions alone.
+@export("spike_table_optimize_only")
+pub fn table_optimize_only(table: u64) -> i32 {
+    if ONE_THREAD { return provide { Shim } { unsupported() } }
+    let none: u64 = 0
+    provide { std.tasks.PoolTasks, Shim } { guarded(.OptimizeOnly, table, [], [], [], mut none) }
+}
+
+/// Removes the versions older than `age` microseconds, but for the newest and those with a tag. The result is
+/// JSON with how many went and the bytes freed.
+@export("spike_table_clean")
+pub fn table_clean(table: u64, age: u64, mut result: u64) -> i32 {
+    if ONE_THREAD { return provide { Shim } { unsupported() } }
+    provide { std.tasks.PoolTasks, Shim } { guarded(.Clean, table, eight(age), [], [], mut result) }
+}
+
+@export("spike_table_version")
+pub fn table_version(table: u64, mut version: u64) -> i32 {
+    provide { std.tasks.PoolTasks, Shim } { guarded(.Version, table, [], [], [], mut version) }
+}
+
+/// The versions there are and the tags, as JSON.
+@export("spike_table_versions")
+pub fn table_versions(table: u64, mut result: u64) -> i32 {
+    if ONE_THREAD { return provide { Shim } { unsupported() } }
+    provide { std.tasks.PoolTasks, Shim } { guarded(.Versions, table, [], [], [], mut result) }
+}
+
+/// Opens an old version of the table, which can only be read. Close it like any table.
+@export("spike_table_open_version")
+pub fn table_open_version(table: u64, version: u64, mut old: u64) -> i32 {
+    if ONE_THREAD { return provide { Shim } { unsupported() } }
+    provide { std.tasks.PoolTasks, Shim } { guarded(.OpenVersion, table, eight(version), [], [], mut old) }
+}
+
+/// Makes a new version that is like `version`.
+@export("spike_table_restore")
+pub fn table_restore(table: u64, version: u64) -> i32 {
+    if ONE_THREAD { return provide { Shim } { unsupported() } }
+    let none: u64 = 0
+    provide { std.tasks.PoolTasks, Shim } { guarded(.Restore, table, eight(version), [], [], mut none) }
+}
+
+@export("spike_table_tag")
+pub fn table_tag(table: u64, options: [u8]) -> i32 {
+    if ONE_THREAD { return provide { Shim } { unsupported() } }
+    let none: u64 = 0
+    provide { std.tasks.PoolTasks, Shim } { guarded(.Tag, table, options, [], [], mut none) }
+}
+
+/// The version that the table had after this thread's last call on one that went well.
+@export("spike_last_version")
+pub fn last_version() -> u64 { if ONE_THREAD { 0 } else { provide { Shim } { Shim.last_version() } } }
+
+@export("spike_table_verify")
+pub fn table_verify(table: u64) -> i32 {
+    let none: u64 = 0
+    provide { std.tasks.PoolTasks, Shim } { guarded(.Verify, table, [], [], [], mut none) }
+}
+
+@export("spike_table_create_index")
+pub fn table_create_index(table: u64, options: [u8]) -> i32 {
+    let none: u64 = 0
+    provide { std.tasks.PoolTasks, Shim } { guarded(.CreateIndex, table, options, [], [], mut none) }
+}
+
+/// Statistics for the index named `name` (or its column), as JSON.
+@export("spike_table_index_stats")
+pub fn table_index_stats(table: u64, name: [u8], mut result: u64) -> i32 {
+    provide { std.tasks.PoolTasks, Shim } { guarded(.IndexStats, table, name, [], [], mut result) }
+}
+
+@export("spike_table_search")
+pub fn table_search(table: u64, query: [u8], mut result: u64) -> i32 {
+    provide { std.tasks.PoolTasks, Shim } { guarded(.Search, table, query, [], [], mut result) }
+}
+
+@export("spike_table_search_vector")
+pub fn table_search_vector(table: u64, query: [u8], vector: [f32], mut result: u64) -> i32 {
+    provide { std.tasks.PoolTasks, Shim } { guarded(.SearchVector, table, query, [], vector, mut result) }
+}
+
+/// [[table_search_vector]] for several vectors of `dim` numbers, which lie one after another. The result has a
+/// batch of rows for each, in their order, and all of them see the same rows.
+@export("spike_table_search_many")
+pub fn table_search_many(table: u64, query: [u8], vectors: [f32], dim: u64, mut result: u64) -> i32 {
+    if ONE_THREAD { return provide { Shim } { unsupported() } }
+    provide { std.tasks.PoolTasks, Shim } { guarded(.SearchMany, table, query, eight(dim), vectors, mut result) }
+}
+
+/// A search, with a vector or without, that returns when it is this thread's turn to read a result. For
+/// languages that run one thread at a time: see docs/abi.md. After it, [[end_turn]] has to be called.
+@export("spike_table_search_turn")
+pub fn table_search_turn(table: u64, query: [u8], vector: [f32], mut result: u64) -> i32 {
+    if ONE_THREAD { return provide { Shim } { unsupported() } }
+    provide { std.tasks.PoolTasks, Shim } {
+        Shim.end_turn()
+        Shim.enter(std.num.max(std.tasks.Tasks.width(), 2))
+        let status = guarded(if vector.len() == 0 { .Search } else { .SearchVector }, table, query, [], vector, mut result)
+        Shim.take_turn()
+        status
+    }
+}
+
+/// Ends this thread's turn, if it has it.
+@export("spike_end_turn")
+pub fn end_turn() { if !ONE_THREAD { provide { Shim } { Shim.end_turn() } } }
+
+/// Copies a result with one batch to the `ArrowArray` at address `out`, a struct of the columns whose places
+/// are in `columns`, 4 bytes each. The result stays as it is.
+@export("spike_result_array")
+pub fn result_array(result: u64, columns: Option<std.ffi.Ptr<u8>>, columns_len: std.ffi.CSize, out: u64) -> i32 {
+    if ONE_THREAD { return provide { Shim } { unsupported() } }
+    provide { Shim } {
+        match move std.hot.try_box_lease(result, RESULT) {
+            .Claimed(held) => {
+                let (lease, r) = move held
+                if r.kind is .Json {
+                    std.hot.box_restore(move lease, move r)
+                    remember("the result is not an Arrow stream")
+                    return 1
+                }
+                let made = Shim.array(r.bytes, columns, columns_len, out)
+                std.hot.box_restore(move lease, move r)
+                if made == 0 {
+                    remember("the result has no such columns, or there is no memory for them")
+                    return 1
+                }
+                0
+            }
+            .Invalid | .Busy => bad_handle()
+        }
+    }
+}
+
+/// The result's bytes, valid until it is freed. Null for a bad handle.
+@export("spike_result_data")
+pub fn result_data(result: u64, len: Option<std.ffi.MutPtr<u64>>) -> std.ffi.Ptr<u8> {
+    provide { Shim } {
+        match move std.hot.try_box_lease(result, RESULT) {
+            .Claimed(held) => {
+                let (lease, r) = move held
+                let at = Shim.address(r.bytes)
+                if len is .Some(out) { Shim.set_u64(out, r.bytes.len()) }
+                std.hot.box_restore(move lease, move r)
+                at
+            }
+            .Invalid | .Busy => {
+                let _ = bad_handle()
+                std.ffi.Ptr.null()
+            }
+        }
+    }
+}
+
+@export("spike_result_free")
+pub fn result_free(result: u64) -> i32 {
+    provide { Shim } {
+        if std.hot.try_box_drop<ResultBytes>(result) { 0 } else { bad_handle() }
+    }
+}
+
+/// The branch this table handle is scoped to, as JSON (`null` for main).
+@export("spike_table_current_branch")
+pub fn table_current_branch(table: u64, mut result: u64) -> i32 {
+    if ONE_THREAD { return provide { Shim } { unsupported() } }
+    provide { std.tasks.PoolTasks, Shim } { guarded(.CurrentBranch, table, [], [], [], mut result) }
+}
+
+/// The branches of the table as JSON, mapping name to metadata. Main is not listed.
+@export("spike_table_branches")
+pub fn table_branches(table: u64, mut result: u64) -> i32 {
+    if ONE_THREAD { return provide { Shim } { unsupported() } }
+    provide { std.tasks.PoolTasks, Shim } { guarded(.Branches, table, [], [], [], mut result) }
+}
+
+/// Creates a branch and answers a handle scoped to it. Options are JSON.
+@export("spike_table_create_branch")
+pub fn table_create_branch(table: u64, options: [u8], mut branch: u64) -> i32 {
+    if ONE_THREAD { return provide { Shim } { unsupported() } }
+    provide { std.tasks.PoolTasks, Shim } { guarded(.CreateBranch, table, options, [], [], mut branch) }
+}
+
+/// Opens a branch handle, or a pinned read-only handle at a version. Options are JSON.
+@export("spike_table_checkout_branch")
+pub fn table_checkout_branch(table: u64, options: [u8], mut branch: u64) -> i32 {
+    if ONE_THREAD { return provide { Shim } { unsupported() } }
+    provide { std.tasks.PoolTasks, Shim } { guarded(.CheckoutBranch, table, options, [], [], mut branch) }
+}
+
+/// Deletes a branch.
+@export("spike_table_delete_branch")
+pub fn table_delete_branch(table: u64, name: [u8]) -> i32 {
+    if ONE_THREAD { return provide { Shim } { unsupported() } }
+    let none: u64 = 0
+    provide { std.tasks.PoolTasks, Shim } { guarded(.DeleteBranch, table, name, [], [], mut none) }
+}
+
+/// Diffs a branch against its fork point and main, as JSON. Options are JSON.
+@export("spike_table_branch_diff")
+pub fn table_branch_diff(table: u64, options: [u8], mut result: u64) -> i32 {
+    if ONE_THREAD { return provide { Shim } { unsupported() } }
+    provide { std.tasks.PoolTasks, Shim } { guarded(.BranchDiff, table, options, [], [], mut result) }
+}
+
+/// Cherry-picks a branch onto main, or previews it. Options are JSON.
+@export("spike_table_branch_cherry_pick")
+pub fn table_branch_cherry_pick(table: u64, options: [u8], mut result: u64) -> i32 {
+    if ONE_THREAD { return provide { Shim } { unsupported() } }
+    provide { std.tasks.PoolTasks, Shim } { guarded(.BranchCherryPick, table, options, [], [], mut result) }
+}

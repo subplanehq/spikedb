@@ -1,4 +1,4 @@
-namespace artery.kernel.tests
+namespace spike.kernel.tests
 
 priv fn near(a: f32, b: f32) -> bool { (a - b).abs() <= 0.0001 * (1.0 + a.abs()) }
 
@@ -8,10 +8,10 @@ test "scalar kernels compute small cases by hand" {
     let half = std.bytes.Bytes.new()
     for x in [1.0f32, -2.0, 0.5] { half.push_u16_le(x.to_f16().to_bits()) }
     let q = [2.0f32, 1.0, 4.0]
-    assert artery.kernel.scalar.dot_f32(q, row) == 2.0 && artery.kernel.scalar.dot_f16(q, half) == 2.0
-    assert artery.kernel.scalar.l2_f32(q, row) == 22.25 && artery.kernel.scalar.l2_f16(q, half) == 22.25
-    assert artery.kernel.scalar.dot_i8(b"\xff\x80\x02", b"\x03\x80\x05") == 16391
-    assert artery.kernel.scalar.hamming(b"\xff\x01", b"\x0f\x03") == 5
+    assert spike.kernel.scalar.dot_f32(q, row) == 2.0 && spike.kernel.scalar.dot_f16(q, half) == 2.0
+    assert spike.kernel.scalar.l2_f32(q, row) == 22.25 && spike.kernel.scalar.l2_f16(q, half) == 22.25
+    assert spike.kernel.scalar.dot_i8(b"\xff\x80\x02", b"\x03\x80\x05") == 16391
+    assert spike.kernel.scalar.hamming(b"\xff\x01", b"\x0f\x03") == 5
 }
 
 test "tuned kernels agree with the scalar ones at every length" (seed: u64) {
@@ -28,22 +28,22 @@ test "tuned kernels agree with the scalar ones at every length" (seed: u64) {
             a.push(rng.pick(256).to_u8())
             b.push(rng.pick(256).to_u8())
         }
-        assert near(artery.kernel.dot_f32(q, full), artery.kernel.scalar.dot_f32(q, full))
-        assert near(artery.kernel.l2_f32(q, full), artery.kernel.scalar.l2_f32(q, full))
-        assert near(artery.kernel.dot_f16(q, half), artery.kernel.scalar.dot_f16(q, half))
-        assert near(artery.kernel.l2_f16(q, half), artery.kernel.scalar.l2_f16(q, half))
+        assert near(spike.kernel.dot_f32(q, full), spike.kernel.scalar.dot_f32(q, full))
+        assert near(spike.kernel.l2_f32(q, full), spike.kernel.scalar.l2_f32(q, full))
+        assert near(spike.kernel.dot_f16(q, half), spike.kernel.scalar.dot_f16(q, half))
+        assert near(spike.kernel.l2_f16(q, half), spike.kernel.scalar.l2_f16(q, half))
         let p = std.bytes.Bytes.new()
         for x in q { p.push_u32_le(x.to_bits()) }
-        assert artery.kernel.dot_f32_rows(p, full) == artery.kernel.dot_f32(q, full)
-        assert artery.kernel.l2_f32_rows(p, full) == artery.kernel.l2_f32(q, full)
-        assert artery.kernel.norm2(q) == artery.kernel.dot_f32(q, p)
+        assert spike.kernel.dot_f32_rows(p, full) == spike.kernel.dot_f32(q, full)
+        assert spike.kernel.l2_f32_rows(p, full) == spike.kernel.l2_f32(q, full)
+        assert spike.kernel.norm2(q) == spike.kernel.dot_f32(q, p)
         let widened: Vec<f32> = [std.f16.from_bits(std.bytes.load_u16_le(half, i * 2)).to_f32() for i in 0..n]
-        assert artery.kernel.dot_f16_rows(half, half) == artery.kernel.dot_f16(widened, half)
-        assert artery.kernel.l2_f16_rows(half, half) == 0.0
-        assert artery.kernel.dot_i8(a, b) == artery.kernel.scalar.dot_i8(a, b)
+        assert spike.kernel.dot_f16_rows(half, half) == spike.kernel.dot_f16(widened, half)
+        assert spike.kernel.l2_f16_rows(half, half) == 0.0
+        assert spike.kernel.dot_i8(a, b) == spike.kernel.scalar.dot_i8(a, b)
         let wide: Vec<i16> = [x.to_i8().to_i16() for x in a]
-        assert artery.kernel.dot_i8_wide(wide, b) == artery.kernel.scalar.dot_i8(a, b)
-        assert artery.kernel.hamming(a, b) == artery.kernel.scalar.hamming(a, b)
+        assert spike.kernel.dot_i8_wide(wide, b) == spike.kernel.scalar.dot_i8(a, b)
+        assert spike.kernel.hamming(a, b) == spike.kernel.scalar.hamming(a, b)
     }
 }
 
@@ -51,8 +51,8 @@ test "dot_bits agrees with the scalar loop at every length" (seed: u64) {
     let rng = std.tape.fresh(seed)
     for words in 0..40u64 {
         let code: Vec<u8> = [rng.pick(256).to_u8() for _ in 0..words * 8]
-        let planes: Vec<u8> = [rng.pick(256).to_u8() for _ in 0..(words + 3) / 4 * artery.kernel.BIT_BLOCK]
-        assert artery.kernel.dot_bits(planes, code) == artery.kernel.scalar.dot_bits(planes, code)
+        let planes: Vec<u8> = [rng.pick(256).to_u8() for _ in 0..(words + 3) / 4 * spike.kernel.BIT_BLOCK]
+        assert spike.kernel.dot_bits(planes, code) == spike.kernel.scalar.dot_bits(planes, code)
     }
 }
 
@@ -60,9 +60,9 @@ test "dot_nibbles agrees with the scalar loop, also at its limits" (seed: u64) {
     let rng = std.tape.fresh(seed)
     let q: Vec<i16> = [(rng.pick(65_535).to_i32() - 32_767).to_i16() for _ in 0..32u64]
     let code: Vec<u8> = [rng.pick(256).to_u8() for _ in 0..16u64]
-    assert artery.kernel.dot_nibbles(q, code) == artery.kernel.scalar.dot_nibbles(q, code)
+    assert spike.kernel.dot_nibbles(q, code) == spike.kernel.scalar.dot_nibbles(q, code)
     let (low, full): (Vec<i16>, Vec<u8>) = (Vec.filled(32, -32_767), Vec.filled(16, 255))
-    assert artery.kernel.dot_nibbles(low, full) == -32 * 15 * 32_767
+    assert spike.kernel.dot_nibbles(low, full) == -32 * 15 * 32_767
 }
 
 test "add_f32 adds a multiple of a row at every length" (seed: u64) {
@@ -73,39 +73,39 @@ test "add_f32 adds a multiple of a row at every length" (seed: u64) {
         let ys: Vec<f32> = [rng.pick(2001).to_f32() / 1000.0 - 1.0 for _ in 0..n]
         for y in ys { row.push_u32_le(y.to_bits()) }
         let sum = xs.clone()
-        artery.kernel.add_f32(mut sum, -0.75, row)
+        spike.kernel.add_f32(mut sum, -0.75, row)
         for i in 0..n { assert near(sum[i], xs[i] - 0.75 * ys[i]) }
     }
 }
 
 test "dot_bits is exact at the widest vector" {
     let (planes, code): (Vec<u8>, Vec<u8>) = (Vec.filled(32_768, 0xff), Vec.filled(8_192, 0xff))
-    assert artery.kernel.dot_bits(planes, code) == 65_536 * 15
+    assert spike.kernel.dot_bits(planes, code) == 65_536 * 15
 }
 
 test "dot_i8 is exact at the widest vector" {
     let a: Vec<u8> = Vec.filled(65_535, 0x80)
-    assert artery.kernel.dot_i8(a, a) == 1_073_725_440
+    assert spike.kernel.dot_i8(a, a) == 1_073_725_440
     let wide: Vec<i16> = Vec.filled(65_535, -128)
-    assert artery.kernel.dot_i8_wide(wide, a) == 1_073_725_440
+    assert spike.kernel.dot_i8_wide(wide, a) == 1_073_725_440
     let b: Vec<u8> = Vec.filled(65_535, 0x7f)
-    assert artery.kernel.hamming(a, b) == 524_280
+    assert spike.kernel.hamming(a, b) == 524_280
 }
 
 test "bytes past the first argument's length are ignored" {
-    assert artery.kernel.dot_i8(b"\x01\x02", b"\x03\x04\x7f") == 11
-    assert artery.kernel.hamming(b"\x01", b"\x03\xff") == 1
+    assert spike.kernel.dot_i8(b"\x01\x02", b"\x03\x04\x7f") == 11
+    assert spike.kernel.hamming(b"\x01", b"\x03\xff") == 1
 }
 
 test "plain f16 widening matches the hardware for every bit pattern" {
     for bits in 0..65_536u32 {
-        let (soft, hard) = (artery.kernel.widen_f16(bits.to_u16()), std.f16.from_bits(bits.to_u16()).to_f32())
+        let (soft, hard) = (spike.kernel.widen_f16(bits.to_u16()), std.f16.from_bits(bits.to_u16()).to_f32())
         assert soft.to_bits() == hard.to_bits() || (soft.is_nan() && hard.is_nan())
     }
     let row: std.bytes.Bytes = std.bytes.Bytes.new()
     for bits in 0..65_536u32 { row.push_u16_le(bits.to_u16()) }
     for at in 0..8_192u64 {
-        let eight = artery.kernel.widen_f16x8(row, at * 16)
+        let eight = spike.kernel.widen_f16x8(row, at * 16)
         for i in 0..8u64 {
             let (soft, hard) = (eight.lane(i), std.f16.from_bits((at * 8 + i).to_u16()).to_f32())
             assert soft.to_bits() == hard.to_bits() || (soft.is_nan() && hard.is_nan())
@@ -115,7 +115,7 @@ test "plain f16 widening matches the hardware for every bit pattern" {
 
 priv fn narrows(bits: u32) -> bool {
     let x = std.f32.from_bits(bits)
-    let (soft, hard) = (artery.kernel.narrow_f16(x), x.to_f16())
+    let (soft, hard) = (spike.kernel.narrow_f16(x), x.to_f16())
     soft == hard.to_bits() || (x.is_nan() && soft & 0x7fff > 0x7c00)
 }
 
@@ -139,10 +139,10 @@ test "stored rows hold what each element rounds to" (seed: u64) {
     for n in 0..25u64 {
         let xs: Vec<f32> = [(rng.pick(4001).to_f32() - 2000.0) / 8.0 for _ in 0..n]
         let (full, half, byte, bit): (Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>) = (Vec.filled(n * 4, 0), Vec.filled(n * 2, 0), Vec.filled(n, 0), Vec.filled((n + 7) / 8, 0))
-        artery.kernel.store_f32(xs, mut full)
-        artery.kernel.store_f16(xs, mut half)
-        artery.kernel.store_i8(xs, 1.25, mut byte)
-        artery.kernel.store_signs(xs, mut bit)
+        spike.kernel.store_f32(xs, mut full)
+        spike.kernel.store_f16(xs, mut half)
+        spike.kernel.store_i8(xs, 1.25, mut byte)
+        spike.kernel.store_signs(xs, mut bit)
         let top: f32 = 0.0
         for i in 0..n {
             top = std.num.max(top, xs[i].abs())
@@ -152,14 +152,14 @@ test "stored rows hold what each element rounds to" (seed: u64) {
             assert ((bit[i / 8] >> (i % 8).to_u8()) & 1 == 1) == (xs[i] >= 0.0)
         }
         if n % 8 != 0 { assert bit[n / 8] >> (n % 8).to_u8() == 0 }
-        assert artery.kernel.largest(xs) == top
+        assert spike.kernel.largest(xs) == top
     }
 }
 
 test "int8 rounding is exact next to a half" {
     let xs = [0.5f32, std.f32.from_bits(0x3eff_ffff), 1.5, 2.5, -0.5, -2.5, 126.5, -400.0, std.f32.from_bits(0x3eff_ffff)]
     let out: Vec<u8> = Vec.filled(9, 0)
-    artery.kernel.store_i8(xs, 1.0, mut out)
+    spike.kernel.store_i8(xs, 1.0, mut out)
     assert [b.to_i8() for b in out] == [1i8, 0, 2, 3, -1, -3, 127, -127, 0].to_vec()
 }
 
@@ -167,9 +167,9 @@ test "the largest magnitude is infinite when a value is not a number" {
     for at in 0..11u64 {
         for bad in [std.f32.NAN, std.f32.INFINITY, -std.f32.INFINITY] {
             let xs: Vec<f32> = Vec.filled(11, -2.0)
-            assert artery.kernel.largest(xs) == 2.0
+            assert spike.kernel.largest(xs) == 2.0
             xs[at] = bad
-            assert artery.kernel.largest(xs) == std.f32.INFINITY
+            assert spike.kernel.largest(xs) == std.f32.INFINITY
         }
     }
 }

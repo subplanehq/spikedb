@@ -1,0 +1,327 @@
+namespace spike.engine
+
+priv fn float_schema() -> spike.core.Schema {
+    spike.core.Schema {
+        fields: [
+            spike.core.Field { name: "id", kind: .I64 }
+            spike.core.Field { name: "wide", kind: .F64, nullable: true, meaning: .Some(.Float { bits: 32 }) }
+            spike.core.Field { name: "half", kind: .F64, nullable: true, meaning: .Some(.Float { bits: 16 }) }
+        ]
+    }
+}
+
+priv fn float_batch(ids: [i64], wide: [f64], half: [f64], valid: Option<spike.core.DocBits>) -> spike.core.Batch {
+    spike.core.Batch {
+        schema: float_schema()
+        rows: ids.len().to_u32()
+        columns: [
+            spike.core.Column { data: .I64(ids.to_vec()) }
+            spike.core.Column { data: .F64(wide.to_vec()), valid: valid.clone() }
+            spike.core.Column { data: .F64(half.to_vec()), valid: valid.clone() }
+        ]
+    }
+}
+
+priv fn time_batch(ids: [i64], times: [i64], unit: spike.core.TimeUnit, valid: Option<spike.core.DocBits>) -> spike.core.Batch {
+    spike.core.Batch {
+        schema: spike.core.Schema {
+            fields: [
+                spike.core.Field { name: "id", kind: .I64 }
+                spike.core.Field { name: "t", kind: .I64, nullable: true, meaning: .Some(.Time { unit }) }
+            ]
+        }
+        rows: ids.len().to_u32()
+        columns: [
+            spike.core.Column { data: .I64(ids.to_vec()) }
+            spike.core.Column { data: .I64(times.to_vec()), valid: valid.clone() }
+        ]
+    }
+}
+
+priv fn list_cell(value: i64) -> Vec<u8> {
+    let raw = value.cast_unsigned()
+    let out: Vec<u8> = [1, 0, 0, 0, 0]
+    for b in 0..8u64 { out.push(((raw >> (8 * b)) & 0xff).to_u8()) }
+    out
+}
+
+test "scalar float overflow is refused on every write path" { provide { spike.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("spike")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let db = connect(dir.join("db"))?
+        let t = db.create_table("docs", float_batch([1], [1.0], [1.0], .None))?
+        defer t.close()?
+        let v = t.version()
+        match move (try db.create_table("badw", float_batch([2], [1.0e300], [1.0], .None))) {
+            .Ok(bad) => { bad.close()?; assert false }
+            .Err(e) => assert e is .Invalid { .. }
+        }
+        match move (try db.create_table("badh", float_batch([2], [1.0], [70_000.0], .None))) {
+            .Ok(bad) => { bad.close()?; assert false }
+            .Err(e) => assert e is .Invalid { .. }
+        }
+        assert (try t.add(float_batch([2], [1.0e300], [1.0], .None))) is .Err(.Invalid { .. })
+        assert (try t.add(float_batch([2], [1.0], [70_000.0], .None))) is .Err(.Invalid { .. })
+        assert t.count_rows(.None)? == 1 && t.version() == v
+        assert (try t.update(.Some("id = 1"), float_batch([0], [1.0e300], [1.0], .None), [])) is .Err(.Invalid { .. })
+        assert (try t.update(.Some("id = 1"), float_batch([0], [1.0], [70_000.0], .None), [])) is .Err(.Invalid { .. })
+        assert (try t.merge(Merge { on: ["id"], update: true }, float_batch([1], [1.0e300], [1.0], .None))) is .Err(.Invalid { .. })
+        assert (try t.merge(Merge { on: ["id"], insert: true }, float_batch([9], [1.0], [70_000.0], .None))) is .Err(.Invalid { .. })
+        assert t.count_rows(.None)? == 1 && t.version() == v
+        let plain = spike.core.Batch {
+            schema: spike.core.Schema { fields: [spike.core.Field { name: "f", kind: .F64 }] }
+            rows: 1
+            columns: [spike.core.Column { data: .F64([1.0e300]) }]
+        }
+        let a = db.create_table("alter", move plain)?
+        defer a.close()?
+        assert (try a.alter_columns([ColumnChange { path: "f", to: .Some(spike.core.Field { name: "", kind: .F64, meaning: .Some(.Float { bits: 32 }) }) }])) is .Err(.Invalid { .. })
+        let valid = spike.core.DocBits.all(1)
+        valid.remove(0)
+        t.add(float_batch([5], [70_000.0], [70_000.0], .Some(move valid)))?
+        assert t.count_rows(.Some("id = 5"))? == 1
+        t.verify()?
+    }
+ } }}
+
+test "rescaling skips the payloads of null times" { provide { spike.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("spike")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let db = connect(dir.join("db"))?
+        let valid = spike.core.DocBits.all(2)
+        valid.remove(1)
+        let t = db.create_table("times", time_batch([1, 2], [1_000_000_000, 1], .Nano, .Some(valid)))?
+        defer t.close()?
+        t.alter_columns([ColumnChange { path: "t", to: .Some(spike.core.Field { name: "", kind: .I64, meaning: .Some(.Time { unit: .Second }) }) }])?
+        let one = t.search(spike.core.Query { filter: .Some("id = 1"), limit: 5 })?
+        assert one.rows == 1 && one.int_at(1, 0) == 1 && !one.is_null(1, 0)
+        let two = t.search(spike.core.Query { filter: .Some("id = 2"), limit: 5 })?
+        assert two.rows == 1 && two.is_null(1, 0)
+        match move (try db.create_table("badtime", time_batch([1], [1], .Nano, .None))) {
+            .Ok(bad) => {
+                let failed = try { bad.alter_columns([ColumnChange { path: "t", to: .Some(spike.core.Field { name: "", kind: .I64, meaning: .Some(.Time { unit: .Second }) }) }])? }
+                assert failed is .Err(.Invalid { .. })
+                bad.close()?
+            }
+            .Err(_) => assert false
+        }
+        let big = spike.core.DocBits.all(2)
+        big.remove(1)
+        let u = db.create_table("bigtimes", time_batch([1, 2], [0, std.i64.MAX], .Second, .Some(move big)))?
+        defer u.close()?
+        u.alter_columns([ColumnChange { path: "t", to: .Some(spike.core.Field { name: "", kind: .I64, meaning: .Some(.Time { unit: .Nano }) }) }])?
+        let kept = u.search(spike.core.Query { filter: .Some("id = 2"), limit: 5 })?
+        assert kept.rows == 1 && kept.is_null(1, 0)
+        let fail_valid = db.create_table("bigfail", time_batch([1], [std.i64.MAX], .Second, .None))?
+        defer fail_valid.close()?
+        assert (try fail_valid.alter_columns([ColumnChange { path: "t", to: .Some(spike.core.Field { name: "", kind: .I64, meaning: .Some(.Time { unit: .Nano }) }) }])) is .Err(.Invalid { .. })
+    }
+ } }}
+
+test "alter_columns rejects index and item nullability changes and chains valid ones" { provide { spike.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("spike")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let db = connect(dir.join("db"))?
+        let item = spike.core.Field { name: "item", kind: .I64 }
+        let batch = spike.core.Batch {
+            schema: spike.core.Schema {
+                fields: [
+                    spike.core.Field { name: "id", kind: .I64 }
+                    spike.core.Field { name: "vec", kind: .Vector { dim: 2, encoding: .F32, metric: .L2 } }
+                    spike.core.Field { name: "nums", kind: .Bytes, nullable: true, meaning: .Some(.List { size: 0, items: [item] }) }
+                ]
+            }
+            rows: 1
+            columns: [
+                spike.core.Column { data: .I64([7]) }
+                spike.core.Column { data: .Vector { dim: 2, values: [1.0f32, 0.0] } }
+                spike.core.Column { data: .Str { ends: [13], bytes: list_cell(7) } }
+            ]
+        }
+        let t = db.create_table("alt", move batch)?
+        defer t.close()?
+        let v = t.version()
+        assert (try t.alter_columns([ColumnChange { path: "vec", to: .Some(spike.core.Field { name: "", kind: .Vector { dim: 2, encoding: .F32, metric: .Cosine } }) }])) is .Err(.Invalid { .. })
+        assert (try t.alter_columns([ColumnChange { path: "nums", to: .Some(spike.core.Field { name: "", kind: .Bytes, meaning: .Some(.List { size: 0, items: [spike.core.Field { name: "item", kind: .I64, nullable: true }] }) }) }])) is .Err(.Invalid { .. })
+        assert (try t.alter_columns([ColumnChange { path: "id", nullable: .Some(true) }, ColumnChange { path: "id", nullable: .Some(false) }])) is .Err(.Invalid { .. })
+        assert t.version() == v
+        t.alter_columns([
+            ColumnChange { path: "id", rename: .Some("ident") }
+            ColumnChange { path: "ident", to: .Some(spike.core.Field { name: "", kind: .I64, meaning: .Some(.Int { bits: 16, signed: true }) }) }
+        ])?
+        assert t.schema.index_of("id") is .None && t.schema.index_of("ident") is .Some(0)
+        assert t.schema.fields[0].meaning == .Some(.Int { bits: 16, signed: true })
+        t.alter_columns([ColumnChange { path: "ident", rename: .Some("a") }, ColumnChange { path: "a", rename: .Some("b") }])?
+        assert t.schema.index_of("b") is .Some(0)
+        assert t.count_rows(.Some("b = 7"))? == 1
+    }
+ } }}
+
+test "search validates the whole query before changing logged state or cold budget" { provide { spike.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("spike")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let db = connect(dir.join("db"))?
+        let t = db.create_table("docs", sample(0, 1100))?
+        defer t.close()?
+        t.cold_searches = 16
+        let codes = t.logged.vectors[3].codes.len()
+        let bad_order = spike.core.Query {
+            vector: .Some(circle(1.2))
+            text: .Some(spike.core.Words.any("number"))
+            text_column: .Some("text")
+            order_by: [spike.core.OrderTerm { sql: "id +" }]
+            limit: 5
+        }
+        assert (try t.search(bad_order)) is .Err(.Parse { .. })
+        let unorderable = spike.core.Query {
+            vector: .Some(circle(1.2))
+            text: .Some(spike.core.Words.any("number"))
+            text_column: .Some("text")
+            order_by: [spike.core.OrderTerm { sql: "vector" }]
+            limit: 5
+        }
+        assert (try t.search(unorderable)) is .Err(.Invalid { .. })
+        let bad_dim = spike.core.Query {
+            vector: .Some([0.0f32, 0.0, 0.0])
+            text: .Some(spike.core.Words.any("number"))
+            text_column: .Some("text")
+            limit: 5
+        }
+        assert (try t.search(bad_dim)) is .Err(.Dimension { want: 4, got: 3 })
+        let bad_metric = spike.core.Query {
+            vector: .Some(circle(1.2))
+            metric: .Some(.Hamming)
+            text: .Some(spike.core.Words.any("number"))
+            text_column: .Some("text")
+            limit: 5
+        }
+        assert (try t.search(bad_metric)) is .Err(.Invalid { .. })
+        let bad_filter = spike.core.Query {
+            vector: .Some(circle(1.2))
+            text: .Some(spike.core.Words.any("number"))
+            text_column: .Some("text")
+            filter: .Some("id ==")
+            postfilter: true
+            limit: 5
+        }
+        assert (try t.search(bad_filter)) is .Err(.Parse { .. })
+        let bad_compute = spike.core.Query {
+            vector: .Some(circle(1.2))
+            text: .Some(spike.core.Words.any("number"))
+            text_column: .Some("text")
+            compute: [spike.core.Expression { name: "x", sql: "id +" }]
+            limit: 5
+        }
+        assert (try t.search(bad_compute)) is .Err(.Parse { .. })
+        assert t.cold_searches == 16 && t.logged.vectors[3].codes.len() == codes && t.logged.texts[2].is_empty()
+        let zero = t.search(spike.core.Query {
+            select: .Some(["id"])
+            limit: 0
+            order_by: [spike.core.OrderTerm { sql: "1 / id" }]
+        })?
+        assert zero.rows == 0 && [f.name.clone() for f in zero.schema.fields] == ["id", "_rowid"]
+        let empty = t.search(spike.core.Query {
+            vector: .Some(circle(1.2))
+            text: .Some(spike.core.Words.any("number"))
+            text_column: .Some("text")
+            select: .Some(["id"])
+            compute: [spike.core.Expression { name: "x", sql: "1 / id" }]
+            limit: 0
+        })?
+        assert empty.rows == 0 && [f.name.clone() for f in empty.schema.fields] == ["id", "x", "_rowid", "_relevance_score"]
+        assert t.cold_searches == 16 && t.logged.vectors[3].codes.len() == codes && t.logged.texts[2].is_empty()
+        assert (try t.search(spike.core.Query { limit: 0, order_by: [spike.core.OrderTerm { sql: "vector" }] })) is .Err(.Invalid { .. })
+    }
+ } }}
+
+test "a failed add leaves no rows visible in the same handle" { provide { spike.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.tasks.PoolTasks } {
+        let _ = std.sim.Disk.run(.Reset)?
+        std.sim.Disk.faults(.{ eio_at: 0, space: 0 })
+        let db = connect("/db")?
+        let t = db.create_table("docs", sample(0, 5))?
+        defer t.close()?
+        let before = t.count_rows(.None)?
+        let v = t.version()
+        let used: u64 = 0
+        match std.sim.Disk.run(.Dump)? {
+            .Files { files } => { for (_, bytes) in files { used += bytes.len() } }
+            _ => ()
+        }
+        std.sim.Disk.faults(.{ eio_at: 0, space: used })
+        let failed = try { t.add(sample(5, 8))? }
+        std.sim.Disk.faults(.{ eio_at: 0, space: 0 })
+        assert failed is .Err(_)
+        assert t.count_rows(.None)? == before && t.version() == v
+        assert t.search(spike.core.Query { filter: .Some("id >= 5") })?.rows == 0
+        let d_before = t.count_rows(.None)?
+        std.sim.Disk.faults(.{ eio_at: 0, space: used })
+        let removed = try { t.delete("id < 2")? }
+        std.sim.Disk.faults(.{ eio_at: 0, space: 0 })
+        assert removed is .Err(_)
+        assert t.count_rows(.None)? == d_before && t.version() == v
+        assert t.count_rows(.Some("id < 2"))? == 2
+    }
+ } }}
+
+test "a failed change rolls back logged rows and deleted markers" { provide { spike.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("spike")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let db = connect(dir.join("db"))?
+        let t = db.create_table("docs", sample(0, 10))?
+        defer t.close()?
+        t.optimize()?
+        let before = t.count_rows(.None)?
+        let v = t.version()
+        let gone = matching_rows(t, .Some("id = 0"))?
+        let bad = sample(100, 101)
+        bad.schema.fields[3].kind = .Vector { dim: 4, encoding: .F32, metric: .Cosine }
+        assert (try write_change(mut t, move gone, move [bad])) is .Err(.Invalid { .. })
+        assert t.count_rows(.None)? == before && t.version() == v
+        assert t.count_rows(.Some("id = 0"))? == 1
+        assert t.logged.rows.len == 0 && t.logged.gone.is_empty() && t.logged.vectors[3].rows.len() == 0
+        assert t.live[0] is .None
+    }
+ } }}
+
+test "cherry-pick conforms branch rows after an index rebuild" { provide { spike.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("spike")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let db = connect(dir.join("db"))?
+        let t = db.create_table("docs", sample(0, 20))?
+        defer t.close()?
+        t.optimize()?
+        t.create_index(.Some("vector"), .Some(.Cosine), .Some(.F16), .None)?
+        let _ = t.create_branch("dev", .None, .None, .None)?
+        let dev = db.open_branch("docs", "dev")?
+        let added = try { dev.add(sample(100, 103))? }
+        dev.close()?
+        added?
+        let res = t.cherry_pick_branch("dev", false)?
+        assert res.status == "applied" && res.rows_added == 3 && !res.conflict
+        assert t.count_rows(.Some("id >= 100"))? == 3
+        assert t.count_rows(.None)? == 23
+    }
+ } }}
+
+test "verify refreshes a table handle before checking the disk" { provide { spike.storage.StoreOps.Off } { provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("spike")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let db = connect(dir.join("db"))?
+        let a = db.create_table("docs", sample(0, 5))?
+        defer a.close()?
+        let b = db.open_table("docs")?
+        defer b.close()?
+        a.add(sample(5, 8))?
+        b.verify()?
+        assert b.count_rows(.None)? == 8
+        assert b.count_rows(.Some("id >= 5"))? == 3
+    }
+ } }}

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Tests ArteryDB on this computer, for the platforms nobody has a machine for in the cloud:
+"""Tests SpikeDB on this computer, for the platforms nobody has a machine for in the cloud:
 
     python3 tools/platform_check.py
 
@@ -23,7 +23,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 WINDOWS = os.name == "nt"
-LIBRARY = {"darwin": "libarterydb.dylib", "win32": "arterydb.dll"}.get(sys.platform, "libarterydb.so")
+LIBRARY = {"darwin": "libspikedb.dylib", "win32": "spikedb.dll"}.get(sys.platform, "libspikedb.so")
 BLOOD = "0.0.22"
 BLOOD_WINDOWS_SHA256 = "52292dd17861f8f33edab7b8f395e52487d184c5da01c6e2392d2cb2132cfbff"
 WINDOWS_SETUP = """Install what is missing, open a new terminal and run this again:
@@ -38,9 +38,9 @@ def rows(start, end):
 
 def write_forever(directory):
     """Adds rows until killed, printing how many are acknowledged."""
-    import arterydb
+    import spikedb
 
-    table = arterydb.connect(directory).open_table("t")
+    table = spikedb.connect(directory).open_table("t")
     done = table.count_rows()
     while True:
         table.add(rows(done, done + 20))
@@ -56,18 +56,18 @@ def child(*args):
 
 
 def fresh(directory, count=1100):
-    import arterydb
+    import spikedb
 
-    table = arterydb.connect(directory).create_table("t", data=rows(0, count))
+    table = spikedb.connect(directory).create_table("t", data=rows(0, count))
     table.optimize()
     return table
 
 
 def use(directory):
     fresh(directory).close()
-    import arterydb
+    import spikedb
 
-    table = arterydb.connect(directory).open_table("t")
+    table = spikedb.connect(directory).open_table("t")
     assert table.count_rows() == 1100
     assert table.search(rows(7, 8)[0]["vector"]).limit(1).to_list()[0]["id"] == 7
     table.close()
@@ -95,7 +95,7 @@ def check_lock(base):
 def check_kill(base):
     directory = str(base / "kill")
     fresh(directory).close()
-    import arterydb
+    import spikedb
 
     for wait in (0.5, 1.0, 1.7, 2.3):
         writer = child("--write", directory)
@@ -108,16 +108,16 @@ def check_kill(base):
             if line.endswith("\n"):
                 acknowledged = int(line)
         writer.wait()
-        table = arterydb.connect(directory).open_table("t")
+        table = spikedb.connect(directory).open_table("t")
         found = table.count_rows()
         table.close()
         assert found >= acknowledged, f"{acknowledged} rows were acknowledged, {found} are there"
 
 
 def check_drop(base):
-    import arterydb
+    import spikedb
 
-    db = arterydb.connect(base / "drop")
+    db = spikedb.connect(base / "drop")
     for count in (1100, 1300):
         table = db.create_table("t", data=rows(0, count))
         table.optimize()
@@ -143,14 +143,14 @@ def check_relative_path(base):
 
 
 def check_speed(base):
-    import arterydb
+    import spikedb
     import numpy as np
     import pyarrow as pa
 
     vectors = np.random.default_rng(1).normal(size=(20_000, 768)).astype("f4")
     column = pa.FixedSizeListArray.from_arrays(pa.array(vectors.reshape(-1)), 768)
     start = time.perf_counter()
-    table = arterydb.connect(base / "speed").create_table("t", data=pa.table({"id": range(20_000), "vector": column}))
+    table = spikedb.connect(base / "speed").create_table("t", data=pa.table({"id": range(20_000), "vector": column}))
     table.optimize()
     built = time.perf_counter() - start
     times = []
@@ -177,7 +177,7 @@ CHECKS = {
 def run_checks():
     """Runs every check, and exits with 1 if one failed."""
     failed = False
-    base = Path(tempfile.mkdtemp(prefix="arterydb-"))
+    base = Path(tempfile.mkdtemp(prefix="spikedb-"))
     for name, check in CHECKS.items():
         try:
             print(f"PASS {name}: {check(base) or 'ok'}", flush=True)
@@ -265,17 +265,17 @@ def main():
 
     report = Report()
     commit = subprocess.run(["git", "rev-parse", "--short", "HEAD"], cwd=ROOT, capture_output=True, text=True).stdout.strip()
-    report.add(f"ArteryDB {commit} on {platform.platform()} {platform.machine()}, {processor()}, Python {platform.python_version()}")
+    report.add(f"SpikeDB {commit} on {platform.platform()} {platform.machine()}, {processor()}, Python {platform.python_version()}")
     (ROOT / "target").mkdir(exist_ok=True)
     blood = install_blood(report)
     library = ROOT / "target" / LIBRARY
     built = False
     if blood:
         report.step("fetch dependencies", [str(blood), "pkg", "fetch"])
-        built = report.step("build the library", [str(blood), "build", "artery.capi", "--emit", "cdylib", "-o", str(library)])
+        built = report.step("build the library", [str(blood), "build", "spike.capi", "--emit", "cdylib", "-o", str(library)])
         report.step("engine tests", [str(blood), "test", "--release"])
     if built:
-        env = {**os.environ, "ARTERYDB_LIBRARY": str(library), "PYTHONPATH": str(ROOT / "bindings/python"), "PYTHONUTF8": "1"}
+        env = {**os.environ, "SPIKEDB_LIBRARY": str(library), "PYTHONPATH": str(ROOT / "bindings/python"), "PYTHONUTF8": "1"}
         python = make_python(report)
         if python:
             report.step("Python package tests", [str(python), "-m", "pytest", "-q", "bindings/python"], env=env)

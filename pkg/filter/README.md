@@ -1,10 +1,10 @@
-# artery.filter
+# spike.filter
 
-`artery.filter` parses SQL-style `where` and value expressions into typed forms, evaluates them to document bitmaps or computed columns, and builds and reads column and list indexes. It is pure and performs no I/O, depending only on `artery.core.Columns` and borrowed index section bytes passed in by callers.
+`spike.filter` parses SQL-style `where` and value expressions into typed forms, evaluates them to document bitmaps or computed columns, and builds and reads column and list indexes. It is pure and performs no I/O, depending only on `spike.core.Columns` and borrowed index section bytes passed in by callers.
 
 ## Entry points
 
-- `package.blood` — package manifest: pure package, depends on `artery.core`, `artery.text`, `bitmap`, and `regex`.
+- `package.blood` — package manifest: pure package, depends on `spike.core`, `spike.text`, `bitmap`, and `regex`.
 - `filter.blood` — core public AST: `Compare`, `Literal`, and `Expr` with SQL null and NaN semantics.
 - `parse.blood` — tokenizer and parser for `where` expressions (`parse`) and value expressions (`parse_value`), resolving names and checking types.
 - `eval.blood` — evaluates `Expr` to `DocBits` by full scan (`eval`) or with indexes (`eval_indexed`), including range and `LIKE` narrowing.

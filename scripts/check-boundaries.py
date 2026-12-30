@@ -77,7 +77,7 @@ def extract_bracket_body(text, start):
     return None
 
 
-def extract_artery_deps(text):
+def extract_spike_deps(text):
     match = DEPS_RE.search(text)
     if match is None:
         return []
@@ -90,8 +90,8 @@ def extract_artery_deps(text):
         if name_match is None:
             continue
         name = name_match.group(1)
-        if name.startswith("artery."):
-            deps.append(name[len("artery.") :])
+        if name.startswith("spike."):
+            deps.append(name[len("spike.") :])
     return deps
 
 
@@ -106,7 +106,7 @@ def check_dependencies(root):
             errors.append(f"{path}: unknown package {package}")
             continue
         try:
-            deps = extract_artery_deps(path.read_text(encoding="utf-8"))
+            deps = extract_spike_deps(path.read_text(encoding="utf-8"))
         except (OSError, UnicodeDecodeError, ValueError) as exc:
             errors.append(f"{path}: cannot parse package: {exc}")
             continue
@@ -146,10 +146,10 @@ def check_repo(root):
 def write_package(root, name, deps):
     package_dir = root / "pkg" / name
     package_dir.mkdir(parents=True, exist_ok=True)
-    deps_text = ", ".join(f'Dep {{ name: "artery.{dep}" }}' for dep in deps)
+    deps_text = ", ".join(f'Dep {{ name: "spike.{dep}" }}' for dep in deps)
     content = (
         "Package {\n"
-        f'    name: "artery.{name}"\n'
+        f'    name: "spike.{name}"\n'
         "    caps: []\n"
         f"    deps: [{deps_text}]\n"
         "}\n"
@@ -191,9 +191,9 @@ class BoundaryTests(unittest.TestCase):
             path = root / "pkg" / "core" / "package.blood"
             path.write_text(
                 'Package {\n'
-                '    name: "artery.core"\n'
+                '    name: "spike.core"\n'
                 '    deps: []\n'
-                '    test_deps: [Dep { name: "artery.capi" }]\n'
+                '    test_deps: [Dep { name: "spike.capi" }]\n'
                 '}\n',
                 encoding="utf-8",
             )
@@ -202,14 +202,14 @@ class BoundaryTests(unittest.TestCase):
     def test_nested_caps_in_deps_parse(self):
         text = (
             'Package {\n'
-            '    name: "artery.engine"\n'
+            '    name: "spike.engine"\n'
             '    deps: [\n'
-            '        Dep { name: "artery.core" }\n'
-            '        Dep { name: "artery.storage", caps: [.Clock, .Fs] }\n'
+            '        Dep { name: "spike.core" }\n'
+            '        Dep { name: "spike.storage", caps: [.Clock, .Fs] }\n'
             '    ]\n'
             '}\n'
         )
-        self.assertEqual(extract_artery_deps(text), ["core", "storage"])
+        self.assertEqual(extract_spike_deps(text), ["core", "storage"])
 
     def test_io_reference_fails(self):
         temp, root = make_repo()

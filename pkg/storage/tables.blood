@@ -1,22 +1,39 @@
 /// A database is a directory of tables. These are the file operations on it.
-namespace artery.storage
+namespace spike.storage
 
 priv const TABLE_SUFFIX: str = ".artery"
 
-/// Where the table `name` lives. Fails `Invalid` for a name that is not a safe file name.
-pub fn table_dir(database: str, name: str) -> str fails { artery.core.Error } {
-    let bytes = std.bytes.of_str(name)
+priv fn valid_table_name(name: str) -> bool {
     let safe = !name.is_empty() && name.len() <= 200 && !name.starts_with(".")
-    for b in bytes {
+    for b in std.bytes.of_str(name) {
         let letter = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
         if !letter && b != '_' && b != '-' && b != '.' { safe = false }
     }
-    if !safe { fail .Invalid { what: "'$name' is not a table name: use letters, digits, '_', '-' and '.'" } }
+    safe
+}
+
+priv fn check_table_name(name: str) fails { spike.core.Error } {
+    if !valid_table_name(name) { fail .Invalid { what: "'$name' is not a table name: use letters, digits, '_', '-' and '.'" } }
+}
+
+priv fn next_counter(n: u64, what: str) -> u64 fails { spike.core.Error } {
+    n.checked_add(1) ?? { fail .Invalid { what: "out of $what numbers" } }
+}
+
+priv fn segment_end(start: u64, reserve: u32) -> u64 fails { spike.core.Error } {
+    let end = start.checked_add(reserve.to_u64()) ?? { fail .Invalid { what: "out of segment ids" } }
+    if end > (LOG_SEGMENT.to_u64()) { fail .Invalid { what: "out of segment ids" } }
+    end
+}
+
+/// Where the table `name` lives. Fails `Invalid` for a name that is not a safe file name.
+pub fn table_dir(database: str, name: str) -> str fails { spike.core.Error } {
+    check_table_name(name)?
     "$database/$name$TABLE_SUFFIX"
 }
 
 /// Table names, sorted.
-pub fn list_tables(database: str) -> Vec<str> needs { std.sys.Fs } fails { artery.core.Error } {
+pub fn list_tables(database: str) -> Vec<str> needs { std.sys.Fs } fails { spike.core.Error } {
     let entries = try { std.sys.Fs.list(database)? } catch { e => fail io_error(e, database) }
     let names: Vec<str> = []
     for entry in entries {
@@ -24,7 +41,7 @@ pub fn list_tables(database: str) -> Vec<str> needs { std.sys.Fs } fails { arter
             names.push(entry.name[..entry.name.len() - TABLE_SUFFIX.len()].clone())
         }
     }
-    artery.core.sort(mut names)
+    spike.core.sort(mut names)
     names
 }
 
@@ -32,7 +49,7 @@ pub fn list_tables(database: str) -> Vec<str> needs { std.sys.Fs } fails { arter
 /// writing. After a crash the table is whole or
 /// gone; files that are left over go when a table of that name is created again.
 @inline(never)
-pub fn drop_table(database: str, name: str, wait: bool) needs { std.sys.Fs } fails { artery.core.Error } {
+pub fn drop_table(database: str, name: str, wait: bool) needs { std.sys.Fs } fails { spike.core.Error } {
     let dir = table_dir(database, name)?
     if !exists(current_path(dir))? { fail .NotFound { what: "table '$name'" } }
     let lock = take_lock(dir, wait)?
@@ -41,10 +58,13 @@ pub fn drop_table(database: str, name: str, wait: bool) needs { std.sys.Fs } fai
     let current = current_path(dir)
     try { std.sys.Fs.remove(current)? } catch { e => fail io_error(e, current) }
     sync_dir(dir)?
-    let _ = try remove_table(dir)
+    match (try remove_table(dir)) {
+        .Ok(_) => ()
+        .Err(_) => ()
+    }
 }
 
-priv fn is_broken(e: artery.core.Error) -> bool {
+priv fn is_broken(e: spike.core.Error) -> bool {
     match e {
         .Corrupt { .. } | .Version { .. } => true
         .Io { what, .. } => what == reason(.NotFound)
@@ -58,7 +78,7 @@ priv const REPLACE_TRIES: u32 = 100
 /// new one, and so does failing. One that cannot be opened because it is damaged, or because a later
 /// version wrote it, is dropped first, so then a crash or a failure may leave none.
 @inline(never)
-pub fn replace_table(database: str, name: str, schema: artery.core.Schema, ops: [Op], options: Options) -> Table needs { std.sys.Fs, std.tasks.Tasks, StoreOps } fails { artery.core.Error } {
+pub fn replace_table(database: str, name: str, schema: spike.core.Schema, ops: [Op], options: Options) -> Table needs { std.sys.Fs, std.tasks.Tasks, StoreOps } fails { spike.core.Error } {
     let dir = table_dir(database, name)?
     for _ in 0..REPLACE_TRIES {
         let created = try Table.create_with(dir, schema, ops, options)
@@ -93,7 +113,7 @@ pub fn replace_table(database: str, name: str, schema: artery.core.Schema, ops: 
 
 /// Table names of an S3 database, sorted.
 pub fn list_tables_remote(database_uri: str, options_json: str) -> Vec<str>
-    needs { StoreOps } fails { artery.core.Error } {
+    needs { StoreOps } fails { spike.core.Error } {
     if std.os.target() is .Wasm { fail .Unsupported { what: "S3 storage is not supported on WebAssembly" } }
     let r = StoreOps.open_remote_at(database_uri, options_json, "")?
     StoreOps.list_tables(r)?
@@ -123,10 +143,10 @@ pub fn create_table_remote(
     database_uri: str,
     options_json: str,
     name: str,
-    schema: artery.core.Schema,
+    schema: spike.core.Schema,
     ops: [Op],
     options: Options,
-) -> Table needs { std.sys.Fs, StoreOps, std.tasks.Tasks } fails { artery.core.Error } {
+) -> Table needs { std.sys.Fs, StoreOps, std.tasks.Tasks } fails { spike.core.Error } {
     if std.os.target() is .Wasm { fail .Unsupported { what: "S3 storage is not supported on WebAssembly" } }
     if options.read_only { fail .Invalid { what: "a new table cannot be read-only" } }
     schema.validate()?
@@ -141,7 +161,8 @@ pub fn create_table_remote(
     let uploaded = try {
         StoreOps.upload_cached(r, "wal-$first.log")?
         StoreOps.upload_cached(r, "MANIFEST-$first")?
-        let counters = encode_counters(Counters { next_manifest: first + 1, next_log: first + 1, next_segment: 0 })
+        let next = next_counter(first, "manifest")?
+        let counters = encode_counters(Counters { next_manifest: next, next_log: next_counter(first, "log")?, next_segment: 0 })
         match StoreOps.put_if_none_match(r, "COUNTERS", counters.view_of())? {
             .Ok { .. } => ()
             .PreconditionFailed => ()
@@ -173,9 +194,9 @@ pub fn create_table_remote(
     }
 }
 
-priv fn newest_head(r: Remote, branch: Option<str>) -> RemoteHead needs { StoreOps } fails { artery.core.Error } {
+priv fn newest_head(r: Remote, branch: Option<str>) -> RemoteHead needs { StoreOps } fails { spike.core.Error } {
     try { StoreOps.fetch_head(r, branch, "")? } catch {
-        artery.core.Error.NotFound { .. } => match branch {
+        spike.core.Error.NotFound { .. } => match branch {
             .Some(name) => fail .NotFound { what: "branch '$name'" }
             .None => fail .NotFound { what: "table ${r.table_key[..r.table_key.len() - TABLE_SUFFIX.len()]}" }
         }
@@ -184,7 +205,7 @@ priv fn newest_head(r: Remote, branch: Option<str>) -> RemoteHead needs { StoreO
 }
 
 priv fn open_remote_head(r: Remote, branch: Option<str>, options: Options, version: Option<u64>, move known: Option<RemoteHead>, sweep: bool) -> Table
-    needs { std.sys.Fs, StoreOps, std.tasks.Tasks } fails { artery.core.Error } {
+    needs { std.sys.Fs, StoreOps, std.tasks.Tasks } fails { spike.core.Error } {
     for _ in 0..READER_TRIES {
         let head = std.mem.replace(mut known, .None) ?? newest_head(r, branch)?
         let number = head_manifest_number(head, branch)?
@@ -211,7 +232,7 @@ priv fn open_remote_head(r: Remote, branch: Option<str>, options: Options, versi
 
 /// Opens the live state of a table in the S3 database as a shared writer handle.
 pub fn open_table_remote(database_uri: str, options_json: str, name: str, options: Options) -> Table
-    needs { std.sys.Fs, StoreOps, std.tasks.Tasks } fails { artery.core.Error } {
+    needs { std.sys.Fs, StoreOps, std.tasks.Tasks } fails { spike.core.Error } {
     if std.os.target() is .Wasm { fail .Unsupported { what: "S3 storage is not supported on WebAssembly" } }
     let r = StoreOps.open_remote(database_uri, options_json, name)?
     open_remote_head(r, .None, options, .None, .None, true)?
@@ -219,7 +240,7 @@ pub fn open_table_remote(database_uri: str, options_json: str, name: str, option
 
 /// Opens version `v` of a table in the S3 database, read-only.
 pub fn open_version_remote(database_uri: str, options_json: str, name: str, v: u64) -> Table
-    needs { std.sys.Fs, StoreOps, std.tasks.Tasks } fails { artery.core.Error } {
+    needs { std.sys.Fs, StoreOps, std.tasks.Tasks } fails { spike.core.Error } {
     if std.os.target() is .Wasm { fail .Unsupported { what: "S3 storage is not supported on WebAssembly" } }
     let r = StoreOps.open_remote(database_uri, options_json, name)?
     open_remote_head(r, .None, .{ read_only: true }, .Some(v), .None, false)?
@@ -227,25 +248,33 @@ pub fn open_version_remote(database_uri: str, options_json: str, name: str, v: u
 
 /// Removes a table from the S3 database: `CURRENT` goes first, then every object of the table.
 pub fn drop_table_remote(database_uri: str, options_json: str, name: str, wait: bool) -> ()
-    needs { std.sys.Fs, StoreOps } fails { artery.core.Error } {
+    needs { std.sys.Fs, StoreOps } fails { spike.core.Error } {
     let _ = wait
     if std.os.target() is .Wasm { fail .Unsupported { what: "S3 storage is not supported on WebAssembly" } }
     let r = StoreOps.open_remote(database_uri, options_json, name)?
     if !StoreOps.remote_head_exists(r, .None)? { fail .NotFound { what: "table '$name'" } }
     let token = StoreOps.lock(r)?
-    if !StoreOps.remote_head_exists(r, .None)? {
-        StoreOps.unlock(r, token)
-        fail .NotFound { what: "table '$name'" }
+    let dropped = try {
+        if !StoreOps.remote_head_exists(r, .None)? { fail .NotFound { what: "table '$name'" } }
+        StoreOps.delete_object(r, "CURRENT")?
+        let listed = StoreOps.list_entries(r, "${r.table_key}/")?
+        for e in listed {
+            let rel = relative_table_key(r, e.key)
+            if rel == "LOCK" { continue }
+            if (try StoreOps.delete_object(r, rel)) is .Err(e) { let _ = e }
+        }
+        true
     }
-    StoreOps.delete_object(r, "CURRENT")?
-    let listed = StoreOps.list_entries(r, "${r.table_key}/")?
-    for e in listed {
-        let rel = relative_table_key(r, e.key)
-        if rel == "LOCK" { continue }
-        if (try StoreOps.delete_object(r, rel)) is .Err(e) { let _ = e }
+    match move dropped {
+        .Ok(_) => {
+            StoreOps.unlock(r, token)
+            if (try std.sys.Fs.remove_tree(r.cache_dir)) is .Err(e) { let _ = e }
+        }
+        .Err(e) => {
+            StoreOps.unlock(r, token)
+            fail e.clone()
+        }
     }
-    StoreOps.unlock(r, token)
-    if (try std.sys.Fs.remove_tree(r.cache_dir)) is .Err(e) { let _ = e }
 }
 
 /// [[replace_table]] for the S3 database: creates or replaces the table whole, retrying races.
@@ -253,10 +282,10 @@ pub fn replace_table_remote(
     database_uri: str,
     options_json: str,
     name: str,
-    schema: artery.core.Schema,
+    schema: spike.core.Schema,
     ops: [Op],
     options: Options,
-) -> Table needs { std.sys.Fs, StoreOps, std.tasks.Tasks } fails { artery.core.Error } {
+) -> Table needs { std.sys.Fs, StoreOps, std.tasks.Tasks } fails { spike.core.Error } {
     let r = StoreOps.open_remote(database_uri, options_json, name)?
     let cache_dir = r.cache_dir.clone()
     for _ in 0..REPLACE_TRIES {

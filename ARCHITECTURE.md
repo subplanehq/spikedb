@@ -1,6 +1,6 @@
-# ArteryDB Architecture
+# SpikeDB Architecture
 
-> This document describes **what** ArteryDB guarantees and **how its packages
+> This document describes **what** SpikeDB guarantees and **how its packages
 > fit together** — never internal implementation details. For exact byte
 > layouts, ABI signatures, tuning, and algorithms, read the packages and tests
 > directly; code and tests are the source of truth.
@@ -24,13 +24,13 @@
 
 ## 2. Non-goals
 
-- **No server required.** ArteryDB is a library, not a service to operate.
+- **No server required.** SpikeDB is a library, not a service to operate.
 - **No distributed consensus or cluster.** One table is shared by processes
   through files and locks, not by a replicated cluster.
-- **No lakehouse bloat.** ArteryDB stays a retrieval engine, not a multimodal
+- **No lakehouse bloat.** SpikeDB stays a retrieval engine, not a multimodal
   data lake for large-scale ML pipelines.
 - **No runtime model inference in the core.** Callers supply vectors and text;
-  ArteryDB indexes, filters, and searches them.
+  SpikeDB indexes, filters, and searches them.
 - **No general-purpose OLTP.** There are no multi-statement transactions or row
   locks; each call commits atomically.
 
@@ -44,10 +44,10 @@ do no I/O.
          \                  |                 /
           +-----------------+----------------+
                             v
-                      artery.capi             C ABI, Arrow IPC in and out
+                      spike.capi             C ABI, Arrow IPC in and out
                             |
                             v
-                     artery.engine            databases, tables, query planning
+                     spike.engine            databases, tables, query planning
         +---------+---------+---------+---------+---------+
         v         v         v         v         v         v
       storage   vector    graph     text     filter    fusion
@@ -57,37 +57,37 @@ do no I/O.
                     format          kernel
                        \              /
                         v            v
-                        artery.core           shared types and traits
+                        spike.core           shared types and traits
 
-     artery.webfs (WebAssembly only) supplies std.sys.Fs through JS imports.
+     spike.webfs (WebAssembly only) supplies std.sys.Fs through JS imports.
 ```
 
 | Package | Owns | Boundary rule |
 |---|---|---|
-| [artery.core](pkg/core/README.md) | `Error`, `Metric`, `Encoding`, `RowId`, `Schema`, `Batch`, `Query`, `TopK`, `DocBits`, and the shared traits | Depends on no other ArteryDB package; zero I/O; changes here are small standalone PRs |
-| [artery.format](pkg/format/README.md) | Segment container, vector row layout, log frames | Pure bytes, no I/O; every stored-byte change follows `docs/format.md` and never edits saved samples |
-| [artery.kernel](pkg/kernel/README.md) | Distance loops over raw bytes; `scalar` is the reference | Pure math, no I/O; tuned kernels are tested against scalar; no runtime feature dispatch |
-| [artery.vector](pkg/vector/README.md) | Quantization, codes, rounding, and scoring a query against stored rows | Pure; implements `Scorer` and `Points`; approximate codes only nominate candidates for exact scoring |
-| [artery.graph](pkg/graph/README.md) | HNSW / Vamana build and search, beam traversal | Pure; works on segment-local `u32` document numbers through `Scorer`, `Points`, and `DocSet` |
-| [artery.text](pkg/text/README.md) | Tokenizer, text rules, BM25 index, block-max search | Pure; splitting rules are schema-owned; indexes string columns only |
-| [artery.filter](pkg/filter/README.md) | SQL expressions: parser, typed evaluation, column and list indexes | Pure; lowers filters to `DocBits` over segment-local rows; never sees `RowId` |
-| [artery.fusion](pkg/fusion/README.md) | RRF and weighted fusion of ranked lists | Pure; combines score lists produced by the engine |
-| [artery.storage](pkg/storage/README.md) | Log, manifest, segment files, mappings, locks, recovery, versions, branches, S3 object store and cache | The only package that does I/O, through `std.sys.Fs`; every durable operation has a power-loss sweep |
-| [artery.webfs](pkg/webfs/README.md) | `std.sys.Fs` for WebAssembly, answered by JavaScript | Browser-only I/O adapter; no storage policy of its own |
-| [artery.engine](pkg/engine/README.md) | Joins the packages above: tables, segments, rows, writes, search, optimization, branches | All disk access goes through `artery.storage`; only the engine and fusion see `RowId` |
-| [artery.capi](pkg/capi/README.md) | Exported C functions, Arrow IPC in and out, handles, thread pool, error reporting | Thin boundary over `artery.engine`; no storage or query logic of its own |
+| [spike.core](pkg/core/README.md) | `Error`, `Metric`, `Encoding`, `RowId`, `Schema`, `Batch`, `Query`, `TopK`, `DocBits`, and the shared traits | Depends on no other SpikeDB package; zero I/O; changes here are small standalone PRs |
+| [spike.format](pkg/format/README.md) | Segment container, vector row layout, log frames | Pure bytes, no I/O; every stored-byte change follows `docs/format.md` and never edits saved samples |
+| [spike.kernel](pkg/kernel/README.md) | Distance loops over raw bytes; `scalar` is the reference | Pure math, no I/O; tuned kernels are tested against scalar; no runtime feature dispatch |
+| [spike.vector](pkg/vector/README.md) | Quantization, codes, rounding, and scoring a query against stored rows | Pure; implements `Scorer` and `Points`; approximate codes only nominate candidates for exact scoring |
+| [spike.graph](pkg/graph/README.md) | HNSW / Vamana build and search, beam traversal | Pure; works on segment-local `u32` document numbers through `Scorer`, `Points`, and `DocSet` |
+| [spike.text](pkg/text/README.md) | Tokenizer, text rules, BM25 index, block-max search | Pure; splitting rules are schema-owned; indexes string columns only |
+| [spike.filter](pkg/filter/README.md) | SQL expressions: parser, typed evaluation, column and list indexes | Pure; lowers filters to `DocBits` over segment-local rows; never sees `RowId` |
+| [spike.fusion](pkg/fusion/README.md) | RRF and weighted fusion of ranked lists | Pure; combines score lists produced by the engine |
+| [spike.storage](pkg/storage/README.md) | Log, manifest, segment files, mappings, locks, recovery, versions, branches, S3 object store and cache | The only package that does I/O, through `std.sys.Fs`; every durable operation has a power-loss sweep |
+| [spike.webfs](pkg/webfs/README.md) | `std.sys.Fs` for WebAssembly, answered by JavaScript | Browser-only I/O adapter; no storage policy of its own |
+| [spike.engine](pkg/engine/README.md) | Joins the packages above: tables, segments, rows, writes, search, optimization, branches | All disk access goes through `spike.storage`; only the engine and fusion see `RowId` |
+| [spike.capi](pkg/capi/README.md) | Exported C functions, Arrow IPC in and out, handles, thread pool, error reporting | Thin boundary over `spike.engine`; no storage or query logic of its own |
 
 ## 4. Core traits & conventions
 
-Four traits in `artery.core` keep packages independent and give each seam a
+Four traits in `spike.core` keep packages independent and give each seam a
 simple implementation to build against:
 
 | Trait | Implemented by | Used by | Purpose |
 |---|---|---|---|
-| `Scorer` | `artery.vector` | `artery.graph`, flat search | Query-to-document distance, including batched `dist_many` |
-| `Points` | `artery.vector` | `artery.graph.build` | Document-to-document distance |
-| `DocSet` | `DocBits`, `AllDocs` | `artery.graph`, `artery.text` | Which documents may be returned |
-| `Columns` | `Batch`, `artery.storage` | `artery.filter`, `artery.text` | Typed values by field and document |
+| `Scorer` | `spike.vector` | `spike.graph`, flat search | Query-to-document distance, including batched `dist_many` |
+| `Points` | `spike.vector` | `spike.graph.build` | Document-to-document distance |
+| `DocSet` | `DocBits`, `AllDocs` | `spike.graph`, `spike.text` | Which documents may be returned |
+| `Columns` | `Batch`, `spike.storage` | `spike.filter`, `spike.text` | Typed values by field and document |
 
 Conventions:
 
@@ -104,7 +104,7 @@ Conventions:
   `docs/format.md`, never a live struct overlay.
 - **Row identity.** Indexes see `u32` document numbers inside one segment. Only
   the engine and fusion use table-wide `RowId`.
-- **Errors are values.** Failures are `artery.core.Error`; the core never traps
+- **Errors are values.** Failures are `spike.core.Error`; the core never traps
   on bytes read from disk or arguments from callers.
 
 ## 5. How the pieces work together

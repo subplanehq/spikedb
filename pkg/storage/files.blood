@@ -1,14 +1,14 @@
-namespace artery.storage
+namespace spike.storage
 
-priv fn io_error(e: std.sys.IoError, path: str) -> artery.core.Error {
+priv fn io_error(e: std.sys.IoError, path: str) -> spike.core.Error {
     .Io { path: path.clone(), what: reason(e.kind) }
 }
 
-priv fn table_error(e: std.sys.IoError, path: str, dir: str) -> artery.core.Error {
+priv fn table_error(e: std.sys.IoError, path: str, dir: str) -> spike.core.Error {
     if e.kind is .NotFound { .NotFound { what: "table $dir" } } else { io_error(e, path) }
 }
 
-/// Why a file operation failed, in words. WebAssembly has only the kinds that `artery.webfs` reports, so
+/// Why a file operation failed, in words. WebAssembly has only the kinds that `spike.webfs` reports, so
 /// its module goes without the table of every system's errors.
 pub fn reason(kind: std.sys.IoKind) -> str {
     if !(std.os.target() is .Wasm) { return kind.message() }
@@ -26,45 +26,53 @@ pub fn reason(kind: std.sys.IoKind) -> str {
     }
 }
 
-priv fn open_file(path: str, how: std.sys.OpenHow) -> std.os.Fd needs { std.sys.Fs } fails { artery.core.Error } {
+priv fn open_file(path: str, how: std.sys.OpenHow) -> std.os.Fd needs { std.sys.Fs } fails { spike.core.Error } {
     try { std.sys.Fs.open(path, how)? } catch { e => fail io_error(e, path) }
 }
 
-priv fn exists(path: str) -> bool needs { std.sys.Fs } fails { artery.core.Error } {
+priv fn exists(path: str) -> bool needs { std.sys.Fs } fails { spike.core.Error } {
     try { std.sys.Fs.exists(path)? } catch { e => fail io_error(e, path) }
 }
 
-priv fn read_file(path: str) -> std.bytes.Bytes needs { std.sys.Fs } fails { artery.core.Error } {
+priv fn read_file(path: str) -> std.bytes.Bytes needs { std.sys.Fs } fails { spike.core.Error } {
     let out = std.bytes.Bytes.new()
     try { std.sys.Fs.read_into(path, mut out)? } catch { e => fail io_error(e, path) }
     out
 }
 
-priv fn read_prefix(fd: std.os.Fd, len: u64, path: str) -> std.bytes.Bytes needs { std.sys.Fs } fails { artery.core.Error } {
+priv fn read_prefix(fd: std.os.Fd, len: u64, path: str) -> std.bytes.Bytes needs { std.sys.Fs } fails { spike.core.Error } {
     try { std.bytes.Bytes.from_vec(std.sys.Fs.read_exact_at(fd, 0, len)?) } catch { e => fail io_error(e, path) }
 }
 
-priv fn sync_file(fd: std.os.Fd, path: str) needs { std.sys.Fs } fails { artery.core.Error } {
+priv fn sync_file(fd: std.os.Fd, path: str) needs { std.sys.Fs } fails { spike.core.Error } {
     try { std.sys.Fs.sync(fd, .Stable)? } catch { e => fail io_error(e, path) }
 }
 
-priv fn sync_dir(dir: str) needs { std.sys.Fs } fails { artery.core.Error } {
+priv fn sync_dir(dir: str) needs { std.sys.Fs } fails { spike.core.Error } {
     if std.os.target() is .Wasm { return }
     try { std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir))? } catch { e => fail io_error(e, dir) }
 }
 
-priv fn write_new(path: str, bytes: [u8]) needs { std.sys.Fs } fails { artery.core.Error } {
+priv fn write_new(path: str, bytes: [u8]) needs { std.sys.Fs } fails { spike.core.Error } {
     let fd = open_file(path, .Truncate)?
     defer std.sys.Fs.close_quiet(move fd)
     try { std.sys.Fs.write_all(fd, bytes)? } catch { e => fail io_error(e, path) }
     sync_file(fd, path)?
 }
 
-priv fn discard_file(path: str) needs { std.sys.Fs } {
-    let _ = try std.sys.Fs.remove(path)
+priv fn mark_head(dir: str) needs { std.sys.Fs } fails { spike.core.Error } {
+    write_new(mark_path(dir), [])?
+    sync_dir(dir)?
 }
 
-priv fn map_file(path: str) -> std.ReadMap needs { std.sys.Fs } fails { artery.core.Error } {
+priv fn discard_file(path: str) needs { std.sys.Fs } {
+    match (try std.sys.Fs.remove(path)) {
+        .Ok(_) => ()
+        .Err(_) => ()
+    }
+}
+
+priv fn map_file(path: str) -> std.ReadMap needs { std.sys.Fs } fails { spike.core.Error } {
     if std.os.target() is .Wasm {
         return std.ReadMap.from_vec(try { std.sys.Fs.read(path)? } catch { e => fail io_error(e, path) })
     }
@@ -81,7 +89,7 @@ priv fn unmap(move map: std.ReadMap) -> bool {
     } catch { std.os.Errno { .. } => false }
 }
 
-priv fn make_dirs(dir: str) needs { std.sys.Fs } fails { artery.core.Error } {
+priv fn make_dirs(dir: str) needs { std.sys.Fs } fails { spike.core.Error } {
     let missing: Vec<str> = []
     let at = dir.clone()
     while !exists(at)? {
@@ -94,7 +102,12 @@ priv fn make_dirs(dir: str) needs { std.sys.Fs } fails { artery.core.Error } {
     for parent in missing { sync_dir(parent)? }
     let database = parent_dir(dir)
     for parent in [database.clone(), parent_dir(database)] {
-        if !missing.contains(parent) { let _ = try sync_dir(parent) }
+        if !missing.contains(parent) {
+            match (try sync_dir(parent)) {
+                .Ok(_) => ()
+                .Err(_) => ()
+            }
+        }
     }
 }
 
@@ -107,15 +120,15 @@ priv fn parent_dir(path: str) -> str {
     if up.is_empty() { "." } else { up }
 }
 
-priv fn truncate_file(fd: std.os.Fd, len: u64, path: str) needs { std.sys.Fs } fails { artery.core.Error } {
+priv fn truncate_file(fd: std.os.Fd, len: u64, path: str) needs { std.sys.Fs } fails { spike.core.Error } {
     try { std.sys.Fs.truncate(fd, len)? } catch { e => fail io_error(e, path) }
 }
 
-priv fn write_file_at(fd: std.os.Fd, at: u64, bytes: [u8], path: str) needs { std.sys.Fs } fails { artery.core.Error } {
+priv fn write_file_at(fd: std.os.Fd, at: u64, bytes: [u8], path: str) needs { std.sys.Fs } fails { spike.core.Error } {
     try { let _ = std.sys.Fs.write_at(fd, at, bytes)? } catch { e => fail io_error(e, path) }
 }
 
-priv fn read_from(fd: std.os.Fd, from: u64, mut bytes: std.bytes.Bytes, path: str) needs { std.sys.Fs } fails { artery.core.Error } {
+priv fn read_from(fd: std.os.Fd, from: u64, mut bytes: std.bytes.Bytes, path: str) needs { std.sys.Fs } fails { spike.core.Error } {
     try {
         let size = std.sys.Fs.size(fd)?
         while from + bytes.len() < size {
@@ -125,13 +138,13 @@ priv fn read_from(fd: std.os.Fd, from: u64, mut bytes: std.bytes.Bytes, path: st
     } catch { e => fail io_error(e, path) }
 }
 
-priv fn read_open(fd: std.os.Fd, path: str) -> std.bytes.Bytes needs { std.sys.Fs } fails { artery.core.Error } {
+priv fn read_open(fd: std.os.Fd, path: str) -> std.bytes.Bytes needs { std.sys.Fs } fails { spike.core.Error } {
     let bytes = std.bytes.Bytes.new()
     read_from(fd, 0, mut bytes, path)?
     bytes
 }
 
-priv fn file_size(fd: std.os.Fd, path: str) -> u64 needs { std.sys.Fs } fails { artery.core.Error } {
+priv fn file_size(fd: std.os.Fd, path: str) -> u64 needs { std.sys.Fs } fails { spike.core.Error } {
     try { std.sys.Fs.size(fd)? } catch { e => fail io_error(e, path) }
 }
 
@@ -140,7 +153,7 @@ priv fn same_file(fd: std.os.Fd, path: str) -> bool needs { std.sys.Fs } fails {
     mine.inode == there.inode && mine.inode_hi == there.inode_hi && mine.dev == there.dev
 }
 
-priv fn take_lock(dir: str, wait: bool) -> std.os.Fd needs { std.sys.Fs } fails { artery.core.Error } {
+priv fn take_lock(dir: str, wait: bool) -> std.os.Fd needs { std.sys.Fs } fails { spike.core.Error } {
     let path = lock_path(dir)
     loop {
         let fd = try { std.sys.Fs.open(path, .ReadWriteCreateNoFollow)? } catch { e => fail table_error(e, path, dir) }
@@ -152,7 +165,7 @@ priv fn take_lock(dir: str, wait: bool) -> std.os.Fd needs { std.sys.Fs } fails 
     }
 }
 
-priv fn try_for(fd: std.os.Fd, path: str) -> bool needs { std.sys.Fs } fails { artery.core.Error } {
+priv fn try_for(fd: std.os.Fd, path: str) -> bool needs { std.sys.Fs } fails { spike.core.Error } {
     try {
         std.sys.Fs.lock(fd, .ExclusiveNonBlocking)?
         same_file(fd, path)?
@@ -161,7 +174,7 @@ priv fn try_for(fd: std.os.Fd, path: str) -> bool needs { std.sys.Fs } fails { a
     }
 }
 
-priv fn wait_for(fd: std.os.Fd, path: str) -> bool needs { std.sys.Fs } fails { artery.core.Error } {
+priv fn wait_for(fd: std.os.Fd, path: str) -> bool needs { std.sys.Fs } fails { spike.core.Error } {
     try {
         std.sys.Fs.lock(fd, .Exclusive)?
         same_file(fd, path)?
@@ -183,6 +196,9 @@ priv fn remove_table(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
 }
 
 priv fn release_lock(move lock: std.os.Fd) needs { std.sys.Fs } {
-    let _ = try std.sys.Fs.lock(lock, .Unlock)
+    match (try std.sys.Fs.lock(lock, .Unlock)) {
+        .Ok(_) => ()
+        .Err(_) => ()
+    }
     std.sys.Fs.close_quiet(move lock)
 }

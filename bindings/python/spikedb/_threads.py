@@ -36,7 +36,7 @@ def in_parts(run: Callable[[Sequence], Any], items: Sequence) -> list:
         return [run(items)]
     with _starting:
         if _workers is None:
-            _workers = ThreadPoolExecutor(cores, "arterydb")
+            _workers = ThreadPoolExecutor(cores, "spikedb")
         workers = _workers
     futures = []
     try:

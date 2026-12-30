@@ -5,9 +5,9 @@ import {
   Int16, Int32, Int64, Int8, List as ArrowList, makeData, Map_ as ArrowMap, Null, RecordBatch, Schema, Struct, Table, tableFromArrays, TimeMicrosecond, TimeSecond,
   TimestampMicrosecond, TimestampNanosecond, TimestampSecond, Uint32, Uint64, Uint8, Utf8,
 } from "apache-arrow";
-import type * as arterydb from "arterydb";
+import type * as spikedb from "spikedb";
 
-type Package = Omit<typeof arterydb, "connect">;
+type Package = Omit<typeof spikedb, "connect">;
 
 const DOCS = [
   { id: 1, text: "memory mapped graph", vector: [1, 0], tag: "systems", ok: true, big: 5n },
@@ -20,7 +20,7 @@ const close = (a: number, b: number): boolean => Math.abs(a - b) < 1e-5;
 /** `connect` opens the database `name`, the same one each time within a run. */
 export function suite({
   BooleanQuery, BoostQuery, CombinedFieldsQuery, FullTextQueryType, Index, MatchQuery, MultiMatchQuery, Occur, Operator, PhraseQuery, rerankers, Vector,
-}: Package, connect: (name: string) => Promise<arterydb.Connection>): void {
+}: Package, connect: (name: string) => Promise<spikedb.Connection>): void {
   let count = 0;
   const fresh = () => connect(`db${count++}`);
   const withDocs = async () => {
@@ -323,9 +323,9 @@ export function suite({
     await assert.rejects(table.search('"quick brown"').toArray(), /positions/);
     await table.createIndex("text", { config: Index.fts({ withPosition: true, customStopWords: ["the"] }) });
     await table.createIndex("body", { config: Index.fts() });
-    const find = async (query: arterydb.FullTextQuery | string, columns?: string[]) =>
+    const find = async (query: spikedb.FullTextQuery | string, columns?: string[]) =>
       (await table.query().fullTextSearch(query, { columns }).toArray()).map((row) => [row.id, Math.round(row._score * 1000) / 1000]);
-    const match = (words: string, options?: arterydb.MatchOptions) => new MatchQuery(words, "text", options);
+    const match = (words: string, options?: spikedb.MatchOptions) => new MatchQuery(words, "text", options);
     assert.deepEqual(await find(match("quick fox")), [[0, 0.894], [2, 0.524], [1, 0.447]]);
     assert.deepEqual(await find(match("quick fox", { operator: Operator.And })), [[0, 0.894]]);
     assert.deepEqual(await find(match("quack", { fuzziness: 1 })), [[0, 0.447], [1, 0.447]]);
@@ -487,6 +487,9 @@ export function suite({
     assert.deepEqual(await db.tableNames(), ["a", "docs"]);
     assert.deepEqual(await db.tableNames({ startAfter: "a" }), ["docs"]);
     assert.deepEqual(await db.tableNames({ limit: 1 }), ["a"]);
+    for (const limit of [-1, 1.5, NaN, Infinity]) {
+      await assert.rejects(db.tableNames({ limit }), { kind: "Invalid" });
+    }
     await db.dropAllTables();
     assert.deepEqual(await db.tableNames(), []);
     await db.close();
@@ -651,7 +654,7 @@ export function suite({
       new Field("tags", new ArrowList(new Field("item", new Utf8(), true)), true),
       new Field("raw", new Binary(), true),
       new Field("fix", new FixedSizeBinary(4), true),
-      new Field("dec", new Decimal(10, 2, 128), true),
+      new Field("dec", new Decimal(2, 10, 128), true),
       new Field("nil", new Null(), true),
       new Field("meta", new Struct([new Field("a", new Int32(), true)]), true),
       new Field("floats", new ArrowList(new Field("item", new Float32(), true)), true),
@@ -741,6 +744,46 @@ export function suite({
     await assert.rejects(table.search([1, 0]).rerank(custom, "q").toArrow(), { kind: "Unsupported" });
   });
 
+  test("custom rerankers see every column, and parent select and postfilter apply after reranking", async () => {
+    const { table } = await withDocs();
+    const seen: any[][] = [];
+    const byTag = {
+      rerankVector(_query: string, vec: any[]) {
+        seen.push(vec);
+        return [...vec].sort((a, b) => String(a.tag).localeCompare(String(b.tag)));
+      },
+    };
+    const rows = await table.search([1, 0]).limit(3).select(["id"]).rerank(byTag, "q").toArray();
+    assert.deepEqual(seen[0]!.map((row) => row.id), [1, 3, 2]);
+    assert.ok(seen[0]!.every((row) => typeof row.tag === "string" && typeof row.text === "string"));
+    assert.deepEqual(rows.map((row) => row.id), [2, 1, 3]);
+    assert.ok(rows.every((row) => !("tag" in row) && !("_rowid" in row)));
+    const computed = await table.search([1, 0]).limit(2).select({ twice: "id * 2" }).rerank(byTag, "q").toArray();
+    assert.ok(computed.every((row) => typeof row.twice === "number" && !("id" in row)));
+
+    const rank = {
+      rerankHybrid(_query: string, vec: any[]) {
+        return [...vec].sort((a, b) => a.id - b.id);
+      },
+    };
+    const hybrid = () => table.query().nearestTo([1, 0]).fullTextSearch("memory").where("tag = 'storage'").select(["id"]);
+    const pre = await hybrid().limit(1).rerank(rank).toArray();
+    assert.deepEqual(pre.map((row) => row.id), [2]);
+    const miss = await hybrid().limit(1).postfilter().rerank(rank).toArray();
+    assert.deepEqual(miss, []);
+    const hit = await hybrid().limit(3).postfilter().rerank(rank).toArray();
+    assert.deepEqual(hit.map((row) => row.id), [2]);
+    const stripped = {
+      rerankVector(_query: string, vec: any[]) {
+        return vec.map(({ _rowid: _, ...rest }) => rest);
+      },
+    };
+    await assert.rejects(
+      table.search([1, 0]).limit(2).where("tag = 'storage'").postfilter().select(["id"]).rerank(stripped, "q").toArray(),
+      { kind: "Invalid" },
+    );
+  });
+
   test("indexStats reports vector, FTS, BTree, LabelList, and unknown indices before and after optimize", async () => {
     const schema = new Schema([
       new Field("id", new Int32(), true),
@@ -755,7 +798,6 @@ export function suite({
       { id: 2, text: "beta", vec: [0, 1], tags: ["b"], raw: Uint8Array.of(2), meta: { a: 2 } },
       { id: 3, text: "gamma", vec: [1, 1], tags: ["a", "b"], raw: Uint8Array.of(3), meta: { a: 3 } },
     ], { schema });
-    await table.createIndex("tags", { config: Index.labelList() });
 
     assert.deepEqual(await table.indexStats("vec"), {
       numIndexedRows: 0, numUnindexedRows: 3, indexType: "Graph", distanceType: "l2", numIndices: 0,
@@ -777,6 +819,10 @@ export function suite({
     assert.equal(await table.indexStats("raw"), null);
     assert.equal(await table.indexStats("meta"), null);
 
+    await table.createIndex("tags", { config: Index.labelList() });
+    assert.deepEqual(await table.indexStats("vec_idx"), {
+      numIndexedRows: 3, numUnindexedRows: 0, indexType: "Graph", distanceType: "l2", numIndices: 1,
+    });
     await table.optimize();
     assert.deepEqual(await table.indexStats("vec_idx"), {
       numIndexedRows: 3, numUnindexedRows: 0, indexType: "Graph", distanceType: "l2", numIndices: 1,
@@ -1010,6 +1056,68 @@ export function suite({
 
     await assert.rejects(table.alterColumns([{ path: "u", dataType: new Int64() }]), { kind: "Invalid" });
     assert.equal(await table.countRows("u = 9223372036854788153"), 1);
+  });
+
+  test("alterColumns keeps vector metadata and updates its encoding", async () => {
+    const db = await fresh();
+    const vector = new FixedSizeList(2, new Field("item", new Float32(), true));
+    const schema = new Schema([
+      new Field("id", new Int32(), false),
+      new Field("vector", vector, true, new Map([["spike.metric", "cosine"], ["spike.encoding", "f32"]])),
+    ]);
+    const table = await db.createTable("meta", [{ id: 1, vector: [1, 0] }, { id: 2, vector: [0, 1] }], { schema });
+    const metadata = async () => (await table.schema()).fields.find((field) => field.name === "vector")!.metadata;
+    assert.equal((await metadata()).get("spike.metric"), "cosine");
+    assert.equal((await metadata()).get("spike.encoding"), "f32");
+    await table.alterColumns([{ path: "vector", dataType: new FixedSizeList(2, new Field("item", new Float16(), true)) }]);
+    assert.equal((await metadata()).get("spike.metric"), "cosine");
+    assert.equal((await metadata()).get("spike.encoding"), "f16");
+    await table.alterColumns([{ path: "vector", dataType: new FixedSizeList(2, new Field("item", new Float32(), true)) }]);
+    assert.equal((await metadata()).get("spike.metric"), "cosine");
+    assert.equal((await metadata()).get("spike.encoding"), "f32");
+    const bytes = new FixedSizeList(2, new Field("item", new Uint8(), true));
+    const hashes = await db.createEmptyTable("hash_meta", new Schema([
+      new Field("id", new Int32(), false),
+      new Field("hash", bytes, true),
+    ]));
+    await hashes.add([{ id: 1, hash: [1, 2] }]);
+    await hashes.alterColumns([{ path: "hash", dataType: bytes }]);
+    const hashMeta = (await hashes.schema()).fields.find((field) => field.name === "hash")!.metadata;
+    assert.equal(hashMeta.get("spike.metric"), "hamming");
+    assert.equal(hashMeta.get("spike.encoding"), "u8");
+  });
+
+  test("createIndex optimizes scalar and list columns", async () => {
+    const table = await (await fresh()).createTable("scalar_index", [
+      { id: 1, tag: "a", tags: ["x"], vector: [1, 0] },
+      { id: 2, tag: "b", tags: ["y"], vector: [0, 1] },
+    ]);
+    assert.equal((await table.indexStats("vector_idx"))!.numIndexedRows, 0);
+    await table.createIndex("id");
+    assert.deepEqual(await table.indexStats("vector_idx"), {
+      numIndexedRows: 2, numUnindexedRows: 0, indexType: "Graph", distanceType: "l2", numIndices: 1,
+    });
+    const other = await (await fresh()).createTable("list_index", [
+      { id: 1, tags: ["x"], vector: [1, 0] },
+      { id: 2, tags: ["y"], vector: [0, 1] },
+    ]);
+    await other.createIndex("tags", { config: Index.labelList() });
+    assert.equal((await other.indexStats("vector_idx"))!.numIndexedRows, 2);
+  });
+
+  test("enforces non-nullable fields while allowing nullable ones to be missing or null", async () => {
+    const schema = new Schema([
+      new Field("id", new Int32(), false),
+      new Field("tag", new Utf8(), true),
+    ]);
+    const table = await (await fresh()).createEmptyTable("non_null", schema);
+    await table.add([{ id: 1, tag: "a" }, { id: 2, tag: null }]);
+    await table.add([{ id: 3, tag: "c" }, { id: 4 }]);
+    await assert.rejects(table.add([{ id: null, tag: "x" }]), { kind: "Invalid" });
+    await assert.rejects(table.add([{ id: undefined, tag: "x" }]), { kind: "Invalid" });
+    await assert.rejects(table.add([{ tag: "missing-id" }]), { kind: "Invalid" });
+    await assert.rejects(table.add([{ id: 5, tag: "ok" }, { tag: "no-id" }]), { kind: "Invalid" });
+    assert.equal(await table.countRows(), 4);
   });
 
   test("update evaluates division-by-zero lazily only for matching rows", async () => {

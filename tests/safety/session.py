@@ -13,8 +13,8 @@ sys.path.insert(0, str(Path(__file__).parents[2] / "bindings/python"))
 
 import pyarrow as pa
 
-import arterydb
-from arterydb.exceptions import PoisonedError
+import spikedb
+from spikedb.exceptions import PoisonedError
 
 DIM = 8
 
@@ -66,7 +66,7 @@ def main(root: str, steps: list) -> None:
         try:
             if what == "heal":
                 os.write(notes, b"heal\n")
-            db = db or arterydb.connect(root)
+            db = db or spikedb.connect(root)
             if what == "create":
                 table = db.create_table("t", rows(*arguments))
             elif what == "overwrite":
@@ -114,12 +114,12 @@ def main(root: str, steps: list) -> None:
             note(f"done {at}")
         except PoisonedError:
             note(f"unknown {at}")
-        except (arterydb.exceptions.ArteryError, AttributeError) as e:
+        except (spikedb.exceptions.SpikeError, AttributeError) as e:
             note(f"{'unknown' if what == 'drop' else 'failed'} {at} {type(e).__name__}: {e}")
         if table is not None:
             try:
                 note(f"rows {table.count_rows()}")
-            except arterydb.exceptions.ArteryError as e:
+            except spikedb.exceptions.SpikeError as e:
                 note(f"uncounted {type(e).__name__}: {e}")
 
 

@@ -1,7 +1,7 @@
 /// Puts a column's rows in order of value, for building its index.
-namespace artery.filter
+namespace spike.filter
 
-priv fn sort_numbers<C: artery.core.Columns>(columns: C, kind: NumberKind, field: u32, mut docs: Vec<u32>) -> Vec<u64> {
+priv fn sort_numbers<C: spike.core.Columns>(columns: C, kind: NumberKind, field: u32, mut docs: Vec<u32>) -> Vec<u64> {
     let n = docs.len()
     let keys: Vec<u64> = Vec.with_capacity(n)
     if n == columns.len().to_u64() && !(kind is .Bool) {
@@ -72,13 +72,13 @@ priv struct TextRun { from: u64, to: u64, depth: u64 }
 
 priv const FEW_TEXTS: u64 = if std.os.target() is .Wasm { std.u64.MAX } else { 48 }
 
-priv fn sort_texts<C: artery.core.Columns>(columns: C, field: u32, mut docs: Vec<u32>) -> Vec<u64> {
+priv fn sort_texts<C: spike.core.Columns>(columns: C, field: u32, mut docs: Vec<u32>) -> Vec<u64> {
     let left: Vec<TextRun> = [TextRun { from: 0, to: docs.len(), depth: 0 }]
     while left.try_pop() is .Some(run) {
         if run.to - run.from < 2 { continue }
         if run.to - run.from <= FEW_TEXTS {
             let few = docs.slice_mut(run.from, run.to)
-            artery.core.sort_by(mut few) { a, b =>
+            spike.core.sort_by(mut few) { a, b =>
                 let order = std.bytes.cmp(columns.bytes_at(field, a), columns.bytes_at(field, b))
                 if order is .Equal { a.cmp(b) } else { order }
             }
@@ -110,7 +110,7 @@ priv fn sort_texts<C: artery.core.Columns>(columns: C, field: u32, mut docs: Vec
     [i for i in 0..docs.len() if i == 0 || columns.bytes_at(field, docs[i - 1]) != columns.bytes_at(field, docs[i])]
 }
 
-priv fn common_prefix<C: artery.core.Columns>(columns: C, field: u32, docs: [u32], depth: u64) -> u64 {
+priv fn common_prefix<C: spike.core.Columns>(columns: C, field: u32, docs: [u32], depth: u64) -> u64 {
     let first = columns.bytes_at(field, docs[0])
     let most = first.len()
     for doc in docs {

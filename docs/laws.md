@@ -1,6 +1,6 @@
-# ArteryDB Engineering Laws
+# SpikeDB Engineering Laws
 
-Whole-system invariants for ArteryDB, paired with the local gates that enforce
+Whole-system invariants for SpikeDB, paired with the local gates that enforce
 them. These are not style preferences: each law names a failure mode the engine
 refuses to ship with, and `just check` runs every gate before a change lands.
 
@@ -20,12 +20,12 @@ refuses to ship with, and `just check` runs every gate before a change lands.
    that leave a reader guessing which state is current.
 
 2. **`std.sys.Fs` is the only door to I/O.**
-   Only `artery.storage` performs I/O. It goes through `std.sys.Fs`, declares the
+   Only `spike.storage` performs I/O. It goes through `std.sys.Fs`, declares the
    `needs` effects on its signatures, and contains native S3 over `http.Client`
-   in the same package. WebAssembly reaches storage through `artery.webfs`. Every
+   in the same package. WebAssembly reaches storage through `spike.webfs`. Every
    other package is a pure function of values and borrowed bytes.
    *Forbids:* filesystem calls, network calls, or wall-clock reads in
-   `artery.core`, `artery.format`, kernels, indexes, filtering, or fusion; hidden
+   `spike.core`, `spike.format`, kernels, indexes, filtering, or fusion; hidden
    I/O not named by a signature.
 
 3. **Every durable operation survives power loss.**
@@ -48,8 +48,8 @@ refuses to ship with, and `just check` runs every gate before a change lands.
 ### II. Correctness & Determinism
 
 5. **Fast paths prove themselves against dumb oracles.**
-   Tuned SIMD kernels are tested bit-for-bit against `artery.kernel.scalar`.
-   Graph search is tested against `artery.core.flat_search`. An approximation
+   Tuned SIMD kernels are tested bit-for-bit against `spike.kernel.scalar`.
+   Graph search is tested against `spike.core.flat_search`. An approximation
    such as vector codes may only nominate candidates; exact scoring decides the
    answer. The oracle never shares the engine's shortcuts.
    *Forbids:* index-only semantics, testing an engine only against itself,
@@ -89,11 +89,11 @@ refuses to ship with, and `just check` runs every gate before a change lands.
    `blood build` verifies the links.
    *Forbids:* regressing the size budget, importing split code without its door
    check, printing raw floats in error messages, and using `std` sort tables where
-   `artery.core.sort` exists.
+   `spike.core.sort` exists.
 
-10. **Fail loud with `artery.core.Error`.**
+10. **Fail loud with `spike.core.Error`.**
     Invalid caller input, corrupt headers, bad handles, and impossible states
-    become typed `artery.core.Error` values. Log, manifest, and segment headers
+    become typed `spike.core.Error` values. Log, manifest, and segment headers
     are checked on open; `Table.verify()` checks every section; C ABI handles are
     validated in `std.hot`. A trap is never an error path.
     *Forbids:* trapping or panicking on bytes read from disk or arguments from a
@@ -124,14 +124,14 @@ refuses to ship with, and `just check` runs every gate before a change lands.
 | # | Law | Enforced by (`just` recipe / suite) |
 |---|---|---|
 | 1 | Immutable segments, crash-safe WAL | `just blood-test` → `pkg/storage/storage_tests.blood`, `pkg/storage/log_tests.blood`, `pkg/engine/versions_tests.blood` |
-| 2 | `std.sys.Fs`-only I/O in `artery.storage` | `just boundaries`, `just blood-check`, `just blood-lint` → `scripts/check-boundaries.py`, `pkg/storage/storage_tests.blood` |
+| 2 | `std.sys.Fs`-only I/O in `spike.storage` | `just boundaries`, `just blood-check`, `just blood-lint` → `scripts/check-boundaries.py`, `pkg/storage/storage_tests.blood` |
 | 3 | Every durable operation survives power loss | `just safety` → `pkg/storage/crash_tests.blood`, `pkg/storage/protocol_tests.blood`, `tests/safety/test_safety.py` |
 | 4 | Format tags are permanent | `just blood-test` → `pkg/format/format_tests.blood`, `pkg/engine/sample_tests.blood`, `pkg/engine/upgrade_tests.blood` |
-| 5 | Fast paths match dumb oracles | `just blood-test` → `pkg/kernel/kernel_tests.blood` (vs `artery.kernel.scalar`), `pkg/graph/graph_tests.blood` (vs `artery.core.flat_search`) |
+| 5 | Fast paths match dumb oracles | `just blood-test` → `pkg/kernel/kernel_tests.blood` (vs `spike.kernel.scalar`), `pkg/graph/graph_tests.blood` (vs `spike.core.flat_search`) |
 | 6 | Deterministic tie-breaking and NaN-last | `just blood-test`, `just wasm-test` → `pkg/core/core_tests.blood`, `pkg/graph/graph_tests.blood`, `pkg/engine/engine_tests.blood`, `bindings/wasm/test/wasm.test.ts` |
 | 7 | Immutable regression samples | `just blood-test` → `pkg/engine/sample_tests.blood` (plus review against `docs/format.md`) |
 | 8 | Zero-copy mmap opens | `just blood-test` → `pkg/storage/table_tests.blood`, `pkg/format/format_tests.blood`, `pkg/engine/engine_tests.blood` |
 | 9 | Wasm bundle under 150 KB with `DOORS` splits | `just wasm-test` → `bindings/wasm` `npm run build` (prints size), `bindings/wasm/test/extras.test.ts`, `bindings/wasm/test/wasm.test.ts` |
-| 10 | Fail loud with `artery.core.Error` | `just blood-test`, `just python-test` → `pkg/core/core_tests.blood`, `pkg/capi/capi_tests.blood`, `pkg/engine/engine_tests.blood`, `bindings/python/tests/test_bad_input.py` |
+| 10 | Fail loud with `spike.core.Error` | `just blood-test`, `just python-test` → `pkg/core/core_tests.blood`, `pkg/capi/capi_tests.blood`, `pkg/engine/engine_tests.blood`, `bindings/python/tests/test_bad_input.py` |
 | 11 | Drop-in LanceDB compatibility everywhere | `just python-test`, `just node-test`, `just wasm-test`, `just smoke` → `bindings/python/tests/test_lancedb_parity.py`, `bindings/python/tests/test_lancedb_phase*.py`, `bindings/node/test/node.test.ts`, `bindings/wasm/test/wasm.test.ts`, `smoke/` |
 | 12 | Pure core, minimal docs, zero non-doc comments | `just lint` → `lint-comments` (`scripts/check-no-comments.sh`), `boundaries` (`scripts/check-boundaries.py`), `file-sizes` (`scripts/check-file-sizes.py`), `docs` (`scripts/check-docs.sh`) |

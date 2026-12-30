@@ -1,7 +1,7 @@
 /// Copy-on-write branches. A branch is a head file `BRANCH-<name>` that names a manifest, just as
 /// `CURRENT` names the manifest of `main`. All branches of a table share its segments, and their
 /// manifests, logs and segments use one set of numbers kept in `COUNTERS`, so no two ever collide.
-namespace artery.storage
+namespace spike.storage
 
 /// Whether branches can be made here. A browser module is single-version and leaves the code out.
 pub const CAN_BRANCH: bool = !(std.os.target() is .Wasm)
@@ -42,9 +42,9 @@ priv fn encode_counters(c: Counters) -> std.bytes.Bytes {
     out
 }
 
-priv fn read_counters(dir: str) -> Counters needs { std.sys.Fs } fails { artery.core.Error } {
+priv fn read_counters(dir: str) -> Counters needs { std.sys.Fs } fails { spike.core.Error } {
     let bytes = read_file(counters_path(dir))?
-    if bytes.len() != COUNTERS_SIZE || bytes.view_of()[0..8] != COUNTERS_MAGIC[..] { fail corrupt("not an ArteryDB counter file") }
+    if bytes.len() != COUNTERS_SIZE || bytes.view_of()[0..8] != COUNTERS_MAGIC[..] { fail corrupt("not a SpikeDB counter file") }
     let raw = bytes.view_of()
     if std.bytes.load_u32_le(raw, 8) != COUNTERS_VERSION { fail corrupt("unknown counter file version") }
     if std.hash.xxh64(raw[0..40], 0) != std.bytes.load_u64_le(raw, 40) { fail corrupt("counter file checksum") }
@@ -55,37 +55,43 @@ priv fn read_counters(dir: str) -> Counters needs { std.sys.Fs } fails { artery.
     }
 }
 
-priv fn write_counters(dir: str, c: Counters) needs { std.sys.Fs } fails { artery.core.Error } {
+priv fn write_counters(dir: str, c: Counters) needs { std.sys.Fs } fails { spike.core.Error } {
     replace_file(counters_path(dir), encode_counters(c))?
 }
 
-priv fn ensure_counters(dir: str) needs { std.sys.Fs } fails { artery.core.Error } {
+priv fn ensure_counters(dir: str) needs { std.sys.Fs } fails { spike.core.Error } {
     if exists(counters_path(dir))? { return }
     let c = Counters { next_manifest: 1, next_log: 1, next_segment: 1 }
     let entries = try { std.sys.Fs.list(dir)? } catch { e => fail io_error(e, dir) }
     for entry in entries {
         let name = entry.name
         if name.starts_with("MANIFEST-") {
-            let n = artery.core.parse_u64(name["MANIFEST-".len()..]) ?? 0
-            if n + 1 > c.next_manifest { c.next_manifest = n + 1 }
+            let n = spike.core.parse_u64(name["MANIFEST-".len()..]) ?? 0
+            let next = next_counter(n, "manifest")?
+            if next > c.next_manifest { c.next_manifest = next }
         } else if name.starts_with("wal-") && name.ends_with(".log") {
-            let n = artery.core.parse_u64(name[4..name.len() - 4]) ?? 0
-            if n + 1 > c.next_log { c.next_log = n + 1 }
+            let n = spike.core.parse_u64(name[4..name.len() - 4]) ?? 0
+            let next = next_counter(n, "log")?
+            if next > c.next_log { c.next_log = next }
         } else if name.starts_with("seg-") && name.ends_with(".art") {
-            let n = artery.core.parse_u64(name[4..name.len() - 4]) ?? 0
-            if n + 1 > c.next_segment { c.next_segment = n + 1 }
+            let n = spike.core.parse_u64(name[4..name.len() - 4]) ?? 0
+            let next = next_counter(n, "segment")?
+            if next > c.next_segment { c.next_segment = next }
         }
     }
     if exists(current_path(dir))? {
         let m = read_manifest(dir)?
-        if m.number + 1 > c.next_manifest { c.next_manifest = m.number + 1 }
-        if m.log + 1 > c.next_log { c.next_log = m.log + 1 }
+        let next_manifest = next_counter(m.number, "manifest")?
+        let next_log = next_counter(m.log, "log")?
+        if next_manifest > c.next_manifest { c.next_manifest = next_manifest }
+        if next_log > c.next_log { c.next_log = next_log }
         if m.next_segment.to_u64() > c.next_segment { c.next_segment = m.next_segment.to_u64() }
     }
     if CAN_BRANCH {
         for name in list_branch_names(dir)? {
             let head = read_branch_head(dir, name)?
-            if head.manifest + 1 > c.next_manifest { c.next_manifest = head.manifest + 1 }
+            let next_manifest = next_counter(head.manifest, "manifest")?
+            if next_manifest > c.next_manifest { c.next_manifest = next_manifest }
             if head.manifest_size == 0 { continue }
             let m = manifest_numbered(dir, head.manifest)?
             if m.next_segment.to_u64() > c.next_segment { c.next_segment = m.next_segment.to_u64() }
@@ -94,33 +100,33 @@ priv fn ensure_counters(dir: str) needs { std.sys.Fs } fails { artery.core.Error
     write_counters(dir, c)?
 }
 
-priv fn allocate_counted(dir: str, min_manifest: u64, min_log: u64, min_segment: u64, new_log: bool, reserve: u32) -> Numbers needs { std.sys.Fs } fails { artery.core.Error } {
+priv fn allocate_counted(dir: str, min_manifest: u64, min_log: u64, min_segment: u64, new_log: bool, reserve: u32) -> Numbers needs { std.sys.Fs } fails { spike.core.Error } {
     let c = read_counters(dir)?
     let manifest = std.num.max(c.next_manifest, min_manifest)
     let log = if new_log { std.num.max(c.next_log, min_log) } else { c.next_log }
     let start = std.num.max(c.next_segment, min_segment)
-    if start + reserve.to_u64() > LOG_SEGMENT.to_u64() { fail .Invalid { what: "out of segment ids" } }
+    let end = segment_end(start, reserve)?
     let next = Counters {
-        next_manifest: manifest + 1
-        next_log: if new_log { log + 1 } else { c.next_log }
-        next_segment: start + reserve.to_u64()
+        next_manifest: next_counter(manifest, "manifest")?
+        next_log: if new_log { next_counter(log, "log")? } else { c.next_log }
+        next_segment: end
     }
     write_counters(dir, next)?
     Numbers { manifest, log, seg_start: start.to_u32(), next_segment: next.next_segment.to_u32() }
 }
 
-priv fn check_branch_name(name: str) fails { artery.core.Error } {
+priv fn valid_branch_name(name: str) -> bool {
     let ok = !name.is_empty() && name.len() <= 200 && !name.starts_with(".") && !name.ends_with(".lock") && !name.contains("..")
     for b in std.bytes.of_str(name) {
         let letter = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
         if !letter && b != '_' && b != '-' && b != '.' { ok = false }
     }
-    if ok {
-        let low: Vec<u8> = [if b >= 'A' && b <= 'Z' { b | 32 } else { b } for b in std.bytes.of_str(name)]
-        let text = std.text.from_utf8(low) catch { _ => fail .Invalid { what: "a branch name is not UTF-8" } }
-        if text == "main" || is_device_name(text) { ok = false }
-    }
-    if !ok { fail .Invalid { what: "'$name' is not a branch name: use letters, digits, '_', '-' and '.' (not main or a device name)" } }
+    if ok && ((name.len == 4 && starts_like_device(name, "main")) || is_device_name(name)) { ok = false }
+    ok
+}
+
+priv fn check_branch_name(name: str) fails { spike.core.Error } {
+    if !valid_branch_name(name) { fail .Invalid { what: "'$name' is not a branch name: use letters, digits, '_', '-' and '.' (not main or a device name)" } }
 }
 
 priv fn is_device_name(name: str) -> bool {
@@ -162,8 +168,8 @@ priv fn encode_branch_head(info: BranchInfo) -> std.bytes.Bytes {
     out
 }
 
-priv fn decode_branch_head(raw: [u8], expect: str) -> BranchInfo fails { artery.core.Error } {
-    if raw.len() < 56 || raw[0..8] != BRANCH_MAGIC[..] { fail corrupt("not an ArteryDB branch head") }
+priv fn decode_branch_head(raw: [u8], expect: str) -> BranchInfo fails { spike.core.Error } {
+    if raw.len() < 56 || raw[0..8] != BRANCH_MAGIC[..] { fail corrupt("not a SpikeDB branch head") }
     let version = std.bytes.load_u32_le(raw, 8)
     if version == 0 || version > BRANCH_VERSION { fail .Version { found: version, supported: BRANCH_VERSION } }
     if std.hash.xxh64(raw[0..raw.len() - 8], 0) != std.bytes.load_u64_le(raw, raw.len() - 8) { fail corrupt("branch head checksum") }
@@ -189,7 +195,7 @@ priv fn decode_branch_head(raw: [u8], expect: str) -> BranchInfo fails { artery.
     BranchInfo { name: name.clone(), parent_branch, parent_version, manifest, manifest_size }
 }
 
-priv fn read_branch_head(dir: str, name: str) -> BranchInfo needs { std.sys.Fs } fails { artery.core.Error } {
+priv fn read_branch_head(dir: str, name: str) -> BranchInfo needs { std.sys.Fs } fails { spike.core.Error } {
     let path = branch_path(dir, name)
     let bytes = std.bytes.Bytes.new()
     try { std.sys.Fs.read_into(path, mut bytes)? } catch {
@@ -198,13 +204,13 @@ priv fn read_branch_head(dir: str, name: str) -> BranchInfo needs { std.sys.Fs }
     decode_branch_head(bytes.view_of(), name)?
 }
 
-priv fn read_branch_manifest(dir: str, name: str) -> Manifest needs { std.sys.Fs } fails { artery.core.Error } {
+priv fn read_branch_manifest(dir: str, name: str) -> Manifest needs { std.sys.Fs } fails { spike.core.Error } {
     let head = read_branch_head(dir, name)?
     manifest_numbered(dir, head.manifest)?
 }
 
 /// Names of all branches, sorted. Files that are not complete branch heads are skipped.
-pub fn list_branch_names(dir: str) -> Vec<str> needs { std.sys.Fs } fails { artery.core.Error } {
+pub fn list_branch_names(dir: str) -> Vec<str> needs { std.sys.Fs } fails { spike.core.Error } {
     let names: Vec<str> = []
     if !exists(dir)? { return names }
     let entries = try { std.sys.Fs.list(dir)? } catch { e => fail io_error(e, dir) }
@@ -213,26 +219,26 @@ pub fn list_branch_names(dir: str) -> Vec<str> needs { std.sys.Fs } fails { arte
         if entry.name.len() <= "BRANCH-".len() { continue }
         names.push(entry.name["BRANCH-".len()..].clone())
     }
-    artery.core.sort(mut names)
+    spike.core.sort(mut names)
     names
 }
 
 /// Information about branch `name`.
-pub fn branch_info(dir: str, name: str) -> BranchInfo needs { std.sys.Fs } fails { artery.core.Error } {
+pub fn branch_info(dir: str, name: str) -> BranchInfo needs { std.sys.Fs } fails { spike.core.Error } {
     if !CAN_BRANCH { fail .Unsupported { what: "branches" } }
     check_branch_name(name)?
     read_branch_head(dir, name)?
 }
 
 /// Information about every branch, sorted by name. Main is not in the list.
-pub fn list_branch_infos(dir: str) -> Vec<BranchInfo> needs { std.sys.Fs } fails { artery.core.Error } {
+pub fn list_branch_infos(dir: str) -> Vec<BranchInfo> needs { std.sys.Fs } fails { spike.core.Error } {
     let out: Vec<BranchInfo> = []
     if !CAN_BRANCH { return out }
     for name in list_branch_names(dir)? { out.push(read_branch_head(dir, name)?) }
     out
 }
 
-priv fn live_files_all(dir: str) -> Vec<str> needs { std.sys.Fs } fails { artery.core.Error } {
+priv fn live_files_all(dir: str) -> Vec<str> needs { std.sys.Fs } fails { spike.core.Error } {
     let names: Vec<str> = []
     if exists(current_path(dir))? {
         for name in live_files(read_manifest(dir)?) { names.push(name.clone()) }
@@ -246,7 +252,7 @@ priv fn live_files_all(dir: str) -> Vec<str> needs { std.sys.Fs } fails { artery
             for name in live_files(m) { names.push(name.clone()) }
         }
     }
-    artery.core.sort(mut names)
+    spike.core.sort(mut names)
     names
 }
 
@@ -258,7 +264,7 @@ pub fn head_path_of(dir: str, branch: Option<str>) -> str {
     current_path(dir)
 }
 
-priv fn read_head_file(dir: str, branch: Option<str>) -> std.bytes.Bytes needs { std.sys.Fs } fails { artery.core.Error } {
+priv fn read_head_file(dir: str, branch: Option<str>) -> std.bytes.Bytes needs { std.sys.Fs } fails { spike.core.Error } {
     let path = head_path_of(dir, branch)
     let out = std.bytes.Bytes.new()
     match branch {
@@ -270,7 +276,7 @@ priv fn read_head_file(dir: str, branch: Option<str>) -> std.bytes.Bytes needs {
     out
 }
 
-priv fn read_head_manifest(dir: str, branch: Option<str>) -> Manifest needs { std.sys.Fs } fails { artery.core.Error } {
+priv fn read_head_manifest(dir: str, branch: Option<str>) -> Manifest needs { std.sys.Fs } fails { spike.core.Error } {
     if !CAN_BRANCH || branch is .None { return read_manifest(dir)? }
     let .Some(name) = branch else { return read_manifest(dir)? }
     read_branch_manifest(dir, name)?
@@ -281,7 +287,7 @@ pub fn Table.directory(t: Table) -> str { t.dir.clone() }
 
 pub fn Table.branch(t: Table) -> Option<str> { t.branch.clone() }
 
-priv fn Table.raise_manifest(mut t: Table) needs { std.sys.Fs, StoreOps } fails { artery.core.Error } {
+priv fn Table.raise_manifest(mut t: Table) needs { std.sys.Fs, StoreOps } fails { spike.core.Error } {
     let bytes = read_file(manifest_path(t.dir, t.manifest))?
     if std.bytes.load_u32_le(bytes, 8) >= BRANCHES_SINCE { return }
     let m = plan(t, [], [], [], t.published, t.schema, false, 0)?
@@ -299,7 +305,7 @@ pub fn Table.create_branch(
     from_ref: Option<str>,
     from_version: Option<u64>,
     from_tag: Option<str>,
-) -> BranchInfo needs { std.sys.Fs, StoreOps } fails { artery.core.Error } {
+) -> BranchInfo needs { std.sys.Fs, StoreOps } fails { spike.core.Error } {
     if !CAN_BRANCH { fail .Unsupported { what: "branches" } }
     check_writable(t)?
     check_branch_name(name)?
@@ -365,11 +371,13 @@ pub fn Table.create_branch(
             new_log.push_bytes(frame)
         }
     }
+    let min_manifest = next_counter(live_m.number, "manifest")?
+    let min_log = next_counter(live_m.log, "log")?
     let got = if CAN_REMOTE && remote_r is .Some(r) {
-        StoreOps.allocate(r, live_m.number + 1, live_m.log + 1, live_m.next_segment.to_u64(), true, 0)?
+        StoreOps.allocate(r, min_manifest, min_log, live_m.next_segment.to_u64(), true, 0)?
     } else {
         ensure_counters(t.dir)?
-        allocate_counted(t.dir, live_m.number + 1, live_m.log + 1, live_m.next_segment.to_u64(), true, 0)?
+        allocate_counted(t.dir, min_manifest, min_log, live_m.next_segment.to_u64(), true, 0)?
     }
     let m = Manifest {
         number: got.manifest
@@ -416,7 +424,7 @@ pub fn Table.create_branch(
             }
         }
     }
-    std.sys.Fs.close_quiet(open_file(mark_path(t.dir), .Truncate)?)
+    mark_head(t.dir)?
     let committed = try { replace_file(ref_path, head_bytes)? }
     match committed {
         .Ok(_) => {
@@ -447,7 +455,7 @@ pub fn Table.create_branch(
 
 /// Removes branch `name` and the files only it used. Fails `Invalid` for main or a branch another
 /// branch was forked from, and `NotFound` if there is no such branch.
-pub fn Table.delete_branch(mut t: Table, name: str) needs { std.sys.Fs, StoreOps } fails { artery.core.Error } {
+pub fn Table.delete_branch(mut t: Table, name: str) needs { std.sys.Fs, StoreOps } fails { spike.core.Error } {
     if !CAN_BRANCH { fail .Unsupported { what: "branches" } }
     check_writable(t)?
     check_branch_name(name)?
@@ -477,7 +485,7 @@ pub fn Table.delete_branch(mut t: Table, name: str) needs { std.sys.Fs, StoreOps
 }
 
 /// Lists the branches of `t`, sorted by name.
-pub fn Table.list_branches(t: Table) -> Vec<BranchInfo> needs { std.sys.Fs, StoreOps } fails { artery.core.Error } {
+pub fn Table.list_branches(t: Table) -> Vec<BranchInfo> needs { std.sys.Fs, StoreOps } fails { spike.core.Error } {
     if !CAN_BRANCH { return [] }
     if CAN_REMOTE && t.remote != 0 {
         let r = match remote_copy(t) { .Some(r) => r, .None => return [] }
@@ -496,7 +504,7 @@ pub struct RemoteTableRef {
 
 /// Information about a branch of a table in an S3 database.
 pub fn branch_info_remote(where: RemoteTableRef, name: str) -> BranchInfo
-    needs { std.sys.Fs, StoreOps } fails { artery.core.Error } {
+    needs { StoreOps } fails { spike.core.Error } {
     if !CAN_BRANCH { fail .Unsupported { what: "branches" } }
     check_branch_name(name)?
     let r = StoreOps.open_remote(where.database_uri, where.options_json, where.table_name)?
@@ -505,7 +513,7 @@ pub fn branch_info_remote(where: RemoteTableRef, name: str) -> BranchInfo
 
 /// Opens branch `branch` of a table in an S3 database, writable unless `options.read_only`.
 pub fn open_branch_remote(where: RemoteTableRef, branch: str, options: Options) -> Table
-    needs { std.sys.Fs, StoreOps, std.tasks.Tasks } fails { artery.core.Error } {
+    needs { std.sys.Fs, StoreOps, std.tasks.Tasks } fails { spike.core.Error } {
     if !CAN_BRANCH { fail .Unsupported { what: "branches" } }
     check_branch_name(branch)?
     let r = StoreOps.open_remote(where.database_uri, where.options_json, where.table_name)?
@@ -514,7 +522,7 @@ pub fn open_branch_remote(where: RemoteTableRef, branch: str, options: Options) 
 
 /// Opens version `v` of branch `branch` in an S3 database, read-only.
 pub fn open_branch_version_remote(where: RemoteTableRef, branch: str, v: u64) -> Table
-    needs { std.sys.Fs, StoreOps, std.tasks.Tasks } fails { artery.core.Error } {
+    needs { std.sys.Fs, StoreOps, std.tasks.Tasks } fails { spike.core.Error } {
     if !CAN_BRANCH { fail .Unsupported { what: "branches" } }
     check_branch_name(branch)?
     let r = StoreOps.open_remote(where.database_uri, where.options_json, where.table_name)?
@@ -523,7 +531,7 @@ pub fn open_branch_version_remote(where: RemoteTableRef, branch: str, v: u64) ->
 
 /// Branch metadata for a table handle (local or remote).
 pub fn Table.branch_info_named(t: Table, name: str) -> BranchInfo
-    needs { std.sys.Fs, StoreOps } fails { artery.core.Error } {
+    needs { std.sys.Fs, StoreOps } fails { spike.core.Error } {
     if CAN_REMOTE && t.remote != 0 {
         let r = match remote_copy(t) { .Some(r) => r, .None => fail .NotFound { what: "branch '$name'" } }
         check_branch_name(name)?
@@ -534,7 +542,8 @@ pub fn Table.branch_info_named(t: Table, name: str) -> BranchInfo
 
 /// Opens an old version of `branch` (or main when `.None`) from the same database as `t`.
 pub fn Table.open_related_version(t: Table, branch: Option<str>, v: u64) -> Table
-    needs { std.sys.Fs, StoreOps, std.tasks.Tasks } fails { artery.core.Error } {
+    needs { std.sys.Fs, StoreOps, std.tasks.Tasks } fails { spike.core.Error } {
+    match branch { .Some(name) => check_branch_name(name)?, .None => () }
     if CAN_REMOTE && t.remote != 0 {
         let r = match remote_copy(t) { .Some(r) => r, .None => fail .NotFound { what: "version $v" } }
         return open_remote_head(r, branch, .{ read_only: true }, .Some(v), .None, false)?
@@ -547,7 +556,8 @@ pub fn Table.open_related_version(t: Table, branch: Option<str>, v: u64) -> Tabl
 
 /// Opens the live head of `branch` (or main when `.None`) read-only from the same database as `t`.
 pub fn Table.open_related_head(t: Table, branch: Option<str>) -> Table
-    needs { std.sys.Fs, StoreOps, std.tasks.Tasks } fails { artery.core.Error } {
+    needs { std.sys.Fs, StoreOps, std.tasks.Tasks } fails { spike.core.Error } {
+    match branch { .Some(name) => check_branch_name(name)?, .None => () }
     if CAN_REMOTE && t.remote != 0 {
         let r = match remote_copy(t) { .Some(r) => r, .None => fail .NotFound { what: "table" } }
         return open_remote_head(r, branch, .{ read_only: true }, .None, .None, false)?
@@ -558,7 +568,7 @@ pub fn Table.open_related_head(t: Table, branch: Option<str>) -> Table
     }
 }
 
-priv fn open_branch_files(dir: str, options: Options, move lock: Option<std.os.Fd>, version: Option<u64>, branch: str) -> Table needs { std.sys.Fs, std.tasks.Tasks } fails { artery.core.Error } {
+priv fn open_branch_files(dir: str, options: Options, move lock: Option<std.os.Fd>, version: Option<u64>, branch: str) -> Table needs { std.sys.Fs, std.tasks.Tasks } fails { spike.core.Error } {
     errdefer unlock(move lock)
     let repair = lock is .Some(_)
     let head_path = head_path_of(dir, .Some(branch.clone()))
@@ -576,6 +586,7 @@ priv fn open_branch_files(dir: str, options: Options, move lock: Option<std.os.F
     let scan = recover_log(log, m, log_path(dir, m.log), seal_path(dir, m.log), !repair, mut bytes)?
     bytes.truncate(scan.end)
     if version is .Some(v) { scan = cut_at(mut bytes, scan, m.line, v)? }
+    if m.line.head < m.published || m.line.head > scan.last { fail corrupt("manifest and log disagree on the last operation") }
     if m.line.unread { sync_dir(dir)? } else if repair {
         let live = live_files_all(dir)?
         sweep(dir, live, false, CAN_SHARE && options.shared && is_marked(log))?
@@ -614,7 +625,7 @@ priv fn open_branch_files(dir: str, options: Options, move lock: Option<std.os.F
     }
 }
 
-priv fn open_reader_branch(dir: str, options: Options, branch: str) -> Table needs { std.sys.Fs, std.tasks.Tasks } fails { artery.core.Error } {
+priv fn open_reader_branch(dir: str, options: Options, branch: str) -> Table needs { std.sys.Fs, std.tasks.Tasks } fails { spike.core.Error } {
     let damaged: u32 = 0
     for _ in 0..READER_TRIES {
         let before = read_head_file(dir, .Some(branch.clone()))?
@@ -632,7 +643,7 @@ priv fn open_reader_branch(dir: str, options: Options, branch: str) -> Table nee
 }
 
 /// Opens branch `branch` of the table at `dir`, writable unless `options.read_only`.
-pub fn Table.open_branch(dir: str, branch: str, options: Options) -> Table needs { std.sys.Fs, std.tasks.Tasks, StoreOps } fails { artery.core.Error } {
+pub fn Table.open_branch(dir: str, branch: str, options: Options) -> Table needs { std.sys.Fs, std.tasks.Tasks, StoreOps } fails { spike.core.Error } {
     if !CAN_BRANCH { fail .Unsupported { what: "branches" } }
     check_branch_name(branch)?
     if !exists(branch_path(dir, branch))? { fail .NotFound { what: "branch '$branch'" } }
@@ -642,12 +653,12 @@ pub fn Table.open_branch(dir: str, branch: str, options: Options) -> Table needs
 }
 
 /// Opens version `v` of branch `branch`, read-only. It stays readable while open.
-pub fn Table.open_branch_version(dir: str, branch: str, v: u64) -> Table needs { std.sys.Fs, std.tasks.Tasks } fails { artery.core.Error } {
+pub fn Table.open_branch_version(dir: str, branch: str, v: u64) -> Table needs { std.sys.Fs, std.tasks.Tasks } fails { spike.core.Error } {
     Table.open_branch_version_with(dir, branch, v, .{ read_only: true })?
 }
 
 /// [[Table.open_branch_version]] with options: only `verify_on_open` is used, and it is always read-only.
-pub fn Table.open_branch_version_with(dir: str, branch: str, v: u64, options: Options) -> Table needs { std.sys.Fs, std.tasks.Tasks } fails { artery.core.Error } {
+pub fn Table.open_branch_version_with(dir: str, branch: str, v: u64, options: Options) -> Table needs { std.sys.Fs, std.tasks.Tasks } fails { spike.core.Error } {
     if !CAN_BRANCH { fail .Unsupported { what: "branches" } }
     check_branch_name(branch)?
     for _ in 0..READER_TRIES {

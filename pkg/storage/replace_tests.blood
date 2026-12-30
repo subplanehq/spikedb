@@ -1,4 +1,4 @@
-namespace artery.storage
+namespace spike.storage
 
 priv layer SmallReplace(): std.sim.CutSweepTarget needs { std.sys.Fs, std.tasks.Tasks } {
     fn setup() fails { std.sys.IoError } {
@@ -16,25 +16,25 @@ priv fn put_small(bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
     try { small_replace("/db/CURRENT", bytes)? } catch { _ => fail std.sys.io_of(std.os.EIO, "/db/CURRENT") }
 }
 
-test "the small way to replace a file survives a power loss at every step too" { provide { std.sys.Clock.Live, std.sys.Env.Empty, http.Client.Stub(http.ClientStubConfig.empty()), artery.storage.StoreOps.Off } {
+test "the small way to replace a file survives a power loss at every step too" { provide { std.sys.Clock.Live, std.sys.Env.Empty, http.Client.Stub(http.ClientStubConfig.empty()), spike.storage.StoreOps.Off } {
     let sweep = provide { std.sim.SimDisk, std.sys.SimFs, SmallReplace, std.tasks.PoolTasks } { std.sim.sim_fs_cut_sweep()? }
     assert sweep.baseline() && sweep.edges() > 0
     assert sweep.passed()
  }}
 
-test "what an unfinished small replacement leaves is swept up" { provide { std.sys.Clock.Live, std.sys.Env.Empty, http.Client.Stub(http.ClientStubConfig.empty()), artery.storage.StoreOps.Off } {
+test "what an unfinished small replacement leaves is swept up" { provide { std.sys.Clock.Live, std.sys.Env.Empty, http.Client.Stub(http.ClientStubConfig.empty()), spike.storage.StoreOps.Off } {
     assert is_table_file(".CURRENT.new") && leaf_at("/db/CURRENT") == 4 && leaf_at("CURRENT") == 0
  }}
 
-test "a schema reads back as it was" { provide { std.sys.Clock.Live, std.sys.Env.Empty, http.Client.Stub(http.ClientStubConfig.empty()), artery.storage.StoreOps.Off } {
-    let plain = artery.core.TextRules.plain()
-    let text = artery.core.Field { name: "s", kind: .Str, text: plain.clone() }
-    let bytes = artery.core.Field { name: "b", kind: .Bytes }
-    let list = artery.core.Field { name: "l", kind: .Bytes, meaning: .Some(.List { size: 0, items: [artery.core.Field { name: "item", kind: .Str }] }) }
-    let own = artery.core.TextRules { language: .French }.with_stop_words(["b", "a", "b"])
-    let placed = artery.core.TextRules { positions: true, ..plain.clone() }
-    let french = artery.core.Field { name: "f", kind: .Str, text: artery.core.TextRules { language: .French } }
-    let grams = artery.core.Field { name: "g", kind: .Str, text: artery.core.TextRules { words: .Grams { min: 3, max: 3, prefix: false }, ..plain.clone() } }
-    let all = artery.core.Schema { fields: [text, bytes, list, artery.core.Field { name: "t", kind: .Str }, french, grams, artery.core.Field { name: "o", kind: .Str, text: own }, artery.core.Field { name: "p", kind: .Str, text: placed }] }
+test "a schema reads back as it was" { provide { std.sys.Clock.Live, std.sys.Env.Empty, http.Client.Stub(http.ClientStubConfig.empty()), spike.storage.StoreOps.Off } {
+    let plain = spike.core.TextRules.plain()
+    let text = spike.core.Field { name: "s", kind: .Str, text: plain.clone() }
+    let bytes = spike.core.Field { name: "b", kind: .Bytes }
+    let list = spike.core.Field { name: "l", kind: .Bytes, meaning: .Some(.List { size: 0, items: [spike.core.Field { name: "item", kind: .Str }] }) }
+    let own = spike.core.TextRules { language: .French }.with_stop_words(["b", "a", "b"])
+    let placed = spike.core.TextRules { positions: true, ..plain.clone() }
+    let french = spike.core.Field { name: "f", kind: .Str, text: spike.core.TextRules { language: .French } }
+    let grams = spike.core.Field { name: "g", kind: .Str, text: spike.core.TextRules { words: .Grams { min: 3, max: 3, prefix: false }, ..plain.clone() } }
+    let all = spike.core.Schema { fields: [text, bytes, list, spike.core.Field { name: "t", kind: .Str }, french, grams, spike.core.Field { name: "o", kind: .Str, text: own }, spike.core.Field { name: "p", kind: .Str, text: placed }] }
     assert decode_schema(encode_schema(all).view_of())? == all
  }}

@@ -1,4 +1,4 @@
-namespace artery.engine
+namespace spike.engine
 
 priv struct RowColumn {
     bools: Vec<bool> = []
@@ -10,9 +10,9 @@ priv struct RowColumn {
     missing: Vec<u64> = []
 }
 
-priv struct Rows { schema: artery.core.Schema, len: u32, columns: Vec<RowColumn> }
+priv struct Rows { schema: spike.core.Schema, len: u32, columns: Vec<RowColumn> }
 
-priv fn new_rows(move schema: artery.core.Schema) -> Rows {
+priv fn new_rows(move schema: spike.core.Schema) -> Rows {
     let columns = [RowColumn {} for _ in schema.fields]
     Rows { schema, len: 0, columns }
 }
@@ -28,7 +28,7 @@ priv fn is_missing(c: RowColumn, row: u32) -> bool {
     word < c.missing.len() && (c.missing[word] >> (row % 64)) & 1 == 1
 }
 
-priv fn check_room(r: Rows, b: artery.core.Batch) fails { artery.core.Error } {
+priv fn check_room(r: Rows, b: spike.core.Batch) fails { spike.core.Error } {
     let limit = std.u32.MAX.to_u64() - 1
     if r.len.to_u64() + b.rows.to_u64() > limit { fail too_big() }
     for i in 0..b.columns.len() {
@@ -38,11 +38,29 @@ priv fn check_room(r: Rows, b: artery.core.Batch) fails { artery.core.Error } {
     }
 }
 
-priv fn too_big() -> artery.core.Error {
+priv fn check_rooms(r: Rows, batches: [spike.core.Batch]) fails { spike.core.Error } {
+    let limit = std.u32.MAX.to_u64() - 1
+    let total = r.len.to_u64()
+    for b in batches {
+        total += b.rows.to_u64()
+        if total > limit { fail too_big() }
+    }
+    for i in 0..r.columns.len() {
+        let bytes = r.columns[i].bytes.len()
+        for b in batches {
+            if i < b.columns.len() && b.columns[i].data is .Str { bytes: more, .. } {
+                bytes += more.len()
+                if bytes > limit { fail too_big() }
+            }
+        }
+    }
+}
+
+priv fn too_big() -> spike.core.Error {
     .Invalid { what: "more than 4 billion rows or 4 GB of text in one column between calls to optimize" }
 }
 
-priv fn push_batch(mut r: Rows, b: artery.core.Batch) {
+priv fn push_batch(mut r: Rows, b: spike.core.Batch) {
     for i in 0..b.columns.len() {
         match b.columns[i].data {
             .Bool(v) => r.columns[i].bools.append_copy(v)
@@ -58,14 +76,14 @@ priv fn push_batch(mut r: Rows, b: artery.core.Batch) {
         }
         if b.columns[i].valid is .Some(valid) {
             for row in 0..b.rows {
-                if !artery.core.DocBits.contains(valid, row) { set_missing(mut r.columns[i], r.len + row) }
+                if !spike.core.DocBits.contains(valid, row) { set_missing(mut r.columns[i], r.len + row) }
             }
         }
     }
     r.len += b.rows
 }
 
-priv fn push_column(mut r: Rows, to: u64, from: AnyColumns, field: u32, docs: [u32]) fails { artery.core.Error } {
+priv fn push_column(mut r: Rows, to: u64, from: AnyColumns, field: u32, docs: [u32]) fails { spike.core.Error } {
     let kind = r.schema.fields[to].kind
     for i in 0..docs.len() {
         if from.is_null(field, docs[i]) { set_missing(mut r.columns[to], r.len + i.to_u32()) }
@@ -85,22 +103,22 @@ priv fn push_column(mut r: Rows, to: u64, from: AnyColumns, field: u32, docs: [u
     }
 }
 
-priv fn into_batch(move r: Rows) -> artery.core.Batch {
+priv fn into_batch(move r: Rows) -> spike.core.Batch {
     let Rows { schema, len, columns } = move r
-    let out: Vec<artery.core.Column> = []
+    let out: Vec<spike.core.Column> = []
     let i: u64 = 0
     for c in move columns {
         let RowColumn { bools, ints, floats, ends, bytes, values, missing } = move c
-        let data: artery.core.ColumnData = match schema.fields[i].kind {
+        let data: spike.core.ColumnData = match schema.fields[i].kind {
             .Bool => .Bool(move bools)
             .I64 => .I64(move ints)
             .F64 => .F64(move floats)
             .Str | .Bytes => .Str { ends: move ends, bytes: move bytes }
             .Vector { dim, .. } => .Vector { dim, values: move values }
         }
-        let valid: Option<artery.core.DocBits> = .None
+        let valid: Option<spike.core.DocBits> = .None
         if !missing.is_empty() {
-            let bits = artery.core.DocBits.all(len)
+            let bits = spike.core.DocBits.all(len)
             for row in 0..len {
                 let word = (row / 64).to_u64()
                 if word >= missing.len() { break }
@@ -108,13 +126,13 @@ priv fn into_batch(move r: Rows) -> artery.core.Batch {
             }
             valid = .Some(move bits)
         }
-        out.push(artery.core.Column { data: move data, valid: move valid })
+        out.push(spike.core.Column { data: move data, valid: move valid })
         i += 1
     }
-    artery.core.Batch { schema, rows: len, columns: out }
+    spike.core.Batch { schema, rows: len, columns: out }
 }
 
-impl artery.core.Columns for Rows {
+impl spike.core.Columns for Rows {
     fn len(s: Self) -> u32 { s.len }
     fn is_null(s: Self, field: u32, doc: u32) -> bool { is_missing(s.columns[field.to_u64()], doc) }
     fn bool_at(s: Self, field: u32, doc: u32) -> bool { s.columns[field.to_u64()].bools[doc.to_u64()] }
@@ -138,17 +156,17 @@ impl artery.core.Columns for Rows {
     }
 }
 
-priv fn conform(move rows: artery.core.Batch, schema: artery.core.Schema) -> artery.core.Batch fails { artery.core.Error } {
+priv fn conform(move rows: spike.core.Batch, schema: spike.core.Schema) -> spike.core.Batch fails { spike.core.Error } {
     rows.validate()?
-    let artery.core.Batch { schema: from, rows: n, columns } = move rows
+    let spike.core.Batch { schema: from, rows: n, columns } = move rows
     for field in from.fields {
         let _ = field_named(schema, field.name)?
     }
-    let given: Vec<Option<artery.core.Column>> = []
+    let given: Vec<Option<spike.core.Column>> = []
     for c in move columns { given.push(.Some(move c)) }
-    let out: Vec<artery.core.Column> = []
+    let out: Vec<spike.core.Column> = []
     for field in schema.fields {
-        let found: Option<artery.core.Column> = match from.index_of(field.name) {
+        let found: Option<spike.core.Column> = match from.index_of(field.name) {
             .Some(i) => std.mem.replace(mut given[i.to_u64()], .None)
             .None => .None
         }
@@ -174,12 +192,12 @@ priv fn conform(move rows: artery.core.Batch, schema: artery.core.Schema) -> art
             }
         }
     }
-    artery.core.Batch { schema: schema.clone(), rows: n, columns: out }
+    spike.core.Batch { schema: schema.clone(), rows: n, columns: out }
 }
 
-priv fn is_uint64(f: artery.core.Field) -> bool { f.meaning is .Some(.Int { bits: 64, signed: false }) }
+priv fn is_uint64(f: spike.core.Field) -> bool { f.meaning is .Some(.Int { bits: 64, signed: false }) }
 
-priv fn check_type(from: artery.core.Field, to: artery.core.Field) fails { artery.core.Error } {
+priv fn check_type(from: spike.core.Field, to: spike.core.Field) fails { spike.core.Error } {
     let number = is_number(from) && is_number(to)
     let whole = number && from.kind is .F64 && to.kind is .I64
     let same = match to.meaning {
@@ -198,15 +216,15 @@ priv fn check_type(from: artery.core.Field, to: artery.core.Field) fails { arter
     if whole || !(number || text || (same && same_kind(from.kind, to.kind))) { fail .Invalid { what: "'${to.name}' is ${describe(to)}, not ${describe(from)}" } }
 }
 
-priv fn is_number(f: artery.core.Field) -> bool {
+priv fn is_number(f: spike.core.Field) -> bool {
     f.kind is .I64 | .F64 && f.meaning is .None | .Some(.Int { .. } | .Float { .. })
 }
 
-priv fn same_kind(a: artery.core.ColumnType, b: artery.core.ColumnType) -> bool {
+priv fn same_kind(a: spike.core.ColumnType, b: spike.core.ColumnType) -> bool {
     match a { .Vector { .. } => b is .Vector { .. }, _ => a == b }
 }
 
-priv fn same_types(a: [artery.core.Field], b: [artery.core.Field]) -> bool {
+priv fn same_types(a: [spike.core.Field], b: [spike.core.Field]) -> bool {
     if a.len() != b.len() { return false }
     for i in 0..a.len() {
         if a[i].kind != b[i].kind { return false }
@@ -227,7 +245,7 @@ priv fn same_types(a: [artery.core.Field], b: [artery.core.Field]) -> bool {
     true
 }
 
-priv fn describe(f: artery.core.Field) -> str {
+priv fn describe(f: spike.core.Field) -> str {
     match f.meaning {
         .Some(.Int { bits, signed }) => if signed { "int$bits" } else { "uint$bits" }
         .Some(.Float { bits }) => "float$bits"
@@ -248,9 +266,9 @@ priv fn describe(f: artery.core.Field) -> str {
     }
 }
 
-priv fn unit_name(u: artery.core.TimeUnit) -> str { match u { .Second => "s", .Milli => "ms", .Micro => "us", .Nano => "ns" } }
+priv fn unit_name(u: spike.core.TimeUnit) -> str { match u { .Second => "s", .Milli => "ms", .Micro => "us", .Nano => "ns" } }
 
-priv fn check_int_fit(raw: i64, from: artery.core.Field, to: artery.core.Field, name: str) fails { artery.core.Error } {
+priv fn check_int_fit(raw: i64, from: spike.core.Field, to: spike.core.Field, name: str) fails { spike.core.Error } {
     if is_uint64(to) {
         if !is_uint64(from) && raw < 0 {
             fail .Invalid { what: "$raw does not fit in '$name', which is ${describe(to)}" }
@@ -273,16 +291,13 @@ priv fn check_int_fit(raw: i64, from: artery.core.Field, to: artery.core.Field, 
     }
 }
 
-priv fn fit_from(move c: artery.core.Column, from: artery.core.Field, field: artery.core.Field) -> artery.core.Column fails { artery.core.Error } {
+priv fn fit_from(move c: spike.core.Column, from: spike.core.Field, field: spike.core.Field) -> spike.core.Column fails { spike.core.Error } {
     if is_uint64(from) || is_uint64(field) {
-        artery.core.need_extras()?
+        spike.core.need_extras()?
         return fit_uint64(move c, from, field)?
     }
-    let artery.core.Column { data, valid } = move c
+    let spike.core.Column { data, valid } = move c
     if field.kind is .F64 && data is .I64(ints) { data = .F64([x.to_f64() for x in ints]) }
-    if field.meaning is .Some(.Float { bits }) && data is .F64(v) {
-        data = .F64([if bits == 32 { x.to_f32().to_f64() } else { artery.kernel.widen_f16(artery.kernel.narrow_f16(x.to_f32())).to_f64() } for x in v])
-    }
     if field.meaning is .Some(.Int { bits, signed }) && data is .I64(v) {
         let least = if signed { -(1i64 << (bits - 1).to_i64()) } else { 0i64 }
         let most = if signed { (1i64 << (bits - 1).to_i64()) - 1 } else { (1i64 << bits.to_i64()) - 1 }
@@ -291,17 +306,36 @@ priv fn fit_from(move c: artery.core.Column, from: artery.core.Field, field: art
             if there && (v[row] < least || v[row] > most) { fail .Invalid { what: "${v[row]} does not fit in '${field.name}', which is ${describe(field)}" } }
         }
     }
-    artery.core.Column { data: move data, valid: move valid }
+    narrow_floats(spike.core.Column { data, valid: move valid }, field)?
 }
 
-@inline(never) priv fn fit_uint64(move c: artery.core.Column, from: artery.core.Field, field: artery.core.Field) -> artery.core.Column fails { artery.core.Error } {
-    let artery.core.Column { data, valid } = move c
+priv fn narrow_floats(move c: spike.core.Column, field: spike.core.Field) -> spike.core.Column fails { spike.core.Error } {
+    let bits = match field.meaning { .Some(.Float { bits }) => bits, _ => return c }
+    let spike.core.Column { data, valid } = move c
+    let out = match data {
+        .F64(v) => {
+            let made: Vec<f64> = Vec.with_capacity(v.len())
+            for row in 0..v.len() {
+                let x = v[row]
+                let y: f64 = if bits == 32 { x.to_f32().to_f64() } else { spike.kernel.widen_f16(spike.kernel.narrow_f16(x.to_f32())).to_f64() }
+                let there = match valid { .Some(mask) => mask.contains(row.to_u32()), .None => true }
+                if there && x.abs() <= std.f64.MAX && y.abs() > std.f64.MAX {
+                    fail .Invalid { what: "'${field.name}' has a value too large for ${describe(field)}" }
+                }
+                made.push(y)
+            }
+            spike.core.ColumnData.F64(made)
+        }
+        other => other
+    }
+    spike.core.Column { data: move out, valid: move valid }
+}
+
+@inline(never) priv fn fit_uint64(move c: spike.core.Column, from: spike.core.Field, field: spike.core.Field) -> spike.core.Column fails { spike.core.Error } {
+    let spike.core.Column { data, valid } = move c
     if field.kind is .F64 && data is .I64(ints) {
         let from_u64 = is_uint64(from)
         data = .F64([if from_u64 { x.cast_unsigned().to_f64() } else { x.to_f64() } for x in ints])
-    }
-    if field.meaning is .Some(.Float { bits }) && data is .F64(v) {
-        data = .F64([if bits == 32 { x.to_f32().to_f64() } else { artery.kernel.widen_f16(artery.kernel.narrow_f16(x.to_f32())).to_f64() } for x in v])
     }
     if field.kind is .I64 && data is .I64(v) {
         for row in 0..v.len() {
@@ -309,17 +343,17 @@ priv fn fit_from(move c: artery.core.Column, from: artery.core.Field, field: art
             if there { check_int_fit(v[row], from, field, field.name)? }
         }
     }
-    artery.core.Column { data: move data, valid: move valid }
+    narrow_floats(spike.core.Column { data, valid: move valid }, field)?
 }
 
-priv fn null_column(kind: artery.core.ColumnType, rows: u32) -> artery.core.Column {
+priv fn null_column(kind: spike.core.ColumnType, rows: u32) -> spike.core.Column {
     let n = rows.to_u64()
-    let data: artery.core.ColumnData = match kind {
+    let data: spike.core.ColumnData = match kind {
         .Bool => .Bool(Vec.filled(n, false))
         .I64 => .I64(Vec.filled(n, 0))
         .F64 => .F64(Vec.filled(n, 0.0))
         .Str | .Bytes => .Str { ends: Vec.filled(n, 0), bytes: [] }
         .Vector { dim, .. } => .Vector { dim, values: Vec.filled(n * dim.to_u64(), 0.0) }
     }
-    artery.core.Column { data: move data, valid: .Some(artery.core.DocBits.none(rows)) }
+    spike.core.Column { data: move data, valid: .Some(spike.core.DocBits.none(rows)) }
 }

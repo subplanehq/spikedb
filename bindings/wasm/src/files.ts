@@ -231,19 +231,19 @@ export function imports(fs: FileSystem, memory: () => WebAssembly.Memory): Recor
     }
   };
   const all: Record<string, (...args: number[]) => number | void> = {
-    artery_fs_open: (at, length, flags) => fs.openFile(path(at!, length!), flags!),
-    artery_fs_close: (fd) => fs.close(fd!),
-    artery_fs_read: (fd, from, at, length) => fs.read(fd!, from!, bytes(at!, length!)),
-    artery_fs_write: (fd, from, at, length) => fs.write(fd!, from!, bytes(at!, length!)),
-    artery_fs_size: (fd) => fs.size(fd!),
-    artery_fs_truncate: (fd, size) => fs.truncate(fd!, size!),
-    artery_fs_sync: (fd) => fs.sync(fd!),
-    artery_fs_lock: (fd, mode) => fs.lock(fd!, mode!),
-    artery_fs_kind: (at, length) => fs.kind(path(at!, length!)),
-    artery_fs_remove: (at, length) => fs.remove(path(at!, length!)),
-    artery_fs_rename: (from, fromLength, to, toLength) => fs.rename(path(from!, fromLength!), path(to!, toLength!)),
-    artery_fs_mkdir: (at, length) => fs.mkdir(path(at!, length!)),
-    artery_fs_list: (at, length, into, room) => {
+    spike_fs_open: (at, length, flags) => fs.openFile(path(at!, length!), flags!),
+    spike_fs_close: (fd) => fs.close(fd!),
+    spike_fs_read: (fd, from, at, length) => fs.read(fd!, from!, bytes(at!, length!)),
+    spike_fs_write: (fd, from, at, length) => fs.write(fd!, from!, bytes(at!, length!)),
+    spike_fs_size: (fd) => fs.size(fd!),
+    spike_fs_truncate: (fd, size) => fs.truncate(fd!, size!),
+    spike_fs_sync: (fd) => fs.sync(fd!),
+    spike_fs_lock: (fd, mode) => fs.lock(fd!, mode!),
+    spike_fs_kind: (at, length) => fs.kind(path(at!, length!)),
+    spike_fs_remove: (at, length) => fs.remove(path(at!, length!)),
+    spike_fs_rename: (from, fromLength, to, toLength) => fs.rename(path(from!, fromLength!), path(to!, toLength!)),
+    spike_fs_mkdir: (at, length) => fs.mkdir(path(at!, length!)),
+    spike_fs_list: (at, length, into, room) => {
       const all = new TextEncoder().encode(fs.list(path(at!, length!)).map((name) => `${name}\0`).join(""));
       if (all.length <= room! >>> 0) bytes(into!, all.length).set(all);
       return all.length;

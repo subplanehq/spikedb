@@ -1,6 +1,6 @@
 /// The manifest: which files make up the table. Publishing writes a new one and then points
 /// `CURRENT` at it, and that rename is the only moment anything changes.
-namespace artery.storage
+namespace spike.storage
 
 priv const MANIFEST_MAGIC: [u8; 8] = b"ARTERYM\0"
 priv const MANIFEST_VERSION: u32 = 8
@@ -13,7 +13,7 @@ priv struct Entry {
     docs: u32
     file_len: u64
     head: u64
-    deleted: Option<artery.core.DocBits>
+    deleted: Option<spike.core.DocBits>
     places: Vec<FieldPlace> = []
     extras: Vec<Extra> = []
 }
@@ -33,7 +33,7 @@ priv struct Manifest {
     log: u64
     published: u64
     next_segment: u32
-    schema: artery.core.Schema
+    schema: spike.core.Schema
     segments: Vec<Entry>
     line: Line
     first_new_segment: u32 = 0
@@ -90,8 +90,8 @@ priv fn manifest_checksum(bytes: [u8]) -> u64 {
     h.finish()
 }
 
-priv fn decode_manifest(bytes: [u8]) -> Manifest fails { artery.core.Error } {
-    if bytes.len() < MANIFEST_HEADER || bytes[0..8] != MANIFEST_MAGIC[..] { fail corrupt("not an ArteryDB manifest") }
+priv fn decode_manifest(bytes: [u8]) -> Manifest fails { spike.core.Error } {
+    if bytes.len() < MANIFEST_HEADER || bytes[0..8] != MANIFEST_MAGIC[..] { fail corrupt("not a SpikeDB manifest") }
     let version = std.bytes.load_u32_le(bytes, 8)
     if version == 0 || version > MANIFEST_VERSION { fail .Version { found: version, supported: MANIFEST_VERSION } }
     if std.bytes.load_u64_le(bytes, 16) != bytes.len() { fail .Corrupt { what: "manifest length", at: 16 } }
@@ -110,7 +110,7 @@ priv fn decode_manifest(bytes: [u8]) -> Manifest fails { artery.core.Error } {
         let docs = need_u32(mut r, "manifest")?
         let file_len = need_u64(mut r, "manifest")?
         let head = need_u64(mut r, "manifest")?
-        let deleted: Option<artery.core.DocBits> = if need_u32(mut r, "manifest")? == 0 { .None } else {
+        let deleted: Option<spike.core.DocBits> = if need_u32(mut r, "manifest")? == 0 { .None } else {
             .Some(read_bits(need_bytes(mut r, bits_len(docs), "manifest")?, docs)?)
         }
         if id >= next_segment { fail corrupt("manifest names segment $id before it was given out") }
@@ -146,24 +146,24 @@ priv fn segment_path(dir: str, id: u32) -> str { "$dir/seg-$id.art" }
 priv fn branch_path(dir: str, name: str) -> str { "$dir/BRANCH-$name" }
 priv fn ahead_path(dir: str, id: u32) -> str { "$dir/.seg-$id.new" }
 
-priv fn read_manifest(dir: str) -> Manifest needs { std.sys.Fs } fails { artery.core.Error } {
+priv fn read_manifest(dir: str) -> Manifest needs { std.sys.Fs } fails { spike.core.Error } {
     named_manifest(dir, read_current(dir)?)?
 }
 
-priv fn read_current(dir: str) -> std.bytes.Bytes needs { std.sys.Fs } fails { artery.core.Error } {
+priv fn read_current(dir: str) -> std.bytes.Bytes needs { std.sys.Fs } fails { spike.core.Error } {
     let out = std.bytes.Bytes.new()
     try { std.sys.Fs.read_into(current_path(dir), mut out)? } catch { e => fail table_error(e, current_path(dir), dir) }
     out
 }
 
-priv fn named_manifest(dir: str, current: std.bytes.Bytes) -> Manifest needs { std.sys.Fs } fails { artery.core.Error } {
+priv fn named_manifest(dir: str, current: std.bytes.Bytes) -> Manifest needs { std.sys.Fs } fails { spike.core.Error } {
     let text = current.to_str() ?? ""
-    let number = if text.starts_with("MANIFEST-") { artery.core.parse_u64(text["MANIFEST-".len()..]) ?? 0 } else { 0 }
+    let number = if text.starts_with("MANIFEST-") { spike.core.parse_u64(text["MANIFEST-".len()..]) ?? 0 } else { 0 }
     if number == 0 || text != "MANIFEST-$number" { fail corrupt("CURRENT does not name a manifest") }
     manifest_numbered(dir, number)?
 }
 
-priv fn manifest_numbered(dir: str, number: u64) -> Manifest needs { std.sys.Fs } fails { artery.core.Error } {
+priv fn manifest_numbered(dir: str, number: u64) -> Manifest needs { std.sys.Fs } fails { spike.core.Error } {
     let m = decode_manifest(read_file(manifest_path(dir, number))?)?
     if m.number != number { fail corrupt("manifest $number calls itself ${m.number}") }
     m
@@ -175,17 +175,18 @@ priv fn live_files(m: Manifest) -> Vec<str> {
         names.push("seg-${s.id}.art")
         for x in s.extras { names.push("seg-${x.id}.art") }
     }
-    if !CAN_KEEP { artery.core.sort(mut names); return names }
+    if !CAN_KEEP { spike.core.sort(mut names); return names }
     for o in m.line.old {
         names.push("MANIFEST-${o.manifest}")
         names.push("wal-${o.log}.log")
+        names.push("wal-${o.log}.end")
     }
     for id in m.line.kept { names.push("seg-$id.art") }
-    artery.core.sort(mut names)
+    spike.core.sort(mut names)
     names
 }
 
-priv fn sweep(dir: str, live: Vec<str>, is_new: bool, building: bool) needs { std.sys.Fs } fails { artery.core.Error } {
+priv fn sweep(dir: str, live: Vec<str>, is_new: bool, building: bool) needs { std.sys.Fs } fails { spike.core.Error } {
     let entries = try { std.sys.Fs.list(dir)? } catch { e => fail io_error(e, dir) }
     let stale = [e.name.clone() for e in entries if (is_table_file(e.name) && !has(live, e.name)) || (CAN_SHARE && !building && e.name.starts_with(".seg-"))]
     if is_new || !stale.is_empty() { sync_dir(dir)? }
